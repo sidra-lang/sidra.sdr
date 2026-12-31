@@ -1,0 +1,704 @@
+// Concurrency (`std.conc`), Fiber, Actor & L3 Algebraic Effects Native Lowering (`backend.lir.conc`)
+//
+// Lowers all `std.conc` primitives (`AtomicInt`, `MVar`, `Chan`, `Task`, `Fiber`, `Cancel`,
+// `Actor`, `parTabulate`) and L3 algebraic effect runtime primitives (`__effNextPromptId`,
+// `__effRun`, `__effSuspend`, `__effResume`, `__effTryDiscontinue`) directly onto
+// `libsidra_runtime.a` over L1 `LirMod` / `LirFnBuild`.
+
+use std.control.{lookup}
+use std.option.{Option, Some, None}
+use std.map.{mapGet as get, mapInsert as insert}
+use std.str.{strStartsWith}
+use ast.{Type, TyVoid, TyTuple, TyComp, schemeBody}
+use core.ir.{TaggedTerm}
+use core.rc.classify.{RtkNone, RtkHeapPtr}
+use core.rc.mt_kernel.{rcBoxAllocUsesMt, rcThunkResultCrossesThread}
+use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
+use codegen.rc_layout.{rcDescNoscan}
+use codegen.shared.{isVoidTy}
+use codegen.ir.{mangleConcTypeSym}
+use builtins.{
+  lookupBuiltinId, lookupConcSpec,
+  CcPtr0, CcPtrI64, CcPtrPtr, CcPtrBox1, CcI64_0, CcI64Ptr, CcI64PtrI64,
+  CcSext0, CcBool0, CcBoolPtr, CcBoolI64Ptr, CcBoolPtrBox, CcBoolPtrBoxPtr, CcSextPtrBoxPtr,
+  CcBoolPtrI64I64, CcVoid0, CcVoidPtr, CcVoidI64, CcVoidPtrI64, CcVoidPtrBox, CcVoidPtrI64I64,
+  CcUnboxPtr, CcPairPtr, CcCancelPair, CcCancelStatus, CcSpawn, CcEffSuspend, CcEffTryDisc, CcCustom,
+  BiConcMVarEmpty, BiConcFiberSpawnScoped, BiConcFiberCancelSwap, BiConcFiberCancelCurrent,
+  BiConcActorSpawn, BiConcActorCall, BiConcActorSend, BiEffRun, BiEffResume, BiParTabulate
+}
+use backend.lir.types.{
+  RegClass, RcGp,
+  CallArgKind, CakArgGp64, CakArgGp32, callArgFromRegClass,
+  LrkVoid, LrkScalar,
+  Lw32S, Lw64,
+  IbAdd, IbSub, IbMul, IbOr,
+  IuSext32,
+  IcEq, IcNe, IcSLt,
+  LiMov, LiLoad, LiLoadAcquire, LiStore, LiIntUn, LiCallDir, LiCallInd, LiSelect,
+  LtJump, LtBranch, LtRet, LtUnreachable
+}
+use backend.lir.emit.{
+  LirMod, LirFnBuild, withLirFn, curMod,
+  newLowerFnCtx,
+  freshVReg, newBlock, setBlock, emit, emitTerm,
+  emitStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
+  emitVoidCall, emitCall, emitZeroWords, finishFn
+}
+use backend.lir.abi.{
+  gcHandleNeedsBox, rcKindOf, rcMayCycleOf, isStackAggTy, aggWordCount, retClassOfTy,
+  emitStoreFieldInline, emitLoadFieldInline
+}
+use backend.lir.rc.{
+  emitRcDupOrDropVal, ensureArrayDesc, ensureCellDesc, emitRcAllocFixed, emitRcAllocDyn
+}
+
+// ============================================================================
+// 1. Verified Unbox Policy Kernel
+// ============================================================================
+
+/// Consumer unboxing strategy across concurrency (`MVar`/`Chan`/`Task`/`Actor`)
+/// and L3 algebraic effect boundaries.
+pub data NativeConcUnboxPolicy {
+  NcupVoidNoop,
+  NcupVoidDropBox,
+  NcupDirectReturn,
+  NcupDirectDup,
+  NcupBoxTakeFastMove,
+  NcupBoxDupKeep,
+  NcupBoxDupDrop,
+  NcupBoxBorrow,
+} : Eq
+
+/// Unboxing mode selector (`0 = Take`, `1 = ReadKeep (Task.await)`, `2 = ReadDropBox (MVar.read)`,
+/// `3 = Borrow (Actor state)`).
+pub verified def classifyNativeConcUnbox(
+  mode: Int,
+  isVoid: Bool,
+  needsBox: Bool
+): NativeConcUnboxPolicy
+  requires 0 <= mode && mode <= 3
+  ensures p ->
+  ((isVoid && mode == 0) <==> (p == NcupVoidDropBox))
+  && ((isVoid && mode != 0) <==> (p == NcupVoidNoop))
+  && ((!isVoid && !needsBox && mode == 1) <==> (p == NcupDirectDup))
+  && ((!isVoid && !needsBox && mode != 1) <==> (p == NcupDirectReturn))
+  && ((!isVoid && needsBox && mode == 0) <==> (p == NcupBoxTakeFastMove))
+  && ((!isVoid && needsBox && mode == 1) <==> (p == NcupBoxDupKeep))
+  && ((!isVoid && needsBox && mode == 2) <==> (p == NcupBoxDupDrop))
+  && ((!isVoid && needsBox && mode == 3) <==> (p == NcupBoxBorrow))
+  = if (isVoid) {
+    if (mode == 0) NcupVoidDropBox else NcupVoidNoop
+  } else if (!needsBox) {
+    if (mode == 1) NcupDirectDup else NcupDirectReturn
+  } else if (mode == 0) NcupBoxTakeFastMove
+  else if (mode == 1) NcupBoxDupKeep
+  else if (mode == 2) NcupBoxDupDrop
+  else NcupBoxBorrow
+
+// ============================================================================
+// 2. Boxing / Unboxing & Pair Result Helpers
+// ============================================================================
+
+def tyNeedsConcBox(ty: Type): Bool / LirMod = {
+  let isV = isVoidTy(ty);
+  let (isHp, isNull) = match rcKindOf(ty) {
+    RtkHeapPtr(nullable, _) -> (true, nullable),
+    _ -> (false, false),
+  };
+  gcHandleNeedsBox(isHp, isNull, isV)
+}
+
+def boxSidraValNative(valReg: Int, ty: Type, markMt: Bool): Int / { LirMod, LirFnBuild } =
+  if (isVoidTy(ty)) emitConstI64(0)
+  else if (!tyNeedsConcBox(ty)) {
+    if (markMt) emitVoidCall("rc_mark_mt", [(valReg, RcGp)]);
+    valReg
+  } else {
+    let byteSz = aggWordCount(ty) * 8;
+    let descId = ensureCellDesc(ty);
+    let boxPtr = emitRcAllocFixed(byteSz, descId, false, false);
+    emitStoreFieldInline(valReg, ty, boxPtr, 0);
+    if (markMt) emitVoidCall("rc_mark_mt", [(boxPtr, RcGp)]);
+    boxPtr
+  }
+
+/// Move ownership out of a strictly single-consumer L3 effect box and free the box shell.
+def unboxAndFreeEffBox(boxPtr: Int, ty: Type): Int / { LirMod, LirFnBuild } =
+  if (isVoidTy(ty)) {
+    let nonNull = emitIntCmp(IcNe, boxPtr, emitConstI64(0), false);
+    let freeBlk = newBlock();
+    let doneBlk = newBlock();
+    emitTerm(LtBranch(nonNull, freeBlk, doneBlk));
+    setBlock(freeBlk);
+    emitVoidCall("rc_free_raw", [(boxPtr, RcGp)]);
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk);
+    emitConstI64(0)
+  } else if (!tyNeedsConcBox(ty)) {
+    boxPtr
+  } else {
+    let v = emitLoadFieldInline(ty, boxPtr, 0);
+    let nonNull = emitIntCmp(IcNe, boxPtr, emitConstI64(0), false);
+    let freeBlk = newBlock();
+    let doneBlk = newBlock();
+    emitTerm(LtBranch(nonNull, freeBlk, doneBlk));
+    setBlock(freeBlk);
+    emitVoidCall("rc_free_raw", [(boxPtr, RcGp)]);
+    emitTerm(LtJump(doneBlk));
+    setBlock(doneBlk);
+    v
+  }
+
+def unboxWithModeNative(boxPtr: Int, ty: Type, mode: Int): Int / { LirMod, LirFnBuild } =
+  match classifyNativeConcUnbox(mode, isVoidTy(ty), tyNeedsConcBox(ty)) {
+    NcupVoidNoop -> emitConstI64(0),
+    NcupVoidDropBox -> {
+      emitVoidCall("rc_drop", [(boxPtr, RcGp)]);
+      emitConstI64(0)
+    },
+    NcupDirectReturn -> boxPtr,
+    NcupDirectDup -> {
+      emitVoidCall("rc_dup", [(boxPtr, RcGp)]);
+      boxPtr
+    },
+    NcupBoxTakeFastMove -> {
+      let loadedVal = emitLoadFieldInline(ty, boxPtr, 0);
+      let nonNull = emitIntCmp(IcNe, boxPtr, emitConstI64(0), false);
+      let chkBlk = newBlock();
+      let fastBlk = newBlock();
+      let sharedBlk = newBlock();
+      let doneBlk = newBlock();
+      emitTerm(LtBranch(nonNull, chkBlk, doneBlk));
+
+      setBlock(chkBlk);
+      let hdrAddr = emitIntBin(IbSub, boxPtr, emitConstI64(8), false);
+      let rc32 = freshVReg(RcGp);
+      emit(LiLoadAcquire(rc32, hdrAddr, false));
+      let rcSext = freshVReg(RcGp);
+      emit(LiIntUn(rcSext, IuSext32, rc32, false));
+      let isSt1 = emitIntCmp(IcEq, rcSext, emitConstI64(1), false);
+      let isMt1 = emitIntCmp(IcEq, rcSext, emitConstI64(-1), false);
+      let isUniq = emitIntBin(IbOr, isSt1, isMt1, false);
+      emitTerm(LtBranch(isUniq, fastBlk, sharedBlk));
+
+      setBlock(fastBlk);
+      emitVoidCall("rc_free_raw", [(boxPtr, RcGp)]);
+      emitTerm(LtJump(doneBlk));
+
+      setBlock(sharedBlk);
+      emitRcDupOrDropVal(loadedVal, ty, false);
+      emitVoidCall("rc_drop", [(boxPtr, RcGp)]);
+      emitTerm(LtJump(doneBlk));
+
+      setBlock(doneBlk);
+      loadedVal
+    },
+    NcupBoxDupKeep -> {
+      let v = emitLoadFieldInline(ty, boxPtr, 0);
+      emitRcDupOrDropVal(v, ty, false);
+      v
+    },
+    NcupBoxDupDrop -> {
+      let v = emitLoadFieldInline(ty, boxPtr, 0);
+      emitRcDupOrDropVal(v, ty, false);
+      emitVoidCall("rc_drop", [(boxPtr, RcGp)]);
+      v
+    },
+    NcupBoxBorrow -> emitLoadFieldInline(ty, boxPtr, 0),
+  }
+
+def allocPairSlot(t0: Type, t1: Type): (Int, Int) / { LirMod, LirFnBuild } = {
+  let w0 = aggWordCount(t0);
+  let w1 = aggWordCount(t1);
+  let slot = emitStackSlotAddr((w0 + w1) * 8);
+  emitZeroWords(slot, w0 + w1);
+  (slot, w0 * 8)
+}
+
+def emitNullableBoxToPairNative(boxPtr: Int, pairRetTy: Type, unboxMode: Int): Int / { LirMod, LirFnBuild } = {
+  let (t0, elemTy) = match pairRetTy {
+    TyTuple(Cons(a, Cons(b, _))) -> (a, b),
+    _ -> (TyVoid, TyVoid),
+  };
+  let (pairSlot, off1) = allocPairSlot(t0, elemTy);
+  let hasVal = emitIntCmp(IcNe, boxPtr, emitConstI64(0), false);
+  emit(LiStore(hasVal, pairSlot, 0, Lw64));
+  let someBlk = newBlock();
+  let doneBlk = newBlock();
+  emitTerm(LtBranch(hasVal, someBlk, doneBlk));
+  setBlock(someBlk);
+  let loadedVal = unboxWithModeNative(boxPtr, elemTy, unboxMode);
+  if (!isVoidTy(elemTy)) emitStoreFieldInline(loadedVal, elemTy, pairSlot, off1);
+  emitTerm(LtJump(doneBlk));
+  setBlock(doneBlk);
+  pairSlot
+}
+
+def emitStatusBoxToPairNative(
+  st32: Int,
+  boxPtr: Int,
+  pairRetTy: Type,
+  statusIsInt: Bool,
+  unboxMode: Int
+): Int / { LirMod, LirFnBuild } = {
+  let (t0, elemTy) = match pairRetTy {
+    TyTuple(Cons(a, Cons(b, _))) -> (a, b),
+    _ -> (TyVoid, TyVoid),
+  };
+  let (pairSlot, off1) = allocPairSlot(t0, elemTy);
+  let isOk = emitIntCmp(IcEq, st32, emitConstI64(1), true);
+  if (statusIsInt) {
+    let st64 = freshVReg(RcGp);
+    emit(LiIntUn(st64, IuSext32, st32, false));
+    emit(LiStore(st64, pairSlot, 0, Lw64))
+  } else {
+    emit(LiStore(isOk, pairSlot, 0, Lw64))
+  };
+  let someBlk = newBlock();
+  let doneBlk = newBlock();
+  emitTerm(LtBranch(isOk, someBlk, doneBlk));
+  setBlock(someBlk);
+  let loadedVal = unboxWithModeNative(boxPtr, elemTy, unboxMode);
+  if (!isVoidTy(elemTy)) emitStoreFieldInline(loadedVal, elemTy, pairSlot, off1);
+  emitTerm(LtJump(doneBlk));
+  setBlock(doneBlk);
+  pairSlot
+}
+
+def emitOptCancelHandlePairNative(cRet: Int, pairRetTy: Type): Int / { LirMod, LirFnBuild } = {
+  let (t0, t1) = match pairRetTy {
+    TyTuple(Cons(a, Cons(b, _))) -> (a, b),
+    _ -> (TyVoid, TyVoid),
+  };
+  let (pairSlot, off1) = allocPairSlot(t0, t1);
+  let hasH = emitIntCmp(IcNe, cRet, emitConstI64(0), false);
+  emit(LiStore(hasH, pairSlot, 0, Lw64));
+  emit(LiStore(cRet, pairSlot, off1, Lw64));
+  pairSlot
+}
+
+def emitEffCallPairNative(
+  emitRawY: Int -> Int / { LirMod, LirFnBuild },
+  pairRetTy: Type
+): Int / { LirMod, LirFnBuild } = {
+  let (yieldTy, contTy) = match pairRetTy {
+    TyTuple(Cons(y, Cons(c, _))) -> (y, c),
+    _ -> (TyVoid, TyVoid),
+  };
+  let contSlot = emitStackSlotAddr(8);
+  emit(LiStore(emitConstI64(0), contSlot, 0, Lw64));
+  let rawY = emitRawY(contSlot);
+  let yVal = unboxAndFreeEffBox(rawY, yieldTy);
+  let contVal = freshVReg(RcGp);
+  emit(LiLoad(contVal, contSlot, 0, Lw64));
+  let (pairSlot, off1) = allocPairSlot(yieldTy, contTy);
+  if (!isVoidTy(yieldTy)) emitStoreFieldInline(yVal, yieldTy, pairSlot, 0);
+  emit(LiStore(contVal, pairSlot, off1, Lw64));
+  pairSlot
+}
+
+def emitEffSuspendPairNative(
+  sym: String,
+  pid: Int,
+  yieldBox: Int,
+  pairRetTy: Type
+): Int / { LirMod, LirFnBuild } = {
+  let (t0, elemTy) = match pairRetTy {
+    TyTuple(Cons(a, Cons(b, _))) -> (a, b),
+    _ -> (TyVoid, TyVoid),
+  };
+  let stSlot = emitStackSlotAddr(8);
+  emit(LiStore(emitConstI64(0), stSlot, 0, Lw64));
+  let boxPtr = emitCall(sym, [(pid, RcGp), (yieldBox, RcGp), (stSlot, RcGp)], RcGp);
+  let st32 = freshVReg(RcGp);
+  emit(LiLoad(st32, stSlot, 0, Lw32S));
+  let (pairSlot, off1) = allocPairSlot(t0, elemTy);
+  emit(LiStore(st32, pairSlot, 0, Lw64));
+  let isOk = emitIntCmp(IcEq, st32, emitConstI64(0), true);
+  let okBlk = newBlock();
+  let doneBlk = newBlock();
+  emitTerm(LtBranch(isOk, okBlk, doneBlk));
+  setBlock(okBlk);
+  let loadedVal = unboxAndFreeEffBox(boxPtr, elemTy);
+  if (!isVoidTy(elemTy)) emitStoreFieldInline(loadedVal, elemTy, pairSlot, off1);
+  emitTerm(LtJump(doneBlk));
+  setBlock(doneBlk);
+  pairSlot
+}
+
+// ============================================================================
+// 3. Synthetic Closure Runners (Thunk / Actor / ParTabulate)
+// ============================================================================
+
+def getOrEmitThunkRunnerNative(retTy: Type, isConcBoundary: Bool, isActorInit: Bool): String / LirMod = {
+  let mc = curMod();
+  let crossesThread = rcThunkResultCrossesThread(isActorInit, isConcBoundary);
+  let useMt = rcBoxAllocUsesMt(crossesThread, true);
+  let prefix =
+    if (useMt) "__sdr_nthunk_runner__"
+    else if (isActorInit) "__sdr_nactor_init_runner__"
+    else "__sdr_neff_thunk_runner__";
+  let sym = prefix + mangleConcTypeSym(retTy);
+  match mc.lmSynthRunnerPool.get(sym) {
+    Some(existing) -> existing,
+    None -> {
+      mc.lmSynthRunnerPool.insert(sym, sym);
+      let rfc = newLowerFnCtx(sym);
+      let rfn = withLirFn(rfc, () -> {
+        let clsPtr = freshVReg(RcGp);
+        let fnEntry = freshVReg(RcGp);
+        emit(LiLoad(fnEntry, clsPtr, 0, Lw64));
+        let callVal = if (isStackAggTy(retTy)) {
+          let sret = emitStackSlotAddr(aggWordCount(retTy) * 8);
+          emit(LiCallInd(None, fnEntry, [(sret, CakArgGp64), (clsPtr, CakArgGp64)], LrkVoid, None, false));
+          sret
+        } else match retClassOfTy(retTy) {
+          None -> {
+            emit(LiCallInd(None, fnEntry, [(clsPtr, CakArgGp64)], LrkVoid, None, false));
+            emitConstI64(0)
+          },
+          Some(rc) -> {
+            let r = freshVReg(rc);
+            emit(LiCallInd(Some(r), fnEntry, [(clsPtr, CakArgGp64)], LrkScalar(rc), None, false));
+            r
+          },
+        };
+        let boxed =
+          if (isVoidTy(retTy)) emitRcAllocFixed(8, rcDescNoscan(), false, false)
+          else boxSidraValNative(callVal, retTy, useMt);
+        emitTerm(LtRet(Some((boxed, LrkScalar(RcGp)))));
+        finishFn(false, [(clsPtr, RcGp)], Some(RcGp))
+      });
+      mc.lmSynthFnsRev <- Cons(rfn, @mc.lmSynthFnsRev);
+      sym
+    },
+  }
+}
+
+def getOrEmitActorRunnerNative(stateTy: Type, retTy: Type): String / LirMod = {
+  let mc = curMod();
+  let sym = "__sdr_nactor_runner__" + mangleConcTypeSym(stateTy) + "__" + mangleConcTypeSym(retTy);
+  match mc.lmSynthRunnerPool.get(sym) {
+    Some(existing) -> existing,
+    None -> {
+      mc.lmSynthRunnerPool.insert(sym, sym);
+      let rfc = newLowerFnCtx(sym);
+      let rfn = withLirFn(rfc, () -> {
+        let stateBox = freshVReg(RcGp);
+        let clsPtr = freshVReg(RcGp);
+        let stVal = unboxWithModeNative(stateBox, stateTy, 3); // UbBorrow
+        let stRc = match retClassOfTy(stateTy) { Some(rc) -> rc, None -> RcGp };
+        let fnEntry = freshVReg(RcGp);
+        emit(LiLoad(fnEntry, clsPtr, 0, Lw64));
+        let callVal = if (isStackAggTy(retTy)) {
+          let sret = emitStackSlotAddr(aggWordCount(retTy) * 8);
+          let args = if (isVoidTy(stateTy)) [(sret, CakArgGp64), (clsPtr, CakArgGp64)]
+            else [(sret, CakArgGp64), (stVal, callArgFromRegClass(stRc)), (clsPtr, CakArgGp64)];
+          emit(LiCallInd(None, fnEntry, args, LrkVoid, None, false));
+          sret
+        } else {
+          let args = if (isVoidTy(stateTy)) [(clsPtr, CakArgGp64)]
+            else [(stVal, callArgFromRegClass(stRc)), (clsPtr, CakArgGp64)];
+          match retClassOfTy(retTy) {
+            None -> {
+              emit(LiCallInd(None, fnEntry, args, LrkVoid, None, false));
+              emitConstI64(0)
+            },
+            Some(rc) -> {
+              let r = freshVReg(rc);
+              emit(LiCallInd(Some(r), fnEntry, args, LrkScalar(rc), None, false));
+              r
+            },
+          }
+        };
+        let boxed = if (isVoidTy(retTy)) emitConstI64(0) else boxSidraValNative(callVal, retTy, true);
+        emitTerm(LtRet(Some((boxed, LrkScalar(RcGp)))));
+        finishFn(false, [(stateBox, RcGp), (clsPtr, RcGp)], Some(RcGp))
+      });
+      mc.lmSynthFnsRev <- Cons(rfn, @mc.lmSynthFnsRev);
+      sym
+    },
+  }
+}
+
+def getOrEmitTabulateRunnerNative(elemTy: Type): String / LirMod = {
+  let mc = curMod();
+  let sym = "__sdr_ntabulate_runner__" + mangleConcTypeSym(elemTy);
+  match mc.lmSynthRunnerPool.get(sym) {
+    Some(existing) -> existing,
+    None -> {
+      mc.lmSynthRunnerPool.insert(sym, sym);
+      let rfc = newLowerFnCtx(sym);
+      let rfn = withLirFn(rfc, () -> {
+        let arrPtr = freshVReg(RcGp);
+        let lo = freshVReg(RcGp);
+        let hi = freshVReg(RcGp);
+        let clsPtr = freshVReg(RcGp);
+        let fnEntry = freshVReg(RcGp);
+        emit(LiLoad(fnEntry, clsPtr, 0, Lw64));
+        let elemBytes = aggWordCount(elemTy) * 8;
+        let stride = emitConstI64(elemBytes);
+        let c8 = emitConstI64(8);
+        let iReg = freshVReg(RcGp);
+        emit(LiMov(iReg, lo, RcGp));
+
+        let condBlk = newBlock();
+        let bodyBlk = newBlock();
+        let doneBlk = newBlock();
+        emitTerm(LtJump(condBlk));
+
+        setBlock(condBlk);
+        let more = emitIntCmp(IcSLt, iReg, hi, false);
+        emitTerm(LtBranch(more, bodyBlk, doneBlk));
+
+        setBlock(bodyBlk);
+        let val = if (isStackAggTy(elemTy)) {
+          let sret = emitStackSlotAddr(elemBytes);
+          emit(LiCallInd(None, fnEntry, [(sret, CakArgGp64), (iReg, CakArgGp64), (clsPtr, CakArgGp64)], LrkVoid, None, false));
+          sret
+        } else match retClassOfTy(elemTy) {
+          None -> {
+            emit(LiCallInd(None, fnEntry, [(iReg, CakArgGp64), (clsPtr, CakArgGp64)], LrkVoid, None, false));
+            emitConstI64(0)
+          },
+          Some(rc) -> {
+            let r = freshVReg(rc);
+            emit(LiCallInd(Some(r), fnEntry, [(iReg, CakArgGp64), (clsPtr, CakArgGp64)], LrkScalar(rc), None, false));
+            r
+          },
+        };
+        let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
+        let slotPtr = emitIntBin(IbAdd, arrPtr, off, false);
+        emitStoreFieldInline(val, elemTy, slotPtr, 0);
+        let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
+        emit(LiMov(iReg, nextI, RcGp));
+        emitTerm(LtJump(condBlk));
+
+        setBlock(doneBlk);
+        emitTerm(LtRet(None));
+        finishFn(false, [(arrPtr, RcGp), (lo, RcGp), (hi, RcGp), (clsPtr, RcGp)], None)
+      });
+      mc.lmSynthFnsRev <- Cons(rfn, @mc.lmSynthFnsRev);
+      sym
+    },
+  }
+}
+
+// ============================================================================
+// 4. Unified Concurrency, Fiber, Actor & L3 Effect Intrinsic Dispatcher
+// ============================================================================
+
+def tyCompArg(ty: Type): Type = match ty {
+  TyComp(_, elem) -> elem,
+  _ -> TyVoid,
+}
+
+def concUnboxModeCode(name: String): Int =
+  if (name == "__concMVarRead" || name == "__concMVarReadCancel") 2
+  else if (name == "__concTaskAwait" || name == "__concTaskAwaitCancel") 1
+  else 0
+
+pub def tryLowerConcOrEffBuiltin(
+  baseName: String,
+  args: List TaggedTerm,
+  retTy: Type,
+  locals: List (String, (Int, Type)),
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { LirMod, LirFnBuild }
+): Option Int / { LirMod, LirFnBuild } = {
+  let ea = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> lowerTermFn(a, locals),
+    None -> emitConstI64(0),
+  };
+  let isConcBox = baseName.strStartsWith("__conc");
+  let boxArg = (idx: Int) -> match lookup(args, idx) {
+    Some(a) -> {
+      let valTy = schemeBody(a.tscm);
+      let v = lowerTermFn(a, locals);
+      if (isVoidTy(valTy)) emitRcAllocFixed(8, rcDescNoscan(), false, false)
+      else boxSidraValNative(v, valTy, isConcBox)
+    },
+    None -> emitConstI64(0),
+  };
+  let unboxMode = concUnboxModeCode(baseName);
+
+  let callI32Bool = (sym: String, cArgs: List (Int, CallArgKind)) -> {
+    let r = freshVReg(RcGp);
+    emit(LiCallDir(Some(r), sym, cArgs, LrkScalar(RcGp), None, true));
+    Some(emitIntCmp(IcNe, r, emitConstI64(0), true))
+  };
+  let callI32Sext = (sym: String, cArgs: List (Int, CallArgKind)) -> {
+    let r = freshVReg(RcGp);
+    emit(LiCallDir(Some(r), sym, cArgs, LrkScalar(RcGp), None, true));
+    let s = freshVReg(RcGp);
+    emit(LiIntUn(s, IuSext32, r, false));
+    Some(s)
+  };
+
+  match lookupConcSpec(baseName) {
+    Some((sym, CcPtr0)) -> Some(emitCall(sym, Nil, RcGp)),
+    Some((sym, CcPtrI64)) -> Some(emitCall(sym, [(ea(0), RcGp)], RcGp)),
+    Some((sym, CcPtrPtr)) -> Some(emitCall(sym, [(ea(0), RcGp)], RcGp)),
+    Some((sym, CcPtrBox1)) -> {
+      let bx = boxArg(0);
+      let r = freshVReg(RcGp);
+      emit(LiCallDir(Some(r), sym, [(bx, CakArgGp64), (emitConstI64(1), CakArgGp32)], LrkScalar(RcGp), None, true));
+      Some(r)
+    },
+    Some((sym, CcI64_0)) -> Some(emitCall(sym, Nil, RcGp)),
+    Some((sym, CcI64Ptr)) -> Some(emitCall(sym, [(ea(0), RcGp)], RcGp)),
+    Some((sym, CcI64PtrI64)) -> { let a = ea(0); Some(emitCall(sym, [(a, RcGp), (ea(1), RcGp)], RcGp)) },
+    Some((sym, CcSext0)) -> callI32Sext(sym, Nil),
+    Some((sym, CcBool0)) -> callI32Bool(sym, Nil),
+    Some((sym, CcBoolPtr)) -> callI32Bool(sym, [(ea(0), CakArgGp64)]),
+    Some((sym, CcBoolI64Ptr)) -> { let ms = ea(0); callI32Bool(sym, [(ms, CakArgGp64), (ea(1), CakArgGp64)]) },
+    Some((sym, CcBoolPtrBox)) -> { let p = ea(0); callI32Bool(sym, [(p, CakArgGp64), (boxArg(1), CakArgGp64)]) },
+    Some((sym, CcBoolPtrBoxPtr)) -> { let p = ea(0); let bx = boxArg(1); callI32Bool(sym, [(p, CakArgGp64), (bx, CakArgGp64), (ea(2), CakArgGp64)]) },
+    Some((sym, CcSextPtrBoxPtr)) -> { let p = ea(0); let bx = boxArg(1); callI32Sext(sym, [(p, CakArgGp64), (bx, CakArgGp64), (ea(2), CakArgGp64)]) },
+    Some((sym, CcBoolPtrI64I64)) -> { let a = ea(0); let b = ea(1); callI32Bool(sym, [(a, CakArgGp64), (b, CakArgGp64), (ea(2), CakArgGp64)]) },
+    Some((sym, CcVoid0)) -> { emitVoidCall(sym, Nil); Some(emitConstI64(0)) },
+    Some((sym, CcVoidPtr)) -> { emitVoidCall(sym, [(ea(0), RcGp)]); Some(emitConstI64(0)) },
+    Some((sym, CcVoidI64)) -> { emitVoidCall(sym, [(ea(0), RcGp)]); Some(emitConstI64(0)) },
+    Some((sym, CcVoidPtrI64)) -> { let a = ea(0); emitVoidCall(sym, [(a, RcGp), (ea(1), RcGp)]); Some(emitConstI64(0)) },
+    Some((sym, CcVoidPtrBox)) -> { let m = ea(0); emitVoidCall(sym, [(m, RcGp), (boxArg(1), RcGp)]); Some(emitConstI64(0)) },
+    Some((sym, CcVoidPtrI64I64)) -> { let a = ea(0); let c = ea(1); emitVoidCall(sym, [(a, RcGp), (c, RcGp), (ea(2), RcGp)]); Some(emitConstI64(0)) },
+    Some((sym, CcUnboxPtr)) -> {
+      let bx = emitCall(sym, [(ea(0), RcGp)], RcGp);
+      Some(unboxWithModeNative(bx, retTy, unboxMode))
+    },
+    Some((sym, CcPairPtr)) -> {
+      let bx = emitCall(sym, [(ea(0), RcGp)], RcGp);
+      Some(emitNullableBoxToPairNative(bx, retTy, unboxMode))
+    },
+    Some((sym, CcCancelPair)) -> {
+      let a0 = ea(0);
+      let a1 = ea(1);
+      let stSlot = emitStackSlotAddr(8);
+      emit(LiStore(emitConstI64(0), stSlot, 0, Lw64));
+      let bx = emitCall(sym, [(a0, RcGp), (a1, RcGp), (stSlot, RcGp)], RcGp);
+      let st32 = freshVReg(RcGp);
+      emit(LiLoad(st32, stSlot, 0, Lw32S));
+      Some(emitStatusBoxToPairNative(st32, bx, retTy, false, unboxMode))
+    },
+    Some((sym, CcCancelStatus)) -> {
+      let a0 = ea(0);
+      let a1 = ea(1);
+      let stSlot = emitStackSlotAddr(8);
+      emit(LiStore(emitConstI64(0), stSlot, 0, Lw64));
+      let bx = emitCall(sym, [(a0, RcGp), (a1, RcGp), (stSlot, RcGp)], RcGp);
+      let st32 = freshVReg(RcGp);
+      emit(LiLoad(st32, stSlot, 0, Lw32S));
+      Some(emitStatusBoxToPairNative(st32, bx, retTy, true, unboxMode))
+    },
+    Some((sym, CcSpawn)) -> {
+      let clsPtr = ea(0);
+      let runnerSym = getOrEmitThunkRunnerNative(tyCompArg(retTy), true, false);
+      let runnerPtr = emitSymAddr(runnerSym);
+      Some(emitCall(sym, [(runnerPtr, RcGp), (clsPtr, RcGp)], RcGp))
+    },
+    Some((sym, CcEffSuspend)) -> {
+      let pid = ea(0);
+      Some(emitEffSuspendPairNative(sym, pid, boxArg(1), retTy))
+    },
+    Some((sym, CcEffTryDisc)) -> {
+      let bx = emitCall(sym, [(ea(0), RcGp)], RcGp);
+      Some(emitNullableBoxToPairNative(bx, retTy, 0))
+    },
+    Some((sym, CcCustom)) -> match lookupBuiltinId(baseName) {
+      Some(BiConcFiberSpawnScoped) -> {
+        let clsPtr = ea(0);
+        let actPtr = ea(1);
+        let donePtr = ea(2);
+        let runnerSym = getOrEmitThunkRunnerNative(tyCompArg(retTy), true, false);
+        let runnerPtr = emitSymAddr(runnerSym);
+        Some(emitCall(sym, [(runnerPtr, RcGp), (clsPtr, RcGp), (actPtr, RcGp), (donePtr, RcGp)], RcGp))
+      },
+      Some(BiConcActorSpawn) -> {
+        let clsPtr = ea(0);
+        let runnerSym = getOrEmitThunkRunnerNative(tyCompArg(retTy), true, true);
+        let runnerPtr = emitSymAddr(runnerSym);
+        Some(emitCall(sym, [(runnerPtr, RcGp), (clsPtr, RcGp)], RcGp))
+      },
+      Some(BiConcFiberCancelSwap) -> {
+        let hasNew = ea(0);
+        let newH = ea(1);
+        let cArg = freshVReg(RcGp);
+        emit(LiSelect(cArg, hasNew, newH, emitConstI64(0), RcGp));
+        let prev = emitCall(sym, [(cArg, RcGp)], RcGp);
+        Some(emitOptCancelHandlePairNative(prev, retTy))
+      },
+      Some(BiConcFiberCancelCurrent) -> {
+        let cur = emitCall(sym, Nil, RcGp);
+        Some(emitOptCancelHandlePairNative(cur, retTy))
+      },
+      Some(BiConcActorCall) -> {
+        let a0Ty = match lookup(args, 0) { Some(a) -> schemeBody(a.tscm), None -> TyVoid };
+        let actorH = ea(0);
+        let handlerCls = ea(1);
+        let runnerSym = getOrEmitActorRunnerNative(tyCompArg(a0Ty), tyCompArg(retTy));
+        let runnerPtr = emitSymAddr(runnerSym);
+        Some(emitCall(sym, [(actorH, RcGp), (runnerPtr, RcGp), (handlerCls, RcGp)], RcGp))
+      },
+      Some(BiConcActorSend) -> {
+        let a0Ty = match lookup(args, 0) { Some(a) -> schemeBody(a.tscm), None -> TyVoid };
+        let actorH = ea(0);
+        let handlerCls = ea(1);
+        let runnerSym = getOrEmitActorRunnerNative(tyCompArg(a0Ty), TyVoid);
+        let runnerPtr = emitSymAddr(runnerSym);
+        emitVoidCall(sym, [(actorH, RcGp), (runnerPtr, RcGp), (handlerCls, RcGp)]);
+        Some(emitConstI64(0))
+      },
+      Some(BiEffRun) -> {
+        let pid = ea(0);
+        let clsPtr = ea(1);
+        let yieldTy = match retTy { TyTuple(Cons(y, _)) -> y, _ -> TyVoid };
+        let runnerSym = getOrEmitThunkRunnerNative(yieldTy, false, false);
+        let runnerPtr = emitSymAddr(runnerSym);
+        Some(emitEffCallPairNative(
+          contSlot -> emitCall(sym, [(pid, RcGp), (runnerPtr, RcGp), (clsPtr, RcGp), (contSlot, RcGp)], RcGp),
+          retTy
+        ))
+      },
+      Some(BiEffResume) -> {
+        let cont = ea(0);
+        let bx = boxArg(1);
+        Some(emitEffCallPairNative(
+          contSlot -> emitCall(sym, [(cont, RcGp), (bx, RcGp), (contSlot, RcGp)], RcGp),
+          retTy
+        ))
+      },
+      _ -> None,
+    },
+    None -> match lookupBuiltinId(baseName) {
+      Some(BiConcMVarEmpty) -> {
+        let r = freshVReg(RcGp);
+        emit(LiCallDir(Some(r), "sdr_mvar_new", [(emitConstI64(0), CakArgGp64), (emitConstI64(0), CakArgGp32)], LrkScalar(RcGp), None, true));
+        Some(r)
+      },
+      Some(BiParTabulate) -> {
+        let lenReg = ea(0);
+        let clsPtr = ea(1);
+        let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
+        let elemBytes = aggWordCount(elemTy) * 8;
+        let zero = emitConstI64(0);
+        let badLen = emitIntCmp(IcSLt, lenReg, zero, false);
+        let failBlk = newBlock();
+        let okBlk = newBlock();
+        emitTerm(LtBranch(badLen, failBlk, okBlk));
+        setBlock(failBlk);
+        emitVoidCall("sdr_bounds_fail64", [(lenReg, RcGp), (zero, RcGp)]);
+        emitTerm(LtUnreachable);
+        setBlock(okBlk);
+        let totalBytes = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, lenReg, emitConstI64(elemBytes), false), false);
+        let descId = ensureArrayDesc(elemTy);
+        let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, if (rcMayCycleOf(retTy)) CdStLocal else CdNone);
+        let arr = emitRcAllocDyn(totalBytes, descId, mayCyc, false);
+        emit(LiStore(lenReg, arr, 0, Lw64));
+        let runnerSym = getOrEmitTabulateRunnerNative(elemTy);
+        let runnerPtr = emitSymAddr(runnerSym);
+        emitVoidCall("sdr_conc_par_tabulate64", [(arr, RcGp), (lenReg, RcGp), (runnerPtr, RcGp), (clsPtr, RcGp)]);
+        Some(arr)
+      },
+      _ -> None,
+    },
+  }
+}

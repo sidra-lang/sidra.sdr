@@ -13,11 +13,12 @@ use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
 use backend.arm64_enc.{arm64Align16}
 use backend.lir.{
   RegClass, RcGp,
-  CallArgKind, CakArgGp32, CakArgGp8, CakArgFp32,
+  CallArgKind, CakArgGp32, CakArgGp8, CakArgFp32, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32,
   callArgRegClass,
   LirInst, LiMov, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
-  LiLoad, LiStore, LiIntBin, LiIntUn, LiIntCmp, LiFpBin, LiFpUn, LiFpCmp,
+  LiLoad, LiLoadAcquire, LiStore, LiIntBin, LiIntUn, LiIntCmp, LiFpBin, LiFpUn, LiFpCmp,
   LiConv, LiCallDir, LiCallInd, LiSelect,
+  LiNeonBin128, LiNeonTer128, LiNeonUn128, LiNeonDupGp128, LiNeonTbl128, LiNeonAcross128,
   LirTerm, LtJump, LtBranch, LtRet, LtUnreachable,
   LirBlock, LirFn
 }
@@ -71,6 +72,40 @@ pub verified def darwinCStackArgStep(curOff: Int, argSize: Int, argAlign: Int): 
   = {
     let off = (curOff + argAlign - 1) & (0 - argAlign);
     StackArgStep { sasOff: off, sasNext: off + argSize }
+  }
+
+/// Exact Darwin ARM64 C ABI stack-argument packing step for composites (HFA & non-HFA structs):
+///   - HFA (`isHfa == true`): aligned to `elemBytes` (`4` for float HFA, `8` for double HFA),
+///     advances by `count * elemBytes`.
+///   - Non-HFA composite (`isHfa == false`, `count` = 1 or 2 8-byte words): aligned to 8 bytes,
+///     advances by `count * 8`.
+pub verified def darwinCStackCompositeStep(
+  curOff: Int,
+  isHfa: Bool,
+  count: Int,
+  elemBytes: Int
+): StackArgStep
+  requires 0 <= curOff && curOff <= 65536
+  requires 1 <= count && count <= 4
+  requires elemBytes == 4 || elemBytes == 8
+  requires !isHfa ==> (count <= 2 && elemBytes == 8)
+  ensures s ->
+  s.sasOff >= curOff
+  && (isHfa ==> (
+    s.sasOff - curOff < elemBytes
+    && (s.sasOff & (elemBytes - 1)) == 0
+    && s.sasNext == s.sasOff + count * elemBytes
+  ))
+  && (!isHfa ==> (
+    s.sasOff - curOff < 8
+    && (s.sasOff & 7) == 0
+    && s.sasNext == s.sasOff + count * 8
+  ))
+  = {
+    let aln = if (isHfa) elemBytes else 8;
+    let sz = if (isHfa) count * elemBytes else count * 8;
+    let off = (curOff + aln - 1) & (0 - aln);
+    StackArgStep { sasOff: off, sasNext: off + sz }
   }
 
 pub def callArgDarwinSize(k: CallArgKind): Int = match k {
@@ -183,6 +218,7 @@ def instForEachUse(inst: LirInst, f: Int -> Void): Void = match inst {
   LiSymAddr(_, _) -> (),
   LiStackAddr(_, _) -> (),
   LiLoad(_, base, _, _) -> f(base),
+  LiLoadAcquire(_, base, _) -> f(base),
   LiStore(v, base, _, _) -> { f(v); f(base) },
   LiIntBin(_, _, l, r, _) -> { f(l); f(r) },
   LiIntUn(_, _, s, _) -> f(s),
@@ -191,9 +227,22 @@ def instForEachUse(inst: LirInst, f: Int -> Void): Void = match inst {
   LiFpUn(_, _, s, _) -> f(s),
   LiFpCmp(_, _, l, r, _) -> { f(l); f(r) },
   LiConv(_, _, s) -> f(s),
-  LiCallDir(_, _, args, _, _) -> args.forEach(((v, _)) -> f(v)),
-  LiCallInd(_, fp, args, _) -> { f(fp); args.forEach(((v, _)) -> f(v)) },
+  LiCallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  LiCallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
   LiSelect(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  LiNeonBin128(dst, l, r, _, _, _, _) -> { f(dst); f(l); f(r) },
+  LiNeonTer128(dst, a, b, c, _, _, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  LiNeonUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  LiNeonDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  LiNeonTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  LiNeonAcross128(_, s, _, _, _, _, _) -> f(s),
 }
 
 def instDefOpt(inst: LirInst): Option Int = match inst {
@@ -204,6 +253,7 @@ def instDefOpt(inst: LirInst): Option Int = match inst {
   LiSymAddr(d, _) -> Some(d),
   LiStackAddr(d, _) -> Some(d),
   LiLoad(d, _, _, _) -> Some(d),
+  LiLoadAcquire(d, _, _) -> Some(d),
   LiStore(_, _, _, _) -> None,
   LiIntBin(d, _, _, _, _) -> Some(d),
   LiIntUn(d, _, _, _) -> Some(d),
@@ -212,14 +262,20 @@ def instDefOpt(inst: LirInst): Option Int = match inst {
   LiFpUn(d, _, _, _) -> Some(d),
   LiFpCmp(d, _, _, _, _) -> Some(d),
   LiConv(d, _, _) -> Some(d),
-  LiCallDir(dOpt, _, _, _, _) -> dOpt,
-  LiCallInd(dOpt, _, _, _) -> dOpt,
+  LiCallDir(dOpt, _, _, _, _, _) -> dOpt,
+  LiCallInd(dOpt, _, _, _, _, _) -> dOpt,
   LiSelect(d, _, _, _, _) -> Some(d),
+  LiNeonBin128(_, _, _, _, _, _, _) -> None,
+  LiNeonTer128(_, _, _, _, _, _, _, _, _) -> None,
+  LiNeonUn128(_, _, _, _, _, _) -> None,
+  LiNeonDupGp128(_, _, _, _) -> None,
+  LiNeonTbl128(_, _, _, _) -> None,
+  LiNeonAcross128(d, _, _, _, _, _, _) -> Some(d),
 }
 
 def instIsCall(inst: LirInst): Bool = match inst {
-  LiCallDir(_, _, _, _, _) -> true,
-  LiCallInd(_, _, _, _) -> true,
+  LiCallDir(_, _, _, _, _, _) -> true,
+  LiCallInd(_, _, _, _, _, _) -> true,
   _ -> false,
 }
 
@@ -235,44 +291,50 @@ def countOutStackBytesDir(args: List (Int, CallArgKind), isDarwinCAbi: Bool): In
   let nGp = cell 0;
   let nFp = cell 0;
   let curOff = cell 0;
-  args.forEach(((_, cak)) -> match callArgRegClass(cak) {
-    RcGp -> {
-      if (@nGp < 8) nGp <- @nGp + 1
-      else if (isDarwinCAbi) {
-        let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+  args.forEach(((_, cak)) -> match cak {
+    CakArgCIntStruct(nWords) ->
+      if (@nGp + nWords <= 8) nGp <- @nGp + nWords
+      else {
+        nGp <- 8;
+        let st = darwinCStackCompositeStep(@curOff, false, nWords, 8);
         curOff <- st.sasNext
-      } else {
-        curOff <- @curOff + 8
-      }
-    },
-    _ -> {
-      if (@nFp < 8) nFp <- @nFp + 1
-      else if (isDarwinCAbi) {
-        let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+      },
+    CakArgCHfaF64(n) ->
+      if (@nFp + n <= 8) nFp <- @nFp + n
+      else {
+        nFp <- 8;
+        let st = darwinCStackCompositeStep(@curOff, true, n, 8);
         curOff <- st.sasNext
-      } else {
-        curOff <- @curOff + 8
-      }
+      },
+    CakArgCHfaF32(n) ->
+      if (@nFp + n <= 8) nFp <- @nFp + n
+      else {
+        nFp <- 8;
+        let st = darwinCStackCompositeStep(@curOff, true, n, 4);
+        curOff <- st.sasNext
+      },
+    _ -> match callArgRegClass(cak) {
+      RcGp -> {
+        if (@nGp < 8) nGp <- @nGp + 1
+        else if (isDarwinCAbi) {
+          let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          curOff <- st.sasNext
+        } else {
+          curOff <- @curOff + 8
+        }
+      },
+      _ -> {
+        if (@nFp < 8) nFp <- @nFp + 1
+        else if (isDarwinCAbi) {
+          let st = darwinCStackArgStep(@curOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          curOff <- st.sasNext
+        } else {
+          curOff <- @curOff + 8
+        }
+      },
     },
   });
   @curOff
-}
-
-def countOutStackBytesInd(args: List (Int, RegClass)): Int = {
-  let nGp = cell 0;
-  let nFp = cell 0;
-  let stackBytes = cell 0;
-  args.forEach(((_, rc)) -> match rc {
-    RcGp -> {
-      if (@nGp < 8) nGp <- @nGp + 1
-      else stackBytes <- @stackBytes + 8
-    },
-    _ -> {
-      if (@nFp < 8) nFp <- @nFp + 1
-      else stackBytes <- @stackBytes + 8
-    },
-  });
-  @stackBytes
 }
 
 // ============================================================================
@@ -380,8 +442,8 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
         if (instIsCall(inst)) {
           callPositions.push(@pos);
           let ob = match inst {
-            LiCallDir(_, _, args, _, isDarwin) -> countOutStackBytesDir(args, isDarwin),
-            LiCallInd(_, _, args, _) -> countOutStackBytesInd(args),
+            LiCallDir(_, _, args, _, _, isDarwin) -> countOutStackBytesDir(args, isDarwin),
+            LiCallInd(_, _, args, _, _, isDarwin) -> countOutStackBytesDir(args, isDarwin),
             _ -> 0,
           };
           if (ob > @maxOutBytes) maxOutBytes <- ob
@@ -488,7 +550,11 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
     }
   };
 
-  fn.lfParams.forEach(((pv, _)) -> extendRange(pv, 0, 0));
+  fn.lfParams.forEach(((pv, _, _)) -> extendRange(pv, 0, 0));
+  match fn.lfSretX8VReg {
+    Some(sv) -> extendRange(sv, 0, 0),
+    None -> (),
+  };
 
   for (ri = 0) {
     if (ri < nRpo) {
@@ -565,6 +631,29 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
       else [9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 
     let active: Cell (List (LiveInterval, Int)) = cell Nil;
+    let activeSpills: Cell (List (Int, Int)) = cell Nil;
+    // Free spill slots paired with the maximum `liEnd` of any interval previously assigned to that slot.
+    // Reusing a slot for interval `[ivStart, ivEnd]` is sound iff `prevMaxEnd < ivStart`
+    // (critical when spilling an evicted `vIv` whose `vIv.liStart < cur.liStart`).
+    let freeSpills: Cell (List (Int, Int)) = cell Nil;
+    let allocSpillSlot = (ivStart: Int, ivEnd: Int) -> {
+      let chosen: Cell (Option Int) = cell None;
+      let remRev: Cell (List (Int, Int)) = cell Nil;
+      (@freeSpills).forEach(entry -> {
+        let (prevEnd, s) = entry;
+        match @chosen {
+          None if (prevEnd < ivStart) -> chosen <- Some(s),
+          _ -> remRev <- Cons(entry, @remRev),
+        }
+      });
+      freeSpills <- (@remRev).listRev();
+      let slot = match @chosen {
+        Some(s) -> s,
+        None -> { let s = @nextSpill; nextSpill <- s + 1; s },
+      };
+      activeSpills <- Cons((ivEnd, slot), @activeSpills);
+      slot
+    };
     let isRegInUse = (r: Int, cur: LiveInterval) -> {
       let busy = cell false;
       (@active).forEach(((aIv, aReg)) ->
@@ -589,6 +678,14 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
           if (aIv.liEnd >= cur.liStart) keptRev <- Cons(entry, @keptRev)
         });
         active <- (@keptRev).listRev();
+
+        let keptSpillsRev: Cell (List (Int, Int)) = cell Nil;
+        (@activeSpills).forEach(spEntry -> {
+          let (spEnd, _spSlot) = spEntry;
+          if (spEnd >= cur.liStart) keptSpillsRev <- Cons(spEntry, @keptSpillsRev)
+          else freeSpills <- Cons(spEntry, @freeSpills)
+        });
+        activeSpills <- (@keptSpillsRev).listRev();
 
         let pool = if (cur.liCrossesCall) calleePool else fullPool;
         let chosen: Cell (Option Int) = cell None;
@@ -618,8 +715,7 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
             });
             match @bestVictim {
               Some((vIv, vReg)) -> {
-                let slot = @nextSpill;
-                nextSpill <- slot + 1;
+                let slot = allocSpillSlot(vIv.liStart, vIv.liEnd);
                 locs.set(vIv.liVReg, LocSpill(slot));
                 let nxtRev: Cell (List (LiveInterval, Int)) = cell Nil;
                 (@active).forEach(entry -> {
@@ -630,8 +726,7 @@ pub def allocateRegisters(fn: LirFn): RegAllocResult = {
                 locs.set(cur.liVReg, if (isFp) LocFpReg(vReg) else LocGpReg(vReg))
               },
               None -> {
-                let slot = @nextSpill;
-                nextSpill <- slot + 1;
+                let slot = allocSpillSlot(cur.liStart, cur.liEnd);
                 locs.set(cur.liVReg, LocSpill(slot))
               },
             }

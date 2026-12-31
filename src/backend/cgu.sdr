@@ -1,0 +1,482 @@
+// Multi-CGU Native Mach-O Object Cache & Incremental Partitioning (`backend.cgu`)
+//
+// Partitions a Perceus-RC-annotated `CoreProgram` into deterministic per-module
+// and sharded native compilation units (`__boot` + user/mono/stdlib buckets),
+// computes content-addressed Core IR bucket fingerprints strictly isolated from
+// LLVM's CGU cache namespace (`g_<gen>/cgu/native/<xx>/ncgu_<24hex>.o`), and
+// emits only dirty `.o` buckets directly via `backend.lir` -> `backend.arm64_codegen`
+// -> `backend.macho`.
+
+use std.control.{forEach, any, len, map, filter}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapLen}
+use std.str.{intToStr, strStartsWith}
+use std.bytes.{Bytes}
+use sys.fs.{fileExists, mkdirAll, writeFileBytes, renameFile, removeFile}
+use std.path.{pathJoin, pathDirname}
+use ast.{sortUniqueStrings}
+use infer.{AdtInfo, VariantInfo}
+use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef}
+use fast_hash.{
+  FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex
+}
+use cache_bin.{
+  sortedMapKeys, hashList, hashStrList, hashOpt, hashType
+}
+use cache_store.{shardedPath, lazyTouchCacheFile}
+use build_cache.{
+  hashAdtReg, collectTypeAdts, collectTypeAdtsWith, hashFnSigCollecting, hashTaggedTermCollecting
+}
+use codegen.shared.{cguHashStr, cguUserModKey, estimateTermWeight}
+use backend.lir.{NativeCguUnit, NativeEmitOpts, lowerCoreToLirEx}
+use backend.arm64_codegen.{codegenArm64Module}
+use backend.macho.{emitMachOObject}
+
+// ============================================================================
+// 1. Verified Multi-CGU Strategy & Cache-Domain Isolation Kernels
+// ============================================================================
+
+/// Structured partitioning decision produced by `planNativeCguStrategy`.
+pub data NativeCguPlan {
+  ncpUseMulti: Bool,
+  ncpShardCount: Int,
+  ncpCoalesceSmall: Bool,
+}
+
+/// Verified multi-CGU partitioning strategy for the native ARM64 backend:
+/// - `--single-cgu` always forces a single monolithic unit (`ncpUseMulti == false`, `ncpShardCount == 1`).
+/// - Tiny single-file programs with no named user modules (`userModCount == 0 && fnCount <= 16`)
+///   stay monolithic to avoid multi-object overhead.
+/// - Multi-module or larger programs enable multi-CGU with bounded synthetic shard count in `[1, 8]`
+///   and deterministic small-module coalescing when `userModCount > 12`.
+pub verified def planNativeCguStrategy(
+  fnCount: Int,
+  userModCount: Int,
+  singleCgu: Bool
+): NativeCguPlan
+  requires fnCount >= 0 && userModCount >= 0
+  ensures p ->
+  (singleCgu ==> (!p.ncpUseMulti && p.ncpShardCount == 1 && !p.ncpCoalesceSmall))
+  && ((!singleCgu && userModCount == 0 && fnCount <= 16) ==> (!p.ncpUseMulti && p.ncpShardCount == 1))
+  && ((!singleCgu && (userModCount > 0 || fnCount > 16)) ==> p.ncpUseMulti)
+  && (p.ncpShardCount >= 1 && p.ncpShardCount <= 8)
+  && (p.ncpCoalesceSmall <==> (p.ncpUseMulti && userModCount > 12))
+  = if (singleCgu || (userModCount == 0 && fnCount <= 16)) {
+    NativeCguPlan { ncpUseMulti: false, ncpShardCount: 1, ncpCoalesceSmall: false }
+  } else {
+    let shards =
+      if (fnCount <= 64) 1
+      else if (fnCount <= 160) 2
+      else if (fnCount <= 400) 4
+      else 8;
+    NativeCguPlan {
+      ncpUseMulti: true,
+      ncpShardCount: shards,
+      ncpCoalesceSmall: userModCount > 12,
+    }
+  }
+
+/// Verified 4-bit cache-key domain partitioner (`[0, 15]`):
+/// - bit 0: backend isolation (`0` = LLVM, `1` = native ARM64)
+/// - bit 1: CGU role (`0` = worker bucket, `1` = `__boot` unit)
+/// - bit 2: entry mode (`0` = executable with C `main`, `1` = `--no-main` / archive)
+/// - bit 3: custom `--boot-sym` presence
+/// Injectivity guarantees zero key collision across backend, role, or entry ABI modes.
+pub verified def nativeCguKeyDomainId(
+  isNative: Bool,
+  isBoot: Bool,
+  noMain: Bool,
+  hasBootSym: Bool
+): Int
+  ensures d ->
+  0 <= d && d <= 15
+  && ((d & 1) == (if (isNative) 1 else 0))
+  && (((d >>> 1) & 1) == (if (isBoot) 1 else 0))
+  && (((d >>> 2) & 1) == (if (noMain) 1 else 0))
+  && (((d >>> 3) & 1) == (if (hasBootSym) 1 else 0))
+  && (isNative ==> (d & 1) == 1)
+  && (!isNative ==> (d & 1) == 0)
+  = (if (isNative) 1 else 0)
+  | (if (isBoot) 2 else 0)
+  | (if (noMain) 4 else 0)
+  | (if (hasBootSym) 8 else 0)
+
+// ============================================================================
+// 2. Program Partitioning (`partitionProgramForNativeCgus`)
+// ============================================================================
+
+def isMainEntryFnName(fnm: String): Bool =
+  fnm == "main" || fnm == "$root.main"
+
+def syntheticBucketForFn(fnName: String, shards: Int): String =
+  if (strStartsWith(fnName, "std.") || strStartsWith(fnName, "sys.")) {
+    let idx = cguHashStr(fnName) % shards;
+    "__stdlib_" + intToStr(idx)
+  } else {
+    let idx = cguHashStr(fnName) % shards;
+    "__mono_" + intToStr(idx)
+  }
+
+pub def partitionProgramForNativeCgus(
+  prog: CoreProgram,
+  singleCgu: Bool
+): Option (List NativeCguUnit) = {
+  let fnCount = prog.coreFnNames.len();
+  let namedUserModSet: Map String Bool = mapNew();
+  let userModWeights: Map String Int = mapNew();
+  let bootFnsRev: Cell (List String) = cell Nil;
+
+  prog.coreFnNames.forEach((fnm: String) ->
+    if (isMainEntryFnName(fnm)) {
+      bootFnsRev <- Cons(fnm, @bootFnsRev)
+    } else {
+      let fw = match prog.coreFns.get(fnm) {
+        Some(fd) -> 4 + estimateTermWeight(fd.fnBody),
+        None -> 4,
+      };
+      match cguUserModKey(fnm, prog.coreLiftedFns) {
+        Some(m) -> {
+          if (m.strStartsWith("mod:")) namedUserModSet.insert(m, true);
+          let prev = userModWeights.get(m) ?? 0;
+          userModWeights.insert(m, prev + fw)
+        },
+        None -> (),
+      }
+    }
+  );
+
+  let plan = planNativeCguStrategy(fnCount, mapLen(namedUserModSet), singleCgu);
+  if (!plan.ncpUseMulti) None
+  else {
+    let bucketFnsRev: Map String (List String) = mapNew();
+    let bucketNamesRev: Cell (List String) = cell Nil;
+    prog.coreFnNames.forEach((fnm: String) ->
+      if (!isMainEntryFnName(fnm)) {
+        let bName = match cguUserModKey(fnm, prog.coreLiftedFns) {
+          Some(m) ->
+            if (plan.ncpCoalesceSmall) {
+              let mw = userModWeights.get(m) ?? 0;
+              if (mw < 8000) "$small_" + intToStr(cguHashStr(m) % 6) else m
+            } else m,
+          None -> syntheticBucketForFn(fnm, plan.ncpShardCount),
+        };
+        match bucketFnsRev.get(bName) {
+          Some(xs) -> bucketFnsRev.insert(bName, Cons(fnm, xs)),
+          None -> {
+            bucketFnsRev.insert(bName, [fnm]);
+            bucketNamesRev <- Cons(bName, @bucketNamesRev)
+          },
+        }
+      }
+    );
+    let sortedNames = sortUniqueStrings(@bucketNamesRev);
+    if (sortedNames.len() == 0) None
+    else {
+      let bootUnit = NativeCguUnit {
+        ncuName: "__boot",
+        ncuIsBoot: true,
+        ncuFns: (@bootFnsRev).listRev(),
+      };
+      let workerUnits = sortedNames.map((bName: String) -> {
+        let fns = match bucketFnsRev.get(bName) {
+          Some(xs) -> xs.listRev(),
+          None -> Nil,
+        };
+        NativeCguUnit { ncuName: bName, ncuIsBoot: false, ncuFns: fns }
+      });
+      Some(Cons(bootUnit, workerUnits))
+    }
+  }
+}
+
+// ============================================================================
+// 3. Content-Addressed Native CGU Bucket Fingerprinting
+// ============================================================================
+
+def computeNativeCguBucketKey(
+  prog: CoreProgram,
+  unit: NativeCguUnit,
+  opts: NativeEmitOpts,
+  envKeyPrefix: String,
+  globalByName: Map String GlobalValDef
+): String = {
+  let b = fhNew();
+  let usedFids: Map Int Bool = mapNew();
+  let usedFns: Map String Bool = mapNew();
+  let usedGlobals: Map String Bool = mapNew();
+  let usedExterns: Map String Bool = mapNew();
+  let usedAdts: Map String Bool = mapNew();
+  let localDefined: Map String Bool = mapNew();
+
+  let hasBootSym = match opts.neoBootSymOpt {
+    Some(s) -> strLen(s) > 0,
+    None -> false,
+  };
+  let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
+
+  fhUpdateStr(b, "ncgu-v1");
+  fhUpdateInt(b, domId);
+  fhUpdateStr(b, envKeyPrefix);
+  fhUpdateStr(b, unit.ncuName);
+  fhUpdateBool(b, unit.ncuIsBoot);
+
+  // 1. Local function bodies & signatures
+  hashList(b, unit.ncuFns, (fnm: String) -> {
+    localDefined.insert(fnm, true);
+    fhUpdateStr(b, fnm);
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> {
+        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
+        hashTaggedTermCollecting(b, fd.fnBody, prog, false, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+      },
+      None -> fhUpdateByte(b, 255),
+    }
+  });
+
+  // 2. Boot-only metadata: all global definitions + initializers, ctors, exports, boot symbol
+  if (unit.ncuIsBoot) {
+    fhUpdateBool(b, opts.neoNoMain);
+    hashOpt(b, opts.neoBootSymOpt, s -> fhUpdateStr(b, s));
+    hashStrList(b, opts.neoExports);
+    hashList(b, prog.coreGlobals, (g: GlobalValDef) -> {
+      fhUpdateStr(b, g.gvName);
+      hashType(b, g.gvTy);
+      collectTypeAdts(g.gvTy, prog.coreAdtReg, usedAdts);
+      hashTaggedTermCollecting(b, g.gvInit, prog, false, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+    });
+    hashList(b, prog.coreCtors, ((fnm, prio)) -> {
+      fhUpdateStr(b, fnm);
+      fhUpdateInt(b, prio);
+      if (prog.coreFns.has(fnm) && !usedFns.has(fnm)) usedFns.insert(fnm, true)
+    });
+    hashList(b, prog.coreCExports, ((sidraFn, cSym)) -> {
+      fhUpdateStr(b, sidraFn);
+      fhUpdateStr(b, cSym);
+      if (prog.coreFns.has(sidraFn) && !usedFns.has(sidraFn)) usedFns.insert(sidraFn, true)
+    });
+    let expSet: Map String Bool = mapNew();
+    opts.neoExports.forEach(e -> expSet.insert(e, true));
+    prog.coreFnNames.forEach((fnm: String) -> {
+      let pubNm = if (fnm.strStartsWith("$root.")) strSlice(fnm, 6, strLen(fnm)) else fnm;
+      if (!isMainEntryFnName(fnm) && (expSet.has(fnm) || expSet.has(pubNm))) {
+        fhUpdateStr(b, fnm);
+        if (!usedFns.has(fnm)) usedFns.insert(fnm, true)
+      }
+    })
+  };
+
+  // 3. External callee signatures referenced by this bucket
+  let extFns = filter(sortedMapKeys(usedFns), (fnm: String) -> !localDefined.has(fnm));
+  hashList(b, extFns, (fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> {
+        fhUpdateStr(b, fd.fnName);
+        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts)
+      },
+      None -> (),
+    }
+  );
+
+  // 4. Referenced global types
+  hashList(b, sortedMapKeys(usedGlobals), (gnm: String) ->
+    match globalByName.get(gnm) {
+      Some(g) -> {
+        fhUpdateStr(b, g.gvName);
+        hashType(b, g.gvTy);
+        collectTypeAdts(g.gvTy, prog.coreAdtReg, usedAdts)
+      },
+      None -> (),
+    }
+  );
+
+  // 5. Referenced C extern declarations
+  hashList(b, sortedMapKeys(usedExterns), (enm: String) ->
+    match prog.coreExterns.get(enm) {
+      Some(ex) -> {
+        fhUpdateStr(b, ex.extName);
+        fhUpdateStr(b, ex.extLink);
+        hashType(b, ex.extTy);
+        collectTypeAdts(ex.extTy, prog.coreAdtReg, usedAdts);
+        fhUpdateBool(b, ex.extNoAlloc);
+        fhUpdateBool(b, ex.extIsFnPtr);
+        fhUpdateBool(b, ex.extIsStdlib)
+      },
+      None -> (),
+    }
+  );
+
+  // 6. Transitively reachable ADT & extern struct definitions + escape cycle flags
+  let visitedAdts: Map String Bool = mapNew();
+  let adtQueue: Cell (List String) = cell sortedMapKeys(usedAdts);
+  for () {
+    if (match @adtQueue { Nil -> false, _ -> true }) {
+      match @adtQueue {
+        Cons(anm, rest) -> {
+          adtQueue <- rest;
+          if (!visitedAdts.has(anm)) {
+            visitedAdts.insert(anm, true);
+            match prog.coreAdtReg.get(anm) {
+              Some(ai) ->
+                ai.variants.forEach((vi: VariantInfo) ->
+                  vi.fieldTypes.forEach(ft ->
+                    collectTypeAdtsWith(ft, prog.coreAdtReg, usedAdts, n -> adtQueue <- Cons(n, @adtQueue))
+                  )
+                ),
+              None -> (),
+            }
+          }
+        },
+        Nil -> (),
+      };
+      continue()
+    }
+  };
+  let relAdts = sortedMapKeys(usedAdts);
+  hashAdtReg(b, prog.coreAdtReg, relAdts);
+  let esc = prog.coreEscape;
+  relAdts.forEach((anm: String) -> {
+    fhUpdateBool(b, esc.escRecAdts.has(anm));
+    fhUpdateBool(b, esc.escInlineCycleAdts.has(anm))
+  });
+
+  strSlice(fhFinishHex(b), 0, 24)
+}
+
+// ============================================================================
+// 4. Cached Native Multi-CGU Compilation Driver (`compileNativeCgusCached`)
+// ============================================================================
+
+def writeNativeObjAtomic(dstPath: String, pidStr: String, seq: Int, objBytes: Bytes): Result Void String = {
+  let parentDir = pathDirname(dstPath);
+  if (strLen(parentDir) > 0) mkdirAll(parentDir)?;
+  let tmpPath = dstPath + ".tmp_" + pidStr + "_" + intToStr(seq);
+  writeFileBytes(tmpPath, objBytes)?;
+  match renameFile(tmpPath, dstPath) {
+    Ok(()) -> Ok(()),
+    Err(e) ->
+      if (fileExists(dstPath)) {
+        let _ = removeFile(tmpPath);
+        Ok(())
+      } else {
+        let _ = removeFile(tmpPath);
+        Err(e)
+      },
+  }
+}
+
+/// Compile `prog` into one or more native ARM64 Mach-O `.o` objects under `cguDir/native/`
+/// (strictly isolated from LLVM's `cgu_<h>.o` cache).
+/// Returns `Ok((objPaths, cguHit, cguMiss, cguTotal, tempObjsToClean))`.
+pub def compileNativeCgusCached(
+  prog: CoreProgram,
+  opts: NativeEmitOpts,
+  singleCgu: Bool,
+  noCache: Bool,
+  cguDir: String,
+  envKeyPrefix: String,
+  pidStr: String
+): Result (List String, Int, Int, Int, List String) String = {
+  let nativeCguDir = pathJoin(cguDir, "native");
+  mkdirAll(nativeCguDir)?;
+
+  match partitionProgramForNativeCgus(prog, singleCgu) {
+    None -> {
+      // Single monolithic native `.o` (still cached unless `--no-cache`)
+      if (noCache) {
+        let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_single_" + pidStr + ".o");
+        let lirMod = lowerCoreToLirEx(prog, opts)?;
+        let objBytes = emitMachOObject(codegenArm64Module(lirMod));
+        writeFileBytes(tmpObj, objBytes)?;
+        Ok(([tmpObj], 0, 1, 1, [tmpObj]))
+      } else {
+        let globalByName: Map String GlobalValDef = mapNew();
+        prog.coreGlobals.forEach((g: GlobalValDef) -> globalByName.insert(g.gvName, g));
+        let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: prog.coreFnNames };
+        let h = computeNativeCguBucketKey(prog, singleUnit, opts, envKeyPrefix, globalByName);
+        let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
+        if (fileExists(objPath)) {
+          lazyTouchCacheFile(objPath);
+          Ok(([objPath], 1, 0, 1, Nil))
+        } else {
+          let lirMod = lowerCoreToLirEx(prog, opts)?;
+          let objBytes = emitMachOObject(codegenArm64Module(lirMod));
+          writeNativeObjAtomic(objPath, pidStr, 0, objBytes)?;
+          Ok(([objPath], 0, 1, 1, Nil))
+        }
+      }
+    },
+    Some(units) -> {
+      let globalByName: Map String GlobalValDef = mapNew();
+      prog.coreGlobals.forEach((g: GlobalValDef) -> globalByName.insert(g.gvName, g));
+
+      let objsRev: Cell (List String) = cell Nil;
+      let tempsRev: Cell (List String) = cell Nil;
+      let hitCnt = cell 0;
+      let missCnt = cell 0;
+      let seq = cell 0;
+      let errCell: Cell (Option String) = cell None;
+
+      units.forEach((unit: NativeCguUnit) -> {
+        if (match @errCell { None -> true, Some(_) -> false }) {
+          let idx = @seq;
+          seq <- idx + 1;
+          let unitOpts = NativeEmitOpts {
+            neoExports: opts.neoExports,
+            neoNoMain: opts.neoNoMain,
+            neoBootSymOpt: opts.neoBootSymOpt,
+            neoCguUnitOpt: Some(unit),
+          };
+          if (noCache) {
+            let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_" + pidStr + "_" + intToStr(idx) + ".o");
+            match lowerCoreToLirEx(prog, unitOpts) {
+              Err(e) -> errCell <- Some(e),
+              Ok(lirMod) -> {
+                let objBytes = emitMachOObject(codegenArm64Module(lirMod));
+                match writeFileBytes(tmpObj, objBytes) {
+                  Err(e) -> errCell <- Some(e),
+                  Ok(()) -> {
+                    missCnt <- @missCnt + 1;
+                    objsRev <- Cons(tmpObj, @objsRev);
+                    tempsRev <- Cons(tmpObj, @tempsRev)
+                  },
+                }
+              },
+            }
+          } else {
+            let h = computeNativeCguBucketKey(prog, unit, unitOpts, envKeyPrefix, globalByName);
+            let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
+            if (fileExists(objPath)) {
+              lazyTouchCacheFile(objPath);
+              hitCnt <- @hitCnt + 1;
+              objsRev <- Cons(objPath, @objsRev)
+            } else {
+              match lowerCoreToLirEx(prog, unitOpts) {
+                Err(e) -> errCell <- Some(e),
+                Ok(lirMod) -> {
+                  let objBytes = emitMachOObject(codegenArm64Module(lirMod));
+                  match writeNativeObjAtomic(objPath, pidStr, idx, objBytes) {
+                    Err(e) -> errCell <- Some(e),
+                    Ok(()) -> {
+                      missCnt <- @missCnt + 1;
+                      objsRev <- Cons(objPath, @objsRev)
+                    },
+                  }
+                },
+              }
+            }
+          }
+        }
+      });
+
+      match @errCell {
+        Some(e) -> {
+          (@tempsRev).forEach(p -> { let _ = removeFile(p); () });
+          Err(e)
+        },
+        None -> Ok(((@objsRev).listRev(), @hitCnt, @missCnt, units.len(), (@tempsRev).listRev())),
+      }
+    },
+  }
+}

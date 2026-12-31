@@ -20,9 +20,11 @@ use codegen.rc_layout.{
 }
 use codegen.shared.{eachZippedIndexed, substTypeList}
 use backend.lir.types.{
-  RcGp, Lw64, IbAdd, IbMul, IcEq, IcNe, IcSLt,
-  LiMov, LiLoad, LiStore, LiCallInd,
+  RcGp, Lw64, IbAdd, IbMul, IbAnd, IbOr, IbShl, IcEq, IcNe, IcSLt,
+  CakArgGp64, LrkVoid,
+  LiMov, LiLoad, LiLoadAcquire, LiStore, LiCallInd,
   LtJump, LtBranch,
+  LdiZero,
   NativeDescEntry, NativeJoinCleanup, NjcDropCell, NjcDropStackAdt,
   NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
 }
@@ -142,7 +144,7 @@ pub def emitRcFieldsDupOrDrop(baseReg: Int, baseOff: Int, ftys: List Type, isDro
 pub def emitVisitChildVal(valReg: Int, ty: Type, cbReg: Int, ctxReg: Int): Void / { LirMod, LirFnBuild } =
   match rcKindOf(ty) {
     RtkNone -> (),
-    RtkHeapPtr(_, _) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+    RtkHeapPtr(_, _) -> emit(LiCallInd(None, cbReg, [(valReg, CakArgGp64), (ctxReg, CakArgGp64)], LrkVoid, None, false)),
     RtkAggregate -> match unwrapTy(ty) {
       TyTuple(es) -> emitVisitFields(valReg, 0, es, cbReg, ctxReg),
       u -> match resolveAdtRepr(u) {
@@ -159,9 +161,9 @@ pub def emitVisitChildVal(valReg: Int, ty: Type, cbReg: Int, ctxReg: Int): Void 
           emitTerm(LtJump(doneBlk));
           setBlock(doneBlk)
         },
-        Some(NarNullableBoxed(_)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarNullableBoxed(_)) -> emit(LiCallInd(None, cbReg, [(valReg, CakArgGp64), (ctxReg, CakArgGp64)], LrkVoid, None, false)),
         Some(NarSingleStruct(ftys, false)) -> emitVisitFields(valReg, 0, ftys, cbReg, ctxReg),
-        Some(NarSingleStruct(_, true)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarSingleStruct(_, true)) -> emit(LiCallInd(None, cbReg, [(valReg, CakArgGp64), (ctxReg, CakArgGp64)], LrkVoid, None, false)),
         Some(NarTagged(ai, targs, false)) -> {
           let zero = emitConstI64(0);
           let valid = emitIntCmp(IcNe, valReg, zero, false);
@@ -189,7 +191,7 @@ pub def emitVisitChildVal(valReg: Int, ty: Type, cbReg: Int, ctxReg: Int): Void 
           emitTerm(LtJump(doneBlk));
           setBlock(doneBlk)
         },
-        Some(NarTagged(_, _, true)) -> emit(LiCallInd(None, cbReg, [(valReg, RcGp), (ctxReg, RcGp)], None)),
+        Some(NarTagged(_, _, true)) -> emit(LiCallInd(None, cbReg, [(valReg, CakArgGp64), (ctxReg, CakArgGp64)], LrkVoid, None, false)),
         None -> (),
       },
     },
@@ -340,6 +342,9 @@ pub def registerCustomRcDesc(
         ndeVisitSym: visitSym,
         ndeBytes: fixedBytes,
       }, @mc.lmRcDescsRev);
+      if (mc.lmIsMultiCgu) {
+        mc.lmDataRev <- Cons(LdiZero("L$sdr_rc_desc_id_" + intToStr(idx), 8), @mc.lmDataRev)
+      };
       descId
     },
   }
@@ -577,18 +582,43 @@ pub def ensureCellDesc(elemTy: Type): Int / LirMod =
 // 3. Heap / Stack Allocation, ADT Construction & Join Cleanups
 // ============================================================================
 
-pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / LirFnBuild = {
+def emitRcHeaderWord(descId: Int, mayCycle: Bool): Int / { LirMod, LirFnBuild } = {
+  let mc = curMod();
+  if (!mc.lmIsMultiCgu || descId < rcDescFirstUser()) {
+    emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, descId))
+  } else {
+    let idx = descId - rcDescFirstUser();
+    let statePtr = emitSymAddr("L$sdr_cgu_rc_state");
+    let st = freshVReg(RcGp);
+    emit(LiLoadAcquire(st, statePtr, false));
+    let isReady = emitIntCmp(IcEq, st, emitConstI64(2), true);
+    let readyBlk = newBlock();
+    let slowBlk = newBlock();
+    emitTerm(LtBranch(isReady, readyBlk, slowBlk));
+    setBlock(slowBlk);
+    emitVoidCall("__sdr_ncgu_rc_init_once", Nil);
+    emitTerm(LtJump(readyBlk));
+    setBlock(readyBlk);
+    let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
+    let idReg = freshVReg(RcGp);
+    emit(LiLoad(idReg, slotPtr, 0, Lw64));
+    let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
+    let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
+    let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
+    emitIntBin(IbOr, baseHdr, shifted, false)
+  }
+}
+
+pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / { LirMod, LirFnBuild } = {
   let effBytes = if (byteSz < 8) 8 else byteSz;
-  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
   let szReg = emitConstI64(effBytes);
-  let hdrReg = emitConstI64(hdr);
+  let hdrReg = emitRcHeaderWord(descId, mayCycle);
   let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
   emitCall(fnSym, [(szReg, RcGp), (hdrReg, RcGp)], RcGp)
 }
 
-pub def emitRcAllocDyn(byteSzReg: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / LirFnBuild = {
-  let hdr = rcCodegenPackHeader(1, 0, mayCycle, false, descId);
-  let hdrReg = emitConstI64(hdr);
+pub def emitRcAllocDyn(byteSzReg: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / { LirMod, LirFnBuild } = {
+  let hdrReg = emitRcHeaderWord(descId, mayCycle);
   let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
   emitCall(fnSym, [(byteSzReg, RcGp), (hdrReg, RcGp)], RcGp)
 }
