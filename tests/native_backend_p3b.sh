@@ -323,6 +323,46 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+if [ "$FAIL" -eq 0 ] && [ -n "$OBJDUMP_BIN" ]; then
+    # R1 regression: two consecutive 24B indirect copies + 5th stack arg (40B outgoing area -> flLocalsOff must be 16B aligned)
+    cat > "$TMPDIR_P3B/win64_indirect_align.sdr" <<'EOF'
+extern data Triple { x: Int, y: Int, z: Int }
+extern "consume_aligned" def consumeAligned(a: Triple, b: Triple, c: Int, d: Int, e: Int): Int
+def main(): Void = {
+    let t = Triple { x: 10, y: 20, z: 30 };
+    if (consumeAligned(t, t, 1, 2, 3) == 0) panic("zero")
+}
+EOF
+    SIDRA_NATIVE_TARGET=windows-x86_64 "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3B/win64_indirect_align.obj" "$TMPDIR_P3B/win64_indirect_align.sdr"
+    if "$PYTHON" - "$TMPDIR_P3B/win64_indirect_align.obj" "$OBJDUMP_BIN" <<'PY'
+import re, subprocess, sys
+obj_path, objdump_bin = sys.argv[1], sys.argv[2]
+dis = subprocess.check_output([objdump_bin, "-d", "-r", obj_path], text=True)
+m = re.search(r"<__sdr_nfn_main>:(.*?)(?:\n\n|\Z)", dis, re.S)
+assert m, f"missing __sdr_nfn_main in disassembly:\n{dis}"
+fn_dis = m.group(1)
+# Extract frame allocation size and verify 16B alignment
+sm = re.search(r"subq\s+\$0x([0-9a-fA-F]+),\s+%rsp", fn_dis)
+assert sm, f"missing subq $imm, %rsp in __sdr_nfn_main:\n{fn_dis}"
+frame_sz = int(sm.group(1), 16)
+assert frame_sz % 16 == 0, f"frame size 0x{frame_sz:x} not 16B aligned"
+# Locate all leaq 0xNN(%rsp) addresses allocated for locals/copies in __sdr_nfn_main
+leas = [int(x, 16) for x in re.findall(r"leaq\s+0x([0-9a-fA-F]+)\(%rsp\)", fn_dis)]
+assert len(leas) >= 3, f"expected >= 3 stack slot leaq (local + 2 indirect copies), got {leas}\n{fn_dis}"
+copy1, copy2 = leas[1], leas[2]
+assert copy1 >= 48 and copy1 % 16 == 0, f"first 24B indirect copy offset 0x{copy1:x} not 16B aligned (>= 0x30 after 40B out area):\n{fn_dis}"
+assert copy2 >= copy1 + 24 and copy2 % 16 == 0, f"second 24B indirect copy offset 0x{copy2:x} not 16B aligned or overlaps copy1 0x{copy1:x}:\n{fn_dis}"
+print(f"WIN64_INDIRECT_ALIGN_OK frame=0x{frame_sz:x} copy1=0x{copy1:x} copy2=0x{copy2:x}")
+PY
+    then
+        echo "[PASS] 01b_win64_indirect_copy_16b_align_disasm (40B out area + 2x24B indirect copies strictly 16B aligned)"
+        PASS=$((PASS + 1))
+    else
+        echo "[FAIL] 01b_win64_indirect_copy_16b_align_disasm"
+        FAIL=$((FAIL + 1))
+    fi
+fi
+
 # ============================================================================
 # PART A.2: Cold Z3 Verbatim Negative Mutation Suite (All Phase 3B Kernels)
 # ============================================================================
@@ -404,14 +444,23 @@ verify_mutants("x64_win64_enc", x64_pure, [
     ("win64_chkstk_4096", "x64NeedsStackProbe", "= isWin64 && frameBytes >= 4096", "= isWin64 && frameBytes > 4096"),
 ])
 
-# Group 4: lir/abi.sdr (`classifyWin64Struct`: 1/2/4/8B vs non-pow2/large indirect)
+# Group 4: lir/abi.sdr (`classifyWin64Struct` & `cBufRequiredAlign`: 1/2/4/8B vs non-pow2/large indirect 16B align)
 abi_win64 = slice_between("src/backend/lir/abi.sdr", "/// Win64 (`windows-x86_64`)", "/// Unified `Cell T`")
 verify_mutants("abi_win64", abi_win64, [
     ("win64_struct_16b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 16) WacGpReg(byteSz)"),
     ("win64_struct_3b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 8) WacGpReg(byteSz)"),
+    ("win64_cbuf_align_8", "cBufRequiredAlign", "WacIndirect(_, _) -> 16,", "WacIndirect(_, _) -> 8,"),
+    ("win64_cbuf_nat16_align_8", "cBufRequiredAlign", "= if (naturalAlign >= 16) 16", "= if (naturalAlign >= 16) 8"),
 ])
 
-# Group 5: regalloc.sdr (`win64PlaceArg`, `win64PlanCallInit`, `raPlanFrameLayout` 16B XMM stride)
+# Group 4b: lir/emit.sdr (`planLocalStackSlot`: slot alignment, separation, and capacity)
+emit_slot = slice_between("src/backend/lir/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
+verify_mutants("emit_stack_slot", emit_slot, [
+    ("slot_unaligned_start", "planLocalStackSlot", "let off = (curLocalBytes + alignBytes - 1) & (0 - alignBytes);", "let off = curLocalBytes;"),
+    ("slot_under_cap", "planLocalStackSlot", "let sz = (reqBytes + 7) & (0 - 8);", "let sz = 0;"),
+])
+
+# Group 5: regalloc.sdr (`win64PlaceArg`, `win64PlanCallInit`, `raPlanFrameLayout` 16B locals/XMM stride, `raLocalSlotSpOffset`)
 ra_win64_prefix = (
     slice_between("src/backend/x86_64_enc.sdr", "/// Verified Win64 GP argument", "/// Verified volatile XMM")
     + "\n"
@@ -432,13 +481,15 @@ verify_mutants("regalloc_win64", ra_win64, [
     ("win64_sret_reg", "win64PlanCallInit", "wcipSretPhysReg: 1,", "wcipSretPhysReg: 7,"),
     ("win64_sret_cursor", "win64PlanCallInit", "wcipStartSlotIdx: 1,", "wcipStartSlotIdx: 0,"),
     ("win64_shadow_32", "win64PlanCallInit", "wcipShadowSpaceBytes: 32,\n      wcipRetSretInRax: false,", "wcipShadowSpaceBytes: 0,\n      wcipRetSretInRax: false,"),
+    ("ra_locals_align_8", "raPlanFrameLayout", "let localsOff = arm64Align16(maxOutStackBytes);", "let localsOff = (maxOutStackBytes + 7) & (0 - 8);"),
     ("ra_xmm16_stride", "raPlanFrameLayout", "let fpBytes = if (fpSaveBytesEach == 16) savedFpCount * 16 else raPairCount(savedFpCount) * 16;", "let fpBytes = raPairCount(savedFpCount) * 16;"),
+    ("ra_slot_sp_misalign", "raLocalSlotSpOffset", "= localsOff + slotOff", "= localsOff + slotOff + 8"),
 ])
 
-print("ALL_28_COLD_Z3_P3B_MUTANTS_REFUTED")
+print("ALL_34_COLD_Z3_P3B_MUTANTS_REFUTED")
 PY
     then
-        echo "[PASS] 02_cold_z3_negative_mutants (28/28 verbatim cold Z3 mutants refuted across Phase 3B kernels)"
+        echo "[PASS] 02_cold_z3_negative_mutants (34/34 verbatim cold Z3 mutants refuted across Phase 3B kernels)"
         PASS=$((PASS + 1))
     else
         echo "[FAIL] 02_cold_z3_negative_mutants"
@@ -636,6 +687,23 @@ void c_cell_out_s16(int64_t a, double b, S16 *out) {
     out->b = b * 2.5;
 }
 
+// R1 regression: verify 16-byte alignment of consecutive 24B & 16B Win64 indirect copies
+// with a 5th stack argument (40B outgoing area), including hardware-aligned 128-bit MOVDQA loads.
+int64_t c_check_win64_indirect_align(S24 a, S24 b, S16 c, int64_t d, int64_t e) {
+    int ok_a = (((uintptr_t)&a & 15) == 0) ? 1 : 0;
+    int ok_b = (((uintptr_t)&b & 15) == 0) ? 1 : 0;
+    int ok_c = (((uintptr_t)&c & 15) == 0) ? 1 : 0;
+    __m128i va = _mm_load_si128((const __m128i *)&a);
+    __m128i vb = _mm_load_si128((const __m128i *)&b);
+    __m128i vc = _mm_load_si128((const __m128i *)&c);
+    int64_t la = _mm_cvtsi128_si64(va);
+    int64_t lb = _mm_cvtsi128_si64(vb);
+    int64_t lc = _mm_cvtsi128_si64(vc);
+    a.x += 500;
+    b.x += 600;
+    return (ok_a * 4 + ok_b * 2 + ok_c) * 10000 + la + lb + lc + a.z + b.z + d + e;
+}
+
 typedef S16 (*sidra_s16_cb)(double, int64_t, S16, int64_t);
 
 // Verify Sidra callback preserves Win64 callee-saved XMM6..XMM15 (full 128-bit!) and returns sret in RAX
@@ -688,6 +756,7 @@ extern "c_s12" def cS12(x: S12, k: Int32): S12
 extern "c_s16_sret_mixed" def cS16SretMixed(d: Float, k: Int, inp: S16, m: Int): S16
 extern "c_s24_sret_many" def cS24SretMany(a: Int, b: Float, inp: S24, c: Int, d: Float): S24
 extern "c_cell_out_s16" def cCellOutS16(a: Int, b: Float, out: Cell S16): Void
+extern "c_check_win64_indirect_align" def cCheckWin64IndirectAlign(a: S24, b: S24, c: S16, d: Int, e: Int): Int
 extern "c_invoke_cb_check_xmm" def cInvokeCbCheckXmm(cb: CFnPtr ((Float, Int, S16, Int) -> S16), inp: S16): Int
 
 def sidraS16Cb(d: Float, k: Int, inp: S16, m: Int): S16 = {
@@ -714,7 +783,9 @@ def main(): Void = {
     let r12 = cS12(S12 { a: 1i32, b: 2i32, c: 3i32 }, 10i32);
     let s16Orig = S16 { a: 7, b: 2.5 };
     let r16 = cS16SretMixed(1.5, 10, s16Orig, 20);
-    let r24 = cS24SretMany(5, 6.0, S24 { x: 10, y: 20, z: 30 }, 7, 8.0);
+    let s24Orig = S24 { x: 10, y: 20, z: 30 };
+    let r24 = cS24SretMany(5, 6.0, s24Orig, 7, 8.0);
+    let alignRes = cCheckWin64IndirectAlign(s24Orig, S24 { x: 40, y: 50, z: 60 }, s16Orig, 100, 200);
     let outCell: Cell S16 = cell (S16 { a: 0, b: 0.0 });
     cCellOutS16(9, 4.0, outCell);
     let outVal = @outCell;
@@ -729,6 +800,7 @@ def main(): Void = {
         + intToStr(i32ToInt(r12.a)) + "," + intToStr(i32ToInt(r12.b)) + "," + intToStr(i32ToInt(r12.c)) + "|"
         + intToStr(r16.a) + "," + floatToStr(r16.b) + ":" + intToStr(s16Orig.a) + "|"
         + intToStr(r24.x) + "," + intToStr(r24.y) + "," + intToStr(r24.z) + "|"
+        + intToStr(alignRes) + ":" + intToStr(s24Orig.x) + "|"
         + intToStr(outVal.a) + "," + floatToStr(outVal.b) + "|"
         + intToStr(cbRes)
     )
