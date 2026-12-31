@@ -14,37 +14,38 @@ use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use host_path.sidraHomeDir
 use host_ffi.{hostGetPid, hostWriteExcl, hostFlockOpen, hostFlockClose, hostFdSoftLimit, resolveWorkerMaxJobs}
 use cache_store.{
-    sidraVerifyLockDir, sfStripePath,
-    VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
-    VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit, shouldPublishVerifyProof,
-    computeVerifyWaveFdBudget,
-    PreLockAction, PlaHit, PlaJoinInProcessDup, PlaReuseStripe, PlaDeferBudget,
-    PlaTryAcquireNewStripe, PlaDirectUncached, planPreLockKeyClaim,
-    WaveNextAction, WnaDone, WnaContinueImmediate, WnaWaitBusy, planWaveNextAction,
-    SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
+  sidraVerifyLockDir, sfStripePath,
+  VerifyAnswerKind, VakUnsat, VakSat, VakUnknown, VakInvocationError,
+  VerifyResultSource, VrsFreshSolver, VrsCacheOrPeerHit, shouldPublishVerifyProof,
+  computeVerifyWaveFdBudget,
+  PreLockAction, PlaHit, PlaJoinInProcessDup, PlaReuseStripe, PlaDeferBudget,
+  PlaTryAcquireNewStripe, PlaDirectUncached, planPreLockKeyClaim,
+  WaveNextAction, WnaDone, WnaContinueImmediate, WnaWaitBusy, planWaveNextAction,
+  SfAction, SfWaitAndRetry, SfFallbackLocal, sfDecideAction, sfNextBackoffMs
 }
 use jobserver.{clampWorkersToJobserver, withGlobalJobSlotFor, JobLeafSolver}
 use verify.solver.cas_kernel.{
-    SpZ3, SpCvc, SpBitwuzla,
-    DupFanoutAction, DfaReuseLeaderAnswer, DfaFetchOwnModel,
-    decideSameWaveDupAction
+  SolverProtocolKind, SpZ3, SpCvc, SpBitwuzla,
+  DupFanoutAction, DfaReuseLeaderAnswer, DfaFetchOwnModel,
+  decideSameWaveDupAction
 }
-use verify.solver.session.{SolverSession, ProofEntry, proofEntry, proofKey, hasProof, publishProof, solverProtocol, solverCheckCommand}
+use verify.solver.session.{SolverSession, ProofEntry, proofEntry, proofKey, hasProof, publishProof, solverProtocol, solverCheckCommand, sessionZ3PoolFor}
+use verify.solver.pool.{Z3Pool, PoolOk, PoolTimeout, PoolFallbackOneShot, PoolExecError, poolRunZ3}
 
 pub data SolveStats {
-    ssCached: Int,
-    ssSolved: Int,
+  ssCached: Int,
+  ssSolved: Int,
 }
 
 pub data Query {
-    index: Int,
-    logic: String,
-    bin: String,
-    body: String,
-    modelDecls: String,
-    proofEntry: Option ProofEntry,
-    cacheEnabled: Bool,
-    usedBoundedAdt: Bool,
+  index: Int,
+  logic: String,
+  bin: String,
+  body: String,
+  modelDecls: String,
+  proofEntry: Option ProofEntry,
+  cacheEnabled: Bool,
+  usedBoundedAdt: Bool,
 }
 
 /// Single constructor binding an immutable SMT request `(bin, logic, body, modelDecls, usedBoundedAdt)`
@@ -52,147 +53,164 @@ pub data Query {
 /// Structurally eliminates any divergence between CAS key hashing and solver dispatch across
 /// primary queries, `QF_BV` -> `QF_NIA` fallbacks, `--equiv`, and `--protocol`.
 pub def prepareSolverQuery(
-    s: SolverSession,
-    index: Int,
-    bin: String,
-    timeout: Int,
-    logic: String,
-    body: String,
-    modelDecls: String,
-    cacheAllowed: Bool,
-    usedBoundedAdt: Bool
+  s: SolverSession,
+  index: Int,
+  bin: String,
+  timeout: Int,
+  logic: String,
+  body: String,
+  modelDecls: String,
+  cacheAllowed: Bool,
+  usedBoundedAdt: Bool
 ): Query = {
-    let entry = proofEntry(s, bin, timeout, logic, body, cacheAllowed, usedBoundedAdt);
-    let effCache = match entry { Some(_) -> true, None -> false };
-    Query {
-        index: index,
-        logic: logic,
-        bin: bin,
-        body: body,
-        modelDecls: modelDecls,
-        proofEntry: entry,
-        cacheEnabled: effCache,
-        usedBoundedAdt: usedBoundedAdt,
-    }
+  let entry = proofEntry(s, bin, timeout, logic, body, cacheAllowed, usedBoundedAdt);
+  let effCache = match entry { Some(_) -> true, None -> false };
+  Query {
+    index: index,
+    logic: logic,
+    bin: bin,
+    body: body,
+    modelDecls: modelDecls,
+    proofEntry: entry,
+    cacheEnabled: effCache,
+    usedBoundedAdt: usedBoundedAdt,
+  }
 }
 
 pub data Answer {
-    Unsat,
-    Sat(String),
-    Unknown,
-    InvocationError(String),
+  Unsat,
+  Sat(String),
+  Unknown,
+  InvocationError(String),
 }
 
 data Job {
-    batch: List Query,
-    first: Query,
+  batch: List Query,
+  first: Query,
 }
 
 def marker(phase: String, q: Query): String =
-    "@@SDR_" + phase + "_" + intToStr(q.index) + "@@"
+  "@@SDR_" + phase + "_" + intToStr(q.index) + "@@"
 
 def echo(phase: String, q: Query): String =
-    "(echo \"" + marker(phase, q) + "\")\n"
+  "(echo \"" + marker(phase, q) + "\")\n"
+
+def invokeOneShot(q: Query, protocol: SolverProtocolKind, script: String, timeout: Int, count: Int, tmp: String): Result String String = {
+  let ms = intToStr(timeout);
+  let path = pathJoin(tmp, "vc_" + intToStr(hostGetPid()) + "_" + intToStr(q.index) + "_" + intToStr(monotonicNanos()) + ".smt2");
+  if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) Err("cannot write solver input " + path)
+  else {
+    let args = match protocol {
+      SpCvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
+      SpBitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
+      SpZ3 -> ["-smt2", path],
+    };
+    // The solver enforces timeout per check. Allow startup and I/O
+    // once per process, including singleton, retry and model queries.
+    let grace = 2000;
+    let maxMs = 9223372036854775807;
+    let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
+    let result = withGlobalJobSlotFor(JobLeafSolver, () -> runTimeout(command(q.bin, args), limit));
+    let _ = removeFile(path);
+    match result {
+      Err(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
+      Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "") -> Ok(strTrim(out.stdout)),
+      _ -> Ok(""),
+    }
+  }
+}
 
 // A batch uses one logic and one binary. The singleton path has neither
 // incremental state nor framing, and doubles as recovery for a bad shard.
-def invoke(job: Job, timeout: Int, tmp: String, model: Bool): Result String String = {
-    let q = job.first;
-    let protocol = solverProtocol(q.bin);
-    let ms = intToStr(timeout);
-    let check = solverCheckCommand(protocol, q.logic);
-    let b = bytesNew();
-    bytesPushStr(b, "(set-logic " + q.logic + ")\n");
-    if (protocol == SpZ3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
-    let count = match job.batch { Nil -> 1, batch -> len(batch) };
-    if (count == 1) {
-        if (model) bytesPushStr(b, q.modelDecls);
-        bytesPushStr(b, q.body);
-        bytesPushStr(b, check);
-        if (model) bytesPushStr(b, "(get-model)\n")
-    } else {
-        forEach(job.batch, (item: Query) -> {
-            bytesPushStr(b, "(push 1)\n" + echo("BEGIN", item));
-            bytesPushStr(b, item.body);
-            bytesPushStr(b, echo("CHECK", item) + check + echo("END", item) + "(pop 1)\n")
-        })
-    };
-    let path = pathJoin(tmp, "vc_" + intToStr(hostGetPid()) + "_" + intToStr(q.index) + "_" + intToStr(monotonicNanos()) + ".smt2");
-    let script = bytesToString(b);
-    if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) Err("cannot write solver input " + path)
-    else {
-        let args = match protocol {
-            SpCvc -> ["--lang", "smt2", "--incremental", "--produce-models", "--tlimit-per=" + ms, path],
-            SpBitwuzla -> ["--produce-models", "--time-limit-per", ms, path],
-            SpZ3 -> ["-smt2", path],
-        };
-        // The solver enforces timeout per check. Allow startup and I/O
-        // once per process, including singleton, retry and model queries.
-        let grace = 2000;
-        let maxMs = 9223372036854775807;
-        let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
-        let result = withGlobalJobSlotFor(JobLeafSolver, () -> runTimeout(command(q.bin, args), limit));
-        let _ = removeFile(path);
-        match result {
-            Err(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
-            Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "") -> Ok(strTrim(out.stdout)),
-            _ -> Ok(""),
-        }
-    }
+def invoke(poolOpt: Option Z3Pool, job: Job, timeout: Int, tmp: String, model: Bool): Result String String = {
+  let q = job.first;
+  let protocol = solverProtocol(q.bin);
+  let ms = intToStr(timeout);
+  let check = solverCheckCommand(protocol, q.logic);
+  let b = bytesNew();
+  bytesPushStr(b, "(set-logic " + q.logic + ")\n");
+  if (protocol == SpZ3) bytesPushStr(b, "(set-option :timeout " + ms + ")\n");
+  let count = match job.batch { Nil -> 1, batch -> len(batch) };
+  if (count == 1) {
+    if (model) bytesPushStr(b, q.modelDecls);
+    bytesPushStr(b, q.body);
+    bytesPushStr(b, check);
+    if (model) bytesPushStr(b, "(get-model)\n")
+  } else {
+    forEach(job.batch, (item: Query) -> {
+      bytesPushStr(b, "(push 1)\n" + echo("BEGIN", item));
+      bytesPushStr(b, item.body);
+      bytesPushStr(b, echo("CHECK", item) + check + echo("END", item) + "(pop 1)\n")
+    })
+  };
+  let script = bytesToString(b);
+  let grace = 2000;
+  let maxMs = 9223372036854775807;
+  let limit = if (timeout > (maxMs - grace) / count) maxMs else timeout * count + grace;
+  match poolOpt {
+    Some(pool) if (protocol == SpZ3 && pool.zpBin == q.bin) ->
+      match withGlobalJobSlotFor(JobLeafSolver, () -> poolRunZ3(pool, script, limit)) {
+        PoolOk(out) -> Ok(out),
+        PoolTimeout -> Ok(""),
+        PoolExecError(e) -> Err("failed to invoke SMT solver '" + q.bin + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
+        PoolFallbackOneShot -> invokeOneShot(q, protocol, script, timeout, count, tmp),
+      },
+    _ -> invokeOneShot(q, protocol, script, timeout, count, tmp),
+  }
 }
 
 def unquote(s: String): String = {
-    let n = strLen(s);
-    if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
-    else s
+  let n = strLen(s);
+  if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
+  else s
 }
 
 // Check the complete transcript, including setup and teardown. A solver
 // error outside a frame can invalidate the state of every later push/pop.
 def statuses(batch: List Query, output: String): Option (List (Query, String)) = {
-    let lines = cell filter(map(strSplitChar(output, '\n'), strTrim), s -> s != "");
-    let ok = cell true;
-    let rev = cell Nil;
-    forEach(batch, (q: Query) -> match @lines {
-        Cons(a, Cons(b, Cons(st, Cons(c, rest)))) if (
-            unquote(a) == marker("BEGIN", q) && unquote(b) == marker("CHECK", q)
-            && (st == "sat" || st == "unsat" || st == "unknown") && unquote(c) == marker("END", q)
-        ) -> {
-            rev <- Cons((q, st), @rev);
-            lines <- rest
-        },
-        _ -> ok <- false,
-    });
-    if (@ok && len(@lines) == 0) Some(listRev(@rev)) else None
+  let lines = cell filter(map(strSplitChar(output, '\n'), strTrim), s -> s != "");
+  let ok = cell true;
+  let rev = cell Nil;
+  forEach(batch, (q: Query) -> match @lines {
+    Cons(a, Cons(b, Cons(st, Cons(c, rest)))) if (
+      unquote(a) == marker("BEGIN", q) && unquote(b) == marker("CHECK", q)
+      && (st == "sat" || st == "unsat" || st == "unknown") && unquote(c) == marker("END", q)
+    ) -> {
+      rev <- Cons((q, st), @rev);
+      lines <- rest
+    },
+    _ -> ok <- false,
+  });
+  if (@ok && len(@lines) == 0) Some(listRev(@rev)) else None
 }
 
-def answer(q: Query, st: String, timeout: Int, tmp: String, wantModel: Bool): Answer =
-    if (st == "unsat") Unsat
-    else if (st == "sat") {
-        if (!wantModel) Sat("")
-        // A model request after unsat is itself an error. Only request a
-        // model for a confirmed counterexample, never use it to prove a VC.
-        else match invoke(Job { batch: Nil, first: q }, timeout, tmp, true) {
-            Ok(out) if (strStartsWith(out, "sat\n") || strStartsWith(out, "sat\r\n")) -> Sat(out),
-            _ -> Sat(""),
-        }
-    } else Unknown
+def answer(poolOpt: Option Z3Pool, q: Query, st: String, timeout: Int, tmp: String, wantModel: Bool): Answer =
+  if (st == "unsat") Unsat
+  else if (st == "sat") {
+    if (!wantModel) Sat("")
+    // A model request after unsat is itself an error. Only request a
+    // model for a confirmed counterexample, never use it to prove a VC.
+    else match invoke(poolOpt, Job { batch: Nil, first: q }, timeout, tmp, true) {
+      Ok(out) if (strStartsWith(out, "sat\n") || strStartsWith(out, "sat\r\n")) -> Sat(out),
+      _ -> Sat(""),
+    }
+  } else Unknown
 
 /// Verified production classifier from raw SMT `Answer` to `VerifyAnswerKind`.
 /// Bound directly in `sidra verify` so any constructor misrouting (such as
 /// `Unknown -> VakUnsat`) is rejected statically by Z3.
 pub verified def classifySolverAnswer(ans: Answer): VerifyAnswerKind
-    ensures r -> match ans {
-        Unsat -> r == VakUnsat,
-        Sat(_) -> r == VakSat,
-        Unknown -> r == VakUnknown,
-        InvocationError(_) -> r == VakInvocationError,
-    }
+  ensures r -> match ans {
+    Unsat -> r == VakUnsat,
+    Sat(_) -> r == VakSat,
+    Unknown -> r == VakUnknown,
+    InvocationError(_) -> r == VakInvocationError,
+  }
 = match ans {
-    Unsat -> VakUnsat,
-    Sat(_) -> VakSat,
-    Unknown -> VakUnknown,
-    InvocationError(_) -> VakInvocationError,
+  Unsat -> VakUnsat,
+  Sat(_) -> VakSat,
+  Unknown -> VakUnknown,
+  InvocationError(_) -> VakInvocationError,
 }
 
 /// Single verified proof-CAS publication point in the compiler.
@@ -200,101 +218,101 @@ pub verified def classifySolverAnswer(ans: Answer): VerifyAnswerKind
 /// provenance (`VrsFreshSolver` vs `VrsCacheOrPeerHit`), bounded-ADT flag, cache toggle,
 /// and entry presence directly into `shouldPublishVerifyProof`.
 def maybePublishQueryAnswer(q: Query, ans: Answer, source: VerifyResultSource): Void = {
-    let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
-    if (shouldPublishVerifyProof(classifySolverAnswer(ans), source, q.usedBoundedAdt, q.cacheEnabled, hasEntry)) {
-        publishProof(q.proofEntry)
-    }
+  let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
+  if (shouldPublishVerifyProof(classifySolverAnswer(ans), source, q.usedBoundedAdt, q.cacheEnabled, hasEntry)) {
+    publishProof(q.proofEntry)
+  }
 }
 
-def runJobDirect(job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) =
-    match invoke(job, timeout, tmp, false) {
-        Err(e) -> match job.batch {
-            Nil -> {
-                let ans = InvocationError(e);
-                maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
-                [(job.first.index, ans)]
-            },
-            batch -> map(batch, q -> {
-                let ans = InvocationError(e);
-                maybePublishQueryAnswer(q, ans, VrsFreshSolver);
-                (q.index, ans)
-            }),
-        },
-        Ok(out) -> match job.batch {
-            Nil -> {
-                let ans = answer(job.first, out, timeout, tmp, wantModel);
-                maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
-                [(job.first.index, ans)]
-            },
-            batch -> match statuses(batch, out) {
-                None -> Nil,
-                Some(pairs) -> map(pairs, ((q, st)) -> {
-                    let ans = answer(q, st, timeout, tmp, wantModel);
-                    maybePublishQueryAnswer(q, ans, VrsFreshSolver);
-                    (q.index, ans)
-                }),
-            },
-        },
-    }
+def runJobDirect(poolOpt: Option Z3Pool, job: Job, timeout: Int, tmp: String, wantModel: Bool): List (Int, Answer) =
+  match invoke(poolOpt, job, timeout, tmp, false) {
+    Err(e) -> match job.batch {
+      Nil -> {
+        let ans = InvocationError(e);
+        maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
+        [(job.first.index, ans)]
+      },
+      batch -> map(batch, q -> {
+        let ans = InvocationError(e);
+        maybePublishQueryAnswer(q, ans, VrsFreshSolver);
+        (q.index, ans)
+      }),
+    },
+    Ok(out) -> match job.batch {
+      Nil -> {
+        let ans = answer(poolOpt, job.first, out, timeout, tmp, wantModel);
+        maybePublishQueryAnswer(job.first, ans, VrsFreshSolver);
+        [(job.first.index, ans)]
+      },
+      batch -> match statuses(batch, out) {
+        None -> Nil,
+        Some(pairs) -> map(pairs, ((q, st)) -> {
+          let ans = answer(poolOpt, q, st, timeout, tmp, wantModel);
+          maybePublishQueryAnswer(q, ans, VrsFreshSolver);
+          (q.index, ans)
+        }),
+      },
+    },
+  }
 
-def dispatch(jobs: List Job, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
-    parMapItems(
-        jobs,
-        clampWorkersToJobserver(maxJobs),
-        j -> runJobDirect(j, timeout, tmp, wantModel),
-        pairs -> forEach(pairs, ((i, a)) -> mapInsert(results, i, a))
-    )
+def dispatch(poolOpt: Option Z3Pool, jobs: List Job, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
+  parMapItems(
+    jobs,
+    clampWorkersToJobserver(maxJobs),
+    j -> runJobDirect(poolOpt, j, timeout, tmp, wantModel),
+    pairs -> forEach(pairs, ((i, a)) -> mapInsert(results, i, a))
+  )
 
 // The session chooses one binary per logic. Bound each shard so that
 // transport errors never cause more than 16 standalone retries per job.
 def partition(queries: List Query, maxJobs: Int): List Job = {
-    let groups: Map String (List Query) = mapNew();
-    forEach(queries, (q: Query) -> {
-        let prev = match mapGet(groups, q.logic) { Some(xs) -> xs, None -> Nil };
-        mapInsert(groups, q.logic, Cons(q, prev))
+  let groups: Map String (List Query) = mapNew();
+  forEach(queries, (q: Query) -> {
+    let prev = match mapGet(groups, q.logic) { Some(xs) -> xs, None -> Nil };
+    mapInsert(groups, q.logic, Cons(q, prev))
+  });
+  let jobs = cell Nil;
+  forEach(mapValues(groups), group -> {
+    let target = (len(group) + maxJobs - 1) / maxJobs;
+    let size = if (target > 16) 16 else target;
+    let chunk = cell Nil;
+    let n = cell 0;
+    forEach(group, (q: Query) -> {
+      chunk <- Cons(q, @chunk);
+      n <- @n + 1;
+      if (@n == size) {
+        jobs <- Cons(Job { batch: if (size == 1) Nil else @chunk, first: q }, @jobs);
+        chunk <- Nil;
+        n <- 0
+      }
     });
-    let jobs = cell Nil;
-    forEach(mapValues(groups), group -> {
-        let target = (len(group) + maxJobs - 1) / maxJobs;
-        let size = if (target > 16) 16 else target;
-        let chunk = cell Nil;
-        let n = cell 0;
-        forEach(group, (q: Query) -> {
-            chunk <- Cons(q, @chunk);
-            n <- @n + 1;
-            if (@n == size) {
-                jobs <- Cons(Job { batch: if (size == 1) Nil else @chunk, first: q }, @jobs);
-                chunk <- Nil;
-                n <- 0
-            }
-        });
-        match @chunk {
-            Nil -> (),
-            Cons(q, _) -> jobs <- Cons(Job { batch: if (@n == 1) Nil else @chunk, first: q }, @jobs),
-        }
-    });
-    @jobs
+    match @chunk {
+      Nil -> (),
+      Cons(q, _) -> jobs <- Cons(Job { batch: if (@n == 1) Nil else @chunk, first: q }, @jobs),
+    }
+  });
+  @jobs
 }
 
-def solveWaveDirect(work: List Query, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
-    match work {
-        Nil -> (),
-        _ -> {
-            dispatch(partition(work, maxJobs), timeout, tmp, maxJobs, wantModel, results);
-            let retry = cell Nil;
-            forEach(work, (q: Query) -> match mapGet(results, q.index) {
-                None -> retry <- Cons(Job { batch: Nil, first: q }, @retry),
-                Some(_) -> (),
-            });
-            dispatch(@retry, timeout, tmp, maxJobs, wantModel, results)
-        },
-    }
+def solveWaveDirect(poolOpt: Option Z3Pool, work: List Query, timeout: Int, tmp: String, maxJobs: Int, wantModel: Bool, results: Map Int Answer): Void =
+  match work {
+    Nil -> (),
+    _ -> {
+      dispatch(poolOpt, partition(work, maxJobs), timeout, tmp, maxJobs, wantModel, results);
+      let retry = cell Nil;
+      forEach(work, (q: Query) -> match mapGet(results, q.index) {
+        None -> retry <- Cons(Job { batch: Nil, first: q }, @retry),
+        Some(_) -> (),
+      });
+      dispatch(poolOpt, @retry, timeout, tmp, maxJobs, wantModel, results)
+    },
+  }
 
 def verifySfMaxWaitMs(timeout: Int): Int =
-    if (timeout > 60000) 60000
-    else if (timeout < 1000) 5000
-    else if (timeout > 25000) 50000
-    else timeout * 2 + 2000
+  if (timeout > 60000) 60000
+  else if (timeout < 1000) 5000
+  else if (timeout > 25000) 50000
+  else timeout * 2 + 2000
 
 /// Solve `queries` with a bounded-window per-key non-blocking Single-Flight claim BEFORE batching.
 ///
@@ -306,194 +324,204 @@ def verifySfMaxWaitMs(timeout: Int): Int =
 ///      preventing duplicate solving and multi-key lock cycles.
 ///   4. Every fresh `unsat` proof is published via `maybePublishQueryAnswer` BEFORE releasing wave locks;
 ///      budget-deferred waves continue immediately (`WnaContinueImmediate`) with zero artificial sleep.
-def solveWithModel(queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer, SolveStats) String = match queries {
-    Nil -> Ok((mapNew(), SolveStats { ssCached: 0, ssSolved: 0 })),
-    _ -> {
-        let maxJobs = resolveWorkerMaxJobs();
-        let rawSoftNofile = hostFdSoftLimit();
-        let softNofile =
-            if (rawSoftNofile < 1) 1
-            else if (rawSoftNofile > 1048576) 1048576
-            else rawSoftNofile;
-        let clampedReqW =
-            if (maxJobs < 1) 1
-            else if (maxJobs > 64) 64
-            else maxJobs;
-        let (waveWorkers, maxHeldStripes) = computeVerifyWaveFdBudget(softNofile, clampedReqW);
-        let tmp = pathJoin(sidraHomeDir(), "tmp");
-        mkdirAll(tmp)?;
-        let results = mapNew();
-        let cachedTotal = cell 0;
-        let solvedTotal = cell 0;
-        let anyCacheable = any(queries, (q: Query) -> match q.proofEntry { Some(_) -> true, None -> false });
-        if (!anyCacheable) {
-            solvedTotal <- len(queries);
-            solveWaveDirect(queries, timeout, tmp, waveWorkers, wantModel, results);
-            Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
-        } else {
-            let lockDir = sidraVerifyLockDir();
-            let dirOk = match mkdirAll(lockDir) { Ok(()) -> true, Err(_) -> isDir(lockDir) };
-            let sfMaxWait = verifySfMaxWaitMs(timeout);
-            let startMs = monotonicMs();
-            for (wave = queries, backoff = 5) {
-                if (match wave { Nil -> false, _ -> true }) {
-                    let heldStripes: Map String Int = mapNew();
-                    let claimedKeyLeader: Map String Query = mapNew();
-                    let ownedRev: Cell (List Query) = cell Nil;
-                    let dupJoinRev: Cell (List (Query, Query)) = cell Nil;
-                    let directRev: Cell (List Query) = cell Nil;
-                    let budgetDefRev: Cell (List Query) = cell Nil;
-                    let busyDefRev: Cell (List Query) = cell Nil;
-                    let waveHits = cell 0;
+def solveWithModel(sessionOpt: Option SolverSession, queries: List Query, timeout: Int, wantModel: Bool): Result (Map Int Answer, SolveStats) String = match queries {
+  Nil -> Ok((mapNew(), SolveStats { ssCached: 0, ssSolved: 0 })),
+  _ -> {
+    let maxJobs = resolveWorkerMaxJobs();
+    let rawSoftNofile = hostFdSoftLimit();
+    let softNofile =
+      if (rawSoftNofile < 1) 1
+      else if (rawSoftNofile > 1048576) 1048576
+      else rawSoftNofile;
+    let clampedReqW =
+      if (maxJobs < 1) 1
+      else if (maxJobs > 64) 64
+      else maxJobs;
+    let (waveWorkers, maxHeldStripes) = computeVerifyWaveFdBudget(softNofile, clampedReqW);
+    let poolOpt = match sessionOpt {
+      Some(sess) -> sessionZ3PoolFor(sess, sess.primary, softNofile, waveWorkers),
+      None -> None,
+    };
+    let tmp = pathJoin(sidraHomeDir(), "tmp");
+    mkdirAll(tmp)?;
+    let results = mapNew();
+    let cachedTotal = cell 0;
+    let solvedTotal = cell 0;
+    let anyCacheable = any(queries, (q: Query) -> match q.proofEntry { Some(_) -> true, None -> false });
+    if (!anyCacheable) {
+      solvedTotal <- len(queries);
+      solveWaveDirect(poolOpt, queries, timeout, tmp, waveWorkers, wantModel, results);
+      Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
+    } else {
+      let lockDir = sidraVerifyLockDir();
+      let dirOk = match mkdirAll(lockDir) { Ok(()) -> true, Err(_) -> isDir(lockDir) };
+      let sfMaxWait = verifySfMaxWaitMs(timeout);
+      let startMs = monotonicMs();
+      for (wave = queries, backoff = 5) {
+        if (match wave { Nil -> false, _ -> true }) {
+          let heldStripes: Map String Int = mapNew();
+          let claimedKeyLeader: Map String Query = mapNew();
+          let ownedRev: Cell (List Query) = cell Nil;
+          let dupJoinRev: Cell (List (Query, Query)) = cell Nil;
+          let directRev: Cell (List Query) = cell Nil;
+          let budgetDefRev: Cell (List Query) = cell Nil;
+          let busyDefRev: Cell (List Query) = cell Nil;
+          let waveHits = cell 0;
 
-                    forEach(wave, (q: Query) -> {
-                        let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
-                        let cached0 = if (hasEntry) hasProof(q.proofEntry) else false;
-                        let pk = match q.proofEntry { Some(pe) -> proofKey(pe), None -> "" };
-                        let sameKey = hasEntry && !cached0 && mapContains(claimedKeyLeader, pk);
-                        let sp = if (hasEntry && !cached0) sfStripePath(lockDir, pk) else "";
-                        let stripeHeld = hasEntry && !cached0 && !sameKey && mapContains(heldStripes, sp);
-                        let heldCnt = mapLen(heldStripes);
-                        // Pre-lock budget and eligibility are enforced strictly inside `planPreLockKeyClaim`
-                        // BEFORE any `hostFlockOpen` call (zero host-side budget checks).
-                        match planPreLockKeyClaim(hasEntry, cached0, sameKey, stripeHeld, dirOk, heldCnt, maxHeldStripes) {
-                            PlaHit -> {
-                                maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                                mapInsert(results, q.index, Unsat);
-                                waveHits <- @waveHits + 1
-                            },
-                            PlaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
-                                Some(leaderQ) -> dupJoinRev <- Cons((q, leaderQ), @dupJoinRev),
-                                None -> ownedRev <- Cons(q, @ownedRev),
-                            },
-                            PlaReuseStripe ->
-                                if (hasProof(q.proofEntry)) {
-                                    maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                                    mapInsert(results, q.index, Unsat);
-                                    waveHits <- @waveHits + 1
-                                } else {
-                                    mapInsert(claimedKeyLeader, pk, q);
-                                    ownedRev <- Cons(q, @ownedRev)
-                                },
-                            PlaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
-                            PlaDirectUncached -> directRev <- Cons(q, @directRev),
-                            PlaTryAcquireNewStripe -> {
-                                let h = hostFlockOpen(sp, 3);
-                                if (h > 0) {
-                                    mapInsert(heldStripes, sp, h);
-                                    if (hasProof(q.proofEntry)) {
-                                        maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                                        mapInsert(results, q.index, Unsat);
-                                        waveHits <- @waveHits + 1
-                                    } else {
-                                        mapInsert(claimedKeyLeader, pk, q);
-                                        ownedRev <- Cons(q, @ownedRev)
-                                    }
-                                } else if (h == 0) {
-                                    busyDefRev <- Cons(q, @busyDefRev)
-                                } else {
-                                    directRev <- Cons(q, @directRev)
-                                }
-                            },
-                        }
-                    });
-
-                    let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
-                    solvedTotal <- @solvedTotal + len(waveWork);
-                    solveWaveDirect(waveWork, timeout, tmp, waveWorkers, wantModel, results);
-
-                    // Fan out leader results to any same-wave duplicate proof keys.
-                    // For `Sat` when `wantModel` is true and `modelDecls` differ, fetch the
-                    // duplicate's own model so unused input parameters are never omitted.
-                    cachedTotal <- @cachedTotal + @waveHits;
-                    let dupJoins = listRev(@dupJoinRev);
-                    forEach(dupJoins, ((dupQ, leaderQ)) -> match mapGet(results, leaderQ.index) {
-                        Some(ans) -> match decideSameWaveDupAction(
-                            classifySolverAnswer(ans),
-                            wantModel,
-                            dupQ.modelDecls == leaderQ.modelDecls
-                        ) {
-                            DfaReuseLeaderAnswer -> {
-                                mapInsert(results, dupQ.index, ans);
-                                if (classifySolverAnswer(ans) == VakUnsat) {
-                                    cachedTotal <- @cachedTotal + 1
-                                }
-                            },
-                            DfaFetchOwnModel -> {
-                                let ownAns = answer(dupQ, "sat", timeout, tmp, true);
-                                mapInsert(results, dupQ.index, ownAns);
-                                solvedTotal <- @solvedTotal + 1
-                            },
-                        },
-                        None -> (),
-                    });
-
-                    // Release all held per-key stripe descriptors immediately after this wave's proofs are published.
-                    forEach(mapValues(heldStripes), h -> if (h > 0) { let _ = hostFlockClose(h); () });
-
-                    let stillBusyRev: Cell (List Query) = cell Nil;
-                    let postHits = cell 0;
-                    forEach(listRev(@busyDefRev), (q: Query) ->
-                        if (hasProof(q.proofEntry)) {
-                            maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
-                            mapInsert(results, q.index, Unsat);
-                            postHits <- @postHits + 1
-                        } else {
-                            stillBusyRev <- Cons(q, @stillBusyRev)
-                        }
-                    );
-                    cachedTotal <- @cachedTotal + @postHits;
-                    let budgetDef = listRev(@budgetDefRev);
-                    let stillBusy = listRev(@stillBusyRev);
-                    let hasBudget = match budgetDef { Nil -> false, _ -> true };
-                    let hasBusy = match stillBusy { Nil -> false, _ -> true };
-                    let madeProgress = (match waveWork { Nil -> false, _ -> true }) || @waveHits > 0 || @postHits > 0;
-                    let nextDeferred = listAppend(budgetDef, stillBusy);
-
-                    match planWaveNextAction(madeProgress, hasBudget, hasBusy) {
-                        WnaDone -> (),
-                        WnaContinueImmediate -> continue(nextDeferred, 5),
-                        WnaWaitBusy -> {
-                            let rawElapsed = monotonicMs() - startMs;
-                            let elapsed =
-                                if (rawElapsed < 0) 0
-                                else if (rawElapsed > 3600000) 3600000
-                                else rawElapsed;
-                            match sfDecideAction(false, false, false, elapsed, sfMaxWait, backoff) {
-                                SfWaitAndRetry(stepMs) -> {
-                                    sleepMs(stepMs);
-                                    continue(nextDeferred, sfNextBackoffMs(backoff))
-                                },
-                                SfFallbackLocal -> {
-                                    solvedTotal <- @solvedTotal + len(nextDeferred);
-                                    solveWaveDirect(nextDeferred, timeout, tmp, waveWorkers, wantModel, results)
-                                },
-                                _ -> continue(nextDeferred, backoff),
-                            }
-                        },
-                    }
+          forEach(wave, (q: Query) -> {
+            let hasEntry = match q.proofEntry { Some(_) -> true, None -> false };
+            let cached0 = if (hasEntry) hasProof(q.proofEntry) else false;
+            let pk = match q.proofEntry { Some(pe) -> proofKey(pe), None -> "" };
+            let sameKey = hasEntry && !cached0 && mapContains(claimedKeyLeader, pk);
+            let sp = if (hasEntry && !cached0) sfStripePath(lockDir, pk) else "";
+            let stripeHeld = hasEntry && !cached0 && !sameKey && mapContains(heldStripes, sp);
+            let heldCnt = mapLen(heldStripes);
+            // Pre-lock budget and eligibility are enforced strictly inside `planPreLockKeyClaim`
+            // BEFORE any `hostFlockOpen` call (zero host-side budget checks).
+            match planPreLockKeyClaim(hasEntry, cached0, sameKey, stripeHeld, dirOk, heldCnt, maxHeldStripes) {
+              PlaHit -> {
+                maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                mapInsert(results, q.index, Unsat);
+                waveHits <- @waveHits + 1
+              },
+              PlaJoinInProcessDup -> match mapGet(claimedKeyLeader, pk) {
+                Some(leaderQ) -> dupJoinRev <- Cons((q, leaderQ), @dupJoinRev),
+                None -> ownedRev <- Cons(q, @ownedRev),
+              },
+              PlaReuseStripe ->
+                if (hasProof(q.proofEntry)) {
+                  maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                  mapInsert(results, q.index, Unsat);
+                  waveHits <- @waveHits + 1
+                } else {
+                  mapInsert(claimedKeyLeader, pk, q);
+                  ownedRev <- Cons(q, @ownedRev)
+                },
+              PlaDeferBudget -> budgetDefRev <- Cons(q, @budgetDefRev),
+              PlaDirectUncached -> directRev <- Cons(q, @directRev),
+              PlaTryAcquireNewStripe -> {
+                let h = hostFlockOpen(sp, 3);
+                if (h > 0) {
+                  mapInsert(heldStripes, sp, h);
+                  if (hasProof(q.proofEntry)) {
+                    maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+                    mapInsert(results, q.index, Unsat);
+                    waveHits <- @waveHits + 1
+                  } else {
+                    mapInsert(claimedKeyLeader, pk, q);
+                    ownedRev <- Cons(q, @ownedRev)
+                  }
+                } else if (h == 0) {
+                  busyDefRev <- Cons(q, @busyDefRev)
+                } else {
+                  directRev <- Cons(q, @directRev)
                 }
-            };
-            Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
+              },
+            }
+          });
+
+          let waveWork = listAppend(listRev(@ownedRev), listRev(@directRev));
+          solvedTotal <- @solvedTotal + len(waveWork);
+          solveWaveDirect(poolOpt, waveWork, timeout, tmp, waveWorkers, wantModel, results);
+
+          // Fan out leader results to any same-wave duplicate proof keys.
+          // For `Sat` when `wantModel` is true and `modelDecls` differ, fetch the
+          // duplicate's own model so unused input parameters are never omitted.
+          cachedTotal <- @cachedTotal + @waveHits;
+          let dupJoins = listRev(@dupJoinRev);
+          forEach(dupJoins, ((dupQ, leaderQ)) -> match mapGet(results, leaderQ.index) {
+            Some(ans) -> match decideSameWaveDupAction(
+              classifySolverAnswer(ans),
+              wantModel,
+              dupQ.modelDecls == leaderQ.modelDecls
+            ) {
+              DfaReuseLeaderAnswer -> {
+                mapInsert(results, dupQ.index, ans);
+                if (classifySolverAnswer(ans) == VakUnsat) {
+                  cachedTotal <- @cachedTotal + 1
+                }
+              },
+              DfaFetchOwnModel -> {
+                let ownAns = answer(poolOpt, dupQ, "sat", timeout, tmp, true);
+                mapInsert(results, dupQ.index, ownAns);
+                solvedTotal <- @solvedTotal + 1
+              },
+            },
+            None -> (),
+          });
+
+          // Release all held per-key stripe descriptors immediately after this wave's proofs are published.
+          forEach(mapValues(heldStripes), h -> if (h > 0) { let _ = hostFlockClose(h); () });
+
+          let stillBusyRev: Cell (List Query) = cell Nil;
+          let postHits = cell 0;
+          forEach(listRev(@busyDefRev), (q: Query) ->
+            if (hasProof(q.proofEntry)) {
+              maybePublishQueryAnswer(q, Unsat, VrsCacheOrPeerHit);
+              mapInsert(results, q.index, Unsat);
+              postHits <- @postHits + 1
+            } else {
+              stillBusyRev <- Cons(q, @stillBusyRev)
+            }
+          );
+          cachedTotal <- @cachedTotal + @postHits;
+          let budgetDef = listRev(@budgetDefRev);
+          let stillBusy = listRev(@stillBusyRev);
+          let hasBudget = match budgetDef { Nil -> false, _ -> true };
+          let hasBusy = match stillBusy { Nil -> false, _ -> true };
+          let madeProgress = (match waveWork { Nil -> false, _ -> true }) || @waveHits > 0 || @postHits > 0;
+          let nextDeferred = listAppend(budgetDef, stillBusy);
+
+          match planWaveNextAction(madeProgress, hasBudget, hasBusy) {
+            WnaDone -> (),
+            WnaContinueImmediate -> continue(nextDeferred, 5),
+            WnaWaitBusy -> {
+              let rawElapsed = monotonicMs() - startMs;
+              let elapsed =
+                if (rawElapsed < 0) 0
+                else if (rawElapsed > 3600000) 3600000
+                else rawElapsed;
+              match sfDecideAction(false, false, false, elapsed, sfMaxWait, backoff) {
+                SfWaitAndRetry(stepMs) -> {
+                  sleepMs(stepMs);
+                  continue(nextDeferred, sfNextBackoffMs(backoff))
+                },
+                SfFallbackLocal -> {
+                  solvedTotal <- @solvedTotal + len(nextDeferred);
+                  solveWaveDirect(poolOpt, nextDeferred, timeout, tmp, waveWorkers, wantModel, results)
+                },
+                _ -> continue(nextDeferred, backoff),
+              }
+            },
+          }
         }
-    },
+      };
+      Ok((results, SolveStats { ssCached: @cachedTotal, ssSolved: @solvedTotal }))
+    }
+  },
 }
 
+pub def solveWithSessionStats(session: SolverSession, queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
+  solveWithModel(Some(session), queries, timeout, true)
+
+pub def solveCheckOnlyWithSessionStats(session: SolverSession, queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
+  solveWithModel(Some(session), queries, timeout, false)
+
 pub def solveWithStats(queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
-    solveWithModel(queries, timeout, true)
+  solveWithModel(None, queries, timeout, true)
 
 pub def solveCheckOnlyWithStats(queries: List Query, timeout: Int): Result (Map Int Answer, SolveStats) String =
-    solveWithModel(queries, timeout, false)
+  solveWithModel(None, queries, timeout, false)
 
 pub def solve(queries: List Query, timeout: Int): Result (Map Int Answer) String =
-    match solveWithModel(queries, timeout, true) {
-        Ok((res, _)) -> Ok(res),
-        Err(e) -> Err(e),
-    }
+  match solveWithModel(None, queries, timeout, true) {
+    Ok((res, _)) -> Ok(res),
+    Err(e) -> Err(e),
+  }
 
 /// Solve queries for sat/unsat/unknown status only, skipping the secondary `(get-model)` round-trip on `sat`.
 pub def solveCheckOnly(queries: List Query, timeout: Int): Result (Map Int Answer) String =
-    match solveWithModel(queries, timeout, false) {
-        Ok((res, _)) -> Ok(res),
-        Err(e) -> Err(e),
-    }
+  match solveWithModel(None, queries, timeout, false) {
+    Ok((res, _)) -> Ok(res),
+    Err(e) -> Err(e),
+  }

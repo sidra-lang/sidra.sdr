@@ -1,0 +1,301 @@
+// Spec-First verified decision kernels for SMT logic routing, bit-exact
+// two's-complement width modeling, backward Cone-of-Influence (COI) assertion
+// pruning, and persistent `z3 -in` worker pool governance (`verify.solver.route_kernel`).
+//
+// Single source of truth wired directly into:
+//   - `src/verify/solver/bv64_nia.sdr` (bit-exact BV -> QF_LIA/QF_NIA translation & width bounds)
+//   - `src/verify/solver.sdr` (iterated backward COI pruning & direct/fallback arithmetic routing)
+//   - `src/verify/solver/pool.sdr` & `src/verify/solver/session.sdr` (persistent Z3 worker pool)
+
+use cache_store.cas_kernel.{VerifyAnswerKind, VakUnsat, VakSat}
+use verify.solver.cas_kernel.{SolverProtocolKind, SpZ3, SpCvc, SpBitwuzla}
+
+// ============================================================================
+// 1. Direct & Fallback Bit-Exact Arithmetic Logic Routing (`QF_BV` -> `QF_LIA` / `QF_NIA`)
+// ============================================================================
+
+/// Original pruned SMT logic family before arithmetic translation.
+pub data OrigLogicKind {
+  OlkQfBv,
+  OlkQfAufBv,
+  OlkOther,
+} : Eq
+
+/// Routing plan for a bitvector SMT obligation.
+pub data ArithRoutePlan {
+  ArpKeepOriginal,
+  ArpDirectQfLia,
+  ArpDirectQfUfLia,
+  ArpDirectQfNia,
+  ArpDirectQfUfNia,
+} : Eq
+
+/// Single source of truth deciding whether a bitvector obligation should route
+/// to bit-exact integer arithmetic (`QF_LIA`/`QF_UFLIA`/`QF_NIA`/`QF_UFNIA`)
+/// or stay in its original bitvector logic (used by both direct and fallback paths).
+///
+/// Soundness & solver-compatibility laws:
+///   1. Non-`QF_BV`/`QF_AUFBV` logics (`QF_FP`, `QF_ABV`, `QF_LRA`, `ALL`) stay unchanged.
+///   2. `SpBitwuzla` never routes to integer arithmetic (Bitwuzla supports BV/FP/Array only).
+///   3. Any unsupported bitwise/shift/extract/array/quantifier op fails closed to `ArpKeepOriginal`.
+///   4. Zero-arithmetic obligations (pure enum tags / Bool equality) stay in `QF_BV`.
+///   5. Eligible linear arithmetic routes to `QF_LIA` (no UF) or `QF_UFLIA` (with UF).
+///   6. Eligible non-linear arithmetic routes to `QF_NIA` (no UF) or `QF_UFNIA` (with UF).
+pub verified def decideArithRoute(
+  origLogic: OrigLogicKind,
+  solverProto: SolverProtocolKind,
+  hasArithOrOrd: Bool,
+  hasNonLinear: Bool,
+  hasUf: Bool,
+  hasUnsupportedOp: Bool
+): ArithRoutePlan
+  ensures r -> (origLogic == OlkOther ==> r == ArpKeepOriginal)
+  ensures r -> (solverProto == SpBitwuzla ==> r == ArpKeepOriginal)
+  ensures r -> (hasUnsupportedOp ==> r == ArpKeepOriginal)
+  ensures r -> (!hasArithOrOrd ==> r == ArpKeepOriginal)
+  ensures r -> ((origLogic != OlkOther && solverProto != SpBitwuzla && hasArithOrOrd && !hasUnsupportedOp && !hasNonLinear && !hasUf) ==> r == ArpDirectQfLia)
+  ensures r -> ((origLogic != OlkOther && solverProto != SpBitwuzla && hasArithOrOrd && !hasUnsupportedOp && !hasNonLinear && hasUf) ==> r == ArpDirectQfUfLia)
+  ensures r -> ((origLogic != OlkOther && solverProto != SpBitwuzla && hasArithOrOrd && !hasUnsupportedOp && hasNonLinear && !hasUf) ==> r == ArpDirectQfNia)
+  ensures r -> ((origLogic != OlkOther && solverProto != SpBitwuzla && hasArithOrOrd && !hasUnsupportedOp && hasNonLinear && hasUf) ==> r == ArpDirectQfUfNia)
+  ensures r -> (hasUf ==> (r != ArpDirectQfLia && r != ArpDirectQfNia))
+= if (origLogic == OlkOther || solverProto == SpBitwuzla || hasUnsupportedOp || !hasArithOrOrd) ArpKeepOriginal
+  else if (hasNonLinear) (if (hasUf) ArpDirectQfUfNia else ArpDirectQfNia)
+  else (if (hasUf) ArpDirectQfUfLia else ArpDirectQfLia)
+
+// ============================================================================
+// 2. Bit-Exact Two's-Complement Width Classification & Bounds
+// ============================================================================
+
+/// Representation class of a `(_ BitVec bits)` sort in the integer model.
+pub data BvIntWidthKind {
+  BiwSigned64,
+  BiwSigned32,
+  BiwUnsignedSmall,
+  BiwUnsupported,
+} : Eq
+
+/// Classify bitvector width into its exact integer domain:
+///   - `64` -> signed two's-complement `[-2^63, 2^63 - 1]`
+///   - `32` -> signed two's-complement `[-2^31, 2^31 - 1]`
+///   - `1..=31` or `33..=63` -> unsigned `[0, 2^bits - 1]`
+///   - outside `1..=64` -> fail-closed `BiwUnsupported`
+pub verified def classifyBvIntWidth(bits: Int): BvIntWidthKind
+  ensures r -> ((bits == 64) <==> (r == BiwSigned64))
+  ensures r -> ((bits == 32) <==> (r == BiwSigned32))
+  ensures r -> ((bits >= 1 && bits <= 63 && bits != 32) <==> (r == BiwUnsignedSmall))
+  ensures r -> ((bits < 1 || bits > 64) <==> (r == BiwUnsupported))
+= if (bits == 64) BiwSigned64
+  else if (bits == 32) BiwSigned32
+  else if (bits >= 1 && bits <= 63) BiwUnsignedSmall
+  else BiwUnsupported
+
+/// Exact overflow-free upper bound `2^bits - 1` for every unsigned width `bits in 1..=63`.
+/// Handles `bits == 63` explicitly without signed 64-bit shift overflow (`1 << 63`).
+pub verified def bvSmallUnsignedMax(bits: Int): Int
+  requires bits >= 1 && bits <= 63
+  ensures r -> r >= 1 && r <= 9223372036854775807
+  ensures r -> (bits < 63 ==> (r == (1 << bits) - 1 && r + 1 == (1 << bits)))
+  ensures r -> (bits == 63 ==> r == 9223372036854775807)
+= if (bits == 63) 9223372036854775807
+  else (1 << bits) - 1
+
+/// Bijective conversion from unsigned 32-bit literal `u in [0, 2^32 - 1]`
+/// to exact two's-complement signed 32-bit integer in `[-2^31, 2^31 - 1]`.
+pub verified def normalizeBv32Signed(u: Int): Int
+  requires u >= 0 && u <= 4294967295
+  ensures r -> r >= -2147483648 && r <= 2147483647
+  ensures r -> (u <= 2147483647 ==> r == u)
+  ensures r -> (u >= 2147483648 ==> r == u - 4294967296)
+= if (u >= 2147483648) u - 4294967296 else u
+
+// ============================================================================
+// 3. Equisatisfiable Backward Cone-of-Influence (COI) Pruning Kernel
+// ============================================================================
+
+/// Explicit provenance of a UF binding assertion in an obligation.
+/// Eliminates syntactic shape-guessing so user `requires f(x) == a` equalities
+/// or budget-exhausted calls are never mistaken for unfolded pure function bodies.
+pub data UfBindProvenance {
+  /// Not a UF binding assertion (plain assumption, user equality, or scalar def).
+  UbpPlainAssertion,
+  /// UF binding whose function has at least one opaque, partial, non-linear, or un-unfolded call.
+  UbpOpaqueOrPartial,
+  /// UF binding whose function was explicitly recorded as cleanly, linearly, deterministically
+  /// unfolded at every single call site in the obligation.
+  UbpVerifiedCleanUnfold,
+} : Eq
+
+/// Equisatisfiable pruning verdict for a single background SMT assertion.
+pub data CoiKeepDecision {
+  CkdKeep,
+  CkdDropDeadDef,
+  CkdDropSingleUf,
+} : Eq
+
+/// Single source of truth deciding whether a background assertion can be dropped
+/// while strictly preserving equisatisfiability (both `unsat` and `sat`), UF congruence,
+/// and counterexample model observability.
+///
+/// Soundness laws:
+///   1. Non-definitional assertions (`!isDefEq && ufProv == UbpPlainAssertion`) are NEVER dropped
+///      (preserves vacuous branch assumptions and SAT vacuity soundness).
+///   2. Recursive definitions (`lhsInRhs`), undeclared LHS (`!lhsDeclaredConst`),
+///      or model-observable `userVars` (`lhsIsUserVar`) are NEVER dropped as dead definitions.
+///   3. A non-recursive (possibly implication-guarded) definition `(=> g (= sym rhs))`
+///      whose LHS `sym` is a non-observable declared 0-ary constant with total reference count 1
+///      is a tautological conservative extension (`exists sym. phi(sym) == true`) -> `CkdDropDeadDef`.
+///   4. A UF binding (`ufProv != UbpPlainAssertion`) is dropped ONLY when `allowUfPrune == true`
+///      AND either the UF occurs only once (`ufRefCount == 1`, zero congruence) OR every single
+///      occurrence of that UF has explicit `UbpVerifiedCleanUnfold` provenance.
+pub verified def decideCoiAssertionKeep(
+  isDefEq: Bool,
+  ufProv: UfBindProvenance,
+  allowUfPrune: Bool,
+  lhsDeclaredConst: Bool,
+  lhsIsUserVar: Bool,
+  lhsInRhs: Bool,
+  lhsRefCount: Int,
+  ufRefCount: Int
+): CoiKeepDecision
+  requires lhsRefCount >= 0 && ufRefCount >= 0
+  ensures r -> ((!isDefEq && ufProv == UbpPlainAssertion) ==> r == CkdKeep)
+  ensures r -> ((isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1) <==> (r == CkdDropDeadDef))
+  ensures r -> ((r == CkdDropSingleUf) <==> (
+    !(isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1)
+    && ufProv != UbpPlainAssertion
+    && allowUfPrune
+    && (ufRefCount == 1 || ufProv == UbpVerifiedCleanUnfold)
+  ))
+  ensures r -> (!allowUfPrune ==> r != CkdDropSingleUf)
+  ensures r -> ((ufProv == UbpOpaqueOrPartial && ufRefCount != 1) ==> r != CkdDropSingleUf)
+= if (isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1) CkdDropDeadDef
+  else if (ufProv != UbpPlainAssertion && allowUfPrune && (ufRefCount == 1 || ufProv == UbpVerifiedCleanUnfold)) CkdDropSingleUf
+  else CkdKeep
+
+// ============================================================================
+// 4. Persistent `z3 -in` Worker Pool Capacity & Exchange Disposition Governance
+// ============================================================================
+
+/// Unified disposition for BOTH accepting a solver exchange result (for reporting/CAS)
+/// AND managing the underlying persistent `z3 -in` worker lifecycle.
+pub data Z3ExchangeDisposition {
+  /// Clean framed exchange strictly below `maxQueries`: accept result & return worker to pool.
+  ZedAcceptAndReuse,
+  /// Clean framed exchange at `maxQueries`: accept result, then terminate & reap worker to bound memory.
+  ZedAcceptAndRecycle,
+  /// Incomplete frame, I/O error, non-empty stderr, or SMT error: reject result (never publish) & terminate worker.
+  ZedRejectAndRecycle,
+} : Eq
+
+/// Compute the maximum number of simultaneous persistent `z3 -in` worker processes permitted
+/// for a solver session given solver protocol, verified real-Z3 banner,
+/// soft `RLIMIT_NOFILE`, and requested wave concurrency.
+///
+/// Guarantees:
+///   1. Non-Z3 protocols and non-real-Z3 wrappers ALWAYS return `0` (one-shot file transport).
+///   2. Tight descriptor limits (`softNofile < 128`, e.g. `ulimit -n 64`) ALWAYS return `0`.
+///   3. Otherwise bounded strictly within `1..=min(waveWorkers, 8)` with `cap * 3 + 32 <= softNofile`
+///      so 3 pipes per pooled worker never starve single-flight locks or subprocesses.
+pub verified def planZ3PoolCapacity(
+  proto: SolverProtocolKind,
+  isRealZ3Version: Bool,
+  softNofile: Int,
+  waveWorkers: Int
+): Int
+  requires softNofile >= 1 && softNofile <= 1048576
+  requires waveWorkers >= 1 && waveWorkers <= 64
+  ensures r -> r >= 0 && r <= 8 && r <= waveWorkers
+  ensures r -> ((proto != SpZ3 || !isRealZ3Version || softNofile < 128) ==> r == 0)
+  ensures r -> ((proto == SpZ3 && isRealZ3Version && softNofile >= 128) ==> (r >= 1 && r * 3 + 32 <= softNofile))
+= if (proto != SpZ3 || !isRealZ3Version || softNofile < 128) 0
+  else {
+    let byFd = (softNofile - 32) / 3;
+    let c1 = if (waveWorkers < 8) waveWorkers else 8;
+    let c2 = if (byFd < c1) byFd else c1;
+    if (c2 < 1) 1 else c2
+  }
+
+/// Single source of truth unifying result acceptance and persistent `z3 -in` worker reuse.
+///
+/// Fail-closed laws:
+///   1. Any missing frame sentinel (`!frameComplete`), I/O failure (`!ioOk`), non-empty stderr
+///      (`!stderrEmpty`), or SMT error response (`hasSolverErr`) ALWAYS returns `ZedRejectAndRecycle`
+///      (forbidding CAS proof publication AND immediately reaping the worker).
+///   2. Clean exchanges with `queriesUsed < maxQueries` return `ZedAcceptAndReuse`.
+///   3. Clean exchanges reaching `queriesUsed >= maxQueries` still accept the clean answer
+///      (`ZedAcceptAndRecycle`) while recycling the worker to cap Z3 memory growth.
+pub verified def decideZ3ExchangeDisposition(
+  frameComplete: Bool,
+  ioOk: Bool,
+  stderrEmpty: Bool,
+  hasSolverErr: Bool,
+  queriesUsed: Int,
+  maxQueries: Int
+): Z3ExchangeDisposition
+  requires queriesUsed >= 0 && maxQueries >= 1
+  ensures r -> ((!frameComplete || !ioOk || !stderrEmpty || hasSolverErr) <==> (r == ZedRejectAndRecycle))
+  ensures r -> ((frameComplete && ioOk && stderrEmpty && !hasSolverErr && queriesUsed < maxQueries) <==> (r == ZedAcceptAndReuse))
+  ensures r -> ((frameComplete && ioOk && stderrEmpty && !hasSolverErr && queriesUsed >= maxQueries) <==> (r == ZedAcceptAndRecycle))
+= if (!frameComplete || !ioOk || !stderrEmpty || hasSolverErr) ZedRejectAndRecycle
+  else if (queriesUsed < maxQueries) ZedAcceptAndReuse
+  else ZedAcceptAndRecycle
+
+/// Verified standalone-line boundary predicate for interactive `z3 -in` frame sentinels.
+///
+/// Guarantees a matched trailing sentinel (`"@@SDR_DONE_N@@"\n`, `"@@SDR_DONE_N@@"\r\n`,
+/// `@@SDR_DONE_N@@\n`, or `@@SDR_DONE_N@@\r\n`) is accepted as a complete frame ONLY when
+/// it begins at byte 0 (`bufLen == suffixLen`) or immediately after an ASCII LF (`prevByte == 10`),
+/// rejecting same-line concatenation such as `unsat@@SDR_DONE_2@@\n`.
+pub verified def isStandaloneSentinelFrame(
+  suffixMatched: Bool,
+  bufLen: Int,
+  suffixLen: Int,
+  prevByte: Int
+): Bool
+  requires bufLen >= 0 && suffixLen >= 0 && prevByte >= -1 && prevByte <= 255
+  ensures r -> (r <==> (suffixMatched && suffixLen >= 1 && suffixLen <= bufLen && (bufLen == suffixLen || prevByte == 10)))
+  ensures r -> (!suffixMatched ==> !r)
+  ensures r -> ((bufLen > suffixLen && prevByte != 10) ==> !r)
+= suffixMatched && suffixLen >= 1 && suffixLen <= bufLen && (bufLen == suffixLen || prevByte == 10)
+
+// ============================================================================
+// 5. Outer Guarded-UF Congruence Verification State Machine
+// ============================================================================
+
+/// Execution phase of the outer guarded-UF verification state machine shared by
+/// ordinary VCs (`solver.sdr`), `--protocol` (`protocol.sdr`), and `--equiv` (`equiv.sdr`).
+pub data GuardedVerifyPhase {
+  /// Optimistic pass where domain-guarded unfolded UFs were omitted (`usedGuardedUf == true`).
+  GvpOptimisticGuarded,
+  /// Strict pass with all domain-guarded UFs preserved (or no guarded UFs were omitted).
+  GvpStrict,
+} : Eq
+
+/// State transition after a complete routing pass (primary query + any BV/NIA fallback).
+pub data GuardedVerifyAction {
+  /// Accept the completed verdict (`Unsat`, `Unknown`, `InvocationError`, or strict `Sat`).
+  GvaAcceptFinal,
+  /// Re-run the obligation once in strict mode (`guardedUnfoldedRets = empty`) before accepting `Sat`.
+  GvaRetryStrictUf,
+} : Eq
+
+/// Single source of truth governing guarded-UF counterexample verification across
+/// `solver.sdr`, `protocol.sdr`, and `equiv.sdr`.
+///
+/// Soundness & completeness laws:
+///   1. `VakUnsat` ALWAYS transitions to `GvaAcceptFinal`: omitting UF assertions
+///      monotonically weakens hypotheses, so `UNSAT` without guarded UFs implies `UNSAT` with them.
+///   2. Any `VakSat` (whether from primary arithmetic routing OR from BV/NIA fallback) under
+///      `GvpOptimisticGuarded` with `usedGuardedUf == true` MUST transition to `GvaRetryStrictUf`.
+///   3. In `GvpStrict`, or when `!usedGuardedUf`, every verdict terminates at `GvaAcceptFinal`.
+pub verified def decideGuardedVerifyStep(
+  phase: GuardedVerifyPhase,
+  usedGuardedUf: Bool,
+  ansKind: VerifyAnswerKind
+): GuardedVerifyAction
+  ensures r -> ((phase == GvpOptimisticGuarded && usedGuardedUf && ansKind == VakSat) <==> (r == GvaRetryStrictUf))
+  ensures r -> (ansKind == VakUnsat ==> r == GvaAcceptFinal)
+  ensures r -> (phase == GvpStrict ==> r == GvaAcceptFinal)
+  ensures r -> (!usedGuardedUf ==> r == GvaAcceptFinal)
+= if (phase == GvpOptimisticGuarded && usedGuardedUf && ansKind == VakSat) GvaRetryStrictUf
+  else GvaAcceptFinal

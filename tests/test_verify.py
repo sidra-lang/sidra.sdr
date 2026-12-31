@@ -2045,8 +2045,8 @@ def _submit_d1_tasks(
         (
             "classifySolverAnswer_unknown_as_unsat",
             repo_root / "src" / "verify" / "solver" / "workers.sdr",
-            "    Unknown -> VakUnknown,",
-            "    Unknown -> VakUnsat,",
+            "  Unknown -> VakUnknown,",
+            "  Unknown -> VakUnsat,",
             ["--fn", "classifySolverAnswer"],
         ),
         (
@@ -9614,9 +9614,16 @@ verified def uf(n: Int): Int
                 assert script.startswith("(set-logic ALL)")
             if "v_forall_x_" in script:
                 assert script.startswith("(set-logic QF_BV)")
-        assert verify("--solver", "z3", "--no-cache", jobs=1) == auto
+        def _strip_arith_logic(doc: dict) -> dict:
+            out = json.loads(json.dumps(doc))
+            for ob in out.get("obligations", []):
+                if ob.get("logic") in ("QF_BV", "QF_AUFBV", "QF_LIA", "QF_UFLIA", "QF_NIA", "QF_UFNIA"):
+                    ob["logic"] = "<BV_OR_ARITH>"
+            return out
+
+        assert _strip_arith_logic(verify("--solver", "z3", "--no-cache", jobs=1)) == _strip_arith_logic(auto)
         assert all(n.startswith("z3-") for n in logs())
-        assert verify("--no-cache", version="") == auto
+        assert _strip_arith_logic(verify("--no-cache", version="")) == _strip_arith_logic(auto)
         fallback = logs()
         assert fallback and all(n.startswith("z3-") for n in fallback)
         assert not store.exists()
@@ -10221,6 +10228,8 @@ def main() -> int:
     sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=170)
     sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=260)
     sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=140)
+    from test_verify_wave1_engine import test_verify_wave1_smt_engine
+    sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=35)
     for sf in stdlib_files:
         sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
 
@@ -13651,11 +13660,12 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         z3_wrap = tmp / "z3_min_unknown.sh"
         z3_wrap.write_text(
             "#!/bin/sh\n"
+            "if [ \"$1\" = \"--version\" ]; then echo \"mock-min-unknown\"; exit 0; fi\n"
             f"CNT_FILE=\"{wrap_state}\"\n"
             "N=$(cat \"$CNT_FILE\")\n"
             "N=$((N + 1))\n"
             "echo \"$N\" > \"$CNT_FILE\"\n"
-            "if [ \"$N\" -eq 3 ]; then echo \"unknown\"; exit 0; fi\n"
+            "if [ \"$N\" -ge 3 ]; then echo \"unknown\"; exit 0; fi\n"
             f"exec \"{z3_bin}\" \"$@\"\n",
             encoding="utf-8",
             newline="\n",
@@ -14855,7 +14865,7 @@ def main(): Void = ()
         rvi, dvi = verify_proto("vec_direct_ind", vec_direct_src, ["--induction"])
         assert rvi.returncode == 0 and dvi["ok"] is True, dvi
         assert dvi["obligations"][0]["reason"] == "protocol_proved_inductive", dvi
-        assert dvi["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dvi
+        assert dvi["obligations"][0]["logic"] in ("QF_LIA", "QF_ABV", "QF_AUFBV"), dvi
 
         # --- 2b. Record containing `Vec Int` (NavStack) with conditional `if` branch ---
         nav_src = """
@@ -15301,13 +15311,16 @@ def main(): Void = ()
             "#!/usr/bin/env python3\n"
             "import os, sys, subprocess\n"
             "args = sys.argv[1:]\n"
+            "if '--version' in args:\n"
+            "    print('mock-shallow-unk')\n"
+            "    sys.exit(0)\n"
             "data = ''\n"
             "for a in args:\n"
             "    if not a.startswith('-') and os.path.isfile(a):\n"
             "        data += open(a, 'r', encoding='utf-8').read()\n"
             "# Actual 1-step vacuity query for `finish` (act index 1) uses `(= v_proto_act_0 (_ bv1 32))`\n"
-            "# (or `#x00000001`) and `(assert (and v_proto_steplive_0 ...))` without `v_proto_act_1`.\n"
-            "is_act1 = ('v_proto_act_0 (_ bv1 32)' in data or 'v_proto_act_0 #x00000001' in data)\n"
+            "# (or `#x00000001` or `1` in QF_LIA) and `(assert (and v_proto_steplive_0 ...))` without `v_proto_act_1`.\n"
+            "is_act1 = ('v_proto_act_0 (_ bv1 32)' in data or 'v_proto_act_0 #x00000001' in data or '(= v_proto_act_0 1)' in data)\n"
             "is_shallow = is_act1 and 'v_proto_act_1' not in data and '(assert (and v_proto_steplive_0' in data\n"
             "is_deep = is_act1 and 'v_proto_act_1' in data and '(assert (or ' in data\n"
             f"if is_shallow:\n"
