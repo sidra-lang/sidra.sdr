@@ -19,14 +19,29 @@ endif
 STAGE0_LOCK ?= ../bootstrap/stage0.json
 FETCH_STAGE0 ?= ../scripts/fetch_stage0.py
 PYTHON ?= python3
-SIDRA_READY := $(if $(filter 1,$(shell test -x "$(SIDRA)" && echo 1)),1,0)
-ifeq ($(SIDRA_READY),1)
-  RUNTIME_COMPILER_DEP := $(SIDRA)
-else ifeq ($(STAGE0_SIDRA_EXPLICIT),1)
-  RUNTIME_COMPILER_DEP :=
-else
-  RUNTIME_COMPILER_DEP := ensure-stage0
+COMPILER_STAMP := .compiler_stamp
+RT_NON_COMPILER_GOALS := clean sdr_pal.o sdr_os_fs.o sdr_os_net.o sdr_os_poll.o sdr_os_proc.o
+RT_NEED_COMPILER := $(if $(MAKECMDGOALS),$(if $(filter-out $(RT_NON_COMPILER_GOALS),$(MAKECMDGOALS)),1,0),1)
+ifeq ($(RT_NEED_COMPILER),1)
+  COMPILER_STAMP_STATUS := $(shell $(PYTHON) -c 'import hashlib, os, subprocess, sys; \
+sidra, s0, s0_exp, s0_dir, s0_lock, fetcher, stamp = sys.argv[1:8]; \
+is_exec = lambda p: bool(p) and os.path.isfile(p) and os.access(p, os.X_OK); \
+comp = sidra if is_exec(sidra) else s0; \
+(subprocess.run([sys.executable, fetcher, "--lock", s0_lock, "--dest", s0_dir], stdout=sys.stderr, check=True) if (not is_exec(sidra) and s0_exp == "0") else None); \
+(sys.stderr.write(f"runtime/Makefile: compiler not executable: {comp}\n"), sys.exit(1)) if not is_exec(comp) else None; \
+h = hashlib.sha256(); \
+f = open(comp, "rb"); \
+[h.update(c) for c in iter(lambda: f.read(1048576), b"")]; \
+f.close(); \
+val = f"{os.path.realpath(comp)}|{os.path.getsize(comp)}|{h.hexdigest()}\n"; \
+old = open(stamp, "r", encoding="utf-8", errors="ignore").read() if os.path.isfile(stamp) else None; \
+(open(stamp + ".tmp", "w", encoding="utf-8").write(val), os.replace(stamp + ".tmp", stamp), [os.remove(p) for p in ("runtime_sdr.ll", "conc_sdr.ll", "sys_fs_sdr.ll") if os.path.isfile(p)]) if old != val else None; \
+print("OK")' "$(SIDRA)" "$(STAGE0_SIDRA)" "$(STAGE0_SIDRA_EXPLICIT)" "$(STAGE0_DIR)" "$(STAGE0_LOCK)" "$(FETCH_STAGE0)" "$(COMPILER_STAMP)")
+  ifneq ($(COMPILER_STAMP_STATUS),OK)
+    $(error Failed to prepare or stamp Sidra compiler for runtime build)
+  endif
 endif
+RUNTIME_COMPILER_DEP := $(COMPILER_STAMP)
 RUNTIME_SRCS := $(wildcard src/*.sdr src/*/*.sdr)
 
 # Source files
@@ -36,12 +51,9 @@ OBJS = runtime_sdr.o conc_sdr.o sys_fs_sdr.o sdr_pal.o sdr_os_fs.o sdr_os_net.o 
 # Output directory (project root)
 OUT_DIR = ../..
 
-.PHONY: all clean debug ensure-stage0
+.PHONY: all clean debug
 
 all: $(OUT_DIR)/runtime.o
-
-ensure-stage0:
-	$(PYTHON) "$(FETCH_STAGE0)" --lock "$(STAGE0_LOCK)" --dest "$(STAGE0_DIR)"
 
 # Emit freestanding IR from the unified pure Sidra runtime package (fallback to Stage-0 binary if sidra2 is absent)
 runtime_sdr.ll: $(RUNTIME_SRCS) $(RUNTIME_COMPILER_DEP)
@@ -86,4 +98,4 @@ debug: CFLAGS += $(DEBUG_FLAGS)
 debug: clean all
 
 clean:
-	rm -f runtime_sdr.ll conc_sdr.ll sys_fs_sdr.ll $(OBJS) $(OUT_DIR)/runtime.o
+	rm -f runtime_sdr.ll conc_sdr.ll sys_fs_sdr.ll $(COMPILER_STAMP) $(OBJS) $(OUT_DIR)/runtime.o

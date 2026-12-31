@@ -107,6 +107,52 @@ PY
     test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
+    # 4b. Executable SIDRA path containing spaces must succeed without Make word splitting
+    SPACED_DIR="$TMP_DIR/host with spaces/bin"
+    mkdir -p "$SPACED_DIR"
+    SPACED_SIDRA="$SPACED_DIR/sidra"
+    cat > "$SPACED_SIDRA" <<EOF
+#!/bin/sh
+echo "spaced_sidra" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$SPACED_SIDRA"
+    : > "$CALL_LOG"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="$SPACED_SIDRA" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_spaced_sidra_path" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^spaced_sidra$' "$CALL_LOG")" -eq 3
+    PASS=$((PASS + 1))
+
+    # 4c. Atomic replacement of explicit STAGE0_SIDRA at the same path must invalidate IR & rebuild
+    REPLACE_S0="$TMP_DIR/explicit_s0/bin/sidra"
+    mkdir -p "$(dirname "$REPLACE_S0")"
+    cat > "$REPLACE_S0" <<EOF
+#!/bin/sh
+echo "s0_v1" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$REPLACE_S0"
+    : > "$CALL_LOG"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$REPLACE_S0" >/dev/null
+    test "$(grep -c '^s0_v1$' "$CALL_LOG")" -eq 3
+    : > "$CALL_LOG"
+    cat > "$REPLACE_S0.new" <<EOF
+#!/bin/sh
+echo "s0_v2" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$REPLACE_S0.new"
+    mv -f "$REPLACE_S0.new" "$REPLACE_S0"
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$REPLACE_S0" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_replaced_explicit_stage0_sidra" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^s0_v2$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^s0_v1$' "$CALL_LOG")" -eq 0
+    PASS=$((PASS + 1))
+
     # 5. CFLAGS="-fsanitize=address" + quoted macro value propagation across ALL 5 C objects incl. CFLAGS_COLD
     ASAN_WORK="$TMP_DIR/asan_work"
     ASAN_OUT="$TMP_DIR/asan_out"
