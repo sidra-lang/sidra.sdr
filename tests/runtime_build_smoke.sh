@@ -21,9 +21,23 @@ if [ "$IS_WIN" != "1" ]; then
     RT_JOBS="$("$PYTHON" -c 'import os; print(max(2, min(os.cpu_count() or 4, 8)))')"
     WORK_DIR="$TMP_DIR/work"
     OUT_DIR="$TMP_DIR/out"
-    mkdir -p "$WORK_DIR/build" "$OUT_DIR"
+    mkdir -p "$WORK_DIR/build/stage0/bin" "$OUT_DIR"
     cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
+    rm -f "$WORK_DIR/runtime/"*.ll "$WORK_DIR/runtime/"*.o
     cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
+    CALL_LOG="$TMP_DIR/compiler_calls.log"
+    cat > "$WORK_DIR/build/stage0/bin/sidra" <<EOF
+#!/bin/sh
+echo "stage0" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$WORK_DIR/build/stage0/bin/sidra"
+    cat > "$WORK_DIR/sidra2_wrapper" <<EOF
+#!/bin/sh
+echo "sidra2" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$WORK_DIR/sidra2_wrapper"
 
     check_rt_symbols() {
         _label="$1"
@@ -50,35 +64,93 @@ print(f"PASS [{label}]: {len(counts)} unique global symbols, all 7 required RC/P
 PY
     }
 
-    # 1. Clean build WITHOUT sidra2 (stage0 seed)
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    # 1. Clean build WITHOUT sidra2 (explicit offline STAGE0_SIDRA fallback)
+    : > "$CALL_LOG"
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_clean_stage0" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 2. Incremental switch stage0 -> sidra2 (copy without preserving old mtime, matching a real build)
-    cp "$ABS_SIDRA_BIN" "$WORK_DIR/build/sidra2"
+    : > "$CALL_LOG"
+    cp "$WORK_DIR/sidra2_wrapper" "$WORK_DIR/build/sidra2"
     chmod 755 "$WORK_DIR/build/sidra2"
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_stage0_to_sidra2" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 3. Clean switch sidra2 -> stage0 (remove sidra2, rebuild cleanly)
+    : > "$CALL_LOG"
     rm -f "$WORK_DIR/build/sidra2"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_switch_sidra2_to_stage0" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
-    # 4. Non-executable SIDRA path (chmod 644) must still succeed via seed fallback
+    # 4. Non-executable SIDRA path (chmod 644) must still succeed via STAGE0_SIDRA fallback
+    : > "$CALL_LOG"
     touch "$WORK_DIR/build/sidra2_nonexec"
     chmod 644 "$WORK_DIR/build/sidra2_nonexec"
     make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
-    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="../build/sidra2_nonexec" STAGE0_SIDRA="$WORK_DIR/build/stage0/bin/sidra" >/dev/null
     test -f "$OUT_DIR/runtime.o"
     check_rt_symbols "rt_nonexec_sidra_fallback" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^stage0$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^sidra2$' "$CALL_LOG")" -eq 0
+    PASS=$((PASS + 1))
+
+    # 4b. Executable SIDRA path containing spaces must succeed without Make word splitting
+    SPACED_DIR="$TMP_DIR/host with spaces/bin"
+    mkdir -p "$SPACED_DIR"
+    SPACED_SIDRA="$SPACED_DIR/sidra"
+    cat > "$SPACED_SIDRA" <<EOF
+#!/bin/sh
+echo "spaced_sidra" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$SPACED_SIDRA"
+    : > "$CALL_LOG"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" SIDRA="$SPACED_SIDRA" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_spaced_sidra_path" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^spaced_sidra$' "$CALL_LOG")" -eq 3
+    PASS=$((PASS + 1))
+
+    # 4c. Atomic replacement of explicit STAGE0_SIDRA at the same path must invalidate IR & rebuild
+    REPLACE_S0="$TMP_DIR/explicit_s0/bin/sidra"
+    mkdir -p "$(dirname "$REPLACE_S0")"
+    cat > "$REPLACE_S0" <<EOF
+#!/bin/sh
+echo "s0_v1" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$REPLACE_S0"
+    : > "$CALL_LOG"
+    make -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" clean >/dev/null
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$REPLACE_S0" >/dev/null
+    test "$(grep -c '^s0_v1$' "$CALL_LOG")" -eq 3
+    : > "$CALL_LOG"
+    cat > "$REPLACE_S0.new" <<EOF
+#!/bin/sh
+echo "s0_v2" >> "$CALL_LOG"
+exec "$ABS_SIDRA_BIN" "\$@"
+EOF
+    chmod 755 "$REPLACE_S0.new"
+    mv -f "$REPLACE_S0.new" "$REPLACE_S0"
+    make -j"$RT_JOBS" -C "$WORK_DIR/runtime" CC="$CC" OUT_DIR="$OUT_DIR" STAGE0_SIDRA="$REPLACE_S0" >/dev/null
+    test -f "$OUT_DIR/runtime.o"
+    check_rt_symbols "rt_replaced_explicit_stage0_sidra" "$OUT_DIR/runtime.o"
+    test "$(grep -c '^s0_v2$' "$CALL_LOG")" -eq 3
+    test "$(grep -c '^s0_v1$' "$CALL_LOG")" -eq 0
     PASS=$((PASS + 1))
 
     # 5. CFLAGS="-fsanitize=address" + quoted macro value propagation across ALL 5 C objects incl. CFLAGS_COLD
@@ -86,7 +158,7 @@ PY
     ASAN_OUT="$TMP_DIR/asan_out"
     mkdir -p "$ASAN_WORK/build" "$ASAN_OUT"
     cp -R "$REPO_ROOT/runtime" "$ASAN_WORK/runtime"
-    cp -R "$REPO_ROOT/bootstrap" "$ASAN_WORK/bootstrap"
+    rm -f "$ASAN_WORK/runtime/"*.ll "$ASAN_WORK/runtime/"*.o
     ASAN_SUPPORTED=0
     cat > "$TMP_DIR/asan_probe.c" <<'EOF'
 int main(void) { return 0; }

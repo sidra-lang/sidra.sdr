@@ -3,7 +3,7 @@
 
 When the host/Stage-0 compiler already bundles `sys.rc.markImmortal`, this script
 executes `<compiler> <args...>` directly in the repository root with zero overhead.
-When compiling Stage 1 with an older bootstrap seed (`stage0.ll.xz` or pre-PR450
+When compiling Stage 1 with an older bootstrap seed (e.g. a pre-PR450 Stage-0 or
 host compiler whose embedded `<builtin>/sys.rc` does not yet export `markImmortal`),
 it stages a read-only workspace under `build/stage1_ws` where only `src/par_pool.sdr`'s
 `use sys.rc.markImmortal` is replaced by a Stage-1 no-op stub so Stage 1 can build

@@ -12,7 +12,7 @@ Download the matching `v0.11.0` archive and `SHA256SUMS.txt` from [GitHub Releas
 
 ### Build from Source
 
-Requires `clang`, `llvm`, and `xz`:
+Requires `clang`, `llvm`, and `python3` (automatically downloads and SHA-256 verifies the locked prebuilt Stage-0 compiler from `bootstrap/stage0.json` into `build/stage0/`; for offline builds, pass `STAGE0=/path/to/sidra` together with a sibling `../lib/libsidra_runtime.a` or explicit `STAGE0_RUNTIME=/path/to/libsidra_runtime.a`):
 
 ```sh
 git clone https://github.com/sidra-lang/sidra.sdr.git && cd sidra.sdr
