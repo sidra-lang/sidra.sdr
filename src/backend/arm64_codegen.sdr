@@ -1,0 +1,900 @@
+// LIR -> ARM64 Machine Code & Mach-O Object Lowering (`backend.arm64_codegen`)
+//
+// Lowers `LirModule` via Linear Scan register allocation (`backend.regalloc`) and
+// verified ARM64 encoders (`backend.arm64_enc`) directly into `MachOObjectInput`
+// sections, symbols, and relocations (`backend.macho`).
+
+use std.control.{forEach, len, map}
+use std.option.{Option, Some, None}
+use std.list.listRev
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.bytes.{Bytes, bytesWithCap, bytesLen, bytesPushByte, bytesPushBytes}
+use codegen.rc_layout.rcImmortalHeaderWord
+use backend.arm64_enc.{
+  ccEq, ccNe, ccCs, ccCc, ccMi, ccHi, ccLs, ccGe, ccLt, ccGt, ccLe,
+  regFp, regLr, regSp, regScratch0, regScratch1, regFpScratch0, regFpScratch1,
+  arm64EncBranch26, arm64EncBCond, arm64EncCbzCbnz,
+  emitWord, emitRet, emitBrk, emitBlr, emitB, emitBl, emitBCond, emitCbz, emitCbnz, emitAdrp,
+  emitAddImm, emitCmpImm, emitAddReg, emitSubReg, emitCmpReg, emitNegReg,
+  emitAndReg, emitOrrReg, emitEorReg, emitMvnReg, emitMovReg, emitMovSp,
+  emitMul, emitMsub, emitUdiv, emitSdiv, emitLslv, emitLsrv, emitAsrv,
+  emitCsel, emitCset, emitClz, emitRbit,
+  emitSxtw, emitSxth, emitSxtb, emitUxtb, emitUxth, emitUxtw,
+  emitMovImm64, emitAddOffset, emitMemLoad, emitMemStore,
+  emitStpPre, emitLdpPost, emitStpSigned, emitLdpSigned,
+  emitFadd, emitFsub, emitFmul, emitFdiv, emitFmovReg, emitFabs, emitFneg, emitFsqrt,
+  emitFcmp, emitFcsel,
+  emitScvtfI64ToF64, emitScvtfI64ToF32, emitScvtfI32ToF64,
+  emitFcvtzsF64ToI64, emitFcvtzsF32ToI64, emitFcvtzsF64ToI32,
+  emitFcvtF64ToF32, emitFcvtF32ToF64,
+  emitFmovGpToF64, emitFmovF64ToGp, emitFmovGpToF32, emitFmovF32ToGp,
+  emitPopCount64
+}
+use backend.lir.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
+  callArgRegClass, callArgFromRegClass,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  FpBinOp, FbAdd, FbSub, FbMul, FbDiv,
+  FpUnOp, FuNeg, FuAbs, FuSqrt,
+  FpCmpCond, FcEq, FcNe, FcLt, FcLe, FcGt, FcGe,
+  ConvOp, CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvI32ToF64, CvF64ToI32,
+  CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
+  LirInst, LiMov, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
+  LiLoad, LiStore, LiIntBin, LiIntUn, LiIntCmp, LiFpBin, LiFpUn, LiFpCmp,
+  LiConv, LiCallDir, LiCallInd, LiSelect,
+  LirTerm, LtJump, LtBranch, LtRet, LtUnreachable,
+  LirBlock, LirFn, LirConstBlob, LirDataItem, LdiZero, LdiStaticClosure, LdiRcDescTable, LirModule
+}
+use backend.regalloc.{
+  VRegLoc, LocGpReg, LocFpReg, LocSpill, RegAllocResult,
+  StackArgStep, darwinCStackArgStep, callArgDarwinSize, callArgDarwinAlign,
+  allocateRegisters
+}
+use backend.macho.{
+  machoRelocUnsigned, machoRelocBranch26, machoRelocPage21, machoRelocPageOff12,
+  machoSectText, machoSectConst, machoSectData,
+  machoAlignUp, machoSymName,
+  MachOSymDef, MachOReloc, MachOObjectInput
+}
+
+// ============================================================================
+// 1. Internal Branch Patchups & Function Codegen State
+// ============================================================================
+
+data BranchPatchKind {
+  BpB,
+  BpBCond(Int),
+  BpCbz(Int),
+  BpCbnz(Int),
+}
+
+data BranchPatch {
+  bpWordIdx: Int,
+  bpTargetBid: Int,
+  bpKind: BranchPatchKind,
+}
+
+def pushU32Le(b: Bytes, v: Int): Void = {
+  bytesPushByte(b, v & 255);
+  bytesPushByte(b, (v >>> 8) & 255);
+  bytesPushByte(b, (v >>> 16) & 255);
+  bytesPushByte(b, (v >>> 24) & 255)
+}
+
+def pushU64Le(b: Bytes, v: Int): Void = {
+  pushU32Le(b, v & 4294967295);
+  pushU32Le(b, (v >>> 32) & 4294967295)
+}
+
+def pushZeros(b: Bytes, n: Int): Void =
+  for (i = 0) {
+    if (i < n) { bytesPushByte(b, 0); continue(i + 1) }
+  }
+
+def padBytesAlign8(b: Bytes): Void = {
+  let cur = bytesLen(b);
+  let nxt = machoAlignUp(cur, 3);
+  pushZeros(b, nxt - cur)
+}
+
+def intCmpToCc(cond: IntCmpCond): Int = match cond {
+  IcEq -> ccEq(),
+  IcNe -> ccNe(),
+  IcSLt -> ccLt(),
+  IcSLe -> ccLe(),
+  IcSGt -> ccGt(),
+  IcSGe -> ccGe(),
+  IcULt -> ccCc(),
+  IcULe -> ccLs(),
+  IcUGt -> ccHi(),
+  IcUGe -> ccCs(),
+}
+
+// IEEE-754 ordered/unordered NaN-safe ARM64 FCMP condition codes:
+//   EQ -> EQ, NE -> NE, LT -> MI, LE -> LS, GT -> GT, GE -> GE.
+def fpCmpToCc(cond: FpCmpCond): Int = match cond {
+  FcEq -> ccEq(),
+  FcNe -> ccNe(),
+  FcLt -> ccMi(),
+  FcLe -> ccLs(),
+  FcGt -> ccGt(),
+  FcGe -> ccGe(),
+}
+
+// ============================================================================
+// 2. Per-Function ARM64 Lowering
+// ============================================================================
+
+def emitSaveCalleeRegs(code: Vec Int, regs: List Int, baseOff: Int, isFp: Bool): Void = {
+  let rec = (xs: List Int, off: Int) -> match xs {
+    Nil -> (),
+    Cons(r1, Cons(r2, rest)) -> {
+      emitStpSigned(code, isFp, r1, r2, regSp(), off);
+      rec(rest, off + 16)
+    },
+    Cons(r1, Nil) -> emitMemStore(code, 3, isFp, r1, regSp(), off, regScratch0()),
+  };
+  rec(regs, baseOff)
+}
+
+def emitRestoreCalleeRegs(code: Vec Int, regs: List Int, baseOff: Int, isFp: Bool): Void = {
+  let rec = (xs: List Int, off: Int) -> match xs {
+    Nil -> (),
+    Cons(r1, Cons(r2, rest)) -> {
+      emitLdpSigned(code, isFp, r1, r2, regSp(), off);
+      rec(rest, off + 16)
+    },
+    Cons(r1, Nil) -> emitMemLoad(code, 3, isFp, false, r1, regSp(), off, regScratch0()),
+  };
+  rec(regs, baseOff)
+}
+
+def emitFunctionArm64(
+  fn: LirFn,
+  textBaseByteOff: Int,
+  relocsRev: Cell (List MachOReloc)
+): Vec Int = {
+  let ra = allocateRegisters(fn);
+  let fl = ra.raFrame;
+  let code: Vec Int = vecNew();
+  let patchesRev: Cell (List BranchPatch) = cell Nil;
+
+  let addTextReloc = (wordIdx: Int, rawSym: String, rType: Int) ->
+    relocsRev <- Cons(MachOReloc {
+      mrSect: machoSectText(),
+      mrOff: textBaseByteOff + wordIdx * 4,
+      mrSym: machoSymName(rawSym),
+      mrType: rType,
+    }, @relocsRev);
+
+  let locOf = (v: Int) -> vecGetOr(ra.raLocs, v, LocSpill(0));
+  let spillOffOf = (slot: Int) -> fl.flSpillsOff + slot * 8;
+
+  let loadGp = (v: Int, scratch: Int) -> match locOf(v) {
+    LocGpReg(r) -> r,
+    LocSpill(slot) -> {
+      emitMemLoad(code, 3, false, false, scratch, regSp(), spillOffOf(slot), scratch);
+      scratch
+    },
+    LocFpReg(fr) -> {
+      emitFmovF64ToGp(code, scratch, fr);
+      scratch
+    },
+  };
+
+  let dstGp = (v: Int, scratch: Int) -> match locOf(v) {
+    LocGpReg(r) -> r,
+    _ -> scratch,
+  };
+
+  let commitGp = (v: Int, physSrc: Int, addrScratch: Int) -> match locOf(v) {
+    LocGpReg(r) -> if (r != physSrc) emitMovReg(code, true, r, physSrc) else (),
+    LocSpill(slot) -> emitMemStore(code, 3, false, physSrc, regSp(), spillOffOf(slot), addrScratch),
+    LocFpReg(fr) -> emitFmovGpToF64(code, fr, physSrc),
+  };
+
+  let loadFp = (v: Int, scratch: Int) -> match locOf(v) {
+    LocFpReg(r) -> r,
+    LocSpill(slot) -> {
+      emitMemLoad(code, 3, true, false, scratch, regSp(), spillOffOf(slot), regScratch0());
+      scratch
+    },
+    LocGpReg(gr) -> {
+      emitFmovGpToF64(code, scratch, gr);
+      scratch
+    },
+  };
+
+  let dstFp = (v: Int, scratch: Int) -> match locOf(v) {
+    LocFpReg(r) -> r,
+    _ -> scratch,
+  };
+
+  let commitFp = (v: Int, physSrc: Int) -> match locOf(v) {
+    LocFpReg(r) -> if (r != physSrc) emitFmovReg(code, true, r, physSrc) else (),
+    LocSpill(slot) -> emitMemStore(code, 3, true, physSrc, regSp(), spillOffOf(slot), regScratch0()),
+    LocGpReg(gr) -> emitFmovF64ToGp(code, gr, physSrc),
+  };
+
+  // 1. Prologue
+  emitStpPre(code, false, regFp(), regLr(), regSp(), -16);
+  emitMovSp(code, regFp(), regSp());
+  if (fl.flTotalBytes > 0) {
+    emitAddOffset(code, regSp(), regSp(), 0 - fl.flTotalBytes, regScratch0())
+  };
+  emitSaveCalleeRegs(code, ra.raUsedCalleeGp, fl.flSavedGpOff, false);
+  emitSaveCalleeRegs(code, ra.raUsedCalleeFp, fl.flSavedFpOff, true);
+
+  // 2. Move incoming AAPCS64 / Darwin C ABI parameters into their allocated VReg locations
+  let gpArgIdx = cell 0;
+  let fpArgIdx = cell 0;
+  let inStackOff = cell 0;
+  forEach(fn.lfParams, ((pv, cak)) -> match callArgRegClass(cak) {
+    RcGp -> {
+      let idx = @gpArgIdx;
+      if (idx < 8) {
+        gpArgIdx <- idx + 1;
+        commitGp(pv, idx, regScratch0())
+      } else {
+        let (off, szLog2) = if (fn.lfIsDarwinCAbi) {
+          let st = darwinCStackArgStep(@inStackOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          inStackOff <- st.sasNext;
+          let sl = match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 };
+          (st.sasOff, sl)
+        } else {
+          let o = @inStackOff;
+          inStackOff <- o + 8;
+          (o, 3)
+        };
+        emitMemLoad(code, szLog2, false, false, regScratch0(), regFp(), 16 + off, regScratch1());
+        commitGp(pv, regScratch0(), regScratch1())
+      }
+    },
+    _ -> {
+      let idx = @fpArgIdx;
+      if (idx < 8) {
+        fpArgIdx <- idx + 1;
+        commitFp(pv, idx)
+      } else {
+        let (off, szLog2) = if (fn.lfIsDarwinCAbi) {
+          let st = darwinCStackArgStep(@inStackOff, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+          inStackOff <- st.sasNext;
+          let sl = match cak { CakArgFp32 -> 2, _ -> 3 };
+          (st.sasOff, sl)
+        } else {
+          let o = @inStackOff;
+          inStackOff <- o + 8;
+          (o, 3)
+        };
+        emitMemLoad(code, szLog2, true, false, regFpScratch0(), regFp(), 16 + off, regScratch0());
+        commitFp(pv, regFpScratch0())
+      }
+    },
+  });
+
+  // Helper for call argument marshaling (AAPCS64 + Darwin C ABI natural-aligned stack packing)
+  let marshalCallArgs = (args: List (Int, CallArgKind), isDarwinCAbi: Bool) -> {
+    let gIdx = cell 0;
+    let fIdx = cell 0;
+    let sOffCur = cell 0;
+    forEach(args, ((av, cak)) -> match callArgRegClass(cak) {
+      RcGp -> {
+        let gi = @gIdx;
+        if (gi < 8) {
+          gIdx <- gi + 1;
+          let src = loadGp(av, gi);
+          if (src != gi) emitMovReg(code, true, gi, src)
+        } else {
+          let (off, szLog2) = if (isDarwinCAbi) {
+            let st = darwinCStackArgStep(@sOffCur, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+            sOffCur <- st.sasNext;
+            let sl = match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 };
+            (st.sasOff, sl)
+          } else {
+            let o = @sOffCur;
+            sOffCur <- o + 8;
+            (o, 3)
+          };
+          let src = loadGp(av, regScratch0());
+          emitMemStore(code, szLog2, false, src, regSp(), fl.flOutArgsOff + off, regScratch1())
+        }
+      },
+      _ -> {
+        let fi = @fIdx;
+        if (fi < 8) {
+          fIdx <- fi + 1;
+          let src = loadFp(av, fi);
+          if (src != fi) emitFmovReg(code, true, fi, src)
+        } else {
+          let (off, szLog2) = if (isDarwinCAbi) {
+            let st = darwinCStackArgStep(@sOffCur, callArgDarwinSize(cak), callArgDarwinAlign(cak));
+            sOffCur <- st.sasNext;
+            let sl = match cak { CakArgFp32 -> 2, _ -> 3 };
+            (st.sasOff, sl)
+          } else {
+            let o = @sOffCur;
+            sOffCur <- o + 8;
+            (o, 3)
+          };
+          let src = loadFp(av, regFpScratch0());
+          emitMemStore(code, szLog2, true, src, regSp(), fl.flOutArgsOff + off, regScratch0())
+        }
+      },
+    })
+  };
+
+  let receiveCallRet = (dstOpt: Option Int, retRcOpt: Option RegClass) ->
+    match (dstOpt, retRcOpt) {
+      (Some(d), Some(RcGp)) -> commitGp(d, 0, regScratch0()),
+      (Some(d), Some(_)) -> commitFp(d, 0),
+      _ -> (),
+    };
+
+  // 3. Emit blocks in RPO order and record block start word indices
+  let nBlocks = vecLen(fn.lfBlocks);
+  let blkWordOffs: Vec Int = vecNew();
+  for (i = 0) {
+    if (i < nBlocks) { vecPush(blkWordOffs, 0); continue(i + 1) }
+  };
+
+  let rpoVec: Vec Int = vecNew();
+  forEach(ra.raRpoBlocks, bid -> vecPush(rpoVec, bid));
+  let nRpo = vecLen(rpoVec);
+
+  for (ri = 0) {
+    if (ri < nRpo) {
+      let bid = vecGetOr(rpoVec, ri, 0);
+      let nextBid = if (ri + 1 < nRpo) vecGetOr(rpoVec, ri + 1, -1) else -1;
+      vecSet(blkWordOffs, bid, vecLen(code));
+      let blk = vecGetOr(fn.lfBlocks, bid, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+      let nInsts = vecLen(blk.lbInsts);
+
+      let lastIntCmpOpt: Cell (Option (Int, Int)) = cell None;
+      for (k = 0) {
+        if (k < nInsts) {
+          let inst = vecGetOr(blk.lbInsts, k, LiConstI64(0, 0));
+          lastIntCmpOpt <- None;
+          match inst {
+            LiMov(d, s, rc) -> match rc {
+              RcGp -> {
+                let sr = loadGp(s, regScratch0());
+                commitGp(d, sr, regScratch1())
+              },
+              _ -> {
+                let sr = loadFp(s, regFpScratch0());
+                commitFp(d, sr)
+              },
+            },
+            LiConstI64(d, imm) -> {
+              let dr = dstGp(d, regScratch0());
+              emitMovImm64(code, dr, imm);
+              commitGp(d, dr, regScratch1())
+            },
+            LiConstF64(d, bits64) -> {
+              emitMovImm64(code, regScratch0(), bits64);
+              let dr = dstFp(d, regFpScratch0());
+              emitFmovGpToF64(code, dr, regScratch0());
+              commitFp(d, dr)
+            },
+            LiConstF32(d, bits32) -> {
+              emitMovImm64(code, regScratch0(), bits32 & 4294967295);
+              let dr = dstFp(d, regFpScratch0());
+              emitFmovGpToF32(code, dr, regScratch0());
+              commitFp(d, dr)
+            },
+            LiSymAddr(d, sym) -> {
+              let dr = dstGp(d, regScratch0());
+              let adrpIdx = vecLen(code);
+              emitAdrp(code, dr, 0);
+              addTextReloc(adrpIdx, sym, machoRelocPage21());
+              let addIdx = vecLen(code);
+              emitAddImm(code, true, dr, dr, 0);
+              addTextReloc(addIdx, sym, machoRelocPageOff12());
+              commitGp(d, dr, regScratch1())
+            },
+            LiStackAddr(d, slotOff) -> {
+              let dr = dstGp(d, regScratch0());
+              emitAddOffset(code, dr, regSp(), fl.flLocalsOff + slotOff, regScratch1());
+              commitGp(d, dr, regScratch1())
+            },
+            LiLoad(d, base, off, width) -> {
+              let br = loadGp(base, regScratch0());
+              match width {
+                Lw8S -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 0, false, true, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw8U -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 0, false, false, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw16S -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 1, false, true, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw16U -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 1, false, false, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw32S -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 2, false, true, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw32U -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 2, false, false, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                Lw64 -> {
+                  let dr = dstGp(d, regScratch0());
+                  emitMemLoad(code, 3, false, false, dr, br, off, regScratch1());
+                  commitGp(d, dr, regScratch1())
+                },
+                LwF32 -> {
+                  let dr = dstFp(d, regFpScratch0());
+                  emitMemLoad(code, 2, true, false, dr, br, off, regScratch1());
+                  commitFp(d, dr)
+                },
+                LwF64 -> {
+                  let dr = dstFp(d, regFpScratch0());
+                  emitMemLoad(code, 3, true, false, dr, br, off, regScratch1());
+                  commitFp(d, dr)
+                },
+              }
+            },
+            LiStore(v, base, off, width) -> {
+              let br = loadGp(base, regScratch0());
+              match width {
+                LwF32 -> {
+                  let vr = loadFp(v, regFpScratch0());
+                  emitMemStore(code, 2, true, vr, br, off, regScratch1())
+                },
+                LwF64 -> {
+                  let vr = loadFp(v, regFpScratch0());
+                  emitMemStore(code, 3, true, vr, br, off, regScratch1())
+                },
+                _ -> {
+                  let vr = loadGp(v, regScratch1());
+                  let szLog2 = match width {
+                    Lw8S -> 0, Lw8U -> 0,
+                    Lw16S -> 1, Lw16U -> 1,
+                    Lw32S -> 2, Lw32U -> 2,
+                    _ -> 3,
+                  };
+                  // If both br and vr needed scratch (only when both spilled), materialize br+off into scratch0 first
+                  if (off != 0 && br == regScratch0() && vr == regScratch1()) {
+                    // Use x8 (IP/XR free caller-saved reg!) as temp base so vr stays in scratch1
+                    emitAddOffset(code, 8, br, off, 8);
+                    emitMemStore(code, szLog2, false, vr, 8, 0, 8)
+                  } else {
+                    emitMemStore(code, szLog2, false, vr, br, off, 8)
+                  }
+                },
+              }
+            },
+            LiIntBin(d, op, l, r, is32) -> {
+              let is64 = !is32;
+              let lr = loadGp(l, regScratch0());
+              let rr = loadGp(r, regScratch1());
+              let dr = dstGp(d, regScratch0());
+              match op {
+                IbAdd -> emitAddReg(code, is64, dr, lr, rr),
+                IbSub -> emitSubReg(code, is64, dr, lr, rr),
+                IbMul -> emitMul(code, is64, dr, lr, rr),
+                IbSDiv -> emitSdiv(code, is64, dr, lr, rr),
+                IbUDiv -> emitUdiv(code, is64, dr, lr, rr),
+                IbSRem -> {
+                  emitSdiv(code, is64, 8, lr, rr);
+                  emitMsub(code, is64, dr, 8, rr, lr)
+                },
+                IbURem -> {
+                  emitUdiv(code, is64, 8, lr, rr);
+                  emitMsub(code, is64, dr, 8, rr, lr)
+                },
+                IbAnd -> emitAndReg(code, is64, dr, lr, rr),
+                IbOr -> emitOrrReg(code, is64, dr, lr, rr),
+                IbXor -> emitEorReg(code, is64, dr, lr, rr),
+                IbShl -> emitLslv(code, is64, dr, lr, rr),
+                IbAShr -> emitAsrv(code, is64, dr, lr, rr),
+                IbLShr -> emitLsrv(code, is64, dr, lr, rr),
+              };
+              if (is32) emitSxtw(code, dr, dr);
+              commitGp(d, dr, regScratch1())
+            },
+            LiIntUn(d, op, s, is32) -> {
+              let is64 = !is32;
+              let sr = loadGp(s, regScratch0());
+              let dr = dstGp(d, regScratch0());
+              match op {
+                IuNeg -> { emitNegReg(code, is64, dr, sr); if (is32) emitSxtw(code, dr, dr) },
+                IuNot -> { emitMvnReg(code, is64, dr, sr); if (is32) emitSxtw(code, dr, dr) },
+                IuClz -> emitClz(code, is64, dr, sr),
+                IuCtz -> { emitRbit(code, is64, regScratch1(), sr); emitClz(code, is64, dr, regScratch1()) },
+                IuPopCnt -> emitPopCount64(code, dr, sr, regFpScratch0()),
+                IuSext32 -> emitSxtw(code, dr, sr),
+                IuZext32 -> emitUxtw(code, dr, sr),
+                IuZext8 -> emitUxtb(code, dr, sr),
+                IuZext16 -> emitUxth(code, dr, sr),
+                IuSext8 -> emitSxtb(code, dr, sr),
+                IuSext16 -> emitSxth(code, dr, sr),
+              };
+              commitGp(d, dr, regScratch1())
+            },
+            LiIntCmp(d, cond, l, r, is32) -> {
+              let lr = loadGp(l, regScratch0());
+              let rr = loadGp(r, regScratch1());
+              let dr = dstGp(d, regScratch0());
+              let cc = intCmpToCc(cond);
+              emitCmpReg(code, !is32, lr, rr);
+              emitCset(code, true, dr, cc);
+              commitGp(d, dr, regScratch1());
+              lastIntCmpOpt <- Some((d, cc))
+            },
+            LiFpBin(d, op, l, r, isF64) -> {
+              let lr = loadFp(l, regFpScratch0());
+              let rr = loadFp(r, regFpScratch1());
+              let dr = dstFp(d, regFpScratch0());
+              match op {
+                FbAdd -> emitFadd(code, isF64, dr, lr, rr),
+                FbSub -> emitFsub(code, isF64, dr, lr, rr),
+                FbMul -> emitFmul(code, isF64, dr, lr, rr),
+                FbDiv -> emitFdiv(code, isF64, dr, lr, rr),
+              };
+              commitFp(d, dr)
+            },
+            LiFpUn(d, op, s, isF64) -> {
+              let sr = loadFp(s, regFpScratch0());
+              let dr = dstFp(d, regFpScratch0());
+              match op {
+                FuNeg -> emitFneg(code, isF64, dr, sr),
+                FuAbs -> emitFabs(code, isF64, dr, sr),
+                FuSqrt -> emitFsqrt(code, isF64, dr, sr),
+              };
+              commitFp(d, dr)
+            },
+            LiFpCmp(d, cond, l, r, isF64) -> {
+              let lr = loadFp(l, regFpScratch0());
+              let rr = loadFp(r, regFpScratch1());
+              let dr = dstGp(d, regScratch0());
+              emitFcmp(code, isF64, lr, rr);
+              emitCset(code, true, dr, fpCmpToCc(cond));
+              commitGp(d, dr, regScratch1())
+            },
+            LiConv(d, op, s) -> match op {
+              CvI64ToF64 -> {
+                let sr = loadGp(s, regScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitScvtfI64ToF64(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF64ToI64 -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstGp(d, regScratch0());
+                emitFcvtzsF64ToI64(code, dr, sr);
+                commitGp(d, dr, regScratch1())
+              },
+              CvI64ToF32 -> {
+                let sr = loadGp(s, regScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitScvtfI64ToF32(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF32ToI64 -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstGp(d, regScratch0());
+                emitFcvtzsF32ToI64(code, dr, sr);
+                commitGp(d, dr, regScratch1())
+              },
+              CvI32ToF64 -> {
+                let sr = loadGp(s, regScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitScvtfI32ToF64(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF64ToI32 -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstGp(d, regScratch0());
+                emitFcvtzsF64ToI32(code, dr, sr);
+                emitSxtw(code, dr, dr);
+                commitGp(d, dr, regScratch1())
+              },
+              CvF64ToF32 -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitFcvtF64ToF32(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF32ToF64 -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitFcvtF32ToF64(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF64ToBits -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstGp(d, regScratch0());
+                emitFmovF64ToGp(code, dr, sr);
+                commitGp(d, dr, regScratch1())
+              },
+              CvBitsToF64 -> {
+                let sr = loadGp(s, regScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitFmovGpToF64(code, dr, sr);
+                commitFp(d, dr)
+              },
+              CvF32ToBits -> {
+                let sr = loadFp(s, regFpScratch0());
+                let dr = dstGp(d, regScratch0());
+                emitFmovF32ToGp(code, dr, sr);
+                commitGp(d, dr, regScratch1())
+              },
+              CvBitsToF32 -> {
+                let sr = loadGp(s, regScratch0());
+                let dr = dstFp(d, regFpScratch0());
+                emitFmovGpToF32(code, dr, sr);
+                commitFp(d, dr)
+              },
+            },
+            LiCallDir(dstOpt, sym, args, retRcOpt, isDarwinCAbi) -> {
+              marshalCallArgs(args, isDarwinCAbi);
+              let blIdx = vecLen(code);
+              emitBl(code, 0);
+              addTextReloc(blIdx, sym, machoRelocBranch26());
+              receiveCallRet(dstOpt, retRcOpt)
+            },
+            LiCallInd(dstOpt, fnPtrV, args, retRcOpt) -> {
+              marshalCallArgs(map(args, ((v, rc)) -> (v, callArgFromRegClass(rc))), false);
+              let fpr = loadGp(fnPtrV, regScratch0());
+              emitBlr(code, fpr);
+              receiveCallRet(dstOpt, retRcOpt)
+            },
+            LiSelect(d, condV, tV, fV, rc) -> {
+              let cr = loadGp(condV, 8);
+              emitCmpImm(code, true, cr, 0);
+              match rc {
+                RcGp -> {
+                  let tr = loadGp(tV, regScratch0());
+                  let fr = loadGp(fV, regScratch1());
+                  let dr = dstGp(d, regScratch0());
+                  emitCsel(code, true, dr, tr, fr, ccNe());
+                  commitGp(d, dr, regScratch1())
+                },
+                RcFp64 -> {
+                  let tr = loadFp(tV, regFpScratch0());
+                  let fr = loadFp(fV, regFpScratch1());
+                  let dr = dstFp(d, regFpScratch0());
+                  emitFcsel(code, true, dr, tr, fr, ccNe());
+                  commitFp(d, dr)
+                },
+                RcFp32 -> {
+                  let tr = loadFp(tV, regFpScratch0());
+                  let fr = loadFp(fV, regFpScratch1());
+                  let dr = dstFp(d, regFpScratch0());
+                  emitFcsel(code, false, dr, tr, fr, ccNe());
+                  commitFp(d, dr)
+                },
+              }
+            },
+          };
+          continue(k + 1)
+        }
+      };
+
+      // Emit block terminator
+      match @blk.lbTerm {
+        LtJump(tBid) ->
+          if (tBid != nextBid) {
+            let wIdx = vecLen(code);
+            emitB(code, 0);
+            patchesRev <- Cons(BranchPatch { bpWordIdx: wIdx, bpTargetBid: tBid, bpKind: BpB }, @patchesRev)
+          },
+        LtBranch(cV, tBid, fBid) -> {
+          let fusedCcOpt = match @lastIntCmpOpt {
+            Some((cmpV, cc)) if (cmpV == cV) -> Some(cc),
+            _ -> None,
+          };
+          match fusedCcOpt {
+            Some(cc) ->
+              if (fBid == nextBid) {
+                let wIdx = vecLen(code);
+                emitBCond(code, cc, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: wIdx, bpTargetBid: tBid, bpKind: BpBCond(cc) }, @patchesRev)
+              } else if (tBid == nextBid) {
+                let invCc = cc ^ 1;
+                let wIdx = vecLen(code);
+                emitBCond(code, invCc, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: wIdx, bpTargetBid: fBid, bpKind: BpBCond(invCc) }, @patchesRev)
+              } else {
+                let w1 = vecLen(code);
+                emitBCond(code, cc, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: w1, bpTargetBid: tBid, bpKind: BpBCond(cc) }, @patchesRev);
+                let w2 = vecLen(code);
+                emitB(code, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: w2, bpTargetBid: fBid, bpKind: BpB }, @patchesRev)
+              },
+            None -> {
+              let cr = loadGp(cV, regScratch0());
+              if (fBid == nextBid) {
+                let wIdx = vecLen(code);
+                emitCbnz(code, true, cr, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: wIdx, bpTargetBid: tBid, bpKind: BpCbnz(cr) }, @patchesRev)
+              } else if (tBid == nextBid) {
+                let wIdx = vecLen(code);
+                emitCbz(code, true, cr, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: wIdx, bpTargetBid: fBid, bpKind: BpCbz(cr) }, @patchesRev)
+              } else {
+                let w1 = vecLen(code);
+                emitCbnz(code, true, cr, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: w1, bpTargetBid: tBid, bpKind: BpCbnz(cr) }, @patchesRev);
+                let w2 = vecLen(code);
+                emitB(code, 0);
+                patchesRev <- Cons(BranchPatch { bpWordIdx: w2, bpTargetBid: fBid, bpKind: BpB }, @patchesRev)
+              }
+            },
+          }
+        },
+        LtRet(retOpt) -> {
+          match retOpt {
+            Some((rv, RcGp)) -> {
+              let sr = loadGp(rv, 0);
+              if (sr != 0) emitMovReg(code, true, 0, sr)
+            },
+            Some((rv, _)) -> {
+              let sr = loadFp(rv, 0);
+              if (sr != 0) emitFmovReg(code, true, 0, sr)
+            },
+            None -> (),
+          };
+          emitRestoreCalleeRegs(code, ra.raUsedCalleeFp, fl.flSavedFpOff, true);
+          emitRestoreCalleeRegs(code, ra.raUsedCalleeGp, fl.flSavedGpOff, false);
+          if (fl.flTotalBytes > 0) emitMovSp(code, regSp(), regFp());
+          emitLdpPost(code, false, regFp(), regLr(), regSp(), 16);
+          emitRet(code)
+        },
+        LtUnreachable -> emitBrk(code, 1),
+      };
+      continue(ri + 1)
+    }
+  };
+
+  // 4. Patch all internal branch word offsets
+  forEach(listRev(@patchesRev), (p: BranchPatch) -> {
+    let targetWord = vecGetOr(blkWordOffs, p.bpTargetBid, 0);
+    let delta = targetWord - p.bpWordIdx;
+    let patched = match p.bpKind {
+      BpB -> arm64EncBranch26(false, delta),
+      BpBCond(cc) -> arm64EncBCond(cc, delta),
+      BpCbz(rt) -> arm64EncCbzCbnz(true, false, delta, rt),
+      BpCbnz(rt) -> arm64EncCbzCbnz(true, true, delta, rt),
+    };
+    vecSet(code, p.bpWordIdx, patched & 4294967295)
+  });
+
+  code
+}
+
+// ============================================================================
+// 3. Whole-Module Assembly (`codegenArm64Module`)
+// ============================================================================
+
+pub def codegenArm64Module(m: LirModule): MachOObjectInput = {
+  let textBytes = bytesWithCap(16384);
+  let constBytes = bytesWithCap(4096);
+  let dataBytes = bytesWithCap(4096);
+  let defsRev: Cell (List MachOSymDef) = cell Nil;
+  let relocsRev: Cell (List MachOReloc) = cell Nil;
+
+  // 1. Emit all functions into __TEXT,__text
+  forEach(m.lmFns, (fn: LirFn) -> {
+    let fnOff = bytesLen(textBytes);
+    defsRev <- Cons(MachOSymDef {
+      msdName: machoSymName(fn.lfName),
+      msdSect: machoSectText(),
+      msdOff: fnOff,
+      msdGlobal: fn.lfGlobal,
+    }, @defsRev);
+    let words = emitFunctionArm64(fn, fnOff, relocsRev);
+    let nWords = vecLen(words);
+    for (i = 0) {
+      if (i < nWords) {
+        pushU32Le(textBytes, vecGetOr(words, i, 0));
+        continue(i + 1)
+      }
+    }
+  });
+
+  // 2. Emit all immutable constants into __TEXT,__const (8-byte aligned)
+  forEach(m.lmConsts, (cb: LirConstBlob) -> {
+    padBytesAlign8(constBytes);
+    let baseOff = bytesLen(constBytes);
+    defsRev <- Cons(MachOSymDef {
+      msdName: machoSymName(cb.lcbSym),
+      msdSect: machoSectConst(),
+      msdOff: baseOff + cb.lcbPayloadOff,
+      msdGlobal: false,
+    }, @defsRev);
+    bytesPushBytes(constBytes, cb.lcbBytes)
+  });
+
+  // 3. Emit all mutable / relocatable data items into __DATA,__data (8-byte aligned)
+  forEach(m.lmData, (di: LirDataItem) -> {
+    padBytesAlign8(dataBytes);
+    let baseOff = bytesLen(dataBytes);
+    match di {
+      LdiZero(sym, sz) -> {
+        defsRev <- Cons(MachOSymDef {
+          msdName: machoSymName(sym),
+          msdSect: machoSectData(),
+          msdOff: baseOff,
+          msdGlobal: false,
+        }, @defsRev);
+        pushZeros(dataBytes, sz)
+      },
+      LdiStaticClosure(sym, fnSym) -> {
+        // [rcImmortalHeaderWord: 8B][fnPtr reloc: 8B], symbol points to +8 (payload)
+        pushU64Le(dataBytes, rcImmortalHeaderWord());
+        let payOff = bytesLen(dataBytes);
+        defsRev <- Cons(MachOSymDef {
+          msdName: machoSymName(sym),
+          msdSect: machoSectData(),
+          msdOff: payOff,
+          msdGlobal: false,
+        }, @defsRev);
+        relocsRev <- Cons(MachOReloc {
+          mrSect: machoSectData(),
+          mrOff: payOff,
+          mrSym: machoSymName(fnSym),
+          mrType: machoRelocUnsigned(),
+        }, @relocsRev);
+        pushU64Le(dataBytes, 0)
+      },
+      LdiRcDescTable(sym, entries) -> {
+        defsRev <- Cons(MachOSymDef {
+          msdName: machoSymName(sym),
+          msdSect: machoSectData(),
+          msdOff: baseOff,
+          msdGlobal: false,
+        }, @defsRev);
+        forEach(entries, ((dropSym, visitSym, byteSz)) -> {
+          let dropOff = bytesLen(dataBytes);
+          relocsRev <- Cons(MachOReloc {
+            mrSect: machoSectData(),
+            mrOff: dropOff,
+            mrSym: machoSymName(dropSym),
+            mrType: machoRelocUnsigned(),
+          }, @relocsRev);
+          pushU64Le(dataBytes, 0);
+
+          let visitOff = bytesLen(dataBytes);
+          relocsRev <- Cons(MachOReloc {
+            mrSect: machoSectData(),
+            mrOff: visitOff,
+            mrSym: machoSymName(visitSym),
+            mrType: machoRelocUnsigned(),
+          }, @relocsRev);
+          pushU64Le(dataBytes, 0);
+
+          pushU32Le(dataBytes, 0);
+          pushU32Le(dataBytes, byteSz)
+        })
+      },
+    }
+  });
+
+  MachOObjectInput {
+    moiTextBytes: textBytes,
+    moiConstBytes: constBytes,
+    moiDataBytes: dataBytes,
+    moiDefs: listRev(@defsRev),
+    moiRelocs: listRev(@relocsRev),
+  }
+}
