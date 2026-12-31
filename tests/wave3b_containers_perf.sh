@@ -8,7 +8,7 @@
 #   3. `std.bytes.bytesPushStr(buf, f"...")` / `bytesPushLine(buf, f"...")` direct-write fusion
 #      (zero temp `Bytes`/`String` alloc, left-to-right aliasing/mutation order, custom `Display`/`Show`
 #      and user-shadowed `bytesPushStr` non-fusion, L1/L2/L3 effect safety, `SIDRA_JOBS=1` vs `4` parity).
-#   4. Local non-escaping `Vec` stackification via `Cell` intrinsic escape ranks + `noscan` `__arrayClearSlot`
+#   4. Local stack-confined `Vec` promotion via `Cell` intrinsic lifetime ranks + `noscan` `__arrayClearSlot`
 #      elision (preserving exact RC drop & sentinel clearing for scanned/RC elements).
 #   5. Cold Z3 verification & negative mutation testing for all Wave 3B verified kernels.
 set -eu
@@ -204,7 +204,7 @@ cat_ir = get_fn("pushConcatFused")
 assert "@rc_alloc(" not in cat_ir and "@sdr_str_concat" not in cat_ir, f"pushConcatFused must fuse without allocating intermediate String:\n{cat_ir}"
 assert "growExtraSlow" in cat_ir or "ensureExtra" in cat_ir, f"pushConcatFused must pre-reserve capacity via built-in helper:\n{cat_ir}"
 
-# 5. Local non-escaping Vec Int & Vec Step stackify with zero heap Vec shell allocation and zero launder barrier on Vec
+# 5. Local stack-confined Vec Int & Vec Step promote to stack with zero heap Vec shell allocation and zero launder barrier on Vec
 run_vm_ir = get_fn("runLocalVec")
 assert "alloca { i64, [2 x i64] }" in run_vm_ir, f"runLocalVec expected stack-allocated InlineCellAdt Vec:\n{run_vm_ir}"
 assert "rc_alloc_small" not in run_vm_ir, f"runLocalVec should not heap-allocate local Vec shell:\n{run_vm_ir}"
@@ -247,7 +247,7 @@ fi
 #     custom Show capturing buf, user-shadowed bytesPushStr, L1/L2/L3 effects)
 # ==============================================================================
 cat > "$TMP_DIR/w3b_interp_sem.sdr" << 'EOF'
-use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushLine, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesLen, bytesPushStr, bytesPushLine, bytesToString, bytesFillFrom}
 use std.fmt.{Display, fmt}
 use std.show.{Show, show}
 use std.str.intToStr
@@ -368,11 +368,49 @@ def main(): Void = {
     };
     if (bytesToString(effOut) != bytesToString(effRef)) panic("L3 one-shot mismatch");
 
-    printLn(bytesToString(b1) + "|" + bytesToString(b2) + "|" + bytesToString(gLogBuf) + "|" + shadowRes + "|" + bytesToString(b5) + "|" + bytesToString(effAbort) + "|" + bytesToString(effOut))
+    // 7. Tight-capacity `bytesFillFrom` parity with fused `bytesPushStr`/`bytesPushLine`:
+    //    `bytesPushInt` must reserve exact formatted byte count (`bytesIntDecimalLen`), not 20B,
+    //    so `bytesPushStr(b, f"v={7}")` inside `bytesFillFrom(b, 8, ...)` stays in-place with
+    //    zero buffer replacement, matching unfused `let s = f"v={7}"; bytesPushStr(b, s)`.
+    let bf1 = bytesZeroed(8);
+    let _ = bytesFillFrom(bf1, 8, (_, _) -> {
+        bytesPushStr(bf1, f"v={7}");
+        3
+    });
+    let bf1Ref = bytesZeroed(8);
+    let _ = bytesFillFrom(bf1Ref, 8, (_, _) -> {
+        let s = f"v={7}";
+        bytesPushStr(bf1Ref, s);
+        3
+    });
+    if (bytesToString(bf1) != "v=7" || bytesToString(bf1) != bytesToString(bf1Ref)) panic("bytesFillFrom int7 mismatch");
+
+    let bf2 = bytesZeroed(8);
+    let _ = bytesFillFrom(bf2, 8, (_, _) -> {
+        bytesPushStr(bf2, f"n={-42}");
+        5
+    });
+    if (bytesToString(bf2) != "n=-42") panic("bytesFillFrom neg42 mismatch");
+
+    let bf3 = bytesZeroed(8);
+    let _ = bytesFillFrom(bf3, 8, (_, _) -> {
+        bytesPushStr(bf3, f"v={123456}");
+        8
+    });
+    if (bytesToString(bf3) != "v=123456") panic("bytesFillFrom exact8 mismatch");
+
+    let bf4 = bytesZeroed(8);
+    let _ = bytesFillFrom(bf4, 8, (_, _) -> {
+        bytesPushLine(bf4, f"k={9}");
+        4
+    });
+    if (bytesToString(bf4) != "k=9\n") panic("bytesFillFrom line4 mismatch");
+
+    printLn(bytesToString(b1) + "|" + bytesToString(b2) + "|" + bytesToString(gLogBuf) + "|" + shadowRes + "|" + bytesToString(b5) + "|" + bytesToString(effAbort) + "|" + bytesToString(effOut) + "|" + bytesToString(bf1) + "," + bytesToString(bf2) + "," + bytesToString(bf3))
 }
 EOF
 
-EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1"
+EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/w3b_sem_o2$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
 assert_eq "w3b_sem_o2" "$EXPECTED_SEM" "$("$TMP_DIR/w3b_sem_o2$EXE_EXT")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev --no-cache -o "$TMP_DIR/w3b_sem_dev$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
@@ -409,7 +447,7 @@ positive_checks = [
     (["--fn", "cellIntrinsicArgEscapeLevel", "src/core/escape.sdr"], repo),
     (["--fn", "coCapturePropDataEligible", "src/core/hof.sdr"], repo),
     (["--fn", "rcBytesPushStrFusionAllowed", "src/core/rc/kernel.sdr"], repo),
-    (["--fn", "bytesNextCap", "--fn", "bytesAppendPlan", "--fn", "bytesCanAppendInPlace", "std.bytes"], repo),
+    (["--fn", "bytesNextCap", "--fn", "bytesAppendPlan", "--fn", "bytesCanAppendInPlace", "--fn", "bytesPosDecimalDigits", "--fn", "bytesIntDecimalLen", "std.bytes"], repo),
 ]
 for args, cwd in positive_checks:
     r = run_verify(args, cwd=cwd)
@@ -517,7 +555,27 @@ r = run_verify(["--no-project", "--fn", "bytesCanAppendInPlace", str(bytes_mut)]
 combined_b = r.stdout + "\n" + r.stderr
 assert r.returncode != 0 and "error[verify]" in combined_b and "0 unknown" in combined_b, f"bytesCanAppendInPlace mutant was not refuted:\n{combined_b}"
 
-print(f"Z3_WAVE3B_MUTANTS_OK (10 kernels, {len(mutants) + 1} mutants refuted, unknown=0)")
+# Mutate bytesPosDecimalDigits boundary (off-by-one 10 -> 11) and verify Z3 refutes it cleanly
+digits_mut = tmp_dir / "digits_mut.sdr"
+digits_mut.write_text("""
+pub verified def bytesPosDecimalDigits(mag: Int): Int
+    requires mag >= 1
+    ensures r ->
+        1 <= r && r <= 19
+        && ((mag < 10) <==> r == 1)
+        && ((mag >= 10 && mag < 100) <==> r == 2)
+        && ((mag >= 100 && mag < 1000) <==> r == 3)
+        && ((mag >= 1000 && mag < 10000) <==> r == 4)
+= if (mag < 10000) {
+    if (mag < 100) { if (mag < 11) 1 else 2 }
+    else { if (mag < 1000) 3 else 4 }
+  } else 5
+""")
+r2 = run_verify(["--no-project", "--fn", "bytesPosDecimalDigits", str(digits_mut)], cwd=tmp_dir)
+combined_d = r2.stdout + "\n" + r2.stderr
+assert r2.returncode != 0 and "error[verify]" in combined_d and "0 unknown" in combined_d, f"bytesPosDecimalDigits mutant was not refuted:\n{combined_d}"
+
+print(f"Z3_WAVE3B_MUTANTS_OK (12 kernels, {len(mutants) + 2} mutants refuted, unknown=0)")
 PYEOF
 fi
 
