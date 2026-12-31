@@ -199,4 +199,110 @@ if (body.includes("() =>")) {
 }
 ' "$TMP_DIR/stream.0.mjs"
 
-echo "PASS: js_mvar_and_match (-O0/-O2/-Oz trjoin, mv, stream)"
+# Cross-ES-module MVar identity (two independently compiled .mjs modules sharing the same realm)
+cat > "$TMP_DIR/mod_a.sdr" <<'EOF'
+use std.conc.{mvarNew, mvarTryTake}
+pub def fresh(): MVar Int = mvarNew(27)
+pub def take(m: MVar Int): Int = match mvarTryTake(m) { Some(v) -> v, None -> -1 }
+def main(): Void = ()
+EOF
+
+cat > "$TMP_DIR/mod_b.sdr" <<'EOF'
+use std.conc.mvarTryTake
+pub data Box { slot: MVar Int }
+pub def direct(m: MVar Int): Int = match mvarTryTake(m) { Some(v) -> v, None -> -1 }
+pub def boxPair(m: MVar Int): (MVar Int, Int) = (m, 1)
+pub def viaPair(p: (MVar Int, Int)): Int = match p { (m, _) -> direct(m) }
+pub def boxRec(m: MVar Int): Box = Box { slot: m }
+pub def viaRec(b: Box): Int = direct(b.slot)
+def main(): Void = ()
+EOF
+
+cat > "$TMP_DIR/two_mod_test.mjs" <<'EOF'
+import assert from "node:assert/strict";
+const a = await import(process.argv[2]);
+const b = await import(process.argv[3]);
+
+const x = a.fresh();
+assert.deepEqual([b.direct(x), a.take(x)], [27n, -1n]);
+
+const y = a.fresh();
+const pair = b.boxPair(y);
+assert.equal(pair[0], y);
+assert.deepEqual([b.viaPair([y, 1n]), a.take(y)], [27n, -1n]);
+
+const z = a.fresh();
+const rec = b.boxRec(z);
+assert.equal(rec.slot, z);
+assert.deepEqual([b.viaRec({ slot: z }), a.take(z)], [27n, -1n]);
+console.log("TWO_MOD_OK");
+EOF
+
+for opt in 0 2 z; do
+  "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/mod_a.$opt.mjs" "$TMP_DIR/mod_a.sdr"
+  "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/mod_b.$opt.mjs" "$TMP_DIR/mod_b.sdr"
+  OUT="$(node "$TMP_DIR/two_mod_test.mjs" "file://$TMP_DIR/mod_a.$opt.mjs" "file://$TMP_DIR/mod_b.$opt.mjs")"
+  if [ "$OUT" != "TWO_MOD_OK" ]; then
+    echo "FAIL [two_mod -O$opt]: got '$OUT'" >&2
+    exit 1
+  fi
+done
+
+# Exact 127 vs 128 local-pressure threshold boundary test (jsShouldIsolateMatchArms)
+python3 - "$TMP_DIR" <<'PY'
+import sys, pathlib
+td = pathlib.Path(sys.argv[1])
+def gen_case(total_lets, name):
+    # 4 arms; each let binding adds 1 unit to countArmsLetPressure
+    counts = [total_lets // 4] * 4
+    for i in range(total_lets % 4):
+        counts[i] += 1
+    lines = ["data K { K0(Int), K1(Int), K2(Int), K3(Int) }", f"def {name}(k: K): Int = match k {{"]
+    for idx, c in enumerate(counts):
+        if c == 0:
+            lines.append(f"  K{idx}(x) -> x,")
+        else:
+            body = ["{"]
+            prev = "x"
+            for j in range(c):
+                nm = f"v{j}"
+                body.append(f"    let {nm} = {prev} + 1;")
+                prev = nm
+            body.append(f"    {prev}")
+            body.append("  },")
+            lines.append(f"  K{idx}(x) -> " + "\n".join(body))
+    lines.append("}")
+    lines.append(f"def main(): Void = printLn(f\"{{{name}(K0(0))}},{{{name}(K3(0))}}\")")
+    return "\n".join(lines)
+
+(td / "thresh127.sdr").write_text(gen_case(127, "f127"))
+(td / "thresh128.sdr").write_text(gen_case(128, "f128"))
+PY
+
+"$ABS_SIDRA_BIN" --target js -O0 --no-dts -o "$TMP_DIR/thresh127.0.mjs" "$TMP_DIR/thresh127.sdr"
+"$ABS_SIDRA_BIN" --target js -O0 --no-dts -o "$TMP_DIR/thresh128.0.mjs" "$TMP_DIR/thresh128.sdr"
+node -e '
+const fs = require("node:fs");
+function countIifes(file, fnName) {
+  const s = fs.readFileSync(file, "utf8");
+  const m = s.match(new RegExp("function [$\\w]*" + fnName + "\\("));
+  if (!m) { console.error("FAIL: missing " + fnName + " in " + file); process.exit(1); }
+  const start = m.index;
+  let d = 0, end = start;
+  for (let k = s.indexOf("{", start); k < s.length; k++) {
+    if (s[k] === "{") d++;
+    else if (s[k] === "}") { d--; if (d === 0) { end = k + 1; break; } }
+  }
+  return (s.slice(start, end).match(/return \(\(\) => \{/g) || []).length;
+}
+const c127 = countIifes(process.argv[1], "f127");
+const c128 = countIifes(process.argv[2], "f128");
+if (c127 !== 0 || c128 !== 4) {
+  console.error(`FAIL [threshold]: expected 127->0, 128->4 IIFEs, got 127->${c127}, 128->${c128}`);
+  process.exit(1);
+}
+' "$TMP_DIR/thresh127.0.mjs" "$TMP_DIR/thresh128.0.mjs"
+[ "$(node "$TMP_DIR/thresh127.0.mjs")" = "32,31" ] || { echo "FAIL [thresh127 output]" >&2; exit 1; }
+[ "$(node "$TMP_DIR/thresh128.0.mjs")" = "32,32" ] || { echo "FAIL [thresh128 output]" >&2; exit 1; }
+
+echo "PASS: js_mvar_and_match (-O0/-O2/-Oz trjoin, mv, two_mod, stream, 127/128 threshold)"
