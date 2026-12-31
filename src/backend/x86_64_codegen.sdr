@@ -1,9 +1,9 @@
-// LIR -> x86_64 Machine Code & ELF64 Object Lowering (`backend.x86_64_codegen`)
+// LIR -> x86_64 Machine Code & ELF64/COFF Object Lowering (`backend.x86_64_codegen`)
 //
 // Lowers `LirModule` via target-parameterized Linear Scan register allocation
 // (`backend.regalloc`), L1 Reader effect `X64Emit`, and verified x86_64 encoders
 // (`backend.x86_64_enc`) directly into `ObjModuleInput` sections, symbols, and
-// relocations (`backend.elf`) adhering to the System V AMD64 ABI.
+// relocations (`backend.elf` / `backend.coff`) adhering to System V AMD64 and Win64 ABIs.
 
 use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
@@ -13,7 +13,7 @@ use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushBytes as pushBytes}
 use codegen.rc_layout.{rcImmortalHeaderWord}
 use backend.target.{
-  TargetSpec, targetSpecOf, objSymAddrUsesDirect, objSymName,
+  TargetSpec, TabiWin64, targetSpecOf, objSymAddrUsesDirect, objSymName,
   ObjSect, OsText, OsConst, OsData, OsBss,
   ObjRelocKind, OrkAbs64, OrkX64Plt32, OrkX64Pc32, OrkX64GotPcRel,
   ObjSymDef, ObjReloc, ObjModuleInput
@@ -21,7 +21,7 @@ use backend.target.{
 use backend.elf.{elfAlignUp}
 use backend.x86_64_enc.{
   regRax, regRcx, regRdx, regRsp, regRbp,
-  x64Scratch0, x64Scratch1, x64FpScratch0, x64FpScratch1,
+  x64Scratch0, x64Scratch1, x64FpScratchReg, x64NeedsStackProbe,
   x64CcB, x64CcAe, x64CcE, x64CcNe, x64CcBe, x64CcA, x64CcNs, x64CcP, x64CcNp,
   x64CcL, x64CcGe, x64CcLe, x64CcG,
   x64SysVGpArgReg, sysvX64StructSlotRegs, x64Align16, x64FramePreservesAlign16, patchRel32,
@@ -36,7 +36,7 @@ use backend.x86_64_enc.{
   emitMovsxdRR, emitMovzx8RR, emitMovzx16RR, emitMovsx8RR, emitMovsx16RR,
   emitCallRel32, emitCallReg, emitJmpRel32, emitJccRel32,
   emitJmpShortPlaceholder, emitJccShortPlaceholder, patchShortForward,
-  emitLoadFpMem, emitStoreFpMem, emitMovXmmRR,
+  emitLoadFpMem, emitStoreFpMem, emitStoreXmm128Aligned, emitLoadXmm128Aligned, emitMovXmmRR,
   emitAddFp, emitSubFp, emitMulFp, emitDivFp, emitSqrtFp,
   emitUcomiFp, emitXorpd, emitAndpd, emitOrpd,
   emitCvtsi2Fp, emitCvttFp2si, emitCvtsd2ss, emitCvtss2sd,
@@ -46,7 +46,7 @@ use backend.lir.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, CakArgSysVStruct, CakArgStackMem,
   callArgRegClass,
-  LirRetKind, LrkVoid, LrkScalar, LrkSysVStruct, LrkCSret,
+  LirRetKind, LrkVoid, LrkScalar, LrkSysVStruct, LrkWin64RegStruct, LrkCSret,
   Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
@@ -65,7 +65,10 @@ use backend.lir.{
 use backend.regalloc.{
   VRegLoc, LocGpReg, LocFpReg, LocSpill, FrameLayout, RegAllocResult,
   SxpGpScalar, SxpFpScalar, SxpStructRegs, SxpStackSlot, SxpStackMem,
-  sysvX64PlanCallInit, placeSysVX64CallArgKind, allocateRegistersForTarget
+  sysvX64PlanCallInit, placeSysVX64CallArgKind,
+  W64pGpReg, W64pFpReg, W64pStructReg, W64pStackGp, W64pStackFp, W64pStackStruct,
+  win64PlanCallInit, placeWin64CallArgKind, raLocalSlotSpOffset,
+  allocateRegistersForTarget
 }
 
 // ============================================================================
@@ -98,6 +101,9 @@ def withX64Emit(ctx: X64FnEmitCtx, body: () -> a / { X64Emit | e }): a / e =
   }
 
 def curEmit(): X64FnEmitCtx / X64Emit = X64Emit.emitCtx()
+
+def fpScratch0(): Int / X64Emit = x64FpScratchReg(curEmit().xfeSpec.tsAbi == TabiWin64, 0)
+def fpScratch1(): Int / X64Emit = x64FpScratchReg(curEmit().xfeSpec.tsAbi == TabiWin64, 1)
 
 def pushU32Le(b: Bytes, v: Int): Void = {
   b.pushByte(v & 255);
@@ -241,6 +247,24 @@ def emitRestoreCalleeGp(regs: List Int, baseOff: Int): Void / X64Emit = {
   })
 }
 
+def emitSaveCalleeFp128(regs: List Int, baseOff: Int): Void / X64Emit = {
+  let code = curEmit().xfeCode;
+  let off = cell baseOff;
+  regs.forEach(r -> {
+    emitStoreXmm128Aligned(code, r, regRsp(), @off);
+    off <- @off + 16
+  })
+}
+
+def emitRestoreCalleeFp128(regs: List Int, baseOff: Int): Void / X64Emit = {
+  let code = curEmit().xfeCode;
+  let off = cell baseOff;
+  regs.forEach(r -> {
+    emitLoadXmm128Aligned(code, r, regRsp(), @off);
+    off <- @off + 16
+  })
+}
+
 def emitMemBaseWithOff(baseReg: Int, off: Int, addrScratch: Int): (Int, Int) / X64Emit =
   if (off >= -2147483648 && off <= 2147483647) (baseReg, off)
   else {
@@ -260,77 +284,133 @@ def marshalCallArgsX64(
   let code = ctx.xfeCode;
   let fl = ctx.xfeFrame;
   let hasSret = match retKind { LrkCSret -> true, _ -> false };
-  let initPlan = sysvX64PlanCallInit(hasSret);
-  let gIdx = cell initPlan.scipStartGpIdx;
-  let fIdx = cell initPlan.scipStartFpIdx;
-  let sOff = cell 0;
 
-  // SysV AMD64 indirect sret occupies `initPlan.scipSretPhysReg` (`rdi`, GP ordinal 0).
-  if (initPlan.scipHasSret) {
-    match retBufOpt {
-      Some(rb) -> {
-        let sretReg = initPlan.scipSretPhysReg;
-        let br = loadGp(rb, sretReg);
-        if (br != sretReg) emitMovRR(code, true, sretReg, br)
-      },
-      None -> (),
-    }
-  };
+  if (ctx.xfeSpec.tsAbi == TabiWin64) {
+    let initPlan = win64PlanCallInit(hasSret);
+    let slotIdx = cell initPlan.wcipStartSlotIdx;
+    let sOff = cell initPlan.wcipShadowSpaceBytes;
 
-  args.forEach(((av, cak)) -> {
-    let pl = placeSysVX64CallArgKind(@gIdx, @fIdx, @sOff, cak);
-    gIdx <- pl.sxpNextGp;
-    fIdx <- pl.sxpNextFp;
-    sOff <- pl.sxpNextStackOff;
-    match (cak, pl.sxpKind) {
-      (_, SxpGpScalar) -> {
-        let dst = x64SysVGpArgReg(pl.sxpGpBase);
-        let src = loadGp(av, dst);
-        if (src != dst) emitMovRR(code, true, dst, src)
-      },
-      (_, SxpFpScalar) -> {
-        let dst = pl.sxpFpBase;
-        let src = loadFp(av, dst);
-        if (src != dst) emitMovXmmRR(code, dst, src)
-      },
-      (CakArgSysVStruct(eb0, eb1), SxpStructRegs) -> {
-        let ptrR = loadGp(av, x64Scratch0());
-        let sp = sysvX64StructSlotRegs(eb0, eb1, pl.sxpGpBase, pl.sxpFpBase, false);
-        if (sp.ssrpEb0IsFp) emitLoadFpMem(code, true, sp.ssrpEb0Reg, ptrR, 0)
-        else emitLoadMem64(code, sp.ssrpEb0Reg, ptrR, 0);
-        if (sp.ssrpHasEb1) {
-          if (sp.ssrpEb1IsFp) emitLoadFpMem(code, true, sp.ssrpEb1Reg, ptrR, 8)
-          else emitLoadMem64(code, sp.ssrpEb1Reg, ptrR, 8)
-        }
-      },
-      (_, SxpStackSlot) -> match callArgRegClass(cak) {
-        RcGp -> {
+    // Win64 indirect sret occupies `initPlan.wcipSretPhysReg` (`rcx`, positional slot 0).
+    if (initPlan.wcipHasSret) {
+      match retBufOpt {
+        Some(rb) -> {
+          let sretReg = initPlan.wcipSretPhysReg;
+          let br = loadGp(rb, sretReg);
+          if (br != sretReg) emitMovRR(code, true, sretReg, br)
+        },
+        None -> (),
+      }
+    };
+
+    args.forEach(((av, cak)) -> {
+      let pl = placeWin64CallArgKind(@slotIdx, @sOff, cak, isCAbi);
+      slotIdx <- pl.w64NextSlot;
+      sOff <- pl.w64NextStackOff;
+      match pl.w64Kind {
+        W64pGpReg -> {
+          let dst = pl.w64GpReg;
+          let src = loadGp(av, dst);
+          if (src != dst) emitMovRR(code, true, dst, src)
+        },
+        W64pFpReg -> {
+          let dst = pl.w64FpReg;
+          let src = loadFp(av, dst);
+          if (src != dst) emitMovXmmRR(code, dst, src);
+          // Win64 variadic safety: mirror XMM positional arg into matching GP register.
+          if (pl.w64DualPassGp) emitMovXmmToGp(code, true, pl.w64GpReg, dst)
+        },
+        W64pStructReg -> {
+          let ptrR = loadGp(av, x64Scratch0());
+          emitLoadMem64(code, pl.w64GpReg, ptrR, 0)
+        },
+        W64pStackGp -> {
           let src = loadGp(av, x64Scratch0());
-          emitStoreMem64(code, src, regRsp(), fl.flOutArgsOff + pl.sxpStackOff)
+          emitStoreMem64(code, src, regRsp(), fl.flOutArgsOff + pl.w64StackOff)
         },
-        _ -> {
-          let src = loadFp(av, x64FpScratch0());
-          emitStoreFpMem(code, true, src, regRsp(), fl.flOutArgsOff + pl.sxpStackOff)
+        W64pStackFp -> {
+          let src = loadFp(av, fpScratch0());
+          emitStoreFpMem(code, true, src, regRsp(), fl.flOutArgsOff + pl.w64StackOff)
         },
-      },
-      (_, SxpStackMem) -> {
-        let ptrR = loadGp(av, x64Scratch0());
-        let nWords = pl.sxpStackSize >>> 3;
-        for (i = 0) {
-          if (i < nWords) {
-            emitLoadMem64(code, x64Scratch1(), ptrR, i * 8);
-            emitStoreMem64(code, x64Scratch1(), regRsp(), fl.flOutArgsOff + pl.sxpStackOff + i * 8);
-            continue(i + 1)
-          }
-        }
-      },
-      _ -> (),
-    }
-  });
+        W64pStackStruct -> {
+          let ptrR = loadGp(av, x64Scratch0());
+          emitLoadMem64(code, x64Scratch1(), ptrR, 0);
+          emitStoreMem64(code, x64Scratch1(), regRsp(), fl.flOutArgsOff + pl.w64StackOff)
+        },
+      }
+    })
+  } else {
+    let initPlan = sysvX64PlanCallInit(hasSret);
+    let gIdx = cell initPlan.scipStartGpIdx;
+    let fIdx = cell initPlan.scipStartFpIdx;
+    let sOff = cell 0;
 
-  // SysV AMD64 ABI: set `al` = count of XMM argument registers used (0..8) for variadic safety.
-  if (isCAbi) {
-    emitMovImm64(code, regRax(), @fIdx)
+    // SysV AMD64 indirect sret occupies `initPlan.scipSretPhysReg` (`rdi`, GP ordinal 0).
+    if (initPlan.scipHasSret) {
+      match retBufOpt {
+        Some(rb) -> {
+          let sretReg = initPlan.scipSretPhysReg;
+          let br = loadGp(rb, sretReg);
+          if (br != sretReg) emitMovRR(code, true, sretReg, br)
+        },
+        None -> (),
+      }
+    };
+
+    args.forEach(((av, cak)) -> {
+      let pl = placeSysVX64CallArgKind(@gIdx, @fIdx, @sOff, cak);
+      gIdx <- pl.sxpNextGp;
+      fIdx <- pl.sxpNextFp;
+      sOff <- pl.sxpNextStackOff;
+      match (cak, pl.sxpKind) {
+        (_, SxpGpScalar) -> {
+          let dst = x64SysVGpArgReg(pl.sxpGpBase);
+          let src = loadGp(av, dst);
+          if (src != dst) emitMovRR(code, true, dst, src)
+        },
+        (_, SxpFpScalar) -> {
+          let dst = pl.sxpFpBase;
+          let src = loadFp(av, dst);
+          if (src != dst) emitMovXmmRR(code, dst, src)
+        },
+        (CakArgSysVStruct(eb0, eb1), SxpStructRegs) -> {
+          let ptrR = loadGp(av, x64Scratch0());
+          let sp = sysvX64StructSlotRegs(eb0, eb1, pl.sxpGpBase, pl.sxpFpBase, false);
+          if (sp.ssrpEb0IsFp) emitLoadFpMem(code, true, sp.ssrpEb0Reg, ptrR, 0)
+          else emitLoadMem64(code, sp.ssrpEb0Reg, ptrR, 0);
+          if (sp.ssrpHasEb1) {
+            if (sp.ssrpEb1IsFp) emitLoadFpMem(code, true, sp.ssrpEb1Reg, ptrR, 8)
+            else emitLoadMem64(code, sp.ssrpEb1Reg, ptrR, 8)
+          }
+        },
+        (_, SxpStackSlot) -> match callArgRegClass(cak) {
+          RcGp -> {
+            let src = loadGp(av, x64Scratch0());
+            emitStoreMem64(code, src, regRsp(), fl.flOutArgsOff + pl.sxpStackOff)
+          },
+          _ -> {
+            let src = loadFp(av, fpScratch0());
+            emitStoreFpMem(code, true, src, regRsp(), fl.flOutArgsOff + pl.sxpStackOff)
+          },
+        },
+        (_, SxpStackMem) -> {
+          let ptrR = loadGp(av, x64Scratch0());
+          let nWords = pl.sxpStackSize >>> 3;
+          for (i = 0) {
+            if (i < nWords) {
+              emitLoadMem64(code, x64Scratch1(), ptrR, i * 8);
+              emitStoreMem64(code, x64Scratch1(), regRsp(), fl.flOutArgsOff + pl.sxpStackOff + i * 8);
+              continue(i + 1)
+            }
+          }
+        },
+        _ -> (),
+      }
+    });
+
+    // SysV AMD64 ABI: set `al` = count of XMM argument registers used (0..8) for variadic safety.
+    if (isCAbi) {
+      emitMovImm64(code, regRax(), @fIdx)
+    }
   }
 }
 
@@ -341,6 +421,13 @@ def receiveCallRetX64(dstOpt: Option Int, retKind: LirRetKind, retBufOpt: Option
     LrkCSret -> (),
     LrkScalar(RcGp) -> match dstOpt { Some(d) -> commitGp(d, regRax()), None -> () },
     LrkScalar(_) -> match dstOpt { Some(d) -> commitFp(d, 0), None -> () },
+    LrkWin64RegStruct -> match retBufOpt {
+      Some(rb) -> {
+        let br = loadGp(rb, x64Scratch0());
+        emitStoreMem64(code, regRax(), br, 0)
+      },
+      None -> (),
+    },
     LrkSysVStruct(eb0, eb1) -> match retBufOpt {
       Some(rb) -> {
         let br = loadGp(rb, x64Scratch0());
@@ -359,10 +446,10 @@ def receiveCallRetX64(dstOpt: Option Int, retKind: LirRetKind, retBufOpt: Option
 }
 
 def emitFpMinMaxNumX64(isF64: Bool, isMin: Bool): Void / X64Emit = {
-  // Inputs in `xmm14` (a) and `xmm15` (b); writes IEEE-754 minNum/maxNum into `xmm14`.
+  // Inputs in `fpScratch0()` (a) and `fpScratch1()` (b); writes IEEE-754 minNum/maxNum into `fpScratch0()`.
   let code = curEmit().xfeCode;
-  let a = x64FpScratch0();
-  let b = x64FpScratch1();
+  let a = fpScratch0();
+  let b = fpScratch1();
   // If b is NaN (PF=1 on ucomi b, b), return a.
   emitUcomiFp(code, isF64, b, b);
   let jDone1 = emitJccShortPlaceholder(code, x64CcP());
@@ -431,7 +518,7 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
         commitGp(d, sr)
       },
       _ -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         commitFp(d, sr)
       },
     },
@@ -442,13 +529,13 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
     },
     LiConstF64(d, bits64) -> {
       emitMovImm64(code, x64Scratch0(), bits64);
-      let dr = dstFp(d, x64FpScratch0());
+      let dr = dstFp(d, fpScratch0());
       emitMovGpToXmm(code, true, dr, x64Scratch0());
       commitFp(d, dr)
     },
     LiConstF32(d, bits32) -> {
       emitMovImm64(code, x64Scratch0(), bits32 & 4294967295);
-      let dr = dstFp(d, x64FpScratch0());
+      let dr = dstFp(d, fpScratch0());
       emitMovGpToXmm(code, false, dr, x64Scratch0());
       commitFp(d, dr)
     },
@@ -468,7 +555,12 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
     },
     LiStackAddr(d, slotOff) -> {
       let dr = dstGp(d, x64Scratch0());
-      emitLeaMem(code, dr, regRsp(), fl.flLocalsOff + slotOff);
+      let spOff =
+        if (fl.flLocalsOff >= 0 && fl.flLocalsOff <= 1048576 && (fl.flLocalsOff & 15) == 0
+          && slotOff >= 0 && slotOff <= 1048576 && (slotOff & 7) == 0)
+          raLocalSlotSpOffset(fl.flLocalsOff, slotOff, if ((slotOff & 15) == 0) 16 else 8)
+        else fl.flLocalsOff + slotOff;
+      emitLeaMem(code, dr, regRsp(), spOff);
       commitGp(d, dr)
     },
     LiLoad(d, base, off, width) -> {
@@ -511,12 +603,12 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
           commitGp(d, dr)
         },
         LwF32 -> {
-          let dr = dstFp(d, x64FpScratch0());
+          let dr = dstFp(d, fpScratch0());
           emitLoadFpMem(code, false, dr, br, disp);
           commitFp(d, dr)
         },
         LwF64 -> {
-          let dr = dstFp(d, x64FpScratch0());
+          let dr = dstFp(d, fpScratch0());
           emitLoadFpMem(code, true, dr, br, disp);
           commitFp(d, dr)
         },
@@ -534,11 +626,11 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
       let (br, disp) = emitMemBaseWithOff(br0, off, regRax());
       match width {
         LwF32 -> {
-          let vr = loadFp(v, x64FpScratch0());
+          let vr = loadFp(v, fpScratch0());
           emitStoreFpMem(code, false, vr, br, disp)
         },
         LwF64 -> {
-          let vr = loadFp(v, x64FpScratch0());
+          let vr = loadFp(v, fpScratch0());
           emitStoreFpMem(code, true, vr, br, disp)
         },
         Lw8S -> {
@@ -715,48 +807,48 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
       lastIntCmpOpt <- Some((d, cc))
     },
     LiFpBin(d, op, l, r, isF64) -> {
-      let lr = loadFp(l, x64FpScratch0());
-      let rr = loadFp(r, x64FpScratch1());
-      if (lr != x64FpScratch0()) emitMovXmmRR(code, x64FpScratch0(), lr);
+      let lr = loadFp(l, fpScratch0());
+      let rr = loadFp(r, fpScratch1());
+      if (lr != fpScratch0()) emitMovXmmRR(code, fpScratch0(), lr);
       match op {
-        FbAdd -> emitAddFp(code, isF64, x64FpScratch0(), rr),
-        FbSub -> emitSubFp(code, isF64, x64FpScratch0(), rr),
-        FbMul -> emitMulFp(code, isF64, x64FpScratch0(), rr),
-        FbDiv -> emitDivFp(code, isF64, x64FpScratch0(), rr),
+        FbAdd -> emitAddFp(code, isF64, fpScratch0(), rr),
+        FbSub -> emitSubFp(code, isF64, fpScratch0(), rr),
+        FbMul -> emitMulFp(code, isF64, fpScratch0(), rr),
+        FbDiv -> emitDivFp(code, isF64, fpScratch0(), rr),
         FbMinNum -> {
-          if (rr != x64FpScratch1()) emitMovXmmRR(code, x64FpScratch1(), rr);
+          if (rr != fpScratch1()) emitMovXmmRR(code, fpScratch1(), rr);
           emitFpMinMaxNumX64(isF64, true)
         },
         FbMaxNum -> {
-          if (rr != x64FpScratch1()) emitMovXmmRR(code, x64FpScratch1(), rr);
+          if (rr != fpScratch1()) emitMovXmmRR(code, fpScratch1(), rr);
           emitFpMinMaxNumX64(isF64, false)
         },
       };
-      commitFp(d, x64FpScratch0())
+      commitFp(d, fpScratch0())
     },
     LiFpUn(d, op, s, isF64) -> {
-      let sr = loadFp(s, x64FpScratch0());
-      if (sr != x64FpScratch0()) emitMovXmmRR(code, x64FpScratch0(), sr);
+      let sr = loadFp(s, fpScratch0());
+      if (sr != fpScratch0()) emitMovXmmRR(code, fpScratch0(), sr);
       match op {
         FuNeg -> {
           let signMask = if (isF64) (-9223372036854775807 - 1) else 2147483648;
           emitMovImm64(code, x64Scratch0(), signMask);
-          emitMovGpToXmm(code, true, x64FpScratch1(), x64Scratch0());
-          emitXorpd(code, x64FpScratch0(), x64FpScratch1())
+          emitMovGpToXmm(code, true, fpScratch1(), x64Scratch0());
+          emitXorpd(code, fpScratch0(), fpScratch1())
         },
         FuAbs -> {
           let absMask = if (isF64) 9223372036854775807 else 2147483647;
           emitMovImm64(code, x64Scratch0(), absMask);
-          emitMovGpToXmm(code, true, x64FpScratch1(), x64Scratch0());
-          emitAndpd(code, x64FpScratch0(), x64FpScratch1())
+          emitMovGpToXmm(code, true, fpScratch1(), x64Scratch0());
+          emitAndpd(code, fpScratch0(), fpScratch1())
         },
-        FuSqrt -> emitSqrtFp(code, isF64, x64FpScratch0(), x64FpScratch0()),
+        FuSqrt -> emitSqrtFp(code, isF64, fpScratch0(), fpScratch0()),
       };
-      commitFp(d, x64FpScratch0())
+      commitFp(d, fpScratch0())
     },
     LiFpCmp(d, cond, l, r, isF64) -> {
-      let lr = loadFp(l, x64FpScratch0());
-      let rr = loadFp(r, x64FpScratch1());
+      let lr = loadFp(l, fpScratch0());
+      let rr = loadFp(r, fpScratch1());
       match cond {
         FcEq -> {
           emitUcomiFp(code, isF64, lr, rr);
@@ -798,31 +890,31 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
     LiConv(d, op, s) -> match op {
       CvI64ToF64 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitCvtsi2Fp(code, true, true, dr, sr);
         commitFp(d, dr)
       },
       CvF64ToI64 -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         let dr = dstGp(d, regRax());
         emitCvttFp2si(code, true, true, dr, sr);
         commitGp(d, dr)
       },
       CvI64ToF32 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitCvtsi2Fp(code, false, true, dr, sr);
         commitFp(d, dr)
       },
       CvF32ToI64 -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         let dr = dstGp(d, regRax());
         emitCvttFp2si(code, false, true, dr, sr);
         commitGp(d, dr)
       },
       CvU64ToF64 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitTestRR(code, true, sr, sr);
         let jBig = emitJccShortPlaceholder(code, 8); // JS (bit 63 set)
         emitCvtsi2Fp(code, true, true, dr, sr);
@@ -841,7 +933,7 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
       },
       CvU64ToF32 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitTestRR(code, true, sr, sr);
         let jBig = emitJccShortPlaceholder(code, 8);
         emitCvtsi2Fp(code, false, true, dr, sr);
@@ -859,36 +951,36 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
         commitFp(d, dr)
       },
       CvF64ToU64 -> {
-        let sr = loadFp(s, x64FpScratch0());
-        if (sr != x64FpScratch0()) emitMovXmmRR(code, x64FpScratch0(), sr);
+        let sr = loadFp(s, fpScratch0());
+        if (sr != fpScratch0()) emitMovXmmRR(code, fpScratch0(), sr);
         // 2^63 in IEEE f64 = 0x43E0000000000000 = 4890909195324358656
         emitMovImm64(code, x64Scratch0(), 4890909195324358656);
-        emitMovGpToXmm(code, true, x64FpScratch1(), x64Scratch0());
-        emitUcomiFp(code, true, x64FpScratch0(), x64FpScratch1());
+        emitMovGpToXmm(code, true, fpScratch1(), x64Scratch0());
+        emitUcomiFp(code, true, fpScratch0(), fpScratch1());
         let jGe = emitJccShortPlaceholder(code, x64CcAe());
-        emitCvttFp2si(code, true, true, regRax(), x64FpScratch0());
+        emitCvttFp2si(code, true, true, regRax(), fpScratch0());
         let jDone = emitJmpShortPlaceholder(code);
         patchShortForward(code, jGe);
-        emitSubFp(code, true, x64FpScratch0(), x64FpScratch1());
-        emitCvttFp2si(code, true, true, regRax(), x64FpScratch0());
+        emitSubFp(code, true, fpScratch0(), fpScratch1());
+        emitCvttFp2si(code, true, true, regRax(), fpScratch0());
         emitMovImm64(code, x64Scratch0(), -9223372036854775807 - 1);
         emitXorRR(code, true, regRax(), x64Scratch0());
         patchShortForward(code, jDone);
         commitGp(d, regRax())
       },
       CvF32ToU64 -> {
-        let sr = loadFp(s, x64FpScratch0());
-        if (sr != x64FpScratch0()) emitMovXmmRR(code, x64FpScratch0(), sr);
+        let sr = loadFp(s, fpScratch0());
+        if (sr != fpScratch0()) emitMovXmmRR(code, fpScratch0(), sr);
         // 2^63 in IEEE f32 = 0x5F000000 = 1593835520
         emitMovImm64(code, x64Scratch0(), 1593835520);
-        emitMovGpToXmm(code, false, x64FpScratch1(), x64Scratch0());
-        emitUcomiFp(code, false, x64FpScratch0(), x64FpScratch1());
+        emitMovGpToXmm(code, false, fpScratch1(), x64Scratch0());
+        emitUcomiFp(code, false, fpScratch0(), fpScratch1());
         let jGe = emitJccShortPlaceholder(code, x64CcAe());
-        emitCvttFp2si(code, false, true, regRax(), x64FpScratch0());
+        emitCvttFp2si(code, false, true, regRax(), fpScratch0());
         let jDone = emitJmpShortPlaceholder(code);
         patchShortForward(code, jGe);
-        emitSubFp(code, false, x64FpScratch0(), x64FpScratch1());
-        emitCvttFp2si(code, false, true, regRax(), x64FpScratch0());
+        emitSubFp(code, false, fpScratch0(), fpScratch1());
+        emitCvttFp2si(code, false, true, regRax(), fpScratch0());
         emitMovImm64(code, x64Scratch0(), -9223372036854775807 - 1);
         emitXorRR(code, true, regRax(), x64Scratch0());
         patchShortForward(code, jDone);
@@ -896,50 +988,50 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
       },
       CvI32ToF64 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitCvtsi2Fp(code, true, false, dr, sr);
         commitFp(d, dr)
       },
       CvF64ToI32 -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         let dr = dstGp(d, regRax());
         emitCvttFp2si(code, true, false, dr, sr);
         emitMovsxdRR(code, dr, dr);
         commitGp(d, dr)
       },
       CvF64ToF32 -> {
-        let sr = loadFp(s, x64FpScratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitCvtsd2ss(code, dr, sr);
         commitFp(d, dr)
       },
       CvF32ToF64 -> {
-        let sr = loadFp(s, x64FpScratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitCvtss2sd(code, dr, sr);
         commitFp(d, dr)
       },
       CvF64ToBits -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         let dr = dstGp(d, regRax());
         emitMovXmmToGp(code, true, dr, sr);
         commitGp(d, dr)
       },
       CvBitsToF64 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitMovGpToXmm(code, true, dr, sr);
         commitFp(d, dr)
       },
       CvF32ToBits -> {
-        let sr = loadFp(s, x64FpScratch0());
+        let sr = loadFp(s, fpScratch0());
         let dr = dstGp(d, regRax());
         emitMovXmmToGp(code, false, dr, sr);
         commitGp(d, dr)
       },
       CvBitsToF32 -> {
         let sr = loadGp(s, x64Scratch0());
-        let dr = dstFp(d, x64FpScratch0());
+        let dr = dstFp(d, fpScratch0());
         emitMovGpToXmm(code, false, dr, sr);
         commitFp(d, dr)
       },
@@ -968,14 +1060,14 @@ def emitInstructionX64(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): 
           commitGp(d, regRax())
         },
         _ -> {
-          let tr = loadFp(tV, x64FpScratch0());
-          let fr = loadFp(fV, x64FpScratch1());
-          if (tr != x64FpScratch0()) emitMovXmmRR(code, x64FpScratch0(), tr);
+          let tr = loadFp(tV, fpScratch0());
+          let fr = loadFp(fV, fpScratch1());
+          if (tr != fpScratch0()) emitMovXmmRR(code, fpScratch0(), tr);
           emitTestRR(code, true, cr, cr);
           let jKeep = emitJccShortPlaceholder(code, x64CcNe());
-          emitMovXmmRR(code, x64FpScratch0(), fr);
+          emitMovXmmRR(code, fpScratch0(), fr);
           patchShortForward(code, jKeep);
-          commitFp(d, x64FpScratch0())
+          commitFp(d, fpScratch0())
         },
       }
     },
@@ -1005,64 +1097,119 @@ def emitFunctionX64(
   };
 
   withX64Emit(ctx, () -> {
-    // 1. Prologue (SysV AMD64 16-byte aligned frame; zero reliance on red zone)
+    let isWin64 = spec.tsAbi == TabiWin64;
+
+    // 1. Prologue (16-byte aligned frame; zero reliance on red zone; Win64 `__chkstk` probe when >= 4096B)
     // Entry RSP % 16 == 8 -> push rbp -> RSP % 16 == 0 -> sub rsp, flTotalBytes (multiple of 16) -> RSP % 16 == 0.
     emitPush(code, regRbp());
     emitMovRR(code, true, regRbp(), regRsp());
     if (fl.flTotalBytes > 0 && x64FramePreservesAlign16(fl.flTotalBytes)) {
-      emitSubRImm(code, true, regRsp(), fl.flTotalBytes)
+      if (x64NeedsStackProbe(isWin64, fl.flTotalBytes)) {
+        emitMovImm64(code, regRax(), fl.flTotalBytes);
+        let chkOff = emitCallRel32(code);
+        addTextReloc(chkOff, "__chkstk", OrkX64Plt32, -4);
+        emitSubRR(code, true, regRsp(), regRax())
+      } else {
+        emitSubRImm(code, true, regRsp(), fl.flTotalBytes)
+      }
     };
     emitSaveCalleeGp(ra.raUsedCalleeGp, fl.flSavedGpOff);
+    if (isWin64) emitSaveCalleeFp128(ra.raUsedCalleeFp, fl.flSavedFpOff);
 
-    // 2. Receive incoming SysV AMD64 sret (`rdi`) and parameters via single verified call-init plan
+    // 2. Receive incoming sret (`rcx` on Win64 / `rdi` on SysV AMD64) and parameters via single verified call-init plan
     let entryHasSret = match fn.lfSretVReg { Some(_) -> true, None -> false };
-    let entryInit = sysvX64PlanCallInit(entryHasSret);
-    let gpArgIdx = cell entryInit.scipStartGpIdx;
-    let fpArgIdx = cell entryInit.scipStartFpIdx;
-    let inStackOff = cell 0;
-    if (entryInit.scipHasSret) {
-      match fn.lfSretVReg {
-        Some(sv) -> commitGp(sv, entryInit.scipSretPhysReg),
-        None -> (),
-      }
-    };
-    fn.lfParams.forEach(((pv, cak, slotOffOpt)) -> {
-      let pl = placeSysVX64CallArgKind(@gpArgIdx, @fpArgIdx, @inStackOff, cak);
-      gpArgIdx <- pl.sxpNextGp;
-      fpArgIdx <- pl.sxpNextFp;
-      inStackOff <- pl.sxpNextStackOff;
-      match (cak, pl.sxpKind) {
-        (_, SxpGpScalar) -> commitGp(pv, x64SysVGpArgReg(pl.sxpGpBase)),
-        (_, SxpFpScalar) -> commitFp(pv, pl.sxpFpBase),
-        (CakArgSysVStruct(eb0, eb1), SxpStructRegs) -> {
-          let dstOff = fl.flLocalsOff + (slotOffOpt ?? 0);
-          let sp = sysvX64StructSlotRegs(eb0, eb1, pl.sxpGpBase, pl.sxpFpBase, false);
-          if (sp.ssrpEb0IsFp) emitStoreFpMem(code, true, sp.ssrpEb0Reg, regRsp(), dstOff)
-          else emitStoreMem64(code, sp.ssrpEb0Reg, regRsp(), dstOff);
-          if (sp.ssrpHasEb1) {
-            if (sp.ssrpEb1IsFp) emitStoreFpMem(code, true, sp.ssrpEb1Reg, regRsp(), dstOff + 8)
-            else emitStoreMem64(code, sp.ssrpEb1Reg, regRsp(), dstOff + 8)
-          };
-          emitLeaMem(code, x64Scratch0(), regRsp(), dstOff);
-          commitGp(pv, x64Scratch0())
-        },
-        (_, SxpStackSlot) -> match callArgRegClass(cak) {
-          RcGp -> {
-            emitLoadMem64(code, x64Scratch0(), regRbp(), 16 + pl.sxpStackOff);
-            commitGp(pv, x64Scratch0())
-          },
-          _ -> {
-            emitLoadFpMem(code, true, x64FpScratch0(), regRbp(), 16 + pl.sxpStackOff);
-            commitFp(pv, x64FpScratch0())
-          },
-        },
-        (_, SxpStackMem) -> {
-          emitLeaMem(code, x64Scratch0(), regRbp(), 16 + pl.sxpStackOff);
-          commitGp(pv, x64Scratch0())
-        },
-        _ -> (),
-      }
-    });
+    let entryRetSretInRax =
+      if (isWin64) {
+        let entryInit = win64PlanCallInit(entryHasSret);
+        let slotIdx = cell entryInit.wcipStartSlotIdx;
+        let inStackOff = cell entryInit.wcipShadowSpaceBytes;
+        if (entryInit.wcipHasSret) {
+          match fn.lfSretVReg {
+            Some(sv) -> commitGp(sv, entryInit.wcipSretPhysReg),
+            None -> (),
+          }
+        };
+        fn.lfParams.forEach(((pv, cak, slotOffOpt)) -> {
+          let pl = placeWin64CallArgKind(@slotIdx, @inStackOff, cak, fn.lfIsCAbi);
+          slotIdx <- pl.w64NextSlot;
+          inStackOff <- pl.w64NextStackOff;
+          match pl.w64Kind {
+            W64pGpReg -> commitGp(pv, pl.w64GpReg),
+            W64pFpReg -> commitFp(pv, pl.w64FpReg),
+            W64pStructReg -> {
+              let dstOff = fl.flLocalsOff + (slotOffOpt ?? 0);
+              emitStoreMem64(code, pl.w64GpReg, regRsp(), dstOff);
+              emitLeaMem(code, x64Scratch0(), regRsp(), dstOff);
+              commitGp(pv, x64Scratch0())
+            },
+            W64pStackGp -> {
+              emitLoadMem64(code, x64Scratch0(), regRbp(), 16 + pl.w64StackOff);
+              commitGp(pv, x64Scratch0())
+            },
+            W64pStackFp -> {
+              emitLoadFpMem(code, true, fpScratch0(), regRbp(), 16 + pl.w64StackOff);
+              commitFp(pv, fpScratch0())
+            },
+            W64pStackStruct -> {
+              let dstOff = fl.flLocalsOff + (slotOffOpt ?? 0);
+              emitLoadMem64(code, x64Scratch0(), regRbp(), 16 + pl.w64StackOff);
+              emitStoreMem64(code, x64Scratch0(), regRsp(), dstOff);
+              emitLeaMem(code, x64Scratch0(), regRsp(), dstOff);
+              commitGp(pv, x64Scratch0())
+            },
+          }
+        });
+        entryInit.wcipRetSretInRax
+      } else {
+        let entryInit = sysvX64PlanCallInit(entryHasSret);
+        let gpArgIdx = cell entryInit.scipStartGpIdx;
+        let fpArgIdx = cell entryInit.scipStartFpIdx;
+        let inStackOff = cell 0;
+        if (entryInit.scipHasSret) {
+          match fn.lfSretVReg {
+            Some(sv) -> commitGp(sv, entryInit.scipSretPhysReg),
+            None -> (),
+          }
+        };
+        fn.lfParams.forEach(((pv, cak, slotOffOpt)) -> {
+          let pl = placeSysVX64CallArgKind(@gpArgIdx, @fpArgIdx, @inStackOff, cak);
+          gpArgIdx <- pl.sxpNextGp;
+          fpArgIdx <- pl.sxpNextFp;
+          inStackOff <- pl.sxpNextStackOff;
+          match (cak, pl.sxpKind) {
+            (_, SxpGpScalar) -> commitGp(pv, x64SysVGpArgReg(pl.sxpGpBase)),
+            (_, SxpFpScalar) -> commitFp(pv, pl.sxpFpBase),
+            (CakArgSysVStruct(eb0, eb1), SxpStructRegs) -> {
+              let dstOff = fl.flLocalsOff + (slotOffOpt ?? 0);
+              let sp = sysvX64StructSlotRegs(eb0, eb1, pl.sxpGpBase, pl.sxpFpBase, false);
+              if (sp.ssrpEb0IsFp) emitStoreFpMem(code, true, sp.ssrpEb0Reg, regRsp(), dstOff)
+              else emitStoreMem64(code, sp.ssrpEb0Reg, regRsp(), dstOff);
+              if (sp.ssrpHasEb1) {
+                if (sp.ssrpEb1IsFp) emitStoreFpMem(code, true, sp.ssrpEb1Reg, regRsp(), dstOff + 8)
+                else emitStoreMem64(code, sp.ssrpEb1Reg, regRsp(), dstOff + 8)
+              };
+              emitLeaMem(code, x64Scratch0(), regRsp(), dstOff);
+              commitGp(pv, x64Scratch0())
+            },
+            (_, SxpStackSlot) -> match callArgRegClass(cak) {
+              RcGp -> {
+                emitLoadMem64(code, x64Scratch0(), regRbp(), 16 + pl.sxpStackOff);
+                commitGp(pv, x64Scratch0())
+              },
+              _ -> {
+                emitLoadFpMem(code, true, fpScratch0(), regRbp(), 16 + pl.sxpStackOff);
+                commitFp(pv, fpScratch0())
+              },
+            },
+            (_, SxpStackMem) -> {
+              emitLeaMem(code, x64Scratch0(), regRbp(), 16 + pl.sxpStackOff);
+              commitGp(pv, x64Scratch0())
+            },
+            _ -> (),
+          }
+        });
+        entryInit.scipRetSretInRax
+      };
 
     // 3. Emit blocks in RPO order and record block start byte offsets
     let nBlocks = fn.lfBlocks.len();
@@ -1137,10 +1284,10 @@ def emitFunctionX64(
             }
           },
           LtRet(retOpt) -> {
-            if (entryInit.scipRetSretInRax) {
+            if (entryRetSretInRax) {
               match fn.lfSretVReg {
                 Some(sv) -> {
-                  // SysV AMD64 ABI requires returning the hidden sret pointer in `rax`.
+                  // Both SysV AMD64 and Win64 ABIs require returning the hidden sret pointer in `rax`.
                   let sr = loadGp(sv, regRax());
                   if (sr != regRax()) emitMovRR(code, true, regRax(), sr)
                 },
@@ -1155,6 +1302,10 @@ def emitFunctionX64(
                 let sr = loadFp(rv, 0);
                 if (sr != 0) emitMovXmmRR(code, 0, sr)
               },
+              Some((rv, LrkWin64RegStruct)) -> {
+                let br = loadGp(rv, x64Scratch0());
+                emitLoadMem64(code, regRax(), br, 0)
+              },
               Some((rv, LrkSysVStruct(eb0, eb1))) -> {
                 let br = loadGp(rv, x64Scratch0());
                 let sp = sysvX64StructSlotRegs(eb0, eb1, 0, 0, true);
@@ -1167,6 +1318,7 @@ def emitFunctionX64(
               },
               _ -> (),
             };
+            if (isWin64) emitRestoreCalleeFp128(ra.raUsedCalleeFp, fl.flSavedFpOff);
             emitRestoreCalleeGp(ra.raUsedCalleeGp, fl.flSavedGpOff);
             if (fl.flTotalBytes > 0) emitMovRR(code, true, regRsp(), regRbp());
             emitPop(code, regRbp());

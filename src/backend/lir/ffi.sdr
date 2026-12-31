@@ -7,11 +7,11 @@
 use std.control.{forEach, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
-use std.map.{mapGet as get}
+use std.map.{mapGet as get, mapContains as has}
 use std.str.{strStartsWith}
-use ast.{Type, TyCon, TyArr, TyComp, VarDecl, schemeBody}
+use ast.{Type, TyCon, TyArr, TyComp, VarDecl, OpAdd, schemeBody}
 use infer.{buildPairMap}
-use core.ir.{TaggedTerm, ExternDef}
+use core.ir.{TaggedTerm, TmBin, TmApplyDir, ExternDef}
 use core.rc.classify.{RtkNone}
 use core.rc.kernel.{
   rcExternIsForeignBoxLink,
@@ -20,12 +20,12 @@ use core.rc.kernel.{
 }
 use codegen.rc_layout.{rcDescNoscan}
 use codegen.shared.{eachZippedIndexed, substTypeList, extractAdtNameAndArgs}
-use backend.target.{TaArm64, TaX86_64}
+use backend.target.{TabiDarwinAapcs64, TabiSysVAapcs64, TabiSysVAmd64, TabiWin64}
 use backend.lir.types.{
   RegClass, RcGp, RcFp64, RcFp32,
-  CallArgKind, CakArgGp64, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32, CakArgSysVStruct, CakArgStackMem,
+  CallArgKind, CakArgGp64, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32, CakArgSysVStruct, CakArgStackMem, CakArgWin64RegStruct,
   callArgRegClass,
-  LirRetKind, LrkVoid, LrkScalar, LrkCIntStruct, LrkCHfaF64, LrkCHfaF32, LrkSysVStruct, LrkCSret,
+  LirRetKind, LrkVoid, LrkScalar, LrkCIntStruct, LrkCHfaF64, LrkCHfaF32, LrkSysVStruct, LrkWin64RegStruct, LrkCSret,
   Lw8U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IbAdd, IbSub, IbAnd, IbOr,
   IuSext32, IuZext8,
@@ -38,7 +38,7 @@ use backend.lir.emit.{
   LirMod, LirFnBuild, withLirFn, curMod, curTargetSpec,
   setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, internStringLit, newLowerFnCtx,
   freshVReg, newBlock, setBlock, allocStackSlot, emit, emitTerm,
-  emitStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
+  emitStackSlotAddr, emitStackSlotAddrAligned, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitZeroWords, finishFnCAbi
 }
 use backend.lir.abi.{
@@ -47,12 +47,13 @@ use backend.lir.abi.{
   nativeCAbiKindAllowed,
   AacIntRegs, AacHfaF64, AacHfaF32, AacIndirect, classifyAapcs64CStructTy,
   SacRegs, SacMemory, classifySysVAmd64CStructTy,
+  WacGpReg, WacIndirect, classifyWin64CStructTy, cBufRequiredAlign,
   cStructFieldStep,
   CellStoragePlan, CsmScalar64, CsmScalarI32, CsmScalarF32, CsmScalarBool, CsmScalarChar, CsmPackedCStruct, CsmSidraInline,
   planCellStorageLayout,
   FfmDirect, FfmStrToCStr, FfmForeignPtrRaw, FfmBytesRawBuf, FfmCStructByVal, FfmCellOutPtr, FfmReject,
   classifyNativeFfiArgMarshal,
-  unwrapTy, rcKindOf, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
+  unwrapTy, isStringTy, rcKindOf, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
   emitStoreFieldInline, emitLoadFieldInline,
   stdBytesHasMetaField, classifyCAbiType, callArgKindForCAbi
 }
@@ -62,26 +63,87 @@ use backend.lir.rc.{emitRcAllocDyn}
 // 1. String & Division Runtime Helpers
 // ============================================================================
 
-pub def emitStrConcat2(s1: Int, s2: Int): Int / { LirMod, LirFnBuild } = {
-  let l1 = freshVReg(RcGp);
-  let l2 = freshVReg(RcGp);
-  emit(LiLoad(l1, s1, 0, Lw64));
-  emit(LiLoad(l2, s2, 0, Lw64));
-  let tot = emitIntBin(IbAdd, l1, l2, false);
-  let c9 = emitConstI64(9);
-  let allocSz = emitIntBin(IbAdd, tot, c9, false);
+def isFusibleStrFmtCallee(fnName: String): Bool / LirMod = {
+  let mc = curMod();
+  (fnName == "std.str.intToStr" || fnName == "std.str.i64ToStr"
+    || fnName == "std.str.i32ToStr" || fnName == "std.str.boolToStr")
+    && !mc.lmProg.coreExterns.has(fnName)
+    && mc.lmProg.coreFns.has(fnName)
+}
+
+def isBuiltinStrConcatCallee(fnName: String): Bool / LirMod = {
+  let mc = curMod();
+  fnName == "strConcat"
+    && !mc.lmProg.coreExterns.has("strConcat")
+    && !mc.lmProg.coreFns.has("strConcat")
+}
+
+def collectStrConcatLeavesRec(
+  tm: TaggedTerm,
+  outRev: Cell (List (TaggedTerm, Bool))
+): Void / LirMod = match tm.tnode {
+  TmBin(OpAdd, lhs, rhs) if (isStringTy(schemeBody(lhs.tscm))) -> {
+    collectStrConcatLeavesRec(lhs, outRev);
+    collectStrConcatLeavesRec(rhs, outRev)
+  },
+  TmApplyDir(vd, Cons(lhs, Cons(rhs, Nil))) if (
+    isBuiltinStrConcatCallee(vd.vname)
+    && isStringTy(schemeBody(lhs.tscm))
+    && isStringTy(schemeBody(rhs.tscm))
+  ) -> {
+    collectStrConcatLeavesRec(lhs, outRev);
+    collectStrConcatLeavesRec(rhs, outRev)
+  },
+  TmApplyDir(vd, Cons(_, Nil)) if (isFusibleStrFmtCallee(vd.vname)) ->
+    outRev <- Cons((tm, true), @outRev),
+  _ -> outRev <- Cons((tm, false), @outRev),
+}
+
+/// Flatten a Perceus-planned string concatenation chain (`TmBin(OpAdd)` / `strConcat`)
+/// into a single RC string allocation, releasing fusible format temporaries (`ScsFmt`)
+/// after copying to match `core.rc.perceus.collectRcStrConcatShape` ownership exactly.
+pub def emitStrConcatTerms(
+  lhs: TaggedTerm,
+  rhs: TaggedTerm,
+  locals: List (String, (Int, Type)),
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { LirMod, LirFnBuild }
+): Int / { LirMod, LirFnBuild } = {
+  let leavesRev: Cell (List (TaggedTerm, Bool)) = cell Nil;
+  collectStrConcatLeavesRec(lhs, leavesRev);
+  collectStrConcatLeavesRec(rhs, leavesRev);
+  let leaves = (@leavesRev).listRev();
+
+  let partsRev: Cell (List (Int, Int, Bool)) = cell Nil;
+  let totOpt: Cell (Option Int) = cell None;
+  leaves.forEach(((ltm, dropTemp)) -> {
+    let sv = lowerTermFn(ltm, locals);
+    let lv = freshVReg(RcGp);
+    emit(LiLoad(lv, sv, 0, Lw64));
+    partsRev <- Cons((sv, lv, dropTemp), @partsRev);
+    totOpt <- match @totOpt {
+      None -> Some(lv),
+      Some(prev) -> Some(emitIntBin(IbAdd, prev, lv, false)),
+    }
+  });
+  let parts = (@partsRev).listRev();
+  let tot = match @totOpt { Some(t) -> t, None -> emitConstI64(0) };
+
+  let allocSz = emitIntBin(IbAdd, tot, emitConstI64(9), false);
   let dst = emitRcAllocDyn(allocSz, rcDescNoscan(), false, false);
   emit(LiStore(tot, dst, 0, Lw64));
   let c8 = emitConstI64(8);
   let dstData = emitIntBin(IbAdd, dst, c8, false);
-  let s1Data = emitIntBin(IbAdd, s1, c8, false);
-  let s2Data = emitIntBin(IbAdd, s2, c8, false);
-  let _ = emitCall("memcpy", [(dstData, RcGp), (s1Data, RcGp), (l1, RcGp)], RcGp);
-  let dstData2 = emitIntBin(IbAdd, dstData, l1, false);
-  let _ = emitCall("memcpy", [(dstData2, RcGp), (s2Data, RcGp), (l2, RcGp)], RcGp);
-  let nulAddr = emitIntBin(IbAdd, dstData, tot, false);
+  let cursor = cell dstData;
+  parts.forEach(((sv, lv, _)) -> {
+    let srcData = emitIntBin(IbAdd, sv, c8, false);
+    let _ = emitCall("memcpy", [(@cursor, RcGp), (srcData, RcGp), (lv, RcGp)], RcGp);
+    cursor <- emitIntBin(IbAdd, @cursor, lv, false)
+  });
   let zero = emitConstI64(0);
-  emit(LiStore(zero, nulAddr, 0, Lw8U));
+  emit(LiStore(zero, @cursor, 0, Lw8U));
+  parts.forEach(((sv, _, dropTemp)) ->
+    if (dropTemp) emitVoidCall("rc_drop", [(sv, RcGp)])
+  );
   dst
 }
 
@@ -137,10 +199,14 @@ pub def emitDivZeroGuard(rhsReg: Int, is32: Bool): Void / LirFnBuild = {
 // 2. Exact C-ABI `extern data` Struct Pack / Unpack Helpers
 // ============================================================================
 
-def allocZeroedCBuf(byteSz: Int): Int / LirFnBuild = {
+def allocZeroedCBufForTy(ty: Type): Int / { LirMod, LirFnBuild } = {
+  let (byteSz, natAln) = cStructSizeAlign(ty);
   let effSz = if (byteSz < 8) 8 else byteSz;
   let nWords = (effSz + 7) >>> 3;
-  let buf = emitStackSlotAddr(nWords * 8);
+  let clampedSz = if (byteSz < 0) 0 else if (byteSz > 1048576) 1048576 else byteSz;
+  let clampedAln = if (natAln < 1) 1 else if (natAln > 64) 64 else natAln;
+  let reqAln = cBufRequiredAlign(curTargetSpec().tsAbi == TabiWin64, clampedSz, clampedAln);
+  let buf = emitStackSlotAddrAligned(nWords * 8, reqAln);
   emitZeroWords(buf, nWords);
   buf
 }
@@ -324,16 +390,26 @@ pub def emitLoadCellPayload(elemTy: Type, cellPtr: Int): Int / { LirMod, LirFnBu
   }
 
 def callArgKindForCStructTy(ty: Type): CallArgKind / LirMod =
-  match curTargetSpec().tsArch {
-    TaArm64 -> match classifyAapcs64CStructTy(ty) {
+  match curTargetSpec().tsAbi {
+    TabiDarwinAapcs64 -> match classifyAapcs64CStructTy(ty) {
       AacIntRegs(nWords, _) -> CakArgCIntStruct(nWords),
       AacHfaF64(n) -> CakArgCHfaF64(n),
       AacHfaF32(n) -> CakArgCHfaF32(n),
       AacIndirect(_, _) -> CakArgGp64,
     },
-    TaX86_64 -> match classifySysVAmd64CStructTy(ty) {
+    TabiSysVAapcs64 -> match classifyAapcs64CStructTy(ty) {
+      AacIntRegs(nWords, _) -> CakArgCIntStruct(nWords),
+      AacHfaF64(n) -> CakArgCHfaF64(n),
+      AacHfaF32(n) -> CakArgCHfaF32(n),
+      AacIndirect(_, _) -> CakArgGp64,
+    },
+    TabiSysVAmd64 -> match classifySysVAmd64CStructTy(ty) {
       SacRegs(eb0, eb1, _) -> CakArgSysVStruct(eb0, eb1),
       SacMemory(sz, _) -> CakArgStackMem(sz),
+    },
+    TabiWin64 -> match classifyWin64CStructTy(ty) {
+      WacGpReg(_) -> CakArgWin64RegStruct,
+      WacIndirect(_, _) -> CakArgGp64,
     },
   }
 
@@ -342,16 +418,26 @@ def retKindForCAbiTy(ty: Type, retKind: NativeCAbiKind): LirRetKind / LirMod =
     CakVoid -> LrkVoid,
     CakFloat64 -> LrkScalar(RcFp64),
     CakFloat32 -> LrkScalar(RcFp32),
-    CakCStruct -> match curTargetSpec().tsArch {
-      TaArm64 -> match classifyAapcs64CStructTy(ty) {
+    CakCStruct -> match curTargetSpec().tsAbi {
+      TabiDarwinAapcs64 -> match classifyAapcs64CStructTy(ty) {
         AacIntRegs(nWords, _) -> LrkCIntStruct(nWords),
         AacHfaF64(n) -> LrkCHfaF64(n),
         AacHfaF32(n) -> LrkCHfaF32(n),
         AacIndirect(_, _) -> LrkCSret,
       },
-      TaX86_64 -> match classifySysVAmd64CStructTy(ty) {
+      TabiSysVAapcs64 -> match classifyAapcs64CStructTy(ty) {
+        AacIntRegs(nWords, _) -> LrkCIntStruct(nWords),
+        AacHfaF64(n) -> LrkCHfaF64(n),
+        AacHfaF32(n) -> LrkCHfaF32(n),
+        AacIndirect(_, _) -> LrkCSret,
+      },
+      TabiSysVAmd64 -> match classifySysVAmd64CStructTy(ty) {
         SacRegs(eb0, eb1, _) -> LrkSysVStruct(eb0, eb1),
         SacMemory(_, _) -> LrkCSret,
+      },
+      TabiWin64 -> match classifyWin64CStructTy(ty) {
+        WacGpReg(_) -> LrkWin64RegStruct,
+        WacIndirect(_, _) -> LrkCSret,
       },
     },
     _ -> LrkScalar(RcGp),
@@ -414,8 +500,7 @@ def emitMarshalExternArg(
     FfmStrToCStr -> (emitSidraStrToCStr(v), CakArgGp64),
     FfmForeignPtrRaw -> (emitCall("rc_foreign_ptr_get", [(v, RcGp)], RcGp), CakArgGp64),
     FfmCStructByVal -> {
-      let (sz, _) = cStructSizeAlign(expTy);
-      let cBuf = allocZeroedCBuf(sz);
+      let cBuf = allocZeroedCBufForTy(expTy);
       emitPackSidraToCBuf(v, expTy, cBuf, 0);
       (cBuf, callArgKindForCStructTy(expTy))
     },
@@ -534,11 +619,12 @@ pub def lowerExternCall(
     let cArgs = (@cArgsRev).listRev();
     let lirRet = retKindForCAbiTy(extRetTy, retKind);
     let retBufOpt = match lirRet {
-      LrkCIntStruct(_) -> { let (sz, _) = cStructSizeAlign(extRetTy); Some(allocZeroedCBuf(sz)) },
-      LrkCHfaF64(_) -> { let (sz, _) = cStructSizeAlign(extRetTy); Some(allocZeroedCBuf(sz)) },
-      LrkCHfaF32(_) -> { let (sz, _) = cStructSizeAlign(extRetTy); Some(allocZeroedCBuf(sz)) },
-      LrkSysVStruct(_, _) -> { let (sz, _) = cStructSizeAlign(extRetTy); Some(allocZeroedCBuf(sz)) },
-      LrkCSret -> { let (sz, _) = cStructSizeAlign(extRetTy); Some(allocZeroedCBuf(sz)) },
+      LrkCIntStruct(_) -> Some(allocZeroedCBufForTy(extRetTy)),
+      LrkCHfaF64(_) -> Some(allocZeroedCBufForTy(extRetTy)),
+      LrkCHfaF32(_) -> Some(allocZeroedCBufForTy(extRetTy)),
+      LrkSysVStruct(_, _) -> Some(allocZeroedCBufForTy(extRetTy)),
+      LrkWin64RegStruct -> Some(allocZeroedCBufForTy(extRetTy)),
+      LrkCSret -> Some(allocZeroedCBufForTy(extRetTy)),
       _ -> None,
     };
     let rawRes = match (fnPtrOpt, lirRet) {
@@ -635,7 +721,8 @@ pub def lowerCAbiWrapperEx(
                 CakArgCHfaF64(n) -> Some(allocStackSlot(n * 8)),
                 CakArgCHfaF32(n) -> Some(allocStackSlot((n * 4 + 7) & (0 - 8))),
                 CakArgSysVStruct(_, eb1) -> Some(allocStackSlot(if (eb1 == 0) 8 else 16)),
-                _ -> None, // >16B indirect (AAPCS64) or direct stack mem (SysV AMD64)
+                CakArgWin64RegStruct -> Some(allocStackSlot(8)),
+                _ -> None, // >16B indirect (AAPCS64), non-1/2/4/8B indirect (Win64), or stack mem (SysV AMD64)
               };
               cParamsRev <- Cons((pv, cak, slotOffOpt), @cParamsRev);
               let unpacked = emitUnpackCBufToSidra(pv, 0, pty);
@@ -678,8 +765,7 @@ pub def lowerCAbiWrapperEx(
                   emitTerm(LtRet(None))
                 },
                 _ -> {
-                  let (sz, _) = cStructSizeAlign(retTy);
-                  let cRetBuf = allocZeroedCBuf(sz);
+                  let cRetBuf = allocZeroedCBufForTy(retTy);
                   emitPackSidraToCBuf(sretSlot, retTy, cRetBuf, 0);
                   emitVoidCall("sdr_ffi_cb_leave", [(pinTok, RcGp)]);
                   emitTerm(LtRet(Some((cRetBuf, lirRet))))
