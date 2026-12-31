@@ -40022,5 +40022,9 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/simd_byte_scan.sh
 PASS=$((PASS + 1))
 
+# 192. Wave 2A perf & safety invariants (oversize large cache, OS-zeroed ForeignPtr, --cpu, Vec @llvm.assume autovec, raw-Ptr TBAA soundness, zero-RC Vec/Map fast paths)
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave2a_perf_invariants.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

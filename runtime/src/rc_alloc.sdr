@@ -1339,27 +1339,49 @@ data RcLargeBacking {
 }
 
 def rcAcquireLargeBacking(g: Cell RcGlobalState, mapSize: Int): RcLargeBacking = {
-    let cachedOpt =
-        if (rcUGe(mapSize, rcPageSize()) && rcULe(mapSize, rcLargeCacheMaxBytes())) {
-            let b = rcLargeCacheBucket(mapSize);
+    let cachedOpt = match rcLargeCacheClassify(mapSize) {
+        LctBucket(b) -> {
             rcLock();
             let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
             let res = match @bSlot {
                 Some(cached) -> {
                     let lh: Cell RcLargeHdr = __rtPtrToCell(cached);
                     bSlot <- @lh.next;
-                    if (rcUGe(@g.large_cache_bytes, mapSize)) {
-                        g.large_cache_bytes <- @g.large_cache_bytes - mapSize
-                    } else {
-                        g.large_cache_bytes <- 0
-                    };
+                    g.large_cache_bytes <- rcLargeCacheSubBytes(@g.large_cache_bytes, mapSize);
                     Some(cached)
                 },
                 None -> None,
             };
             rcUnlock();
             res
-        } else None;
+        },
+        LctOversize -> {
+            rcLock();
+            let slots = rcGlobalLargeOversizeSlots(g);
+            let found: Cell (Option Ptr) = cell None;
+            for (si = 0) {
+                if (si < rcLargeOversizeSlots()) {
+                    let sSlot = __rtIndex(slots, si);
+                    match @sSlot {
+                        Some(cached) -> {
+                            let lh: Cell RcLargeHdr = __rtPtrToCell(cached);
+                            if (@lh.map_size == mapSize) {
+                                sSlot <- None;
+                                g.large_cache_bytes <- rcLargeCacheSubBytes(@g.large_cache_bytes, mapSize);
+                                found <- Some(cached)
+                            } else {
+                                continue(si + 1)
+                            }
+                        },
+                        None -> continue(si + 1),
+                    }
+                }
+            };
+            rcUnlock();
+            @found
+        },
+        LctNone -> None,
+    };
     match cachedOpt {
         Some(cached) -> RlbAllocated(cached, RasReusedMemory),
         None -> match c_vm_alloc_pages(mapSize) {
@@ -1422,17 +1444,40 @@ pub extern "rc_free_large" def rt_rc_free_large(payload: Ptr): Void = {
     let _ = __rtAtomicFetchAdd(g.live_large_bytes, 0 - mapSize, rcOrdRelaxed());
     let _ = __rtAtomicFetchAdd(g.live_large_count, -1, rcOrdRelaxed());
     let cached = cell false;
-    if (rcUGe(mapSize, rcPageSize()) && rcULe(mapSize, rcLargeCacheMaxBytes())) {
-        let b = rcLargeCacheBucket(mapSize);
-        rcLock();
-        if (rcULe(@g.large_cache_bytes + mapSize, @g.large_cache_limit)) {
-            let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
-            lh.next <- @bSlot;
-            bSlot <- Some(raw);
-            g.large_cache_bytes <- @g.large_cache_bytes + mapSize;
-            cached <- true
-        };
-        rcUnlock()
+    match rcLargeCacheClassify(mapSize) {
+        LctBucket(b) -> {
+            rcLock();
+            if (rcLargeCacheCanAdmit(@g.large_cache_bytes, mapSize, @g.large_cache_limit)) {
+                let bSlot = __rtIndex(rcGlobalLargeBuckets(g), b);
+                lh.next <- @bSlot;
+                bSlot <- Some(raw);
+                g.large_cache_bytes <- @g.large_cache_bytes + mapSize;
+                cached <- true
+            };
+            rcUnlock()
+        },
+        LctOversize -> {
+            rcLock();
+            if (rcLargeCacheCanAdmit(@g.large_cache_bytes, mapSize, @g.large_cache_limit)) {
+                let slots = rcGlobalLargeOversizeSlots(g);
+                for (si = 0) {
+                    if (si < rcLargeOversizeSlots()) {
+                        let sSlot = __rtIndex(slots, si);
+                        match @sSlot {
+                            None -> {
+                                lh.next <- None;
+                                sSlot <- Some(raw);
+                                g.large_cache_bytes <- @g.large_cache_bytes + mapSize;
+                                cached <- true
+                            },
+                            Some(_) -> continue(si + 1),
+                        }
+                    }
+                }
+            };
+            rcUnlock()
+        },
+        LctNone -> (),
     };
     if (!@cached) {
         c_vm_free_pages(raw, mapSize)
@@ -1605,7 +1650,7 @@ pub def rcTrimSlabMemory(): Void = {
         None -> (),
     };
     let g = rcGlobal();
-    // 1. Drain large-object page cache.
+    // 1. Drain large-object page cache (decrement accounting under lock, unmap outside lock).
     for (b = 0) {
         if (b < rcLargeCacheBuckets()) {
             let bi = b;
@@ -1613,6 +1658,21 @@ pub def rcTrimSlabMemory(): Void = {
             let bSlot = __rtIndex(rcGlobalLargeBuckets(g), bi);
             let head = @bSlot;
             bSlot <- None;
+            let acctCur: Cell (Option Ptr) = cell head;
+            let counting = cell true;
+            for () {
+                if (@counting) {
+                    match @acctCur {
+                        None -> { counting <- false },
+                        Some(raw) -> {
+                            let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+                            g.large_cache_bytes <- rcLargeCacheSubBytes(@g.large_cache_bytes, @lh.map_size);
+                            acctCur <- @lh.next
+                        },
+                    };
+                    continue()
+                }
+            };
             rcUnlock();
             let cur: Cell (Option Ptr) = cell head;
             let walking = cell true;
@@ -1634,8 +1694,33 @@ pub def rcTrimSlabMemory(): Void = {
             continue(bi + 1)
         }
     };
+    // 1b. Drain oversized exact-size large-object cache slots (unmapping outside lock).
+    for (si = 0) {
+        if (si < rcLargeOversizeSlots()) {
+            let idx = si;
+            rcLock();
+            let sSlot = __rtIndex(rcGlobalLargeOversizeSlots(g), idx);
+            let item = @sSlot;
+            sSlot <- None;
+            match item {
+                Some(raw) -> {
+                    let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+                    g.large_cache_bytes <- rcLargeCacheSubBytes(@g.large_cache_bytes, @lh.map_size)
+                },
+                None -> (),
+            };
+            rcUnlock();
+            match item {
+                Some(raw) -> {
+                    let lh: Cell RcLargeHdr = __rtPtrToCell(raw);
+                    c_vm_free_pages(raw, @lh.map_size)
+                },
+                None -> (),
+            };
+            continue(idx + 1)
+        }
+    };
     rcLock();
-    g.large_cache_bytes <- 0;
     let freeSegs = @g.free_segments_head;
     g.free_segments_head <- None;
     g.free_segment_count <- 0;
