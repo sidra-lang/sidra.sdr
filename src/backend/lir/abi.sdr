@@ -167,6 +167,52 @@ pub verified def classifyAapcs64Struct(
   else if (byteSz <= 16) AacIntRegs(2, byteSz)
   else AacIndirect(byteSz, align)
 
+/// SysV AMD64 (`linux-x86_64`) composite (`extern data` C struct) ABI classification.
+/// Eightbyte class codes: `0 = NO_CLASS`, `1 = INTEGER`, `2 = SSE`.
+pub data SysVAmd64AggClass {
+  SacRegs(Int, Int, Int), // (eb0Class: 1|2, eb1Class: 0|1|2, byteSz: 0..16)
+  SacMemory(Int, Int), // (byteSz, align) -> MEMORY (stack by-val param / hidden rdi sret)
+} : Eq
+
+/// Verified SysV AMD64 eightbyte class merger (AMD64 ABI §3.2.3):
+///   - `0 = NO_CLASS`, `1 = INTEGER`, `2 = SSE`
+///   - `NO_CLASS` is the identity; `INTEGER` dominates `SSE`.
+pub verified def mergeSysVAmd64EightbyteClass(acc: Int, leaf: Int): Int
+  requires 0 <= acc && acc <= 2
+  requires 0 <= leaf && leaf <= 2
+  ensures r ->
+  (0 <= r && r <= 2)
+  && ((acc == 0) ==> (r == leaf))
+  && ((leaf == 0) ==> (r == acc))
+  && ((acc == 1 || leaf == 1) ==> (r == 1))
+  && ((acc == 2 && leaf == 2) ==> (r == 2))
+  = if (acc == 0) leaf
+  else if (leaf == 0) acc
+  else if (acc == 1 || leaf == 1) 1
+  else 2
+
+/// Verified SysV AMD64 composite classification kernel:
+///   - `byteSz > 16`: `SacMemory(byteSz, align)` (passed on stack / returned via hidden `rdi` sret).
+///   - `byteSz <= 8`: 1 eightbyte in GP (`1`) or XMM (`2`), `eb1Class == 0`.
+///   - `8 < byteSz <= 16`: 2 eightbytes in GP/XMM registers (`eb0Class, eb1Class` in `{1, 2}`).
+pub verified def classifySysVAmd64Struct(
+  byteSz: Int,
+  align: Int,
+  eb0Class: Int,
+  eb1Class: Int
+): SysVAmd64AggClass
+  requires 0 <= byteSz && byteSz <= 1048576
+  requires 1 <= align && align <= 64
+  requires 0 <= eb0Class && eb0Class <= 2
+  requires 0 <= eb1Class && eb1Class <= 2
+  ensures cls ->
+  ((byteSz > 16) <==> (cls == SacMemory(byteSz, align)))
+  && ((byteSz <= 8) ==> (cls == SacRegs(if (eb0Class == 0) 1 else eb0Class, 0, byteSz)))
+  && ((byteSz > 8 && byteSz <= 16) ==> (cls == SacRegs(if (eb0Class == 0) 1 else eb0Class, if (eb1Class == 0) 1 else eb1Class, byteSz)))
+  = if (byteSz > 16) SacMemory(byteSz, align)
+  else if (byteSz <= 8) SacRegs(if (eb0Class == 0) 1 else eb0Class, 0, byteSz)
+  else SacRegs(if (eb0Class == 0) 1 else eb0Class, if (eb1Class == 0) 1 else eb1Class, byteSz)
+
 /// Unified `Cell T` payload storage mode shared identically by Sidra (`cell`, `@c`, `c <- v`)
 /// and C FFI out-parameters (`Cell T` -> `T *`).
 /// Every C-compatible non-RC payload (`Int64`, `Float64`, `Ptr`, `Option Ptr`, `CFnPtr`, `Int32`,
@@ -623,6 +669,65 @@ pub def classifyAapcs64CStructTy(ty: Type): Aapcs64AggClass / LirMod = {
   let allF64 = summary.hlsCount >= 1 && summary.hlsKind == 1;
   let allF32 = summary.hlsCount >= 1 && summary.hlsKind == 2;
   classifyAapcs64Struct(sz, al, summary.hlsCount, allF64, allF32)
+}
+
+def collectSysVAmd64EightbytesRec(
+  ty: Type,
+  baseOff: Int,
+  eb0: Cell Int,
+  eb1: Cell Int
+): Void / LirMod = {
+  let mc = curMod();
+  let u = unwrapTy(ty);
+  let addLeaf = (cls: Int, fsz: Int) -> {
+    if (baseOff < 8) eb0 <- mergeSysVAmd64EightbyteClass(@eb0, cls);
+    if (baseOff + fsz > 8) eb1 <- mergeSysVAmd64EightbyteClass(@eb1, cls)
+  };
+  match u {
+    TyCon("Float") -> addLeaf(2, 8),
+    TyCon("Float32") -> addLeaf(2, 4),
+    TyCon("Int") -> addLeaf(1, 8),
+    TyCon("Int64") -> addLeaf(1, 8),
+    TyCon("Int32") -> addLeaf(1, 4),
+    TyCon("Char") -> addLeaf(1, 1),
+    TyCon("Bool") -> addLeaf(1, 1),
+    TyCon("Ptr") -> addLeaf(1, 8),
+    TyCon("ScopedPtr") -> addLeaf(1, 8),
+    TyCon("CFnPtr") -> addLeaf(1, 8),
+    _ -> {
+      let (adtName, targs) = extractAdtNameAndArgs(mc.lmProg.coreAdtReg, u, "");
+      match mc.lmProg.coreAdtReg.get(adtName) {
+        Some(ai) if (ai.isCStruct) -> match ai.variants {
+          Cons(vi, Nil) -> {
+            let sub = buildPairMap(ai.typeParams, targs);
+            let curOff = cell baseOff;
+            substTypeList(vi.fieldTypes, sub).forEach(ft -> {
+              let (fsz, fal) = cStructSizeAlign(ft);
+              let c = if (@curOff < 0) 0 else if (@curOff > 65536) 65536 else @curOff;
+              let s = if (fsz < 0) 0 else if (fsz > 65536) 65536 else fsz;
+              let a = if (fal == 1 || fal == 2 || fal == 4 || fal == 8 || fal == 16) fal else 8;
+              let fl = cStructFieldStep(c, s, a);
+              collectSysVAmd64EightbytesRec(ft, fl.csflOff, eb0, eb1);
+              curOff <- fl.csflNext
+            })
+          },
+          _ -> addLeaf(1, 8),
+        },
+        _ -> addLeaf(1, 8),
+      }
+    },
+  }
+}
+
+pub def classifySysVAmd64CStructTy(ty: Type): SysVAmd64AggClass / LirMod = {
+  let (sz, al) = cStructSizeAlign(ty);
+  if (sz > 16) classifySysVAmd64Struct(sz, al, 0, 0)
+  else {
+    let eb0 = cell 0;
+    let eb1 = cell 0;
+    collectSysVAmd64EightbytesRec(ty, 0, eb0, eb1);
+    classifySysVAmd64Struct(sz, al, @eb0, @eb1)
+  }
 }
 
 pub def classifyCAbiType(ty: Type): NativeCAbiKind / LirMod =

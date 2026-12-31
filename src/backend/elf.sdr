@@ -1,0 +1,562 @@
+// Pure Sidra ELF64 Relocatable Object (`.o`) Emitter (`backend.elf`)
+//
+// Emits standard 64-bit little-endian ELF64 (`ET_REL`) relocatable object files
+// for both `EM_AARCH64` (`linux-arm64`) and `EM_X86_64` (`linux-x86_64`) with
+// `.text`, `.rodata`, `.data`, `.bss`, `.note.GNU-stack`, `.symtab`, `.strtab`,
+// `.shstrtab`, optional `.init_array`, and `.rela.{text,data,init_array}` sections.
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushBytes as pushBytes, bytesPushStr as pushStr}
+use backend.target.{
+  TargetArch, TaArm64, TaX86_64, targetSpecOf,
+  ObjSect, OsText, OsConst, OsData, OsBss, OsInitArray,
+  ObjRelocKind, OrkAbs64, OrkArm64Branch26, OrkArm64Page21, OrkArm64PageOff12,
+  OrkArm64GotLoadPage21, OrkArm64GotLoadPageOff12, OrkX64Plt32, OrkX64Pc32, OrkX64GotPcRel,
+  ObjSymDef, ObjReloc, ObjModuleInput
+}
+
+// ============================================================================
+// 1. Verified ELF64 Constants, Encoding & Layout Kernels
+// ============================================================================
+
+/// Round `off` up to a multiple of `1 << alignPow2` (`alignPow2` in `0..12`).
+pub verified def elfAlignUp(off: Int, alignPow2: Int): Int
+  requires 0 <= off && off <= 1073741824
+  requires 0 <= alignPow2 && alignPow2 <= 12
+  ensures r -> r >= off
+  && (r & ((1 << alignPow2) - 1)) == 0
+  && (r - off) < (1 << alignPow2)
+  = {
+    let a = 1 << alignPow2;
+    (off + a - 1) & (0 - a)
+  }
+
+/// Verified ELF64 `e_machine` constant (`EM_AARCH64 = 183`, `EM_X86_64 = 62`).
+pub verified def elfMachineId(arch: TargetArch): Int
+  ensures m ->
+  ((arch == TaArm64) <==> (m == 183))
+  && ((arch == TaX86_64) <==> (m == 62))
+  = match arch {
+    TaArm64 -> 183,
+    TaX86_64 -> 62,
+  }
+
+/// Verified ELF64 `st_info` byte packing (`ELF64_ST_INFO(bind, type)`):
+///   `bind`: `STB_LOCAL = 0`, `STB_GLOBAL = 1`
+///   `symType`: `STT_NOTYPE = 0`, `STT_OBJECT = 1`, `STT_FUNC = 2`
+pub verified def elfSymInfoByte(isGlobal: Bool, symType: Int): Int
+  requires 0 <= symType && symType <= 2
+  ensures info ->
+  0 <= info && info <= 255
+  && ((info >>> 4) == (if (isGlobal) 1 else 0))
+  && ((info & 15) == symType)
+  = ((if (isGlobal) 1 else 0) << 4) | (symType & 15)
+
+/// Verified ELF64 `r_info` 64-bit word packing (`ELF64_R_INFO(sym, type)`).
+pub verified def elfPackRelaInfo(symIdx: Int, rType: Int): Int
+  requires 0 <= symIdx && symIdx <= 2147483647
+  requires 0 <= rType && rType <= 1024
+  ensures w ->
+  ((w >>> 32) == symIdx)
+  && ((w & 4294967295) == rType)
+  = (symIdx << 32) | (rType & 4294967295)
+
+/// Verified ELF64 relocation type code mapping for AArch64 (`EM_AARCH64`) and x86_64 (`EM_X86_64`).
+/// Returns `0` (`R_*_NONE`) if a relocation kind does not belong to `arch`.
+pub verified def elfRelocTypeCode(arch: TargetArch, kind: ObjRelocKind): Int
+  ensures code ->
+  0 <= code && code <= 1024
+  && ((arch == TaArm64 && kind == OrkAbs64) <==> (code == 257))
+  && ((arch == TaArm64 && kind == OrkArm64Branch26) <==> (code == 283))
+  && ((arch == TaArm64 && kind == OrkArm64Page21) <==> (code == 275))
+  && ((arch == TaArm64 && kind == OrkArm64PageOff12) <==> (code == 277))
+  && ((arch == TaArm64 && kind == OrkArm64GotLoadPage21) <==> (code == 311))
+  && ((arch == TaArm64 && kind == OrkArm64GotLoadPageOff12) <==> (code == 312))
+  && ((arch == TaX86_64 && kind == OrkAbs64) <==> (code == 1))
+  && ((arch == TaX86_64 && kind == OrkX64Pc32) <==> (code == 2))
+  && ((arch == TaX86_64 && kind == OrkX64Plt32) <==> (code == 4))
+  && ((arch == TaX86_64 && kind == OrkX64GotPcRel) <==> (code == 9))
+  && ((arch == TaArm64 && (kind == OrkX64Pc32 || kind == OrkX64Plt32 || kind == OrkX64GotPcRel)) ==> (code == 0))
+  && ((arch == TaX86_64 && (kind == OrkArm64Branch26 || kind == OrkArm64Page21 || kind == OrkArm64PageOff12 || kind == OrkArm64GotLoadPage21 || kind == OrkArm64GotLoadPageOff12)) ==> (code == 0))
+  = match (arch, kind) {
+    (TaArm64, OrkAbs64) -> 257, // R_AARCH64_ABS64
+    (TaArm64, OrkArm64Branch26) -> 283, // R_AARCH64_CALL26
+    (TaArm64, OrkArm64Page21) -> 275, // R_AARCH64_ADR_PREL_PG_HI21
+    (TaArm64, OrkArm64PageOff12) -> 277, // R_AARCH64_ADD_ABS_LO12_NC
+    (TaArm64, OrkArm64GotLoadPage21) -> 311, // R_AARCH64_ADR_GOT_PAGE
+    (TaArm64, OrkArm64GotLoadPageOff12) -> 312, // R_AARCH64_LD64_GOT_LO12_NC
+    (TaX86_64, OrkAbs64) -> 1, // R_X86_64_64
+    (TaX86_64, OrkX64Pc32) -> 2, // R_X86_64_PC32
+    (TaX86_64, OrkX64Plt32) -> 4, // R_X86_64_PLT32
+    (TaX86_64, OrkX64GotPcRel) -> 9, // R_X86_64_GOTPCREL
+    _ -> 0,
+  }
+
+/// Fixed ELF64 section header indices for the base sections:
+///   0: NULL
+///   1: .text
+///   2: .rodata
+///   3: .data
+///   4: .bss
+///   5: .note.GNU-stack
+///   6: .symtab
+///   7: .strtab
+///   8: .shstrtab
+pub verified def elfSectIndex(sect: ObjSect, initArrayShndx: Int): Int
+  requires initArrayShndx == 0 || initArrayShndx == 9
+  ensures idx ->
+  ((sect == OsText) ==> (idx == 1))
+  && ((sect == OsConst) ==> (idx == 2))
+  && ((sect == OsData) ==> (idx == 3))
+  && ((sect == OsBss) ==> (idx == 4))
+  && ((sect == OsInitArray) ==> (idx == initArrayShndx))
+  = match sect {
+    OsText -> 1,
+    OsConst -> 2,
+    OsData -> 3,
+    OsBss -> 4,
+    OsInitArray -> initArrayShndx,
+  }
+
+/// Complete ELF64 file offset and section-index layout plan.
+pub data ElfLayoutPlan {
+  elpTextOff: Int,
+  elpRodataOff: Int,
+  elpDataOff: Int,
+  elpInitOff: Int,
+  elpInitBytes: Int,
+  elpSymtabOff: Int,
+  elpSymtabBytes: Int,
+  elpStrtabOff: Int,
+  elpShstrtabOff: Int,
+  elpRelaTextOff: Int,
+  elpRelaTextBytes: Int,
+  elpRelaDataOff: Int,
+  elpRelaDataBytes: Int,
+  elpRelaInitOff: Int,
+  elpRelaInitBytes: Int,
+  elpShoff: Int,
+  elpInitShndx: Int,
+  elpShnum: Int,
+}
+
+/// Verified ELF64 file offset & section count planner.
+/// Proves 16-byte alignment for `.text`, 8-byte alignment for `.rodata`/`.data`/`.init_array`/`.symtab`/`.rela.*`/`shoff`,
+/// strict non-overlapping monotonicity across every section payload, and exact `e_shnum`.
+pub verified def elfPlanLayout(
+  textLen: Int,
+  rodataLen: Int,
+  dataLen: Int,
+  initFuncCount: Int,
+  textRelocCount: Int,
+  dataRelocCount: Int,
+  symCount: Int,
+  strtabLen: Int,
+  shstrtabLen: Int
+): ElfLayoutPlan
+  requires 0 <= textLen && textLen <= 134217728
+  requires 0 <= rodataLen && rodataLen <= 134217728
+  requires 0 <= dataLen && dataLen <= 134217728
+  requires 0 <= initFuncCount && initFuncCount <= 4096
+  requires 0 <= textRelocCount && textRelocCount <= 1048576
+  requires 0 <= dataRelocCount && dataRelocCount <= 1048576
+  requires 1 <= symCount && symCount <= 1048576
+  requires 1 <= strtabLen && strtabLen <= 134217728
+  requires 1 <= shstrtabLen && shstrtabLen <= 65536
+  ensures lp ->
+  lp.elpTextOff == 64
+  && (lp.elpTextOff & 15) == 0
+  && lp.elpRodataOff >= lp.elpTextOff + textLen && (lp.elpRodataOff & 7) == 0
+  && lp.elpDataOff >= lp.elpRodataOff + rodataLen && (lp.elpDataOff & 7) == 0
+  && lp.elpInitOff >= lp.elpDataOff + dataLen && (lp.elpInitOff & 7) == 0
+  && lp.elpInitBytes == initFuncCount * 8
+  && lp.elpSymtabOff >= lp.elpInitOff + lp.elpInitBytes && (lp.elpSymtabOff & 7) == 0
+  && lp.elpSymtabBytes == symCount * 24
+  && lp.elpStrtabOff == lp.elpSymtabOff + lp.elpSymtabBytes
+  && lp.elpShstrtabOff == lp.elpStrtabOff + strtabLen
+  && lp.elpRelaTextOff >= lp.elpShstrtabOff + shstrtabLen && (lp.elpRelaTextOff & 7) == 0
+  && lp.elpRelaTextBytes == textRelocCount * 24
+  && lp.elpRelaDataOff == lp.elpRelaTextOff + lp.elpRelaTextBytes
+  && lp.elpRelaDataBytes == dataRelocCount * 24
+  && lp.elpRelaInitOff == lp.elpRelaDataOff + lp.elpRelaDataBytes
+  && lp.elpRelaInitBytes == initFuncCount * 24
+  && lp.elpShoff >= lp.elpRelaInitOff + lp.elpRelaInitBytes && (lp.elpShoff & 7) == 0
+  && lp.elpInitShndx == (if (initFuncCount > 0) 9 else 0)
+  && lp.elpShnum == 9
+  + (if (initFuncCount > 0) 2 else 0)
+  + (if (textRelocCount > 0) 1 else 0)
+  + (if (dataRelocCount > 0) 1 else 0)
+  = {
+    let textOff = 64;
+    let rodataOff = elfAlignUp(textOff + textLen, 3);
+    let dataOff = elfAlignUp(rodataOff + rodataLen, 3);
+    let initOff = elfAlignUp(dataOff + dataLen, 3);
+    let initBytes = initFuncCount * 8;
+    let symtabOff = elfAlignUp(initOff + initBytes, 3);
+    let symtabBytes = symCount * 24;
+    let strtabOff = symtabOff + symtabBytes;
+    let shstrtabOff = strtabOff + strtabLen;
+    let relaTextOff = elfAlignUp(shstrtabOff + shstrtabLen, 3);
+    let relaTextBytes = textRelocCount * 24;
+    let relaDataOff = relaTextOff + relaTextBytes;
+    let relaDataBytes = dataRelocCount * 24;
+    let relaInitOff = relaDataOff + relaDataBytes;
+    let relaInitBytes = initFuncCount * 24;
+    let shoff = elfAlignUp(relaInitOff + relaInitBytes, 3);
+    let initShndx = if (initFuncCount > 0) 9 else 0;
+    let shnum = 9
+      + (if (initFuncCount > 0) 2 else 0)
+      + (if (textRelocCount > 0) 1 else 0)
+      + (if (dataRelocCount > 0) 1 else 0);
+    ElfLayoutPlan {
+      elpTextOff: textOff,
+      elpRodataOff: rodataOff,
+      elpDataOff: dataOff,
+      elpInitOff: initOff,
+      elpInitBytes: initBytes,
+      elpSymtabOff: symtabOff,
+      elpSymtabBytes: symtabBytes,
+      elpStrtabOff: strtabOff,
+      elpShstrtabOff: shstrtabOff,
+      elpRelaTextOff: relaTextOff,
+      elpRelaTextBytes: relaTextBytes,
+      elpRelaDataOff: relaDataOff,
+      elpRelaDataBytes: relaDataBytes,
+      elpRelaInitOff: relaInitOff,
+      elpRelaInitBytes: relaInitBytes,
+      elpShoff: shoff,
+      elpInitShndx: initShndx,
+      elpShnum: shnum,
+    }
+  }
+
+// ============================================================================
+// 2. Little-Endian Serialization Helpers
+// ============================================================================
+
+def pushU16Le(b: Bytes, v: Int): Void = {
+  b.pushByte(v & 255);
+  b.pushByte((v >>> 8) & 255)
+}
+
+def pushU32Le(b: Bytes, v: Int): Void = {
+  b.pushByte(v & 255);
+  b.pushByte((v >>> 8) & 255);
+  b.pushByte((v >>> 16) & 255);
+  b.pushByte((v >>> 24) & 255)
+}
+
+def pushU64Le(b: Bytes, v: Int): Void = {
+  pushU32Le(b, v & 4294967295);
+  pushU32Le(b, (v >>> 32) & 4294967295)
+}
+
+def pushZeroBytes(b: Bytes, count: Int): Void =
+  for (i = 0) {
+    if (i < count) {
+      b.pushByte(0);
+      continue(i + 1)
+    }
+  }
+
+def padToOffset(b: Bytes, targetOff: Int): Void = {
+  let cur = b.len();
+  if (targetOff > cur) pushZeroBytes(b, targetOff - cur)
+}
+
+def pushShdr(
+  out: Bytes,
+  shName: Int,
+  shType: Int,
+  shFlags: Int,
+  shAddr: Int,
+  shOffset: Int,
+  shSize: Int,
+  shLink: Int,
+  shInfo: Int,
+  shAddrAlign: Int,
+  shEntSize: Int
+): Void = {
+  pushU32Le(out, shName);
+  pushU32Le(out, shType);
+  pushU64Le(out, shFlags);
+  pushU64Le(out, shAddr);
+  pushU64Le(out, shOffset);
+  pushU64Le(out, shSize);
+  pushU32Le(out, shLink);
+  pushU32Le(out, shInfo);
+  pushU64Le(out, shAddrAlign);
+  pushU64Le(out, shEntSize)
+}
+
+// ============================================================================
+// 3. Complete ELF64 Relocatable Object Writer
+// ============================================================================
+
+data ElfSymEntry {
+  eseNameOff: Int,
+  eseInfo: Int,
+  eseShndx: Int,
+  eseValue: Int,
+  eseSize: Int,
+}
+
+pub def emitElf64Object(inp: ObjModuleInput): Bytes = {
+  let spec = targetSpecOf(inp.omiTarget);
+  let arch = spec.tsArch;
+  let textLen = inp.omiTextBytes.len();
+  let rodataLen = inp.omiConstBytes.len();
+  let dataLen = inp.omiDataBytes.len();
+  let bssSize = inp.omiBssSize;
+  let nInitFuncs = inp.omiInitFuncs.len();
+
+  // Partition relocations by target section
+  let textRelocsRev: Cell (List ObjReloc) = cell Nil;
+  let dataRelocsRev: Cell (List ObjReloc) = cell Nil;
+  inp.omiRelocs.forEach((r: ObjReloc) -> match r.orSect {
+    OsText -> textRelocsRev <- Cons(r, @textRelocsRev),
+    OsData -> dataRelocsRev <- Cons(r, @dataRelocsRev),
+    _ -> (),
+  });
+  let initRelocsRev: Cell (List ObjReloc) = cell Nil;
+  let initIdx = cell 0;
+  inp.omiInitFuncs.forEach((sym: String) -> {
+    initRelocsRev <- Cons(ObjReloc {
+      orSect: OsInitArray,
+      orOff: @initIdx * 8,
+      orSym: sym,
+      orKind: OrkAbs64,
+      orAddend: 0,
+    }, @initRelocsRev);
+    initIdx <- @initIdx + 1
+  });
+  let textRelocs = (@textRelocsRev).listRev();
+  let dataRelocs = (@dataRelocsRev).listRev();
+  let initRelocs = (@initRelocsRev).listRev();
+  let nTextRelocs = textRelocs.len();
+  let nDataRelocs = dataRelocs.len();
+
+  // Partition symbols: all STB_LOCAL before all STB_GLOBAL (ELF64 ABI mandate)
+  let defMap: Map String Bool = mapNew();
+  let localsRev: Cell (List ObjSymDef) = cell Nil;
+  let globalsRev: Cell (List ObjSymDef) = cell Nil;
+  inp.omiDefs.forEach((d: ObjSymDef) -> {
+    if (!defMap.has(d.osdName)) {
+      defMap.insert(d.osdName, true);
+      if (d.osdGlobal) globalsRev <- Cons(d, @globalsRev)
+      else localsRev <- Cons(d, @localsRev)
+    }
+  });
+  let undefMap: Map String Bool = mapNew();
+  let undefsRev: Cell (List String) = cell Nil;
+  let collectUndef = (r: ObjReloc) -> {
+    if (!defMap.has(r.orSym) && !undefMap.has(r.orSym)) {
+      undefMap.insert(r.orSym, true);
+      undefsRev <- Cons(r.orSym, @undefsRev)
+    }
+  };
+  textRelocs.forEach(collectUndef);
+  dataRelocs.forEach(collectUndef);
+  initRelocs.forEach(collectUndef);
+
+  let locals = (@localsRev).listRev();
+  let globals = (@globalsRev).listRev();
+  let undefs = (@undefsRev).listRev();
+
+  // Build .strtab and symbol entries (index 0 = STN_UNDEF)
+  let strtab = bytesWithCap(4096);
+  strtab.pushByte(0);
+  let symIdxMap: Map String Int = mapNew();
+  let syms: Vec ElfSymEntry = vecNew();
+  // Index 0: null symbol
+  syms.push(ElfSymEntry { eseNameOff: 0, eseInfo: 0, eseShndx: 0, eseValue: 0, eseSize: 0 });
+
+  let initShndxPre = if (nInitFuncs > 0) 9 else 0;
+  let addDefSym = (d: ObjSymDef) -> {
+    let idx = syms.len();
+    symIdxMap.insert(d.osdName, idx);
+    let nameOff = strtab.len();
+    strtab.pushStr(d.osdName);
+    strtab.pushByte(0);
+    let stType = if (d.osdIsFunc) 2 else 1; // STT_FUNC = 2, STT_OBJECT = 1
+    syms.push(ElfSymEntry {
+      eseNameOff: nameOff,
+      eseInfo: elfSymInfoByte(d.osdGlobal, stType),
+      eseShndx: elfSectIndex(d.osdSect, initShndxPre),
+      eseValue: d.osdOff,
+      eseSize: d.osdSize,
+    })
+  };
+  locals.forEach(addDefSym);
+  let firstGlobalIdx = syms.len();
+  globals.forEach(addDefSym);
+  undefs.forEach((nm: String) -> {
+    let idx = syms.len();
+    symIdxMap.insert(nm, idx);
+    let nameOff = strtab.len();
+    strtab.pushStr(nm);
+    strtab.pushByte(0);
+    syms.push(ElfSymEntry {
+      eseNameOff: nameOff,
+      eseInfo: elfSymInfoByte(true, 0), // STB_GLOBAL, STT_NOTYPE
+      eseShndx: 0, // SHN_UNDEF
+      eseValue: 0,
+      eseSize: 0,
+    })
+  });
+  let nSyms = syms.len();
+
+  // Build .shstrtab
+  let shstrtab = bytesWithCap(256);
+  shstrtab.pushByte(0);
+  let addShName = (s: String) -> {
+    let off = shstrtab.len();
+    shstrtab.pushStr(s);
+    shstrtab.pushByte(0);
+    off
+  };
+  let nmText = addShName(".text");
+  let nmRodata = addShName(".rodata");
+  let nmData = addShName(".data");
+  let nmBss = addShName(".bss");
+  let nmNoteStack = addShName(".note.GNU-stack");
+  let nmSymtab = addShName(".symtab");
+  let nmStrtab = addShName(".strtab");
+  let nmShstrtab = addShName(".shstrtab");
+  let nmInitArray = if (nInitFuncs > 0) addShName(".init_array") else 0;
+  let nmRelaText = if (nTextRelocs > 0) addShName(".rela.text") else 0;
+  let nmRelaData = if (nDataRelocs > 0) addShName(".rela.data") else 0;
+  let nmRelaInit = if (nInitFuncs > 0) addShName(".rela.init_array") else 0;
+
+  let lp = elfPlanLayout(
+    textLen, rodataLen, dataLen, nInitFuncs,
+    nTextRelocs, nDataRelocs, nSyms, strtab.len(), shstrtab.len()
+  );
+
+  let out = bytesWithCap(lp.elpShoff + lp.elpShnum * 64 + 64);
+
+  // 1. Elf64_Ehdr (64 bytes)
+  out.pushByte(127); // 0x7F
+  out.pushByte(69); // 'E'
+  out.pushByte(76); // 'L'
+  out.pushByte(70); // 'F'
+  out.pushByte(2); // ELFCLASS64
+  out.pushByte(1); // ELFDATA2LSB
+  out.pushByte(1); // EV_CURRENT
+  out.pushByte(0); // ELFOSABI_NONE
+  pushZeroBytes(out, 8);
+  pushU16Le(out, 1); // ET_REL
+  pushU16Le(out, elfMachineId(arch));
+  pushU32Le(out, 1); // EV_CURRENT
+  pushU64Le(out, 0); // e_entry
+  pushU64Le(out, 0); // e_phoff
+  pushU64Le(out, lp.elpShoff);
+  pushU32Le(out, 0); // e_flags
+  pushU16Le(out, 64); // e_ehsize
+  pushU16Le(out, 0); // e_phentsize
+  pushU16Le(out, 0); // e_phnum
+  pushU16Le(out, 64); // e_shentsize
+  pushU16Le(out, lp.elpShnum);
+  pushU16Le(out, 8); // e_shstrndx = 8 (.shstrtab)
+
+  // 2. Section payloads
+  padToOffset(out, lp.elpTextOff);
+  out.pushBytes(inp.omiTextBytes);
+
+  padToOffset(out, lp.elpRodataOff);
+  out.pushBytes(inp.omiConstBytes);
+
+  padToOffset(out, lp.elpDataOff);
+  out.pushBytes(inp.omiDataBytes);
+
+  if (nInitFuncs > 0) {
+    padToOffset(out, lp.elpInitOff);
+    pushZeroBytes(out, lp.elpInitBytes)
+  };
+
+  // 3. .symtab
+  padToOffset(out, lp.elpSymtabOff);
+  let dummySym = ElfSymEntry { eseNameOff: 0, eseInfo: 0, eseShndx: 0, eseValue: 0, eseSize: 0 };
+  for (i = 0) {
+    if (i < nSyms) {
+      let e = syms.getOr(i, dummySym);
+      pushU32Le(out, e.eseNameOff);
+      out.pushByte(e.eseInfo & 255);
+      out.pushByte(0); // st_other = STV_DEFAULT
+      pushU16Le(out, e.eseShndx);
+      pushU64Le(out, e.eseValue);
+      pushU64Le(out, e.eseSize);
+      continue(i + 1)
+    }
+  };
+
+  // 4. .strtab & .shstrtab
+  padToOffset(out, lp.elpStrtabOff);
+  out.pushBytes(strtab);
+  padToOffset(out, lp.elpShstrtabOff);
+  out.pushBytes(shstrtab);
+
+  // 5. .rela.text, .rela.data, .rela.init_array
+  let writeRela = (r: ObjReloc) -> {
+    let symIdx = match symIdxMap.get(r.orSym) { Some(i) -> i, None -> 0 };
+    let rType = elfRelocTypeCode(arch, r.orKind);
+    pushU64Le(out, r.orOff);
+    pushU64Le(out, elfPackRelaInfo(symIdx, rType));
+    pushU64Le(out, r.orAddend)
+  };
+  if (nTextRelocs > 0) {
+    padToOffset(out, lp.elpRelaTextOff);
+    textRelocs.forEach(writeRela)
+  };
+  if (nDataRelocs > 0) {
+    padToOffset(out, lp.elpRelaDataOff);
+    dataRelocs.forEach(writeRela)
+  };
+  if (nInitFuncs > 0) {
+    padToOffset(out, lp.elpRelaInitOff);
+    initRelocs.forEach(writeRela)
+  };
+
+  // 6. Section header table
+  padToOffset(out, lp.elpShoff);
+  // 0: NULL
+  pushShdr(out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  // 1: .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6, align=16)
+  pushShdr(out, nmText, 1, 6, 0, lp.elpTextOff, textLen, 0, 0, 16, 0);
+  // 2: .rodata (SHT_PROGBITS=1, SHF_ALLOC=2, align=8)
+  pushShdr(out, nmRodata, 1, 2, 0, lp.elpRodataOff, rodataLen, 0, 0, 8, 0);
+  // 3: .data (SHT_PROGBITS=1, SHF_WRITE|SHF_ALLOC=3, align=8)
+  pushShdr(out, nmData, 1, 3, 0, lp.elpDataOff, dataLen, 0, 0, 8, 0);
+  // 4: .bss (SHT_NOBITS=8, SHF_WRITE|SHF_ALLOC=3, align=8)
+  pushShdr(out, nmBss, 8, 3, 0, lp.elpDataOff + dataLen, bssSize, 0, 0, 8, 0);
+  // 5: .note.GNU-stack (SHT_PROGBITS=1, flags=0, align=1) — marks stack non-executable
+  pushShdr(out, nmNoteStack, 1, 0, 0, lp.elpDataOff + dataLen, 0, 0, 0, 1, 0);
+  // 6: .symtab (SHT_SYMTAB=2, sh_link=7 .strtab, sh_info=firstGlobalIdx, entsize=24)
+  pushShdr(out, nmSymtab, 2, 0, 0, lp.elpSymtabOff, lp.elpSymtabBytes, 7, firstGlobalIdx, 8, 24);
+  // 7: .strtab (SHT_STRTAB=3)
+  pushShdr(out, nmStrtab, 3, 0, 0, lp.elpStrtabOff, strtab.len(), 0, 0, 1, 0);
+  // 8: .shstrtab (SHT_STRTAB=3)
+  pushShdr(out, nmShstrtab, 3, 0, 0, lp.elpShstrtabOff, shstrtab.len(), 0, 0, 1, 0);
+  // 9 (optional): .init_array (SHT_INIT_ARRAY=14, SHF_WRITE|SHF_ALLOC=3, align=8, entsize=8)
+  if (nInitFuncs > 0) {
+    pushShdr(out, nmInitArray, 14, 3, 0, lp.elpInitOff, lp.elpInitBytes, 0, 0, 8, 8)
+  };
+  // Optional .rela.text (SHT_RELA=4, SHF_INFO_LINK=0x40=64, sh_link=6 .symtab, sh_info=1 .text)
+  if (nTextRelocs > 0) {
+    pushShdr(out, nmRelaText, 4, 64, 0, lp.elpRelaTextOff, lp.elpRelaTextBytes, 6, 1, 8, 24)
+  };
+  // Optional .rela.data (sh_info=3 .data)
+  if (nDataRelocs > 0) {
+    pushShdr(out, nmRelaData, 4, 64, 0, lp.elpRelaDataOff, lp.elpRelaDataBytes, 6, 3, 8, 24)
+  };
+  // Optional .rela.init_array (sh_info=lp.elpInitShndx)
+  if (nInitFuncs > 0) {
+    pushShdr(out, nmRelaInit, 4, 64, 0, lp.elpRelaInitOff, lp.elpRelaInitBytes, 6, lp.elpInitShndx, 8, 24)
+  };
+
+  out
+}

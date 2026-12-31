@@ -9,9 +9,16 @@ use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
-use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushBytes as pushBytes}
 use codegen.rc_layout.{rcImmortalHeaderWord}
+use backend.target.{
+  TargetSpec, targetSpecOf, objSymAddrUsesDirect, objSymName,
+  ObjSect, OsText, OsConst, OsData, OsBss,
+  ObjRelocKind, OrkAbs64, OrkArm64Branch26, OrkArm64Page21, OrkArm64PageOff12,
+  OrkArm64GotLoadPage21, OrkArm64GotLoadPageOff12,
+  ObjSymDef, ObjReloc, ObjModuleInput
+}
 use backend.arm64_enc.{
   ccEq, ccNe, ccCs, ccCc, ccMi, ccHi, ccLs, ccGe, ccLt, ccGt, ccLe,
   regFp, regLr, regSp, regScratch0, regScratch1, regFpScratch0, regFpScratch1,
@@ -38,7 +45,7 @@ use backend.lir.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, CakArgGp32, CakArgGp8, CakArgFp32, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32,
   callArgRegClass,
-  LirRetKind, LrkVoid, LrkScalar, LrkCIntStruct, LrkCHfaF64, LrkCHfaF32, LrkCSretX8,
+  LirRetKind, LrkVoid, LrkScalar, LrkCIntStruct, LrkCHfaF64, LrkCHfaF32, LrkSysVStruct, LrkCSret,
   Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
@@ -59,14 +66,11 @@ use backend.regalloc.{
   VRegLoc, LocGpReg, LocFpReg, LocSpill, FrameLayout, RegAllocResult,
   AapGpScalar, AapFpScalar, AapGpComposite, AapFpComposite, AapStackScalar, AapStackComposite,
   placeCallArgKind,
-  allocateRegisters
+  allocateRegistersForTarget
 }
 use backend.macho.{
-  machoRelocUnsigned, machoRelocBranch26,
   machoSelectSymAddrPlan,
-  machoSectText, machoSectConst, machoSectData,
-  machoAlignUp, machoSymName,
-  MachOSymDef, MachOReloc, MachOObjectInput
+  machoAlignUp
 }
 
 // ============================================================================
@@ -87,12 +91,13 @@ data BranchPatch {
 }
 
 data Arm64FnEmitCtx {
+  afeSpec: TargetSpec,
   afeCode: Vec Int,
   afeRa: RegAllocResult,
   afeFrame: FrameLayout,
   afeTextBaseOff: Int,
-  afeLocalDefs: Map String Bool,
-  afeRelocsRev: Cell (List MachOReloc),
+  afeLocalDefGlobal: Map String Bool,
+  afeRelocsRev: Cell (List ObjReloc),
   afePatchesRev: Cell (List BranchPatch),
 }
 
@@ -157,13 +162,14 @@ def fpCmpToCc(cond: FpCmpCond): Int = match cond {
 // 2. Effectful Per-Function ARM64 Lowering Helpers (`Arm64Emit`)
 // ============================================================================
 
-def addTextReloc(wordIdx: Int, rawSym: String, rType: Int): Void / Arm64Emit = {
+def addTextReloc(wordIdx: Int, rawSym: String, rKind: ObjRelocKind): Void / Arm64Emit = {
   let ctx = curEmit();
-  ctx.afeRelocsRev <- Cons(MachOReloc {
-    mrSect: machoSectText(),
-    mrOff: ctx.afeTextBaseOff + wordIdx * 4,
-    mrSym: machoSymName(rawSym),
-    mrType: rType,
+  ctx.afeRelocsRev <- Cons(ObjReloc {
+    orSect: OsText,
+    orOff: ctx.afeTextBaseOff + wordIdx * 4,
+    orSym: objSymName(ctx.afeSpec, rawSym),
+    orKind: rKind,
+    orAddend: 0,
   }, @ctx.afeRelocsRev)
 }
 
@@ -260,15 +266,16 @@ def emitRestoreCalleeRegs(regs: List Int, baseOff: Int, isFp: Bool): Void / Arm6
   rec(regs, baseOff)
 }
 
-def marshalCallArgs(args: List (Int, CallArgKind), isDarwinCAbi: Bool): Void / Arm64Emit = {
+def marshalCallArgs(args: List (Int, CallArgKind), isCAbi: Bool): Void / Arm64Emit = {
   let ctx = curEmit();
   let code = ctx.afeCode;
   let fl = ctx.afeFrame;
+  let packNarrow = isCAbi && ctx.afeSpec.tsPackNarrowStackArgs;
   let gIdx = cell 0;
   let fIdx = cell 0;
   let sOffCur = cell 0;
   args.forEach(((av, cak)) -> {
-    let pl = placeCallArgKind(@gIdx, @fIdx, @sOffCur, cak, isDarwinCAbi);
+    let pl = placeCallArgKind(@gIdx, @fIdx, @sOffCur, cak, packNarrow);
     gIdx <- pl.apNextGp;
     fIdx <- pl.apNextFp;
     sOffCur <- pl.apNextStackOff;
@@ -340,12 +347,12 @@ def marshalCallArgs(args: List (Int, CallArgKind), isDarwinCAbi: Bool): Void / A
       },
       (_, AapStackScalar) -> match callArgRegClass(cak) {
         RcGp -> {
-          let sl = if (isDarwinCAbi) match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 } else 3;
+          let sl = if (packNarrow) match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 } else 3;
           let src = loadGp(av, regScratch0());
           emitMemStore(code, sl, false, src, regSp(), fl.flOutArgsOff + pl.apStackOff, regScratch1())
         },
         _ -> {
-          let sl = if (isDarwinCAbi) match cak { CakArgFp32 -> 2, _ -> 3 } else 3;
+          let sl = if (packNarrow) match cak { CakArgFp32 -> 2, _ -> 3 } else 3;
           let src = loadFp(av, regFpScratch0());
           emitMemStore(code, sl, true, src, regSp(), fl.flOutArgsOff + pl.apStackOff, regScratch0())
         },
@@ -357,7 +364,7 @@ def marshalCallArgs(args: List (Int, CallArgKind), isDarwinCAbi: Bool): Void / A
 
 def prepareCallSretX8(retKind: LirRetKind, retBufOpt: Option Int): Void / Arm64Emit =
   match (retKind, retBufOpt) {
-    (LrkCSretX8, Some(rb)) -> {
+    (LrkCSret, Some(rb)) -> {
       let code = curEmit().afeCode;
       let r = loadGp(rb, 8);
       if (r != 8) emitMovReg(code, true, 8, r)
@@ -369,7 +376,8 @@ def receiveCallRet(dstOpt: Option Int, retKind: LirRetKind, retBufOpt: Option In
   let code = curEmit().afeCode;
   match retKind {
     LrkVoid -> (),
-    LrkCSretX8 -> (),
+    LrkCSret -> (),
+    LrkSysVStruct(_, _) -> (),
     LrkScalar(RcGp) -> match dstOpt { Some(d) -> commitGp(d, 0, regScratch0()), None -> () },
     LrkScalar(_) -> match dstOpt { Some(d) -> commitFp(d, 0), None -> () },
     LrkCIntStruct(nWords) -> match retBufOpt {
@@ -446,18 +454,22 @@ def emitInstruction(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): Voi
     },
     LiSymAddr(d, sym) -> {
       let dr = dstGp(d, regScratch0());
-      let isLocal = ctx.afeLocalDefs.has(sym);
-      let plan = machoSelectSymAddrPlan(isLocal);
+      let isLocalDef = ctx.afeLocalDefGlobal.has(sym);
+      let isGlob = ctx.afeLocalDefGlobal.get(sym) ?? false;
+      let useDirect = objSymAddrUsesDirect(ctx.afeSpec.tsObjFmt, isLocalDef, isGlob);
+      let plan = machoSelectSymAddrPlan(useDirect);
+      let hiKind = if (plan.msapLoUsesLdr64) OrkArm64GotLoadPage21 else OrkArm64Page21;
+      let loKind = if (plan.msapLoUsesLdr64) OrkArm64GotLoadPageOff12 else OrkArm64PageOff12;
       let adrpIdx = code.len();
       emitAdrp(code, dr, 0);
-      addTextReloc(adrpIdx, sym, plan.msapHiReloc);
+      addTextReloc(adrpIdx, sym, hiKind);
       let loIdx = code.len();
       if (plan.msapLoUsesLdr64) {
         emitMemLoad(code, 3, false, false, dr, dr, 0, regScratch1())
       } else {
         emitAddImm(code, true, dr, dr, 0)
       };
-      addTextReloc(loIdx, sym, plan.msapLoReloc);
+      addTextReloc(loIdx, sym, loKind);
       commitGp(d, dr, regScratch1())
     },
     LiStackAddr(d, slotOff) -> {
@@ -738,16 +750,16 @@ def emitInstruction(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): Voi
         commitFp(d, dr)
       },
     },
-    LiCallDir(dstOpt, sym, args, retKind, retBufOpt, isDarwinCAbi) -> {
-      marshalCallArgs(args, isDarwinCAbi);
+    LiCallDir(dstOpt, sym, args, retKind, retBufOpt, isCAbi) -> {
+      marshalCallArgs(args, isCAbi);
       prepareCallSretX8(retKind, retBufOpt);
       let blIdx = code.len();
       emitBl(code, 0);
-      addTextReloc(blIdx, sym, machoRelocBranch26());
+      addTextReloc(blIdx, sym, OrkArm64Branch26);
       receiveCallRet(dstOpt, retKind, retBufOpt)
     },
-    LiCallInd(dstOpt, fnPtrV, args, retKind, retBufOpt, isDarwinCAbi) -> {
-      marshalCallArgs(args, isDarwinCAbi);
+    LiCallInd(dstOpt, fnPtrV, args, retKind, retBufOpt, isCAbi) -> {
+      marshalCallArgs(args, isCAbi);
       prepareCallSretX8(retKind, retBufOpt);
       let fpr = loadGp(fnPtrV, regScratch0());
       emitBlr(code, fpr);
@@ -845,20 +857,22 @@ def emitInstruction(inst: LirInst, lastIntCmpOpt: Cell (Option (Int, Int))): Voi
 }
 
 def emitFunctionArm64(
+  spec: TargetSpec,
   fn: LirFn,
   textBaseByteOff: Int,
-  localDefs: Map String Bool,
-  relocsRev: Cell (List MachOReloc)
+  localDefGlobal: Map String Bool,
+  relocsRev: Cell (List ObjReloc)
 ): Vec Int = {
-  let ra = allocateRegisters(fn);
+  let ra = allocateRegistersForTarget(fn, spec.tsTarget);
   let fl = ra.raFrame;
   let code: Vec Int = vecNew();
   let ctx = Arm64FnEmitCtx {
+    afeSpec: spec,
     afeCode: code,
     afeRa: ra,
     afeFrame: fl,
     afeTextBaseOff: textBaseByteOff,
-    afeLocalDefs: localDefs,
+    afeLocalDefGlobal: localDefGlobal,
     afeRelocsRev: relocsRev,
     afePatchesRev: cell Nil,
   };
@@ -873,16 +887,17 @@ def emitFunctionArm64(
     emitSaveCalleeRegs(ra.raUsedCalleeGp, fl.flSavedGpOff, false);
     emitSaveCalleeRegs(ra.raUsedCalleeFp, fl.flSavedFpOff, true);
 
-    // 2. Save incoming x8 sret pointer (if any) and move incoming AAPCS64 / Darwin C ABI parameters
-    match fn.lfSretX8VReg {
+    // 2. Save incoming x8 sret pointer (if any) and move incoming AAPCS64 parameters
+    match fn.lfSretVReg {
       Some(sv) -> commitGp(sv, 8, regScratch0()),
       None -> (),
     };
+    let packNarrow = fn.lfIsCAbi && spec.tsPackNarrowStackArgs;
     let gpArgIdx = cell 0;
     let fpArgIdx = cell 0;
     let inStackOff = cell 0;
     fn.lfParams.forEach(((pv, cak, slotOffOpt)) -> {
-      let pl = placeCallArgKind(@gpArgIdx, @fpArgIdx, @inStackOff, cak, fn.lfIsDarwinCAbi);
+      let pl = placeCallArgKind(@gpArgIdx, @fpArgIdx, @inStackOff, cak, packNarrow);
       gpArgIdx <- pl.apNextGp;
       fpArgIdx <- pl.apNextFp;
       inStackOff <- pl.apNextStackOff;
@@ -960,12 +975,12 @@ def emitFunctionArm64(
         (_, AapFpScalar) -> commitFp(pv, pl.apBaseReg),
         (_, AapStackScalar) -> match callArgRegClass(cak) {
           RcGp -> {
-            let sl = if (fn.lfIsDarwinCAbi) match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 } else 3;
+            let sl = if (packNarrow) match cak { CakArgGp8 -> 0, CakArgGp32 -> 2, _ -> 3 } else 3;
             emitMemLoad(code, sl, false, false, regScratch0(), regFp(), 16 + pl.apStackOff, regScratch1());
             commitGp(pv, regScratch0(), regScratch1())
           },
           _ -> {
-            let sl = if (fn.lfIsDarwinCAbi) match cak { CakArgFp32 -> 2, _ -> 3 } else 3;
+            let sl = if (packNarrow) match cak { CakArgFp32 -> 2, _ -> 3 } else 3;
             emitMemLoad(code, sl, true, false, regFpScratch0(), regFp(), 16 + pl.apStackOff, regScratch0());
             commitFp(pv, regFpScratch0())
           },
@@ -1152,36 +1167,40 @@ def emitFunctionArm64(
 // 3. Whole-Module Assembly (`codegenArm64Module`)
 // ============================================================================
 
-pub def codegenArm64Module(m: LirModule): MachOObjectInput = {
+pub def codegenArm64Module(m: LirModule): ObjModuleInput = {
+  let spec = targetSpecOf(m.lmTarget);
   let textBytes = bytesWithCap(16384);
   let constBytes = bytesWithCap(4096);
   let dataBytes = bytesWithCap(4096);
-  let defsRev: Cell (List MachOSymDef) = cell Nil;
-  let relocsRev: Cell (List MachOReloc) = cell Nil;
+  let bssSize = cell 0;
+  let defsRev: Cell (List ObjSymDef) = cell Nil;
+  let relocsRev: Cell (List ObjReloc) = cell Nil;
 
-  // Build exact set of symbols defined within this Mach-O object so `LiSymAddr`
-  // distinguishes object-local definitions (`ADRP+ADD`) from external imports (GOT `ADRP+LDR`).
-  let localDefs: Map String Bool = mapNew();
-  m.lmFns.forEach((fn: LirFn) -> localDefs.insert(fn.lfName, true));
-  m.lmConsts.forEach((cb: LirConstBlob) -> localDefs.insert(cb.lcbSym, true));
+  // Build exact map of symbols defined within this object (sym -> isGlobal) so `LiSymAddr`
+  // selects direct `ADRP+ADD` vs GOT `ADRP+LDR` via `objSymAddrUsesDirect`.
+  let localDefGlobal: Map String Bool = mapNew();
+  m.lmFns.forEach((fn: LirFn) -> localDefGlobal.insert(fn.lfName, fn.lfGlobal));
+  m.lmConsts.forEach((cb: LirConstBlob) -> localDefGlobal.insert(cb.lcbSym, false));
   m.lmData.forEach((di: LirDataItem) -> match di {
-    LdiZero(sym, _) -> localDefs.insert(sym, true),
-    LdiZeroGlobal(sym, _) -> localDefs.insert(sym, true),
-    LdiStaticClosure(sym, _) -> localDefs.insert(sym, true),
-    LdiRcDescTable(sym, _) -> localDefs.insert(sym, true),
+    LdiZero(sym, _) -> localDefGlobal.insert(sym, false),
+    LdiZeroGlobal(sym, _) -> localDefGlobal.insert(sym, true),
+    LdiStaticClosure(sym, _) -> localDefGlobal.insert(sym, false),
+    LdiRcDescTable(sym, _) -> localDefGlobal.insert(sym, false),
   });
 
-  // 1. Emit all functions into __TEXT,__text
+  // 1. Emit all functions into .text / __TEXT,__text
   m.lmFns.forEach((fn: LirFn) -> {
     let fnOff = textBytes.len();
-    defsRev <- Cons(MachOSymDef {
-      msdName: machoSymName(fn.lfName),
-      msdSect: machoSectText(),
-      msdOff: fnOff,
-      msdGlobal: fn.lfGlobal,
-    }, @defsRev);
-    let words = emitFunctionArm64(fn, fnOff, localDefs, relocsRev);
+    let words = emitFunctionArm64(spec, fn, fnOff, localDefGlobal, relocsRev);
     let nWords = words.len();
+    defsRev <- Cons(ObjSymDef {
+      osdName: objSymName(spec, fn.lfName),
+      osdSect: OsText,
+      osdOff: fnOff,
+      osdSize: nWords * 4,
+      osdGlobal: fn.lfGlobal,
+      osdIsFunc: true,
+    }, @defsRev);
     for (i = 0) {
       if (i < nWords) {
         pushU32Le(textBytes, words.getOr(i, 0));
@@ -1190,98 +1209,119 @@ pub def codegenArm64Module(m: LirModule): MachOObjectInput = {
     }
   });
 
-  // 2. Emit all immutable constants into __TEXT,__const (8-byte aligned)
+  // 2. Emit all immutable constants into .rodata / __TEXT,__const (8-byte aligned)
   m.lmConsts.forEach((cb: LirConstBlob) -> {
     padBytesAlign8(constBytes);
     let baseOff = constBytes.len();
-    defsRev <- Cons(MachOSymDef {
-      msdName: machoSymName(cb.lcbSym),
-      msdSect: machoSectConst(),
-      msdOff: baseOff + cb.lcbPayloadOff,
-      msdGlobal: false,
+    let paySz = cb.lcbBytes.len() - cb.lcbPayloadOff;
+    defsRev <- Cons(ObjSymDef {
+      osdName: objSymName(spec, cb.lcbSym),
+      osdSect: OsConst,
+      osdOff: baseOff + cb.lcbPayloadOff,
+      osdSize: if (paySz > 0) paySz else 0,
+      osdGlobal: false,
+      osdIsFunc: false,
     }, @defsRev);
     constBytes.pushBytes(cb.lcbBytes)
   });
 
-  // 3. Emit all mutable / relocatable data items into __DATA,__data (8-byte aligned)
-  m.lmData.forEach((di: LirDataItem) -> {
-    padBytesAlign8(dataBytes);
-    let baseOff = dataBytes.len();
-    match di {
-      LdiZero(sym, sz) -> {
-        defsRev <- Cons(MachOSymDef {
-          msdName: machoSymName(sym),
-          msdSect: machoSectData(),
-          msdOff: baseOff,
-          msdGlobal: false,
-        }, @defsRev);
-        pushZeros(dataBytes, sz)
-      },
-      LdiZeroGlobal(sym, sz) -> {
-        defsRev <- Cons(MachOSymDef {
-          msdName: machoSymName(sym),
-          msdSect: machoSectData(),
-          msdOff: baseOff,
-          msdGlobal: true,
-        }, @defsRev);
-        pushZeros(dataBytes, sz)
-      },
-      LdiStaticClosure(sym, fnSym) -> {
-        pushU64Le(dataBytes, rcImmortalHeaderWord());
-        let payOff = dataBytes.len();
-        defsRev <- Cons(MachOSymDef {
-          msdName: machoSymName(sym),
-          msdSect: machoSectData(),
-          msdOff: payOff,
-          msdGlobal: false,
-        }, @defsRev);
-        relocsRev <- Cons(MachOReloc {
-          mrSect: machoSectData(),
-          mrOff: payOff,
-          mrSym: machoSymName(fnSym),
-          mrType: machoRelocUnsigned(),
+  // 3. Emit all mutable / relocatable data items into .data / .bss
+  let emitZeroItem = (sym: String, sz: Int, isGlob: Bool) ->
+    if (spec.tsUseBssForZeroData) {
+      let off = machoAlignUp(@bssSize, 3);
+      defsRev <- Cons(ObjSymDef {
+        osdName: objSymName(spec, sym),
+        osdSect: OsBss,
+        osdOff: off,
+        osdSize: sz,
+        osdGlobal: isGlob,
+        osdIsFunc: false,
+      }, @defsRev);
+      bssSize <- off + sz
+    } else {
+      padBytesAlign8(dataBytes);
+      let baseOff = dataBytes.len();
+      defsRev <- Cons(ObjSymDef {
+        osdName: objSymName(spec, sym),
+        osdSect: OsData,
+        osdOff: baseOff,
+        osdSize: sz,
+        osdGlobal: isGlob,
+        osdIsFunc: false,
+      }, @defsRev);
+      pushZeros(dataBytes, sz)
+    };
+
+  m.lmData.forEach((di: LirDataItem) -> match di {
+    LdiZero(sym, sz) -> emitZeroItem(sym, sz, false),
+    LdiZeroGlobal(sym, sz) -> emitZeroItem(sym, sz, true),
+    LdiStaticClosure(sym, fnSym) -> {
+      padBytesAlign8(dataBytes);
+      pushU64Le(dataBytes, rcImmortalHeaderWord());
+      let payOff = dataBytes.len();
+      defsRev <- Cons(ObjSymDef {
+        osdName: objSymName(spec, sym),
+        osdSect: OsData,
+        osdOff: payOff,
+        osdSize: 8,
+        osdGlobal: false,
+        osdIsFunc: false,
+      }, @defsRev);
+      relocsRev <- Cons(ObjReloc {
+        orSect: OsData,
+        orOff: payOff,
+        orSym: objSymName(spec, fnSym),
+        orKind: OrkAbs64,
+        orAddend: 0,
+      }, @relocsRev);
+      pushU64Le(dataBytes, 0)
+    },
+    LdiRcDescTable(sym, entries) -> {
+      padBytesAlign8(dataBytes);
+      let baseOff = dataBytes.len();
+      defsRev <- Cons(ObjSymDef {
+        osdName: objSymName(spec, sym),
+        osdSect: OsData,
+        osdOff: baseOff,
+        osdSize: entries.len() * 24,
+        osdGlobal: false,
+        osdIsFunc: false,
+      }, @defsRev);
+      entries.forEach(((dropSym, visitSym, byteSz)) -> {
+        let dropOff = dataBytes.len();
+        relocsRev <- Cons(ObjReloc {
+          orSect: OsData,
+          orOff: dropOff,
+          orSym: objSymName(spec, dropSym),
+          orKind: OrkAbs64,
+          orAddend: 0,
         }, @relocsRev);
-        pushU64Le(dataBytes, 0)
-      },
-      LdiRcDescTable(sym, entries) -> {
-        defsRev <- Cons(MachOSymDef {
-          msdName: machoSymName(sym),
-          msdSect: machoSectData(),
-          msdOff: baseOff,
-          msdGlobal: false,
-        }, @defsRev);
-        entries.forEach(((dropSym, visitSym, byteSz)) -> {
-          let dropOff = dataBytes.len();
-          relocsRev <- Cons(MachOReloc {
-            mrSect: machoSectData(),
-            mrOff: dropOff,
-            mrSym: machoSymName(dropSym),
-            mrType: machoRelocUnsigned(),
-          }, @relocsRev);
-          pushU64Le(dataBytes, 0);
+        pushU64Le(dataBytes, 0);
 
-          let visitOff = dataBytes.len();
-          relocsRev <- Cons(MachOReloc {
-            mrSect: machoSectData(),
-            mrOff: visitOff,
-            mrSym: machoSymName(visitSym),
-            mrType: machoRelocUnsigned(),
-          }, @relocsRev);
-          pushU64Le(dataBytes, 0);
+        let visitOff = dataBytes.len();
+        relocsRev <- Cons(ObjReloc {
+          orSect: OsData,
+          orOff: visitOff,
+          orSym: objSymName(spec, visitSym),
+          orKind: OrkAbs64,
+          orAddend: 0,
+        }, @relocsRev);
+        pushU64Le(dataBytes, 0);
 
-          pushU32Le(dataBytes, 0);
-          pushU32Le(dataBytes, byteSz)
-        })
-      },
-    }
+        pushU32Le(dataBytes, 0);
+        pushU32Le(dataBytes, byteSz)
+      })
+    },
   });
 
-  MachOObjectInput {
-    moiTextBytes: textBytes,
-    moiConstBytes: constBytes,
-    moiDataBytes: dataBytes,
-    moiInitFuncs: m.lmInitFuncs.map(machoSymName),
-    moiDefs: (@defsRev).listRev(),
-    moiRelocs: (@relocsRev).listRev(),
+  ObjModuleInput {
+    omiTarget: m.lmTarget,
+    omiTextBytes: textBytes,
+    omiConstBytes: constBytes,
+    omiDataBytes: dataBytes,
+    omiBssSize: @bssSize,
+    omiInitFuncs: m.lmInitFuncs.map(s -> objSymName(spec, s)),
+    omiDefs: (@defsRev).listRev(),
+    omiRelocs: (@relocsRev).listRev(),
   }
 }
