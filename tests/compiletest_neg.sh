@@ -14,7 +14,11 @@ CASES_DIR="${CASES_DIR:-tests/cases}"
 ABS_SIDRA="$(realpath "$SIDRA_BIN")"
 ABS_RT="$(realpath "$SIDRA_RUNTIME")"
 
-run_ct() { "$ABS_SIDRA" compiletest --subprocess "$@"; }
+if [ "${COMPILETEST_SUBPROCESS:-0}" = "1" ]; then
+    run_ct() { "$ABS_SIDRA" compiletest --subprocess "$@"; }
+else
+    run_ct() { "$ABS_SIDRA" compiletest "$@"; }
+fi
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_ct_neg.XXXXXX")"
 TMP_DIR="$(realpath "$TMP_DIR")"

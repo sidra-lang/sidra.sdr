@@ -346,7 +346,8 @@ test-compiletest: $(if $(filter $(BUILD_DIR)/sidra2$(EXE_EXT),$(COMPILETEST_SIDR
 	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --check-wired .
 	$(HOST_ENV) CC="$(CC)" "$(COMPILETEST_SIDRA)" verify --protocol --induction --no-project --src-root src verify/compiletest_header_protocol.sdr
 	CC="$(CC)" "$(COMPILETEST_SIDRA)" compiletest --subprocess --dir tests/cases --runtime "$(COMPILETEST_RUNTIME)" -v
-	CC="$(CC)" SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
+	CC="$(CC)" COMPILETEST_SUBPROCESS=1 SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
+	CC="$(CC)" COMPILETEST_SUBPROCESS=0 SIDRA_BIN="$(COMPILETEST_SIDRA)" SIDRA_RUNTIME="$(COMPILETEST_RUNTIME)" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
 
 test-sanitizers: $(BUILD_DIR)/sidra2$(EXE_EXT)
 	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) sh tests/run_sanitizers.sh
