@@ -31,14 +31,14 @@ use sys.proc.{
   pipeTryReadBytes, pipeTryWriteBytes, pipeClose
 }
 use sys.poll.{
-  PollToken, AfterMs, Level,
+  Poller, PollToken, AfterMs, Level,
   pollerNew, pollerClose, pollerRegister, pollerRemove, pollWait, pollEventsNew,
   interestRead, interestWrite, interestWithMode
 }
 use sys.time.monotonicNanos
 use verify.solver.route_kernel.{
   Z3ExchangeDisposition, ZedAcceptAndReuse, ZedAcceptAndRecycle, ZedRejectAndRecycle,
-  decideZ3ExchangeDisposition
+  decideZ3ExchangeDisposition, isStandaloneSentinelFrame
 }
 
 def kMaxQueriesPerWorker: Int = 256
@@ -50,6 +50,7 @@ data Z3Worker {
   zwStdin: Pipe,
   zwStdout: Pipe,
   zwStderr: Pipe,
+  zwPoller: Poller,
   zwEpoch: Int,
   zwQueries: Int,
 }
@@ -82,6 +83,9 @@ pub def newZ3Pool(bin: String, maxIdle: Int): Z3Pool =
   }
 
 def closeZ3Worker(w: Z3Worker): Void = {
+  let _ = pollerRemove(w.zwPoller, w.zwStdout);
+  let _ = pollerRemove(w.zwPoller, w.zwStderr);
+  pollerClose(w.zwPoller);
   pipeClose(w.zwStdin);
   pipeClose(w.zwStdout);
   pipeClose(w.zwStderr);
@@ -111,15 +115,49 @@ def spawnZ3Worker(bin: String): Result Z3Worker String = {
   let cmd = cmdOwnGroup(cmdStdio(command(bin, ["-in", "-smt2"]), Piped, Piped, Piped), true);
   let child = spawn(cmd)?;
   match (childStdin(child), childStdout(child), childStderr(child)) {
-    (Some(pIn), Some(pOut), Some(pErr)) -> Ok(Z3Worker {
-      zwBin: bin,
-      zwChild: child,
-      zwStdin: pIn,
-      zwStdout: pOut,
-      zwStderr: pErr,
-      zwEpoch: 0,
-      zwQueries: 0,
-    }),
+    (Some(pIn), Some(pOut), Some(pErr)) -> match pollerNew() {
+      Err(_) -> {
+        pipeClose(pIn);
+        pipeClose(pOut);
+        pipeClose(pErr);
+        let _ = childSignal(child, SigKill);
+        let _ = childWaitTimeout(child, 200);
+        Err("failed to create solver poller")
+      },
+      Ok(poller) -> {
+        // Bind stdout/stderr to this worker's single lifetime-owned Poller once at creation
+        // so Windows IOCP handles never migrate across Poller instances.
+        let regOk =
+          match pollerRegister(poller, pOut, PollToken(1), interestWithMode(interestRead(), Level)) {
+            Err(_) -> false,
+            Ok(()) -> match pollerRegister(poller, pErr, PollToken(2), interestWithMode(interestRead(), Level)) {
+              Err(_) -> false,
+              Ok(()) -> true,
+            },
+          };
+        if (!regOk) {
+          let _ = pollerRemove(poller, pOut);
+          pollerClose(poller);
+          pipeClose(pIn);
+          pipeClose(pOut);
+          pipeClose(pErr);
+          let _ = childSignal(child, SigKill);
+          let _ = childWaitTimeout(child, 200);
+          Err("failed to register solver pipes on poller")
+        } else {
+          Ok(Z3Worker {
+            zwBin: bin,
+            zwChild: child,
+            zwStdin: pIn,
+            zwStdout: pOut,
+            zwStderr: pErr,
+            zwPoller: poller,
+            zwEpoch: 0,
+            zwQueries: 0,
+          })
+        }
+      },
+    },
     (oIn, oOut, oErr) -> {
       match oIn { Some(p) -> pipeClose(p), None -> () };
       match oOut { Some(p) -> pipeClose(p), None -> () };
@@ -149,9 +187,16 @@ def remainingWaitMs(deadlineNs: Int): Int = {
 def doneMarkerToken(epoch: Int): String =
   "@@SDR_DONE_" + intToStr(epoch) + "@@"
 
-/// Checks whether `outBuf` ends with the quoted or unquoted `doneTok` line.
-/// Returns `Some(suffixByteLenToStrip)` when matched, `None` otherwise.
-def matchDoneTailSuffixLen(outBuf: Bytes, doneTok: String): Option Int = {
+data SentinelFrameMatch {
+  SfmNone,
+  SfmStandalone(Int),
+  SfmMalformedSameLine,
+}
+
+/// Checks whether `outBuf` ends with a standalone quoted or unquoted `doneTok` line
+/// verified by `isStandaloneSentinelFrame`. Rejects same-line concatenation such as
+/// `unsat@@SDR_DONE_2@@\n` immediately via `SfmMalformedSameLine`.
+def matchDoneTailFrame(outBuf: Bytes, doneTok: String): SentinelFrameMatch = {
   let curLen = bytesLen(outBuf);
   let tokLen = strLen(doneTok);
   let tailStart = if (curLen > tokLen + 8) curLen - (tokLen + 8) else 0;
@@ -160,11 +205,20 @@ def matchDoneTailSuffixLen(outBuf: Bytes, doneTok: String): Option Int = {
   let qCrlf = "\"" + doneTok + "\"\r\n";
   let uLf = doneTok + "\n";
   let uCrlf = doneTok + "\r\n";
-  if (strEndsWith(tail, qCrlf)) Some(strLen(qCrlf))
-  else if (strEndsWith(tail, qLf)) Some(strLen(qLf))
-  else if (strEndsWith(tail, uCrlf)) Some(strLen(uCrlf))
-  else if (strEndsWith(tail, uLf)) Some(strLen(uLf))
-  else None
+  let suffLen =
+    if (strEndsWith(tail, qCrlf)) strLen(qCrlf)
+    else if (strEndsWith(tail, qLf)) strLen(qLf)
+    else if (strEndsWith(tail, uCrlf)) strLen(uCrlf)
+    else if (strEndsWith(tail, uLf)) strLen(uLf)
+    else 0;
+  if (suffLen <= 0) SfmNone
+  else {
+    let prevByte =
+      if (curLen > suffLen) strByteAt(tail, (curLen - suffLen) - tailStart - 1)
+      else -1;
+    if (isStandaloneSentinelFrame(true, curLen, suffLen, prevByte)) SfmStandalone(suffLen)
+    else SfmMalformedSameLine
+  }
 }
 
 data ExchangeReport {
@@ -175,192 +229,180 @@ data ExchangeReport {
   erStdoutBody: String,
 }
 
-/// Multiplexed non-blocking stdin-write + stdout/stderr-drain exchange up to `doneTok`.
-/// Always drains `stderr` synchronously after observing `doneTok` on `stdout` so any
-/// diagnostic written before the sentinel is observed deterministically.
+/// Multiplexed non-blocking stdin-write + stdout/stderr-drain exchange up to `doneTok`
+/// using the worker's single lifetime-owned `w.zwPoller` (Windows IOCP safe).
+/// Always drains `stderr` synchronously after observing a standalone `doneTok` line on `stdout`.
 def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: Int): ExchangeReport = {
-  match pollerNew() {
-    Err(_) -> ExchangeReport {
-      erFrameComplete: false,
-      erIoOk: false,
-      erTimedOut: false,
-      erStderrEmpty: true,
-      erStdoutBody: "",
-    },
-    Ok(poller) -> {
-      let regOk =
-        match pollerRegister(poller, w.zwStdout, PollToken(1), interestWithMode(interestRead(), Level)) {
-          Err(_) -> false,
-          Ok(()) -> match pollerRegister(poller, w.zwStderr, PollToken(2), interestWithMode(interestRead(), Level)) {
-            Err(_) -> false,
-            Ok(()) -> match pollerRegister(poller, w.zwStdin, PollToken(3), interestWithMode(interestWrite(), Level)) {
-              Err(_) -> false,
-              Ok(()) -> true,
-            },
+  let poller = w.zwPoller;
+  let totalLen = strLen(payload);
+  let writeOff = cell 0;
+  let stdinReg = cell false;
+  let outBuf = bytesNew();
+  let errSeen = cell false;
+  let readScratch = bytesZeroed(16384);
+  let evs = pollEventsNew(8);
+  let deadlineNs = deadlineNsFromMs(timeoutMs);
+  let done = cell false;
+  let frameComplete = cell false;
+  let ioOk = cell true;
+  let timedOut = cell false;
+  let stdoutBody = cell "";
+
+  let tryWriteProgress = () -> {
+    let writing = cell true;
+    for () {
+      if (@writing && @writeOff < totalLen && !@done) {
+        let off = @writeOff;
+        let rem = totalLen - off;
+        let chunkLen = if (rem > 32768) 32768 else rem;
+        let chunkBuf = bytesFromString(strSlice(payload, off, off + chunkLen));
+        match pipeTryWriteBytes(w.zwStdin, chunkBuf, chunkLen) {
+          Ready(n) if (n > 0) -> {
+            writeOff <- off + n;
+            if (off + n >= totalLen) {
+              if (@stdinReg) {
+                let _ = pollerRemove(poller, w.zwStdin);
+                stdinReg <- false
+              };
+              writing <- false
+            }
+          },
+          Ready(_) -> writing <- false,
+          WouldBlock -> writing <- false,
+          IoErr(_) -> {
+            ioOk <- false;
+            done <- true;
+            writing <- false
           },
         };
-      if (!regOk) {
-        pollerClose(poller);
-        ExchangeReport {
-          erFrameComplete: false,
-          erIoOk: false,
-          erTimedOut: false,
-          erStderrEmpty: true,
-          erStdoutBody: "",
-        }
+        continue()
+      }
+    }
+  };
+
+  let tryDrainStdout = () -> {
+    let reading = cell true;
+    for () {
+      if (@reading && !@done) {
+        match pipeTryReadBytes(w.zwStdout, readScratch, 16384) {
+          Ready(n) if (n > 0) -> {
+            bytesPushSlice(outBuf, readScratch, 0, n);
+            if (@writeOff >= totalLen) {
+              match matchDoneTailFrame(outBuf, doneTok) {
+                SfmStandalone(stripLen) -> {
+                  let bodyEnd = bytesLen(outBuf) - stripLen;
+                  stdoutBody <- if (bodyEnd > 0) bytesSliceToString(outBuf, 0, bodyEnd) else "";
+                  frameComplete <- true;
+                  done <- true;
+                  reading <- false
+                },
+                SfmMalformedSameLine -> {
+                  ioOk <- false;
+                  frameComplete <- false;
+                  done <- true;
+                  reading <- false
+                },
+                SfmNone -> (),
+              }
+            }
+          },
+          Ready(_) -> {
+            // EOF before sentinel: solver process exited unexpectedly.
+            ioOk <- false;
+            done <- true;
+            reading <- false
+          },
+          WouldBlock -> reading <- false,
+          IoErr(_) -> {
+            ioOk <- false;
+            done <- true;
+            reading <- false
+          },
+        };
+        continue()
+      }
+    }
+  };
+
+  let tryDrainStderr = () -> {
+    let reading = cell true;
+    for () {
+      if (@reading) {
+        match pipeTryReadBytes(w.zwStderr, readScratch, 16384) {
+          Ready(n) if (n > 0) -> {
+            errSeen <- true
+          },
+          Ready(_) -> reading <- false,
+          WouldBlock -> reading <- false,
+          IoErr(_) -> {
+            errSeen <- true;
+            ioOk <- false;
+            reading <- false
+          },
+        };
+        continue()
+      }
+    }
+  };
+
+  // Optimistically start writing immediately before registering stdin write interest.
+  tryWriteProgress();
+  if (!@done && @writeOff < totalLen) {
+    match pollerRegister(poller, w.zwStdin, PollToken(3), interestWithMode(interestWrite(), Level)) {
+      Ok(()) -> stdinReg <- true,
+      Err(_) -> {
+        ioOk <- false;
+        done <- true
+      },
+    }
+  };
+  if (!@done) {
+    tryDrainStderr();
+    tryDrainStdout()
+  };
+
+  for () {
+    if (!@done) {
+      let waitMs = remainingWaitMs(deadlineNs);
+      if (waitMs <= 0) {
+        timedOut <- true;
+        done <- true
       } else {
-        let totalLen = strLen(payload);
-        let writeOff = cell 0;
-        let stdinReg = cell true;
-        let outBuf = bytesNew();
-        let errSeen = cell false;
-        let readScratch = bytesZeroed(16384);
-        let evs = pollEventsNew(8);
-        let deadlineNs = deadlineNsFromMs(timeoutMs);
-        let done = cell false;
-        let frameComplete = cell false;
-        let ioOk = cell true;
-        let timedOut = cell false;
-        let stdoutBody = cell "";
-
-        let tryWriteProgress = () -> {
-          let writing = cell true;
-          for () {
-            if (@writing && @writeOff < totalLen && !@done) {
-              let off = @writeOff;
-              let rem = totalLen - off;
-              let chunkLen = if (rem > 32768) 32768 else rem;
-              let chunkBuf = bytesFromString(strSlice(payload, off, off + chunkLen));
-              match pipeTryWriteBytes(w.zwStdin, chunkBuf, chunkLen) {
-                Ready(n) if (n > 0) -> {
-                  writeOff <- off + n;
-                  if (off + n >= totalLen && @stdinReg) {
-                    let _ = pollerRemove(poller, w.zwStdin);
-                    stdinReg <- false;
-                    writing <- false
-                  }
-                },
-                Ready(_) -> writing <- false,
-                WouldBlock -> writing <- false,
-                IoErr(_) -> {
-                  ioOk <- false;
-                  done <- true;
-                  writing <- false
-                },
-              };
-              continue()
-            }
-          }
-        };
-
-        let tryDrainStdout = () -> {
-          let reading = cell true;
-          for () {
-            if (@reading && !@done) {
-              match pipeTryReadBytes(w.zwStdout, readScratch, 16384) {
-                Ready(n) if (n > 0) -> {
-                  bytesPushSlice(outBuf, readScratch, 0, n);
-                  if (@writeOff >= totalLen) {
-                    match matchDoneTailSuffixLen(outBuf, doneTok) {
-                      Some(stripLen) -> {
-                        let bodyEnd = bytesLen(outBuf) - stripLen;
-                        stdoutBody <- if (bodyEnd > 0) bytesSliceToString(outBuf, 0, bodyEnd) else "";
-                        frameComplete <- true;
-                        done <- true;
-                        reading <- false
-                      },
-                      None -> (),
-                    }
-                  }
-                },
-                Ready(_) -> {
-                  // EOF before sentinel: solver process exited unexpectedly.
-                  ioOk <- false;
-                  done <- true;
-                  reading <- false
-                },
-                WouldBlock -> reading <- false,
-                IoErr(_) -> {
-                  ioOk <- false;
-                  done <- true;
-                  reading <- false
-                },
-              };
-              continue()
-            }
-          }
-        };
-
-        let tryDrainStderr = () -> {
-          let reading = cell true;
-          for () {
-            if (@reading) {
-              match pipeTryReadBytes(w.zwStderr, readScratch, 16384) {
-                Ready(n) if (n > 0) -> {
-                  errSeen <- true
-                },
-                Ready(_) -> reading <- false,
-                WouldBlock -> reading <- false,
-                IoErr(_) -> {
-                  errSeen <- true;
-                  ioOk <- false;
-                  reading <- false
-                },
-              };
-              continue()
-            }
-          }
-        };
-
-        // Optimistically start writing immediately before first pollWait.
-        tryWriteProgress();
-        if (!@done) {
-          tryDrainStderr();
-          tryDrainStdout()
-        };
-
-        for () {
-          if (!@done) {
-            let waitMs = remainingWaitMs(deadlineNs);
-            if (waitMs <= 0) {
+        match pollWait(poller, evs, AfterMs(waitMs)) {
+          Err(_) -> {
+            ioOk <- false;
+            done <- true
+          },
+          Ok(0) -> {
+            if (remainingWaitMs(deadlineNs) <= 0) {
               timedOut <- true;
               done <- true
-            } else {
-              match pollWait(poller, evs, AfterMs(waitMs)) {
-                Err(_) -> {
-                  ioOk <- false;
-                  done <- true
-                },
-                Ok(0) -> {
-                  if (remainingWaitMs(deadlineNs) <= 0) {
-                    timedOut <- true;
-                    done <- true
-                  }
-                },
-                Ok(_) -> {
-                  if (@writeOff < totalLen) tryWriteProgress();
-                  if (!@done) tryDrainStderr();
-                  if (!@done) tryDrainStdout()
-                },
-              }
-            };
-            continue()
-          }
-        };
-
-        // Final synchronous stderr drain after sentinel completion so any diagnostic
-        // written before `doneTok` is observed even when stdout stayed continuously readable.
-        tryDrainStderr();
-        pollerClose(poller);
-        ExchangeReport {
-          erFrameComplete: @frameComplete,
-          erIoOk: @ioOk,
-          erTimedOut: @timedOut,
-          erStderrEmpty: !@errSeen,
-          erStdoutBody: @stdoutBody,
+            }
+          },
+          Ok(_) -> {
+            if (@writeOff < totalLen) tryWriteProgress();
+            if (!@done) tryDrainStderr();
+            if (!@done) tryDrainStdout()
+          },
         }
-      }
-    },
+      };
+      continue()
+    }
+  };
+
+  if (@stdinReg) {
+    let _ = pollerRemove(poller, w.zwStdin);
+    stdinReg <- false
+  };
+  // Final synchronous stderr drain after sentinel completion so any diagnostic
+  // written before `doneTok` is observed even when stdout stayed continuously readable.
+  tryDrainStderr();
+  ExchangeReport {
+    erFrameComplete: @frameComplete,
+    erIoOk: @ioOk,
+    erTimedOut: @timedOut,
+    erStderrEmpty: !@errSeen,
+    erStdoutBody: @stdoutBody,
   }
 }
 
@@ -384,6 +426,7 @@ def probeAndSpawnWorker(bin: String): Result (Option Z3Worker) String = {
       zwStdin: w.zwStdin,
       zwStdout: w.zwStdout,
       zwStderr: w.zwStderr,
+      zwPoller: w.zwPoller,
       zwEpoch: 1,
       zwQueries: 0,
     })),
@@ -410,8 +453,10 @@ def releaseActiveSlot(pool: Z3Pool, newSupported: Option (Option Bool)): Void = 
 }
 
 def releaseAndCloseWorker(pool: Z3Pool, w: Z3Worker): Void = {
-  releaseActiveSlot(pool, None);
-  closeZ3Worker(w)
+  // Close & reap worker BEFORE releasing the active slot so `zpsActive + len(zpsIdle) <= zpMaxIdle`
+  // bounds the entire OS process lifetime including teardown.
+  closeZ3Worker(w);
+  releaseActiveSlot(pool, None)
 }
 
 def returnWorkerToPool(pool: Z3Pool, w: Z3Worker, nextQ: Int): Void = {
@@ -421,19 +466,16 @@ def returnWorkerToPool(pool: Z3Pool, w: Z3Worker, nextQ: Int): Void = {
     zwStdin: w.zwStdin,
     zwStdout: w.zwStdout,
     zwStderr: w.zwStderr,
+    zwPoller: w.zwPoller,
     zwEpoch: w.zwEpoch + 1,
     zwQueries: nextQ,
   };
   let st = mvarTake(pool.zpState);
   let nextActive = if (st.zpsActive > 0) st.zpsActive - 1 else 0;
   if (st.zpsClosed || nextActive + len(st.zpsIdle) >= pool.zpMaxIdle) {
-    mvarPut(pool.zpState, Z3PoolState {
-      zpsIdle: st.zpsIdle,
-      zpsActive: nextActive,
-      zpsClosed: st.zpsClosed,
-      zpsSupported: st.zpsSupported,
-    });
-    closeZ3Worker(updated)
+    // Keep active slot reserved until `closeZ3Worker` finishes reaping the process.
+    mvarPut(pool.zpState, st);
+    releaseAndCloseWorker(pool, updated)
   } else {
     mvarPut(pool.zpState, Z3PoolState {
       zpsIdle: Cons(updated, st.zpsIdle),

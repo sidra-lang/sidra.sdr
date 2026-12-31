@@ -173,6 +173,30 @@ def _check_route_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> int
             "  else if (queriesUsed < maxQueries) ZedAcceptAndReuse",
             "  else if (queriesUsed <= maxQueries) ZedAcceptAndReuse",
         ),
+        (
+            "isStandaloneSentinelFrame_allow_same_line",
+            "isStandaloneSentinelFrame",
+            "= suffixMatched && suffixLen >= 1 && suffixLen <= bufLen && (bufLen == suffixLen || prevByte == 10)",
+            "= suffixMatched && suffixLen >= 1 && suffixLen <= bufLen",
+        ),
+        (
+            "isStandaloneSentinelFrame_ignore_suffix_match",
+            "isStandaloneSentinelFrame",
+            "= suffixMatched && suffixLen >= 1 && suffixLen <= bufLen && (bufLen == suffixLen || prevByte == 10)",
+            "= suffixLen >= 1 && suffixLen <= bufLen && (bufLen == suffixLen || prevByte == 10)",
+        ),
+        (
+            "decideGuardedVerifyStep_accept_optimistic_sat",
+            "decideGuardedVerifyStep",
+            "= if (phase == GvpOptimisticGuarded && usedGuardedUf && ansKind == VakSat) GvaRetryStrictUf",
+            "= if (false && phase == GvpOptimisticGuarded && usedGuardedUf && ansKind == VakSat) GvaRetryStrictUf",
+        ),
+        (
+            "decideGuardedVerifyStep_retry_unsat",
+            "decideGuardedVerifyStep",
+            "= if (phase == GvpOptimisticGuarded && usedGuardedUf && ansKind == VakSat) GvaRetryStrictUf",
+            "= if (phase == GvpOptimisticGuarded && usedGuardedUf && (ansKind == VakSat || ansKind == VakUnsat)) GvaRetryStrictUf",
+        ),
     ]
 
     with tempfile.TemporaryDirectory(prefix="sidra_wave1_mut_") as td:
@@ -582,25 +606,251 @@ exec "{z3_bin}" "$@"
         assert r_cap.returncode == 0, f"cap probe failed:\n{r_cap.stdout}\n{r_cap.stderr}"
         d_cap = json.loads(r_cap.stdout)
         assert d_cap["ok"] is True and d_cap["proved"] == 12, d_cap
-        if trace_file.exists():
-            live = 0
-            peak = 0
-            for ln in trace_file.read_text(encoding="utf-8").splitlines():
-                if ln.startswith("+ "):
-                    live += 1
-                    peak = max(peak, live)
-                elif ln.startswith("- "):
-                    live = max(0, live - 1)
-            assert peak <= 8, f"simultaneous pooled z3 -in workers exceeded hard cap 8: peak={peak}"
+        assert trace_file.exists(), "expected pooled z3 -in worker trace file to be recorded"
+        live = 0
+        peak = 0
+        spawns = 0
+        for ln in trace_file.read_text(encoding="utf-8").splitlines():
+            if ln.startswith("+ "):
+                live += 1
+                spawns += 1
+                peak = max(peak, live)
+            elif ln.startswith("- "):
+                live = max(0, live - 1)
+        assert spawns >= 1 and peak <= 8, f"simultaneous pooled z3 -in workers out of bounds: spawns={spawns} peak={peak}"
+
+
+def _check_guarded_uf_bv_fallback_reverify(sidra: str, z3_bin: str) -> None:
+    """R2 P1-1 regression:
+    When primary QF_LIA returns `unknown` and BV fallback returns `sat` on an obligation
+    that omitted domain-guarded UFs, the outer `decideGuardedVerifyStep` state machine MUST
+    re-verify strictly with guarded UFs preserved (`QF_LIA -> unknown -> QF_BV sat -> QF_UFLIA unsat`).
+    """
+    if os.name != "posix":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sidra_wave1_r2_p11_") as td:
+        tmp = Path(td)
+        qf_log = tmp / "qf_seq.log"
+        # Non-interactive wrapper (one-shot transport) that returns `unknown` ONLY for `QF_LIA`
+        # and forwards all other logics (`QF_BV`, `QF_UFLIA`, `QF_AUFBV`) to real Z3.
+        wrapper = tmp / "z3_lia_unk"
+        wrapper.write_text(f"""#!{sys.executable}
+import re, subprocess, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    sys.stdout.write("mock-lia-unknown-z3\\n")
+    sys.exit(0)
+smt_path = sys.argv[-1]
+txt = open(smt_path, "r", encoding="utf-8").read()
+m = re.search(r'\\(set-logic\\s+([A-Z0-9_]+)\\)', txt)
+logic = m.group(1) if m else "NONE"
+with open({str(qf_log)!r}, "a", encoding="utf-8") as f:
+    f.write(logic + "\\n")
+if logic == "QF_LIA":
+    # Handle both singleton and batched scripts cleanly.
+    echos = re.findall(r'\\(echo "(@@SDR_[^"]+@@)"\\)', txt)
+    if echos:
+        for e in echos:
+            sys.stdout.write('"' + e + '"\\n')
+            if e.startswith("@@SDR_CHECK_"):
+                sys.stdout.write("unknown\\n")
+    else:
+        sys.stdout.write("unknown\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+cp = subprocess.run([{z3_bin!r}] + sys.argv[1:], capture_output=True, text=True)
+sys.stdout.write(cp.stdout)
+sys.stderr.write(cp.stderr)
+sys.exit(cp.returncode)
+""", encoding="utf-8", newline="\n")
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+        sf = tmp / "guard_bv_fb.sdr"
+        sf.write_text("""\
+def partialInc(x: Int): Int
+    requires x > 0
+= x + 1
+
+pub verified def congOutOfDomain(x: Int, y: Int, a: Int, b: Int): Int
+    requires x == y && x < 0
+    requires partialInc(x) == a
+    requires partialInc(y) == b
+    ensures r -> a == b
+= 0
+""", encoding="utf-8", newline="\n")
+        r = _run(
+            [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", str(wrapper), str(sf)],
+            env=_clean_cache_env(tmp / "cache"),
+        )
+        assert r.returncode == 1, f"expected precondition failures:\n{r.stdout}\n{r.stderr}"
+        d = json.loads(r.stdout)
+        ens_obs = [ob for ob in d["obligations"] if ob["kind"] == "ensures"]
+        assert len(ens_obs) == 1 and ens_obs[0]["status"] == "proved" and ens_obs[0]["logic"] == "QF_UFLIA", d
+        seq = qf_log.read_text(encoding="utf-8").splitlines()
+        assert "QF_LIA" in seq and "QF_BV" in seq and "QF_UFLIA" in seq, f"expected QF_LIA -> QF_BV -> QF_UFLIA sequence, got {seq}"
+
+
+def _check_same_line_joined_sentinel_rejected(sidra: str) -> None:
+    """R2 P1-2 regression:
+    A streaming `z3 -in` frame with sentinel concatenated on the same line as `unsat`
+    (`unsat@@SDR_DONE_2@@\\n` or `unsat"@@SDR_DONE_2@@"\\n`) MUST be rejected via
+    `isStandaloneSentinelFrame` / `ZedRejectAndRecycle` -> `unknown`, zero `.proved` CAS files.
+    """
+    if os.name != "posix":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sidra_wave1_r2_p12_") as td:
+        tmp = Path(td)
+        bad_sf = tmp / "bad.sdr"
+        bad_sf.write_text("""\
+pub verified def idBad(x: Int): Int
+    ensures r -> r != x
+= x
+""", encoding="utf-8", newline="\n")
+
+        for mode, fmt_line in [
+            ("unquoted_joined", 'sys.stdout.write("unsat" + tok + "\\n")'),
+            ("quoted_joined", 'sys.stdout.write("unsat\\"" + tok + "\\"\\n")'),
+        ]:
+            fake_z3 = tmp / f"z3_{mode}"
+            fake_z3.write_text(f"""#!{sys.executable}
+import re, sys
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    sys.stdout.write("Z3 version 4.15.4 - 64 bit\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+if "-in" not in sys.argv:
+    sys.stdout.write("unknown\\n")
+    sys.stdout.flush()
+    sys.exit(0)
+for line in sys.stdin:
+    m = re.search(r'\\(echo "(@@SDR_DONE_\\d+@@)"\\)', line)
+    if not m:
+        continue
+    tok = m.group(1)
+    if tok == "@@SDR_DONE_0@@":
+        sys.stdout.write('"' + tok + '"\\n')
+    else:
+        {fmt_line}
+    sys.stdout.flush()
+""", encoding="utf-8", newline="\n")
+            fake_z3.chmod(fake_z3.stat().st_mode | stat.S_IXUSR)
+
+            cache_dir = tmp / f"cache_{mode}"
+            cache_dir.mkdir()
+            r = _run(
+                [sidra, "verify", "--no-project", "--json", "--solver", str(fake_z3), str(bad_sf)],
+                env=_clean_cache_env(cache_dir),
+            )
+            assert r.returncode == 1, f"{mode} unexpectedly proved bad.sdr:\n{r.stdout}\n{r.stderr}"
+            d = json.loads(r.stdout)
+            assert d["ok"] is False and d["proved"] == 0 and d["unknown"] >= 1, (mode, d)
+            proved_files = list(cache_dir.rglob("*.proved"))
+            assert len(proved_files) == 0, f"{mode} published CAS proof on malformed same-line sentinel: {proved_files}"
+
+
+def _check_persistent_poller_reuse_and_model_exchange(sidra: str, z3_bin: str) -> None:
+    """R2 P1-3 regression (cross-platform, runs on both POSIX and Windows):
+    Exercises a single persistent `Z3Worker` + lifetime-owned `Poller` across probe,
+    multiple sequential `(reset)` queries, a failing query with `(get-model)` decoding,
+    and large >100 KiB script writes (testing stdin write registration/removal on the same Poller).
+    """
+    with tempfile.TemporaryDirectory(prefix="sidra_wave1_r2_p13_") as td:
+        tmp = Path(td)
+        # Mix 6 valid functions + 1 invalid function (requiring `(get-model)`) + 1 large linear formula.
+        lines = []
+        for idx in range(6):
+            lines.append(
+                f"pub verified def ok_{idx}(x: Int): Int\n"
+                f"    requires x >= 0 && x <= 1000\n"
+                f"    ensures r -> r == x + {idx + 1}\n"
+                f"= x + {idx + 1}\n"
+            )
+        lines.append(
+            "pub verified def badModel(x: Int): Int\n"
+            "    requires x >= 0 && x <= 100\n"
+            "    ensures r -> r < 50\n"
+            "= x + 1\n"
+        )
+        # Large linear formula (>100 KiB SMT payload) to exercise multi-chunk stdin write polling
+        # (registering/removing `zwStdin` on the worker's single lifetime Poller).
+        let_lines = ["    let v0 = x;"]
+        for k in range(1, 220):
+            let_lines.append(f"    let v{k} = if (v{k - 1} >= {k % 17}) v{k - 1} else v{k - 1};")
+        let_lines.append("    v219")
+        lines.append(
+            "pub verified def largeWrite(x: Int): Int\n"
+            "    requires x >= 0 && x <= 100\n"
+            "    ensures r -> r == x\n"
+            "= {\n" + "\n".join(let_lines) + "\n}\n"
+        )
+        sf = tmp / "poller_reuse.sdr"
+        sf.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+        r = _run(
+            [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(sf)],
+            env=_clean_cache_env(tmp / "cache"),
+        )
+        assert r.returncode == 1, f"expected badModel failure:\n{r.stdout}\n{r.stderr}"
+        d = json.loads(r.stdout)
+        assert d["proved"] == 7 and d["failed"] == 1 and d["unknown"] == 0, d
+        failed = [ob for ob in d["obligations"] if ob["status"] == "failed"]
+        assert len(failed) == 1 and failed[0]["fn"] == "badModel" and failed[0].get("counterexample"), failed
+
+        if os.name == "posix":
+            # Verify on POSIX that a single persistent `z3 -in` worker PID actually handles
+            # probe + multiple `(reset)` queries + `(get-model)` on its lifetime Poller.
+            pid_log = tmp / "poller_pids.log"
+            pid_z3 = tmp / "z3_pid_log"
+            pid_z3.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, threading
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    os.execv({z3_bin!r}, [{z3_bin!r}, "--version"])
+pid = os.getpid()
+p = subprocess.Popen([{z3_bin!r}] + sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def fwd_in():
+    for raw in sys.stdin.buffer:
+        s = raw.decode("utf-8", "replace")
+        if "@@SDR_DONE_" in s or "(reset)" in s or "(get-model)" in s:
+            with open({str(pid_log)!r}, "a", encoding="utf-8") as f:
+                f.write(f"{{pid}} {{s.strip()}}\\n")
+        p.stdin.write(raw)
+        p.stdin.flush()
+    p.stdin.close()
+def fwd_out():
+    for raw in p.stdout:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+def fwd_err():
+    for raw in p.stderr:
+        sys.stderr.buffer.write(raw)
+        sys.stderr.buffer.flush()
+ts = [threading.Thread(target=f) for f in (fwd_in, fwd_out, fwd_err)]
+for t in ts: t.start()
+rc = p.wait()
+for t in ts: t.join()
+sys.exit(rc)
+""", encoding="utf-8", newline="\n")
+            pid_z3.chmod(pid_z3.stat().st_mode | stat.S_IXUSR)
+            r2 = _run(
+                [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", str(pid_z3), str(sf)],
+                env=_clean_cache_env(tmp / "cache2"),
+            )
+            assert r2.returncode == 1, f"pid reuse test failed:\n{r2.stdout}\n{r2.stderr}"
+            d2 = json.loads(r2.stdout)
+            assert d2["proved"] == 7 and d2["failed"] == 1 and d2["unknown"] == 0, d2
+            log_txt = pid_log.read_text(encoding="utf-8")
+            assert "(reset)" in log_txt and "(get-model)" in log_txt, f"expected persistent (reset) reuse + (get-model), log:\n{log_txt}"
 
 
 def _check_bv_nia_fallback_and_pinned_bitwuzla(sidra: str, z3_bin: str) -> None:
     """P1-3 regressions:
-      1. `protocol` BV->NIA fallback with unused action parameter (emitted in `modelDecls`)
-         must translate `modelDecls` to `Int` so Z3 returns a valid model and attributes
-         `protocol_step_error` (never `unknown sort 'BitVec'` or bogus `protocol_invariant_violated`).
-      2. `equiv` BV->NIA fallback with unused parameter must translate `modelDecls` to `Int`
-         and decode concrete `inputs`, `fast_result`, and `spec_result`.
+      1. Auto-detected `bitwuzla` (no `--solver` override) returning `unknown` on `bvmul`
+         triggers the real `bitwuzla -> Z3 QF_NIA` fallback in `protocol` with unused action
+         parameter (`modelDecls` translated to `Int`), reporting `protocol_step_error` + trace.
+      2. Auto-detected `bitwuzla` returning `unknown` on `bvmul` triggers the real
+         `bitwuzla -> Z3 QF_NIA` fallback in `equiv` with unused parameter, decoding `inputs`
+         (including `unused`), `fast_result`, and `spec_result`.
       3. Explicitly pinning `--solver <bitwuzla>` must NEVER emit `QF_NIA` or `QF_UFNIA`
          to Bitwuzla even when Bitwuzla returns `unknown` on a non-linear 64-bit obligation.
     """
@@ -614,10 +864,11 @@ def _check_bv_nia_fallback_and_pinned_bitwuzla(sidra: str, z3_bin: str) -> None:
         bw_log = tmp / "bitwuzla_queries.log"
 
         # Mock `bitwuzla` that reports a valid version, logs every input SMT-LIB2 file,
-        # and returns `unknown` so the fallback path is deterministically exercised.
+        # returns `unknown` on `bvmul`, and delegates other queries to real Z3 so auto-detection
+        # exercises the genuine `bitwuzla QF_BV -> unknown -> Z3 QF_NIA` fallback path.
         mock_bw = bw_dir / "bitwuzla"
         mock_bw.write_text(f"""#!{sys.executable}
-import sys
+import subprocess, sys
 if len(sys.argv) >= 2 and sys.argv[1] == "--version":
     sys.stdout.write("0.8.0-mock\\n")
     sys.exit(0)
@@ -628,16 +879,25 @@ except Exception:
     txt = ""
 with open({str(bw_log)!r}, "a", encoding="utf-8") as f:
     f.write("=== QUERY ===\\n" + txt + "\\n")
-sys.stdout.write("unknown\\n")
+if "bvmul" in txt:
+    sys.stdout.write("unknown\\n")
+    sys.exit(0)
+cp = subprocess.run([{z3_bin!r}, "-smt2", smt_path], capture_output=True, text=True)
+sys.stdout.write(cp.stdout)
+sys.stderr.write(cp.stderr)
+sys.exit(cp.returncode)
 """, encoding="utf-8", newline="\n")
         mock_bw.chmod(mock_bw.stat().st_mode | stat.S_IXUSR)
 
-        # Put mock `bitwuzla` ahead of system PATH so auto-detection finds it while `--solver z3` stays primary.
+        # Also place real `z3` in `bw_dir` so omitting `--solver` auto-detects both `z3` and `bitwuzla`.
+        z3_link = bw_dir / "z3"
+        z3_link.symlink_to(z3_bin)
+
         auto_bw_env = _clean_cache_env(tmp / "cache_auto_bw", {
             "PATH": str(bw_dir) + os.pathsep + os.environ.get("PATH", ""),
         })
 
-        # 1. Protocol BV->NIA fallback with unused parameter in `modelDecls`.
+        # 1. Protocol BV->NIA fallback with unused parameter in `modelDecls` (auto-detected bitwuzla!).
         pf = tmp / "fbsafety.sdr"
         pf.write_text("""\
 data St { x: Int }
@@ -654,17 +914,18 @@ pub def protocolStep_mul(s: St, x: Int, unused: Int): St
 }
 """, encoding="utf-8", newline="\n")
         rp = _run(
-            [sidra, "verify", "--no-project", "--no-cache", "--protocol", "--steps", "1", "--json", "--solver", z3_bin, str(pf)],
+            [sidra, "verify", "--no-project", "--no-cache", "--protocol", "--steps", "1", "--json", str(pf)],
             env=auto_bw_env,
         )
         assert rp.returncode == 1, f"protocol fallback unexpectedly passed:\n{rp.stdout}\n{rp.stderr}"
         dp = json.loads(rp.stdout)
         assert dp["ok"] is False and dp["failed"] == 1, dp
         ob = dp["obligations"][0]
+        assert ob["logic"] == "QF_NIA", f"expected QF_NIA fallback logic, got: {ob}"
         assert ob["reason"] == "protocol_step_error", f"expected protocol_step_error, got: {ob}"
         assert dp.get("protocol_counterexample"), f"missing decoded protocol_counterexample: {dp}"
 
-        # 2. Equiv BV->NIA fallback with unused parameter in `modelDecls`.
+        # 2. Equiv BV->NIA fallback with unused parameter in `modelDecls` (auto-detected bitwuzla!).
         ef = tmp / "fbeq.sdr"
         ef.write_text("""\
 pub def spec(x: Int, unused: Int): Int
@@ -676,7 +937,7 @@ pub def fast(x: Int, unused: Int): Int
 = x * x + 1
 """, encoding="utf-8", newline="\n")
         re_res = _run(
-            [sidra, "verify", "--no-project", "--no-cache", "--equiv", "fast=spec", "--json", "--solver", z3_bin, str(ef)],
+            [sidra, "verify", "--no-project", "--no-cache", "--equiv", "fast=spec", "--json", str(ef)],
             env=auto_bw_env,
         )
         assert re_res.returncode == 1, f"equiv fallback unexpectedly passed:\n{re_res.stdout}\n{re_res.stderr}"
@@ -687,6 +948,12 @@ pub def fast(x: Int, unused: Int): Int
         assert pair0["logic"] == "QF_NIA", pair0
         assert pair0.get("inputs") and "x" in pair0["inputs"] and "unused" in pair0["inputs"], pair0
         assert pair0.get("fast_result") is not None and pair0.get("spec_result") is not None, pair0
+
+        # Confirm mock `bitwuzla` actually received QF_BV queries (real auto-detect fallback exercised!).
+        auto_logged = bw_log.read_text(encoding="utf-8")
+        assert auto_logged.count("=== QUERY ===") >= 2 and "(set-logic QF_BV)" in auto_logged, (
+            f"expected auto-detected bitwuzla to receive QF_BV queries before QF_NIA fallback:\n{auto_logged}"
+        )
 
         # 3. Explicitly pinned `--solver <mock_bitwuzla>` must NEVER receive `QF_NIA` or `QF_UFNIA`.
         bw_log.write_text("", encoding="utf-8")
@@ -716,10 +983,13 @@ def test_verify_wave1_smt_engine(sidra: str, z3_bin: str, repo_root: Path) -> No
     _check_protocol_tseitin_counterexample(sidra, z3_bin)
     _check_pool_low_fd_and_wrapper_fallback(sidra, z3_bin)
     _check_pool_stderr_drain_and_hard_cap(sidra, z3_bin)
+    _check_guarded_uf_bv_fallback_reverify(sidra, z3_bin)
+    _check_same_line_joined_sentinel_rejected(sidra)
+    _check_persistent_poller_reuse_and_model_exchange(sidra, z3_bin)
     _check_bv_nia_fallback_and_pinned_bitwuzla(sidra, z3_bin)
     print(
         f"PASS [verify_wave1_smt_engine]: route_kernel mutants ({n_muts}) + bit-exact QF_LIA/QF_NIA wraparound "
-        f"+ COI UF congruence + Tseitin protocol + z3 -in pool stderr/cap + BV->NIA fallback verified"
+        f"+ COI UF congruence/BV-fallback + Tseitin protocol + z3 -in pool Poller/sentinel/stderr/cap + BV->NIA fallback verified"
     )
 
 

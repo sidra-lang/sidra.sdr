@@ -11,12 +11,17 @@ use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strContains, strIndexOfByte, strSplitChar, strJoin, strTrim}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapClear}
 use verify.solver.session.{SolverSession, selectSolver, hasProof, sessionRecordCached, sessionRecordSolved}
-use verify.solver.workers.{Answer, Unsat, Sat, Unknown, InvocationError, prepareSolverQuery, solveWithSessionStats}
+use verify.solver.workers.{
+  Answer, Unsat, Sat, Unknown, InvocationError,
+  classifySolverAnswer, prepareSolverQuery, solveWithSessionStats
+}
 use verify.solver.bv64_nia.{fallbackBvQueryToArith, routeQueryToBitExactArith}
 use verify.solver.route_kernel.{
   UfBindProvenance, UbpPlainAssertion, UbpOpaqueOrPartial, UbpVerifiedCleanUnfold,
   CoiKeepDecision, CkdKeep, CkdDropDeadDef, CkdDropSingleUf,
-  decideCoiAssertionKeep
+  GuardedVerifyPhase, GvpOptimisticGuarded, GvpStrict,
+  GuardedVerifyAction, GvaAcceptFinal, GvaRetryStrictUf,
+  decideCoiAssertionKeep, decideGuardedVerifyStep
 }
 use builtins.isFreestandingMode
 use ast.{
@@ -2860,6 +2865,118 @@ def recordAnswer(
     },
   }
 
+/// Solve a batch of prepared obligations with full direct arithmetic routing + BV/NIA fallback.
+/// Returns `Ok(map[index -> (finalLogic, finalAnswer)])` for every item in `items`.
+def solveRoutedBatchWithFallback(
+  ctx: VerifyCtx,
+  items: List (Int, String, String, String),
+  boundedRun: Bool
+): Result (Map Int (String, Answer)) String = {
+  let pending = cell Nil;
+  let replay = cell Nil;
+  let outMap: Map Int (String, Answer) = mapNew();
+  forEach(items, ((i, origLogic, origBody, origExtra)) -> {
+    let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
+    let bin = selectSolver(ctx.vcSolver, effLogic);
+    let q = prepareSolverQuery(ctx.vcSolver, i, bin, ctx.vcTimeoutMs, effLogic, effBody, effExtra, true, boundedRun);
+    let hit = hasProof(q.proofEntry);
+    if (hit) {
+      sessionRecordCached(ctx.vcSolver, 1);
+      mapInsert(outMap, i, (effLogic, Unsat))
+    } else {
+      pending <- Cons(q, @pending);
+      replay <- Cons((i, origLogic, origBody, origExtra, effLogic, wasRouted), @replay)
+    }
+  });
+  match listRev(@pending) {
+    Nil -> Ok(outMap),
+    pList -> match solveWithSessionStats(ctx.vcSolver, pList, ctx.vcTimeoutMs) {
+      Err(e) -> Err(e),
+      Ok((results, st1)) -> {
+        sessionRecordCached(ctx.vcSolver, st1.ssCached);
+        sessionRecordSolved(ctx.vcSolver, st1.ssSolved);
+        let fbPending = cell Nil;
+        let fbReplay = cell Nil;
+        let fbMap: Map Int (String, Answer) = mapNew();
+        forEach(listRev(@replay), ((i, origLogic, origBody, origExtra, _, wasRouted)) -> {
+          match mapGet(results, i) {
+            Some(Unknown) ->
+              if (wasRouted) {
+                // Direct QF_LIA/QF_NIA returned unknown -> fall back to original bitvector query.
+                let bvBin = selectSolver(ctx.vcSolver, origLogic);
+                let bvQ = prepareSolverQuery(
+                  ctx.vcSolver, i, bvBin, ctx.vcTimeoutMs, origLogic, origBody, origExtra, true, boundedRun
+                );
+                if (hasProof(bvQ.proofEntry)) {
+                  sessionRecordCached(ctx.vcSolver, 1);
+                  mapInsert(fbMap, i, (origLogic, Unsat))
+                } else {
+                  fbPending <- Cons(bvQ, @fbPending);
+                  fbReplay <- Cons((i, origLogic), @fbReplay)
+                }
+              } else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") {
+                match fallbackBvQueryToArith(ctx.vcSolver, origLogic, origBody, origExtra) {
+                  Some((niaLogic, niaBody, niaExtra)) -> {
+                    let niaBin = selectSolver(ctx.vcSolver, niaLogic);
+                    let niaQ = prepareSolverQuery(
+                      ctx.vcSolver, i, niaBin, ctx.vcTimeoutMs, niaLogic, niaBody, niaExtra, true, boundedRun
+                    );
+                    if (hasProof(niaQ.proofEntry)) {
+                      sessionRecordCached(ctx.vcSolver, 1);
+                      mapInsert(fbMap, i, (niaLogic, Unsat))
+                    } else {
+                      fbPending <- Cons(niaQ, @fbPending);
+                      fbReplay <- Cons((i, niaLogic), @fbReplay)
+                    }
+                  },
+                  None -> (),
+                }
+              },
+            _ -> (),
+          }
+        });
+        let fbRes = match listRev(@fbPending) {
+          Nil -> Ok(()),
+          fbList -> match solveWithSessionStats(ctx.vcSolver, fbList, ctx.vcTimeoutMs) {
+            Err(e) -> Err(e),
+            Ok((fres, st2)) -> {
+              sessionRecordCached(ctx.vcSolver, st2.ssCached);
+              sessionRecordSolved(ctx.vcSolver, st2.ssSolved);
+              forEach(@fbReplay, ((fi, fbLogic)) -> match mapGet(fres, fi) {
+                Some(a) -> mapInsert(fbMap, fi, (fbLogic, a)),
+                None -> (),
+              });
+              Ok(())
+            },
+          },
+        };
+        match fbRes {
+          Err(e) -> Err(e),
+          Ok(()) -> {
+            let missingErr: Cell (Option String) = cell None;
+            forEach(listRev(@replay), ((i, _, _, _, effLogic, _)) -> {
+              match mapGet(results, i) {
+                Some(Unknown) -> match mapGet(fbMap, i) {
+                  Some((fbLogic, Unsat)) -> mapInsert(outMap, i, (fbLogic, Unsat)),
+                  Some((fbLogic, Sat(raw))) -> mapInsert(outMap, i, (fbLogic, Sat(raw))),
+                  Some((fbLogic, InvocationError(e))) -> mapInsert(outMap, i, (fbLogic, InvocationError(e))),
+                  _ -> mapInsert(outMap, i, (effLogic, Unknown)),
+                },
+                Some(a) -> mapInsert(outMap, i, (effLogic, a)),
+                None -> missingErr <- Some("missing SMT solver result"),
+              }
+            });
+            match @missingErr {
+              Some(e) -> Err(e),
+              None -> Ok(outMap),
+            }
+          },
+        }
+      },
+    },
+  }
+}
+
 pub def flushPendingObligations(ctx: VerifyCtx): Void = {
   let obs = listRev(@ctx.vcPendingObsRev);
   ctx.vcPendingObsRev <- Nil;
@@ -2867,10 +2984,10 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
     (Nil, _) -> (),
     (_, Some(_)) -> (),
     (_, None) -> {
-      let pending = cell Nil;
-      let replay = cell Nil;
-      let idx = cell 0;
       let boundedRun = @ctx.vcUsedBoundedAdt || ctx.vcBoundAdtDepth > 0;
+      let pass1ItemsRev = cell Nil;
+      let metaRev = cell Nil;
+      let idx = cell 0;
       forEach(obs, (po: PendingOb) -> {
         let st = po.poSt;
         let (origLogic, origBody, origExtra, usedGuardedUf) =
@@ -2879,118 +2996,58 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
             po.poCleanUnfoldedRets, po.poGuardedUnfoldedRets
           );
         let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(po.poApproxSyms, origBody);
-        let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
-        let bin = selectSolver(ctx.vcSolver, effLogic);
-        let q = prepareSolverQuery(ctx.vcSolver, @idx, bin, ctx.vcTimeoutMs, effLogic, effBody, effExtra, true, boundedRun);
-        let hit = hasProof(q.proofEntry);
-        if (hit) sessionRecordCached(ctx.vcSolver, 1)
-        else pending <- Cons(q, @pending);
-        replay <- Cons((po, @idx, origLogic, origBody, origExtra, effLogic, wasRouted, usedGuardedUf, hit, usesUnmodeledCond, usesIncompleteJoin), @replay);
+        pass1ItemsRev <- Cons((@idx, origLogic, origBody, origExtra), @pass1ItemsRev);
+        metaRev <- Cons((po, @idx, usedGuardedUf, usesUnmodeledCond, usesIncompleteJoin), @metaRev);
         idx <- @idx + 1
       });
-      match solveWithSessionStats(ctx.vcSolver, listRev(@pending), ctx.vcTimeoutMs) {
+      let metas = listRev(@metaRev);
+      // Outer Stage 1: full routed + BV/NIA fallback pass with optimistic guarded-UF pruning.
+      match solveRoutedBatchWithFallback(ctx, listRev(@pass1ItemsRev), boundedRun) {
         Err(e) -> ctx.vcSolverErr <- Some(e),
-        Ok((results, st1)) -> {
-          sessionRecordCached(ctx.vcSolver, st1.ssCached);
-          sessionRecordSolved(ctx.vcSolver, st1.ssSolved);
-          let fbPending = cell Nil;
-          let fbReplay = cell Nil;
-          let fbMap = mapNew();
-          forEach(listRev(@replay), ((po, i, origLogic, origBody, origExtra, _, wasRouted, usedGuardedUf, hit, _, _)) -> {
-            if (!hit) {
-              match mapGet(results, i) {
-                Some(Sat(_)) if (usedGuardedUf) -> {
-                  // Re-verify SAT counterexample with domain-guarded UFs preserved so out-of-domain
-                  // partial calls never lose UF congruence.
+        Ok(pass1Map) -> {
+          // Outer Stage 2 (governed by `decideGuardedVerifyStep`): ANY `Sat` verdict — whether
+          // from primary arithmetic routing OR from BV/NIA fallback — that omitted guarded UFs
+          // MUST be strictly re-verified with `guardedUnfoldedRets = mapNew()` before acceptance.
+          let strictItemsRev = cell Nil;
+          forEach(metas, ((po, i, usedGuardedUf, _, _)) -> {
+            match mapGet(pass1Map, i) {
+              Some((_, ans1)) -> match decideGuardedVerifyStep(GvpOptimisticGuarded, usedGuardedUf, classifySolverAnswer(ans1)) {
+                GvaRetryStrictUf -> {
                   let st = po.poSt;
                   let (strictOrigLogic, strictOrigBody, strictOrigExtra, _) =
                     pruneObligationSmtWithCleanUfs(
                       listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars, true,
                       po.poCleanUnfoldedRets, mapNew()
                     );
-                  let (sEffLogic, sEffBody, sEffExtra, _) =
-                    routeQueryToBitExactArith(ctx.vcSolver, strictOrigLogic, strictOrigBody, strictOrigExtra);
-                  let sBin = selectSolver(ctx.vcSolver, sEffLogic);
-                  let sQ = prepareSolverQuery(
-                    ctx.vcSolver, i, sBin, ctx.vcTimeoutMs, sEffLogic, sEffBody, sEffExtra, true, boundedRun
-                  );
-                  if (hasProof(sQ.proofEntry)) {
-                    sessionRecordCached(ctx.vcSolver, 1);
-                    mapInsert(fbMap, i, (sEffLogic, Unsat))
-                  } else {
-                    fbPending <- Cons(sQ, @fbPending);
-                    fbReplay <- Cons((i, sEffLogic), @fbReplay)
-                  }
+                  strictItemsRev <- Cons((i, strictOrigLogic, strictOrigBody, strictOrigExtra), @strictItemsRev)
                 },
-                Some(Unknown) ->
-                  if (wasRouted) {
-                    // Direct QF_LIA/QF_NIA returned unknown -> fall back to original bitvector query.
-                    let bvBin = selectSolver(ctx.vcSolver, origLogic);
-                    let bvQ = prepareSolverQuery(
-                      ctx.vcSolver, i, bvBin, ctx.vcTimeoutMs, origLogic, origBody, origExtra, true, boundedRun
-                    );
-                    if (hasProof(bvQ.proofEntry)) {
-                      sessionRecordCached(ctx.vcSolver, 1);
-                      mapInsert(fbMap, i, (origLogic, Unsat))
-                    } else {
-                      fbPending <- Cons(bvQ, @fbPending);
-                      fbReplay <- Cons((i, origLogic), @fbReplay)
-                    }
-                  } else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") {
-                    match fallbackBvQueryToArith(ctx.vcSolver, origLogic, origBody, origExtra) {
-                      Some((niaLogic, niaBody, niaExtra)) -> {
-                        let niaBin = selectSolver(ctx.vcSolver, niaLogic);
-                        let niaQ = prepareSolverQuery(
-                          ctx.vcSolver, i, niaBin, ctx.vcTimeoutMs, niaLogic, niaBody, niaExtra, true, boundedRun
-                        );
-                        if (hasProof(niaQ.proofEntry)) {
-                          sessionRecordCached(ctx.vcSolver, 1);
-                          mapInsert(fbMap, i, (niaLogic, Unsat))
-                        } else {
-                          fbPending <- Cons(niaQ, @fbPending);
-                          fbReplay <- Cons((i, niaLogic), @fbReplay)
-                        }
-                      },
-                      None -> (),
-                    }
-                  },
-                _ -> (),
-              }
+                GvaAcceptFinal -> (),
+              },
+              None -> (),
             }
           });
-          let fbOk = match @fbPending {
-            Nil -> true,
-            _ -> match solveWithSessionStats(ctx.vcSolver, listRev(@fbPending), ctx.vcTimeoutMs) {
-              Err(e) -> { ctx.vcSolverErr <- Some(e); false },
-              Ok((fres, st2)) -> {
-                sessionRecordCached(ctx.vcSolver, st2.ssCached);
-                sessionRecordSolved(ctx.vcSolver, st2.ssSolved);
-                forEach(@fbReplay, ((fi, fbLogic)) -> match mapGet(fres, fi) {
-                  Some(a) -> mapInsert(fbMap, fi, (fbLogic, a)),
-                  None -> (),
-                });
-                true
-              },
-            },
+          let strictRes = match listRev(@strictItemsRev) {
+            Nil -> Ok(mapNew()),
+            sList -> solveRoutedBatchWithFallback(ctx, sList, boundedRun),
           };
-          if (fbOk) {
-            eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, _, _, _, effLogic, _, usedGuardedUf, hit, usesUnmodeledCond, usesIncompleteJoin)) -> {
-              if (hit) recordAnswer(ctx, po, effLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin)
-              else match mapGet(results, i) {
-                Some(Sat(raw)) if (usedGuardedUf) -> match mapGet(fbMap, i) {
-                  Some((fbLogic, ans2)) -> recordAnswer(ctx, po, fbLogic, ans2, usesUnmodeledCond, usesIncompleteJoin),
-                  None -> recordAnswer(ctx, po, effLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
-                },
-                Some(Unknown) -> match mapGet(fbMap, i) {
-                  Some((fbLogic, Unsat)) -> recordAnswer(ctx, po, fbLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin),
-                  Some((fbLogic, Sat(raw))) -> recordAnswer(ctx, po, fbLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
-                  Some((fbLogic, InvocationError(e))) -> recordAnswer(ctx, po, fbLogic, InvocationError(e), usesUnmodeledCond, usesIncompleteJoin),
-                  _ -> recordAnswer(ctx, po, effLogic, Unknown, usesUnmodeledCond, usesIncompleteJoin),
-                },
-                Some(a) -> recordAnswer(ctx, po, effLogic, a, usesUnmodeledCond, usesIncompleteJoin),
-                None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
-              }
-            })
+          match strictRes {
+            Err(e) -> ctx.vcSolverErr <- Some(e),
+            Ok(strictMap) ->
+              eachWhileNoErr(metas, ctx.vcSolverErr, ((po, i, usedGuardedUf, usesUnmodeledCond, usesIncompleteJoin)) -> {
+                match mapGet(pass1Map, i) {
+                  None -> ctx.vcSolverErr <- Some("missing SMT solver result"),
+                  Some((lg1, ans1)) -> match decideGuardedVerifyStep(GvpOptimisticGuarded, usedGuardedUf, classifySolverAnswer(ans1)) {
+                    GvaRetryStrictUf -> match mapGet(strictMap, i) {
+                      Some((lg2, ans2)) -> match decideGuardedVerifyStep(GvpStrict, false, classifySolverAnswer(ans2)) {
+                        GvaAcceptFinal -> recordAnswer(ctx, po, lg2, ans2, usesUnmodeledCond, usesIncompleteJoin),
+                        GvaRetryStrictUf -> ctx.vcSolverErr <- Some("unexpected retry in strict verification phase"),
+                      },
+                      None -> ctx.vcSolverErr <- Some("missing strict guarded-UF verification result"),
+                    },
+                    GvaAcceptFinal -> recordAnswer(ctx, po, lg1, ans1, usesUnmodeledCond, usesIncompleteJoin),
+                  },
+                }
+              }),
           }
         },
       }
