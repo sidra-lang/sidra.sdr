@@ -1841,4 +1841,67 @@ run_case(
 )
 PYEOF
 
+# 10e. R2 P1 regression: mutually recursive closed helpers with L2 on one branch
+#      must NOT poison `coPureL1ClosedCache` across A/B or B/A specialization queries;
+#      pure control without L2 still specializes both `bigA` and `bigB`.
+"$PYTHON" - "$TMP_DIR/e0_scc_l2_dir" "$ABS_SIDRA_BIN" "$ABS_RUNTIME" "$EXE_EXT" << 'PYEOF'
+import re, subprocess, sys
+from pathlib import Path
+
+out_dir, sidra_bin, runtime_lib, exe_ext = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+out_dir.mkdir(parents=True, exist_ok=True)
+arms46 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(46))
+
+def run_scc(tag, leaf_expr, body_expr, exp_a, exp_b, exp_out):
+    src = f"""use std.str.intToStr
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+def localStop(n: Int): Int / Stop = if (n < 0) localStop(n + 1) else if (n % 2 == 0) Stop.stop() else n
+pub def finishL2(n: Int): Int = match localStop(n) {{
+    v -> v,
+    effect Stop.stop() -> 7,
+}}
+def cycleA(n: Int): Int = if (n > 0) cycleB(n - 1) else {leaf_expr}
+def cycleB(n: Int): Int = if (n > 0) cycleA(n - 1) else 0
+def bigA(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms46}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else bigA(n - 1, tag + 1, acc + bias + cycleA(2) + Step.step(n))
+}}
+def bigB(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms46}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else bigB(n - 1, tag + 1, acc + bias + cycleB(3) + Step.step(n))
+}}
+pub def runEntry(n: Int, t: Int): Int =
+    match ({body_expr}) {{ effect Step.step(x) -> resume(x + 1) }}
+def main(): Void = printLn(intToStr(runEntry(4, 1)))
+"""
+    sdr = out_dir / f"{tag}.sdr"
+    ll = out_dir / f"{tag}.ll"
+    exe = out_dir / f"{tag}{exe_ext}"
+    sdr.write_text(src, encoding="utf-8")
+    subprocess.run([sidra_bin, "build", "--no-project", "--no-cache", "-O2", "-e", "-o", str(ll), str(sdr)], check=True)
+    ir = ll.read_text(encoding="utf-8")
+    na = len(re.findall(r'^define [^\n]*@"?__sdr_fn_bigA\$effspec\$[^"\s(]*"?\(', ir, re.M))
+    nb = len(re.findall(r'^define [^\n]*@"?__sdr_fn_bigB\$effspec\$[^"\s(]*"?\(', ir, re.M))
+    assert na == exp_a and nb == exp_b, f"scc/{tag}: expected bigA={exp_a}, bigB={exp_b}, got bigA={na}, bigB={nb}"
+    subprocess.run([sidra_bin, "build", "--no-project", "--no-cache", "--runtime", runtime_lib, "-O2", "-o", str(exe), str(sdr)], check=True)
+    got = subprocess.check_output([str(exe)], text=True).strip()
+    assert got == exp_out, f"scc/{tag}: expected output {exp_out}, got {got}"
+
+run_scc("l2_A",    "finishL2(n)", "bigA(n, t, 0)",                  0, 0, "352")
+run_scc("l2_B",    "finishL2(n)", "bigB(n, t, 0)",                  0, 0, "352")
+run_scc("l2_AB",   "finishL2(n)", "bigA(n, t, 0) + bigB(n, t, 0)",  0, 0, "704")
+run_scc("l2_BA",   "finishL2(n)", "bigB(n, t, 0) + bigA(n, t, 0)",  0, 0, "704")
+run_scc("pure_AB", "7",           "bigA(n, t, 0) + bigB(n, t, 0)",  1, 1, "704")
+print("PASS [e0_scc_l2_closed_cache_guard]")
+PYEOF
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
