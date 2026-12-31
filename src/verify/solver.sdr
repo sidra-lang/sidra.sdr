@@ -12,8 +12,12 @@ use std.str.{intToStr, floatToStr, parseFloat, strStartsWith, strContains, strIn
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapClear}
 use verify.solver.session.{SolverSession, selectSolver, hasProof, sessionRecordCached, sessionRecordSolved}
 use verify.solver.workers.{Answer, Unsat, Sat, Unknown, InvocationError, prepareSolverQuery, solveWithSessionStats}
-use verify.solver.bv64_nia.{bv64QueryToNia, routeQueryToBitExactArith}
-use verify.solver.route_kernel.{CoiKeepDecision, CkdKeep, CkdDropDeadDef, CkdDropSingleUf, decideCoiAssertionKeep}
+use verify.solver.bv64_nia.{fallbackBvQueryToArith, routeQueryToBitExactArith}
+use verify.solver.route_kernel.{
+  UfBindProvenance, UbpPlainAssertion, UbpOpaqueOrPartial, UbpVerifiedCleanUnfold,
+  CoiKeepDecision, CkdKeep, CkdDropDeadDef, CkdDropSingleUf,
+  decideCoiAssertionKeep
+}
 use builtins.isFreestandingMode
 use ast.{
   Span,
@@ -425,6 +429,8 @@ pub data PendingOb {
   poExtraHint: Option String,
   poApproxSyms: Map String String,
   poSymTypes: Map String Type,
+  poCleanUnfoldedRets: Map String Bool,
+  poGuardedUnfoldedRets: Map String Bool,
 }
 // Immutable body facts shared across proof attempts. The changing proof
 // gates (safety and termination) are deliberately kept out of this record.
@@ -820,6 +826,10 @@ pub data VerifyCtx {
   vcAutoSummaries: Map String AutoFnSummary,
   vcNextSym: Cell Int,
   vcSymTypes: Map String Type,
+  vcCleanUnfoldedRets: Map String Bool,
+  vcGuardedUnfoldedRets: Map String Bool,
+  vcOpaqueCallCount: Cell Int,
+  vcGuardedCallCount: Cell Int,
   vcHideUserVars: Bool,
   vcPendingObsRev: Cell (List PendingOb),
   vcResultsRev: Cell (List ObResult),
@@ -884,7 +894,10 @@ def ctxUpdateScope(
   vcAdtDepths: ctx.vcAdtDepths,
   vcStrictEquivCalls: ctx.vcStrictEquivCalls,
   vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
-  vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
+  vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes,
+  vcCleanUnfoldedRets: ctx.vcCleanUnfoldedRets, vcGuardedUnfoldedRets: ctx.vcGuardedUnfoldedRets,
+  vcOpaqueCallCount: ctx.vcOpaqueCallCount, vcGuardedCallCount: ctx.vcGuardedCallCount,
+  vcHideUserVars: ctx.vcHideUserVars, vcPendingObsRev: ctx.vcPendingObsRev,
   vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
 }
 pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx =
@@ -916,7 +929,10 @@ pub def ctxHideUserVars(ctx: VerifyCtx): VerifyCtx =
     vcAdtDepths: ctx.vcAdtDepths,
     vcStrictEquivCalls: ctx.vcStrictEquivCalls,
     vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
-    vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes, vcHideUserVars: true,
+    vcNextSym: ctx.vcNextSym, vcSymTypes: ctx.vcSymTypes,
+    vcCleanUnfoldedRets: ctx.vcCleanUnfoldedRets, vcGuardedUnfoldedRets: ctx.vcGuardedUnfoldedRets,
+    vcOpaqueCallCount: ctx.vcOpaqueCallCount, vcGuardedCallCount: ctx.vcGuardedCallCount,
+    vcHideUserVars: true,
     vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
   }
@@ -961,7 +977,10 @@ pub def ctxFreshForUnit(ctx: VerifyCtx): VerifyCtx = VerifyCtx {
   vcAdtDepths: mapNew(),
   vcStrictEquivCalls: ctx.vcStrictEquivCalls,
   vcInAutoProbe: ctx.vcInAutoProbe, vcAutoSummaries: ctx.vcAutoSummaries,
-  vcNextSym: cell 0, vcSymTypes: mapNew(), vcHideUserVars: false,
+  vcNextSym: cell 0, vcSymTypes: mapNew(),
+  vcCleanUnfoldedRets: mapNew(), vcGuardedUnfoldedRets: mapNew(),
+  vcOpaqueCallCount: cell 0, vcGuardedCallCount: cell 0,
+  vcHideUserVars: false,
   vcPendingObsRev: ctx.vcPendingObsRev,
   vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
 }
@@ -1970,13 +1989,15 @@ def containsRealDecimalLit(s: String): Bool = {
   @found
 }
 
-pub def pruneObligationSmtEx(
+pub def pruneObligationSmtWithCleanUfs(
   declsIn: List SmtDecl,
   pathIn: List String,
   goalExpr: String,
   userVars: List (String, String),
-  allowUfPrune: Bool
-): (String, String, String) = {
+  allowUfPrune: Bool,
+  cleanUnfoldedRets: Map String Bool,
+  guardedUnfoldedRets: Map String Bool
+): (String, String, String, Bool) = {
   let constDecls: Map String Bool = mapNew();
   forEach(declsIn, d -> match d {
     SmtDeclConst(sym, _) -> mapInsert(constDecls, sym, true),
@@ -1996,9 +2017,7 @@ pub def pruneObligationSmtEx(
   let symTokCounts: Map String Int = mapNew();
   let defOwners: Map String (List Int) = mapNew();
   let ufOwners: Map String (List Int) = mapNew();
-  let nonUfDefKeys: Map String Bool = mapNew();
   let ufBindCount: Map String Int = mapNew();
-  let ufBindKeyArr: MutArray String = arrayNew(nPath, "");
 
   let bumpSym = (k: String, delta: Int) -> {
     let prev = match mapGet(symTokCounts, k) { Some(c) -> c, None -> 0 };
@@ -2014,7 +2033,7 @@ pub def pruneObligationSmtEx(
     let tokList = collectSmtSymsInStr(p);
     arraySet(symsArr, i, tokList);
     forEach(tokList, ((k, c)) -> bumpSym(k, c));
-    let (guardPref, lhsOpt, ufOpt) = extractGuardedDefAndUf(p);
+    let (_, lhsOpt, ufOpt) = extractGuardedDefAndUf(p);
     match lhsOpt {
       Some(lhs) -> {
         arraySet(defLhsArr, i, Some(lhs));
@@ -2023,14 +2042,7 @@ pub def pruneObligationSmtEx(
         let inRhs = @localCnt > 1;
         arraySet(defInRhsArr, i, inRhs);
         let prevOwn = match mapGet(defOwners, lhs) { Some(xs) -> xs, None -> Nil };
-        mapInsert(defOwners, lhs, Cons(i, prevOwn));
-        let defKey = guardPref + "\n" + lhs;
-        match ufOpt {
-          None if (!inRhs && !strContains(p, "bvmul") && !strContains(p, "bvsdiv") && !strContains(p, "bvsrem")) ->
-            mapInsert(nonUfDefKeys, defKey, true),
-          Some(_) -> arraySet(ufBindKeyArr, i, defKey),
-          _ -> (),
-        }
+        mapInsert(defOwners, lhs, Cons(i, prevOwn))
       },
       None -> (),
     };
@@ -2047,22 +2059,39 @@ pub def pruneObligationSmtEx(
     idx <- i + 1
   });
 
-  // Global check: a pure helper UF `__uf_fn_f` is completely unfolded in this obligation iff:
-  //   1. every occurrence of `__uf_fn_f` across `pathIn` + `goalExpr` is a guarded binding `(=> g (= rsym (__uf_fn_f ...)))`
-  //      (so `totalTokCount[__uf_fn_f] == ufBindCount[__uf_fn_f]`), AND
-  //   2. every such binding's `(g, rsym)` ALSO has a matching-guard non-UF unfolded definition `(=> g (= rsym body))`.
+  // Explicit provenance check (zero syntactic shape-guessing): a pure helper UF `__uf_fn_f`
+  // receives `UbpVerifiedCleanUnfold` iff:
+  //   1. every occurrence of `__uf_fn_f` across `pathIn` + `goalExpr` is a binding `(=> g (= rsym (__uf_fn_f ...)))`
+  //      (`totalTokCount[__uf_fn_f] == ufBindCount[__uf_fn_f]`), AND
+  //   2. every such binding's `rsym` was explicitly recorded in `cleanUnfoldedRets` (unconditional)
+  //      or `guardedUnfoldedRets` (domain-guarded by `requires`) by `evalCall`.
+  // When any multi-occurrence UF relies on `guardedUnfoldedRets`, `usedGuardedUfPrune` is returned as
+  // `true` so callers verify any `SAT` counterexample with guarded UFs preserved (preserving full
+  // congruence even for out-of-domain partial calls while keeping `UNSAT` 100% sound and fast).
   let ufAllUnfoldedMap: Map String Bool = mapNew();
+  let usedGuardedUfPrune = cell false;
   if (allowUfPrune) {
     forEach(mapKeys(ufOwners), ufSym -> {
       let totalTok = match mapGet(symTokCounts, ufSym) { Some(c) -> c, None -> 0 };
       let bindCnt = match mapGet(ufBindCount, ufSym) { Some(c) -> c, None -> 0 };
       if (bindCnt > 0 && totalTok == bindCnt) {
         let idxs = match mapGet(ufOwners, ufSym) { Some(xs) -> xs, None -> Nil };
-        let allUnf = all(idxs, j -> {
-          let dk = arrayGet(ufBindKeyArr, j);
-          strLen(dk) > 0 && mapContains(nonUfDefKeys, dk)
+        let allStrict = all(idxs, j -> match arrayGet(defLhsArr, j) {
+          Some(lhs) -> mapContains(cleanUnfoldedRets, lhs),
+          None -> false,
         });
-        if (allUnf) mapInsert(ufAllUnfoldedMap, ufSym, true)
+        if (allStrict) {
+          mapInsert(ufAllUnfoldedMap, ufSym, true)
+        } else {
+          let allGuarded = all(idxs, j -> match arrayGet(defLhsArr, j) {
+            Some(lhs) -> mapContains(cleanUnfoldedRets, lhs) || mapContains(guardedUnfoldedRets, lhs),
+            None -> false,
+          });
+          if (allGuarded) {
+            mapInsert(ufAllUnfoldedMap, ufSym, true);
+            if (bindCnt > 1) usedGuardedUfPrune <- true
+          }
+        }
       }
     })
   };
@@ -2080,15 +2109,14 @@ pub def pruneObligationSmtEx(
       ),
       None -> (false, false, false, false, 0),
     };
-    let (isUf, ufCnt, ufAllUnf) = match ufOpt {
+    let (ufProv, ufCnt) = match ufOpt {
       Some(ufSym) -> (
-        true,
-        match mapGet(symTokCounts, ufSym) { Some(c) -> if (c < 0) 0 else c, None -> 0 },
-        mapContains(ufAllUnfoldedMap, ufSym)
+        if (mapContains(ufAllUnfoldedMap, ufSym)) UbpVerifiedCleanUnfold else UbpOpaqueOrPartial,
+        match mapGet(symTokCounts, ufSym) { Some(c) -> if (c < 0) 0 else c, None -> 0 }
       ),
-      None -> (false, 0, false),
+      None -> (UbpPlainAssertion, 0),
     };
-    decideCoiAssertionKeep(isDef, isUf, allowUfPrune, lhsDecl, lhsUser, lhsInRhs, lhsCnt, ufCnt, ufAllUnf)
+    decideCoiAssertionKeep(isDef, ufProv, allowUfPrune, lhsDecl, lhsUser, lhsInRhs, lhsCnt, ufCnt)
   };
 
   // O(N) backward worklist eliminating tautological dead definitions & single-use UF bindings.
@@ -2207,8 +2235,19 @@ pub def pruneObligationSmtEx(
     else "QF_BV";
   let b = bytesNew();
   emitDeclsAndPath(b, listRev(@declsRev), pathOut, goalExpr);
-  (logic, bytesToString(b), bytesToString(modelDecls))
+  (logic, bytesToString(b), bytesToString(modelDecls), @usedGuardedUfPrune)
 }
+pub def pruneObligationSmtEx(
+  declsIn: List SmtDecl,
+  pathIn: List String,
+  goalExpr: String,
+  userVars: List (String, String),
+  allowUfPrune: Bool
+): (String, String, String) = {
+  let (lg, bd, md, _) = pruneObligationSmtWithCleanUfs(declsIn, pathIn, goalExpr, userVars, allowUfPrune, mapNew(), mapNew());
+  (lg, bd, md)
+}
+
 pub def pruneObligationSmt(
   declsIn: List SmtDecl,
   pathIn: List String,
@@ -2834,7 +2873,11 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
       let boundedRun = @ctx.vcUsedBoundedAdt || ctx.vcBoundAdtDepth > 0;
       forEach(obs, (po: PendingOb) -> {
         let st = po.poSt;
-        let (origLogic, origBody, origExtra) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars);
+        let (origLogic, origBody, origExtra, usedGuardedUf) =
+          pruneObligationSmtWithCleanUfs(
+            listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars, true,
+            po.poCleanUnfoldedRets, po.poGuardedUnfoldedRets
+          );
         let (usesUnmodeledCond, usesIncompleteJoin) = findPrunedApproxReasons(po.poApproxSyms, origBody);
         let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
         let bin = selectSolver(ctx.vcSolver, effLogic);
@@ -2842,7 +2885,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
         let hit = hasProof(q.proofEntry);
         if (hit) sessionRecordCached(ctx.vcSolver, 1)
         else pending <- Cons(q, @pending);
-        replay <- Cons((po, @idx, origLogic, origBody, origExtra, effLogic, wasRouted, hit, usesUnmodeledCond, usesIncompleteJoin), @replay);
+        replay <- Cons((po, @idx, origLogic, origBody, origExtra, effLogic, wasRouted, usedGuardedUf, hit, usesUnmodeledCond, usesIncompleteJoin), @replay);
         idx <- @idx + 1
       });
       match solveWithSessionStats(ctx.vcSolver, listRev(@pending), ctx.vcTimeoutMs) {
@@ -2853,9 +2896,32 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
           let fbPending = cell Nil;
           let fbReplay = cell Nil;
           let fbMap = mapNew();
-          forEach(listRev(@replay), ((_, i, origLogic, origBody, origExtra, _, wasRouted, hit, _, _)) -> {
+          forEach(listRev(@replay), ((po, i, origLogic, origBody, origExtra, _, wasRouted, usedGuardedUf, hit, _, _)) -> {
             if (!hit) {
               match mapGet(results, i) {
+                Some(Sat(_)) if (usedGuardedUf) -> {
+                  // Re-verify SAT counterexample with domain-guarded UFs preserved so out-of-domain
+                  // partial calls never lose UF congruence.
+                  let st = po.poSt;
+                  let (strictOrigLogic, strictOrigBody, strictOrigExtra, _) =
+                    pruneObligationSmtWithCleanUfs(
+                      listRev(st.stDecls), listRev(st.stPath), po.poGoal, st.stUserVars, true,
+                      po.poCleanUnfoldedRets, mapNew()
+                    );
+                  let (sEffLogic, sEffBody, sEffExtra, _) =
+                    routeQueryToBitExactArith(ctx.vcSolver, strictOrigLogic, strictOrigBody, strictOrigExtra);
+                  let sBin = selectSolver(ctx.vcSolver, sEffLogic);
+                  let sQ = prepareSolverQuery(
+                    ctx.vcSolver, i, sBin, ctx.vcTimeoutMs, sEffLogic, sEffBody, sEffExtra, true, boundedRun
+                  );
+                  if (hasProof(sQ.proofEntry)) {
+                    sessionRecordCached(ctx.vcSolver, 1);
+                    mapInsert(fbMap, i, (sEffLogic, Unsat))
+                  } else {
+                    fbPending <- Cons(sQ, @fbPending);
+                    fbReplay <- Cons((i, sEffLogic), @fbReplay)
+                  }
+                },
                 Some(Unknown) ->
                   if (wasRouted) {
                     // Direct QF_LIA/QF_NIA returned unknown -> fall back to original bitvector query.
@@ -2871,11 +2937,11 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                       fbReplay <- Cons((i, origLogic), @fbReplay)
                     }
                   } else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") {
-                    match bv64QueryToNia(origBody) {
-                      Some((niaLogic, niaBody)) -> {
+                    match fallbackBvQueryToArith(ctx.vcSolver, origLogic, origBody, origExtra) {
+                      Some((niaLogic, niaBody, niaExtra)) -> {
                         let niaBin = selectSolver(ctx.vcSolver, niaLogic);
                         let niaQ = prepareSolverQuery(
-                          ctx.vcSolver, i, niaBin, ctx.vcTimeoutMs, niaLogic, niaBody, origExtra, true, boundedRun
+                          ctx.vcSolver, i, niaBin, ctx.vcTimeoutMs, niaLogic, niaBody, niaExtra, true, boundedRun
                         );
                         if (hasProof(niaQ.proofEntry)) {
                           sessionRecordCached(ctx.vcSolver, 1);
@@ -2908,9 +2974,13 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
             },
           };
           if (fbOk) {
-            eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, _, _, _, effLogic, _, hit, usesUnmodeledCond, usesIncompleteJoin)) -> {
+            eachWhileNoErr(listRev(@replay), ctx.vcSolverErr, ((po, i, _, _, _, effLogic, _, usedGuardedUf, hit, usesUnmodeledCond, usesIncompleteJoin)) -> {
               if (hit) recordAnswer(ctx, po, effLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin)
               else match mapGet(results, i) {
+                Some(Sat(raw)) if (usedGuardedUf) -> match mapGet(fbMap, i) {
+                  Some((fbLogic, ans2)) -> recordAnswer(ctx, po, fbLogic, ans2, usesUnmodeledCond, usesIncompleteJoin),
+                  None -> recordAnswer(ctx, po, effLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
+                },
                 Some(Unknown) -> match mapGet(fbMap, i) {
                   Some((fbLogic, Unsat)) -> recordAnswer(ctx, po, fbLogic, Unsat, usesUnmodeledCond, usesIncompleteJoin),
                   Some((fbLogic, Sat(raw))) -> recordAnswer(ctx, po, fbLogic, Sat(raw), usesUnmodeledCond, usesIncompleteJoin),
@@ -2948,6 +3018,8 @@ pub def dischargeObligation(
       poExtraHint: extraHint,
       poApproxSyms: ctx.vcApproxSyms,
       poSymTypes: ctx.vcSymTypes,
+      poCleanUnfoldedRets: ctx.vcCleanUnfoldedRets,
+      poGuardedUnfoldedRets: ctx.vcGuardedUnfoldedRets,
     }, @ctx.vcPendingObsRev),
   }
 pub def dischargeOptGoal(

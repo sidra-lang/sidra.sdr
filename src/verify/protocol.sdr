@@ -57,11 +57,11 @@ use verify.solver.{
   stWithVars, stWithDeclsAndPath, stWithPath, stWithDeclsPathUsers, stWithData,
   stAddCompleteStr,
   smtNot,
-  pruneObligationSmtEx, parseSmtModelTyped, flushPendingObligations
+  pruneObligationSmtEx, pruneObligationSmtWithCleanUfs, parseSmtModelTyped, flushPendingObligations
 }
 use verify.solver.session.{selectSolver, hasProof, sessionRecordCached, sessionRecordSolved}
 use verify.solver.workers.{Answer, Unsat, Sat, Unknown, InvocationError, prepareSolverQuery, solveWithSessionStats, solveCheckOnlyWithSessionStats}
-use verify.solver.bv64_nia.{bv64QueryToNia, routeQueryToBitExactArith}
+use verify.solver.bv64_nia.{fallbackBvQueryToArith, routeQueryToBitExactArith}
 use verify.analysis.{
   isModeledValueType, smtRepSortForType, addTypeRangeInvariants,
   guardImplies, equateCompositeUnderGuard, projectCompositeField,
@@ -1734,37 +1734,51 @@ def queryBmcEx(
   cacheAllowed: Bool,
   allowUfPrune: Bool
 ): Result (String, Answer) String = {
-  let (origLogic, origBody, origExtra) = pruneObligationSmtEx(listRev(declsRev), listRev(pathRev), goalExpr, userVars, allowUfPrune);
-  let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
-  let runOnce = (lg: String, bd: String, ex: String) -> {
-    let bin = selectSolver(ctx.vcSolver, lg);
-    let q = prepareSolverQuery(ctx.vcSolver, 0, bin, ctx.vcTimeoutMs, lg, bd, ex, cacheAllowed, false);
-    if (hasProof(q.proofEntry)) {
-      sessionRecordCached(ctx.vcSolver, 1);
-      Ok((lg, Unsat))
-    } else {
-      match solveWithSessionStats(ctx.vcSolver, [q], ctx.vcTimeoutMs) {
-        Err(e) -> Err(e),
-        Ok((results, st)) -> {
-          sessionRecordCached(ctx.vcSolver, st.ssCached);
-          sessionRecordSolved(ctx.vcSolver, st.ssSolved);
-          match mapGet(results, 0) {
-            Some(InvocationError(e)) -> Err(e),
-            Some(ans) -> Ok((lg, ans)),
-            None -> Err("missing SMT solver result for protocol check"),
-          }
-        },
+  let runWithGuarded = (guardedMap: Map String Bool) -> {
+    let (origLogic, origBody, origExtra, usedGuardedUf) =
+      pruneObligationSmtWithCleanUfs(
+        listRev(declsRev), listRev(pathRev), goalExpr, userVars, allowUfPrune,
+        ctx.vcCleanUnfoldedRets, guardedMap
+      );
+    let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
+    let runOnce = (lg: String, bd: String, ex: String) -> {
+      let bin = selectSolver(ctx.vcSolver, lg);
+      let q = prepareSolverQuery(ctx.vcSolver, 0, bin, ctx.vcTimeoutMs, lg, bd, ex, cacheAllowed, false);
+      if (hasProof(q.proofEntry)) {
+        sessionRecordCached(ctx.vcSolver, 1);
+        Ok((lg, Unsat))
+      } else {
+        match solveWithSessionStats(ctx.vcSolver, [q], ctx.vcTimeoutMs) {
+          Err(e) -> Err(e),
+          Ok((results, st)) -> {
+            sessionRecordCached(ctx.vcSolver, st.ssCached);
+            sessionRecordSolved(ctx.vcSolver, st.ssSolved);
+            match mapGet(results, 0) {
+              Some(InvocationError(e)) -> Err(e),
+              Some(ans) -> Ok((lg, ans)),
+              None -> Err("missing SMT solver result for protocol check"),
+            }
+          },
+        }
       }
-    }
+    };
+    let res = match runOnce(effLogic, effBody, effExtra) {
+      Ok((_, Unknown)) ->
+        if (wasRouted) runOnce(origLogic, origBody, origExtra)
+        else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") match fallbackBvQueryToArith(ctx.vcSolver, origLogic, origBody, origExtra) {
+          Some((niaLogic, niaBody, niaExtra)) -> runOnce(niaLogic, niaBody, niaExtra),
+          None -> Ok((effLogic, Unknown)),
+        } else Ok((effLogic, Unknown)),
+      other -> other,
+    };
+    (res, usedGuardedUf)
   };
-  match runOnce(effLogic, effBody, effExtra) {
-    Ok((_, Unknown)) ->
-      if (wasRouted) runOnce(origLogic, origBody, origExtra)
-      else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") match bv64QueryToNia(origBody) {
-        Some((niaLogic, niaBody)) -> runOnce(niaLogic, niaBody, origExtra),
-        None -> Ok((effLogic, Unknown)),
-      } else Ok((effLogic, Unknown)),
-    other -> other,
+  match runWithGuarded(ctx.vcGuardedUnfoldedRets) {
+    (Ok((_, Sat(_))), true) -> {
+      let (res2, _) = runWithGuarded(mapNew());
+      res2
+    },
+    (res, _) -> res,
   }
 }
 
@@ -3156,94 +3170,104 @@ def runInductiveStep(
                                 },
                                 Ok((lg, Sat(rawModel))) -> {
                                   lastLogic <- lg;
-                                  let (modelList, _) = parseSmtModelTyped(rawModel, stFinal.stUserVars, stFinal.stDecls);
-                                  let mmap = modelListToMap(modelList);
-                                  let strDec = newStrModelDecoder(rawModel);
-                                  let isGerr = isTrueInModel(mmap, res.asrGErrSym);
-                                  let isBerr = isTrueInModel(mmap, res.asrBErrSym);
-                                  let invErrSym = "v_proto_inv_err_" + intToStr(k);
-                                  let isIerr = isTrueInModel(mmap, invErrSym);
+                                  if (strTrim(rawModel) == "") {
+                                    outcomeOpt <- Some(IndFailed {
+                                      ifKind: "protocol_counterexample_unattributed",
+                                      ifActName: actNm,
+                                      ifMsg: intToStr(k) + "-induction failed for `protocolStep_" + actNm + "`, but solver returned an empty or unreadable model",
+                                      ifLogic: lg,
+                                      ifTrace: None,
+                                    })
+                                  } else {
+                                    let (modelList, _) = parseSmtModelTyped(rawModel, stFinal.stUserVars, stFinal.stDecls);
+                                    let mmap = modelListToMap(modelList);
+                                    let strDec = newStrModelDecoder(rawModel);
+                                    let isGerr = isTrueInModel(mmap, res.asrGErrSym);
+                                    let isBerr = isTrueInModel(mmap, res.asrBErrSym);
+                                    let invErrSym = "v_proto_inv_err_" + intToStr(k);
+                                    let isIerr = isTrueInModel(mmap, invErrSym);
 
-                                  // Decode `s_0 -> ... -> s_{k-1} -> actNm(args) -> s_k`
-                                  let decodeOk = cell true;
-                                  let trRev = cell Nil;
-                                  match decodeProtoValue(ctx, mmap, strDec, "proto_s_0", stateTy) {
-                                    Some((s0Json, s0Src)) ->
-                                      trRev <- [ProtocolTraceStep {
-                                        ptsStep: 0, ptsOp: "symbolic", ptsArgs: Nil,
-                                        ptsState: s0Json, ptsStateExpr: s0Src,
-                                      }],
-                                    None -> decodeOk <- false,
-                                  };
-                                  for (ti = 1) {
-                                    if (@decodeOk && ti <= k - 1) {
-                                      let prevT = ti - 1;
-                                      let actRaw = match mapGet(mmap, "v_proto_act_" + intToStr(prevT)) { Some(s) -> s, None -> "" };
-                                      match parseInt(actRaw) {
-                                        Err(_) -> decodeOk <- false,
-                                        Ok(pActIdx) -> match (decodeActionArgsAt(ctx, mmap, strDec, actions, prevT, pActIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(ti), stateTy)) {
-                                          (Some((pNm, pArgs)), Some((stJson, stSrc))) ->
-                                            trRev <- Cons(ProtocolTraceStep {
-                                              ptsStep: ti, ptsOp: pNm, ptsArgs: pArgs,
-                                              ptsState: stJson, ptsStateExpr: stSrc,
-                                            }, @trRev),
-                                          _ -> decodeOk <- false,
-                                        },
-                                      };
-                                      continue(ti + 1)
-                                    }
-                                  };
-                                  let (kind, msg) =
-                                    if (isGerr) {
-                                      let fb = match mapGet(actErrMetas, res.asrGErrSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
-                                      let det = resolveErrDetail(actErrObs, mmap, res.asrGErrSym, fb);
-                                      match decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx) {
-                                        Some((_, argVals)) -> trRev <- Cons(ProtocolTraceStep {
-                                          ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
-                                          ptsState: VStr("<guard_error>"), ptsStateExpr: "<guard_error>",
-                                        }, @trRev),
-                                        None -> decodeOk <- false,
-                                      };
-                                      ("protocol_inductive_guard_safety", intToStr(k) + "-induction failed: guard of `protocolStep_" + actNm + "` failed safety check (" + det + ")")
-                                    } else if (isBerr) {
-                                      let fb = match mapGet(actErrMetas, res.asrBErrSym) { Some(m) -> m.semDetail, None -> "step safety error" };
-                                      let det = resolveErrDetail(actErrObs, mmap, res.asrBErrSym, fb);
-                                      match decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx) {
-                                        Some((_, argVals)) -> trRev <- Cons(ProtocolTraceStep {
-                                          ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
-                                          ptsState: VStr("<step_error>"), ptsStateExpr: "<step_error>",
-                                        }, @trRev),
-                                        None -> decodeOk <- false,
-                                      };
-                                      ("protocol_inductive_step_safety", intToStr(k) + "-induction failed: body of `protocolStep_" + actNm + "` failed safety check (" + det + ")")
-                                    } else if (isIerr) {
-                                      let fb = match mapGet(actErrMetas, invErrSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
-                                      let det = resolveErrDetail(actErrObs, mmap, invErrSym, fb);
-                                      match (decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(k), stateTy)) {
-                                        (Some((_, argVals)), Some((sKJson, sKSrc))) -> trRev <- Cons(ProtocolTraceStep {
-                                          ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
-                                          ptsState: sKJson, ptsStateExpr: sKSrc,
-                                        }, @trRev),
-                                        _ -> decodeOk <- false,
-                                      };
-                                      ("protocol_inductive_invariant_safety", intToStr(k) + "-induction failed: `protocolInvariant` failed safety check after `protocolStep_" + actNm + "` (" + det + ")")
-                                    } else {
-                                      match (decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(k), stateTy)) {
-                                        (Some((_, argVals)), Some((sKJson, sKSrc))) -> trRev <- Cons(ProtocolTraceStep {
-                                          ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
-                                          ptsState: sKJson, ptsStateExpr: sKSrc,
-                                        }, @trRev),
-                                        _ -> decodeOk <- false,
-                                      };
-                                      ("protocol_inductive_step", intToStr(k) + "-induction failed: action `protocolStep_" + actNm + "` does not preserve `" + invSpec.fsName + "` from an arbitrary state satisfying the invariant")
+                                    // Decode `s_0 -> ... -> s_{k-1} -> actNm(args) -> s_k`
+                                    let decodeOk = cell true;
+                                    let trRev = cell Nil;
+                                    match decodeProtoValue(ctx, mmap, strDec, "proto_s_0", stateTy) {
+                                      Some((s0Json, s0Src)) ->
+                                        trRev <- [ProtocolTraceStep {
+                                          ptsStep: 0, ptsOp: "symbolic", ptsArgs: Nil,
+                                          ptsState: s0Json, ptsStateExpr: s0Src,
+                                        }],
+                                      None -> decodeOk <- false,
                                     };
-                                  outcomeOpt <- Some(IndFailed {
-                                    ifKind: kind,
-                                    ifActName: actNm,
-                                    ifMsg: msg,
-                                    ifLogic: lg,
-                                    ifTrace: if (@decodeOk) Some(listRev(@trRev)) else None,
-                                  })
+                                    for (ti = 1) {
+                                      if (@decodeOk && ti <= k - 1) {
+                                        let prevT = ti - 1;
+                                        let actRaw = match mapGet(mmap, "v_proto_act_" + intToStr(prevT)) { Some(s) -> s, None -> "" };
+                                        match parseInt(actRaw) {
+                                          Err(_) -> decodeOk <- false,
+                                          Ok(pActIdx) -> match (decodeActionArgsAt(ctx, mmap, strDec, actions, prevT, pActIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(ti), stateTy)) {
+                                            (Some((pNm, pArgs)), Some((stJson, stSrc))) ->
+                                              trRev <- Cons(ProtocolTraceStep {
+                                                ptsStep: ti, ptsOp: pNm, ptsArgs: pArgs,
+                                                ptsState: stJson, ptsStateExpr: stSrc,
+                                              }, @trRev),
+                                            _ -> decodeOk <- false,
+                                          },
+                                        };
+                                        continue(ti + 1)
+                                      }
+                                    };
+                                    let (kind, msg) =
+                                      if (isGerr) {
+                                        let fb = match mapGet(actErrMetas, res.asrGErrSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
+                                        let det = resolveErrDetail(actErrObs, mmap, res.asrGErrSym, fb);
+                                        match decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx) {
+                                          Some((_, argVals)) -> trRev <- Cons(ProtocolTraceStep {
+                                            ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
+                                            ptsState: VStr("<guard_error>"), ptsStateExpr: "<guard_error>",
+                                          }, @trRev),
+                                          None -> decodeOk <- false,
+                                        };
+                                        ("protocol_inductive_guard_safety", intToStr(k) + "-induction failed: guard of `protocolStep_" + actNm + "` failed safety check (" + det + ")")
+                                      } else if (isBerr) {
+                                        let fb = match mapGet(actErrMetas, res.asrBErrSym) { Some(m) -> m.semDetail, None -> "step safety error" };
+                                        let det = resolveErrDetail(actErrObs, mmap, res.asrBErrSym, fb);
+                                        match decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx) {
+                                          Some((_, argVals)) -> trRev <- Cons(ProtocolTraceStep {
+                                            ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
+                                            ptsState: VStr("<step_error>"), ptsStateExpr: "<step_error>",
+                                          }, @trRev),
+                                          None -> decodeOk <- false,
+                                        };
+                                        ("protocol_inductive_step_safety", intToStr(k) + "-induction failed: body of `protocolStep_" + actNm + "` failed safety check (" + det + ")")
+                                      } else if (isIerr) {
+                                        let fb = match mapGet(actErrMetas, invErrSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                                        let det = resolveErrDetail(actErrObs, mmap, invErrSym, fb);
+                                        match (decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(k), stateTy)) {
+                                          (Some((_, argVals)), Some((sKJson, sKSrc))) -> trRev <- Cons(ProtocolTraceStep {
+                                            ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
+                                            ptsState: sKJson, ptsStateExpr: sKSrc,
+                                          }, @trRev),
+                                          _ -> decodeOk <- false,
+                                        };
+                                        ("protocol_inductive_invariant_safety", intToStr(k) + "-induction failed: `protocolInvariant` failed safety check after `protocolStep_" + actNm + "` (" + det + ")")
+                                      } else {
+                                        match (decodeActionArgsAt(ctx, mmap, strDec, actions, lastT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(k), stateTy)) {
+                                          (Some((_, argVals)), Some((sKJson, sKSrc))) -> trRev <- Cons(ProtocolTraceStep {
+                                            ptsStep: k, ptsOp: actNm, ptsArgs: argVals,
+                                            ptsState: sKJson, ptsStateExpr: sKSrc,
+                                          }, @trRev),
+                                          _ -> decodeOk <- false,
+                                        };
+                                        ("protocol_inductive_step", intToStr(k) + "-induction failed: action `protocolStep_" + actNm + "` does not preserve `" + invSpec.fsName + "` from an arbitrary state satisfying the invariant")
+                                      };
+                                    outcomeOpt <- Some(IndFailed {
+                                      ifKind: kind,
+                                      ifActName: actNm,
+                                      ifMsg: msg,
+                                      ifLogic: lg,
+                                      ifTrace: if (@decodeOk) Some(listRev(@trRev)) else None,
+                                    })
+                                  }
                                 },
                               }
                             },
@@ -3362,6 +3386,8 @@ def freshProtoCtxWith(
     vcStrictEquivCalls: strictCalls,
     vcInAutoProbe: false, vcAutoSummaries: mapNew(),
     vcNextSym: scoped.vcNextSym, vcSymTypes: scoped.vcSymTypes,
+    vcCleanUnfoldedRets: mapNew(), vcGuardedUnfoldedRets: mapNew(),
+    vcOpaqueCallCount: cell 0, vcGuardedCallCount: cell 0,
     vcHideUserVars: false, vcPendingObsRev: cell Nil,
     vcResultsRev: cell Nil, vcSolverErr: cell None,
   }
@@ -3586,201 +3612,210 @@ pub def runProtocolVerifyFull(
         };
 
         let emitBmcCounterexample = (bmc: BmcRun, logic: String, rawModel: String) -> {
-          let stFinal = bmc.brSt;
-          let (modelList0, _) = parseSmtModelTyped(rawModel, stFinal.stUserVars, stFinal.stDecls);
-          let bestModel = cell modelListToMap(modelList0);
-          let bestRawModel = cell rawModel;
-          let bestK = cell (match findFirstViolStep(@bestModel, bmc.brSteps) { Some(k) -> k, None -> bmc.brSteps });
-          let isMinimal = cell (@bestK == 0);
-          let doneMin = cell (@bestK == 0);
-          for () {
-            if (!@doneMin && @bestK > 0) {
-              let shorterGoal = goalNoViolationThrough(@bestK - 1);
-              match queryBmc(ctx, stFinal.stDecls, stFinal.stPath, stFinal.stUserVars, shorterGoal, false) {
-                Ok((_, Unsat)) -> { isMinimal <- true; doneMin <- true },
-                Ok((_, Sat(shorterRaw))) -> {
-                  let (sModelList, _) = parseSmtModelTyped(shorterRaw, stFinal.stUserVars, stFinal.stDecls);
-                  let sMap = modelListToMap(sModelList);
-                  match findFirstViolStep(sMap, @bestK - 1) {
-                    Some(sk) -> {
-                      bestModel <- sMap;
-                      bestRawModel <- shorterRaw;
-                      bestK <- sk;
-                      if (sk == 0) { isMinimal <- true; doneMin <- true }
+          if (strTrim(rawModel) == "") {
+            emitProtocolResult(
+              ObFailed, "protocol_counterexample_unattributed", "protocol_counterexample_unattributed",
+              "protocol counterexample found for `" + invSpec.fsName + "`, but solver returned an empty or unreadable model",
+              Some("solver reported sat without a decodable model; inspect solver diagnostics or re-run"),
+              Some(logic), None, None, None, false, Nil, None
+            )
+          } else {
+            let stFinal = bmc.brSt;
+            let (modelList0, _) = parseSmtModelTyped(rawModel, stFinal.stUserVars, stFinal.stDecls);
+            let bestModel = cell modelListToMap(modelList0);
+            let bestRawModel = cell rawModel;
+            let bestK = cell (match findFirstViolStep(@bestModel, bmc.brSteps) { Some(k) -> k, None -> bmc.brSteps });
+            let isMinimal = cell (@bestK == 0);
+            let doneMin = cell (@bestK == 0);
+            for () {
+              if (!@doneMin && @bestK > 0) {
+                let shorterGoal = goalNoViolationThrough(@bestK - 1);
+                match queryBmc(ctx, stFinal.stDecls, stFinal.stPath, stFinal.stUserVars, shorterGoal, false) {
+                  Ok((_, Unsat)) -> { isMinimal <- true; doneMin <- true },
+                  Ok((_, Sat(shorterRaw))) -> {
+                    let (sModelList, _) = parseSmtModelTyped(shorterRaw, stFinal.stUserVars, stFinal.stDecls);
+                    let sMap = modelListToMap(sModelList);
+                    match findFirstViolStep(sMap, @bestK - 1) {
+                      Some(sk) -> {
+                        bestModel <- sMap;
+                        bestRawModel <- shorterRaw;
+                        bestK <- sk;
+                        if (sk == 0) { isMinimal <- true; doneMin <- true }
+                      },
+                      None -> { isMinimal <- false; doneMin <- true },
+                    }
+                  },
+                  _ -> { isMinimal <- false; doneMin <- true },
+                };
+                continue()
+              }
+            };
+            let k = @bestK;
+            let mmap = @bestModel;
+            let strDec = newStrModelDecoder(@bestRawModel);
+            let errStepMetaOpt: Option (Bool, String, String, Int) =
+              if (k == 0 && isTrueInModel(mmap, bmc.brInitErrSym)) {
+                let fb = match bmc.brInitErrDetail { Some(d) -> d, None -> "initial state error" };
+                Some((false, "protocolInit", pickObDetail(mmap, bmc.brInitErrObs, fb), 0))
+              } else if (k > 0) {
+                let hit = cell None;
+                let prevT = k - 1;
+                let jScan = cell 0;
+                forEach(actions, ((actNm, _)) -> {
+                  let ai = @jScan;
+                  let gSym = "v_proto_gerr_" + intToStr(prevT) + "_" + intToStr(ai);
+                  let bSym = "v_proto_berr_" + intToStr(prevT) + "_" + intToStr(ai);
+                  match @hit {
+                    None if (isTrueInModel(mmap, gSym)) -> {
+                      let fb = match mapGet(bmc.brErrMetas, gSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
+                      hit <- Some((true, actNm, resolveErrDetail(bmc.brErrObs, mmap, gSym, fb), ai))
                     },
-                    None -> { isMinimal <- false; doneMin <- true },
-                  }
-                },
-                _ -> { isMinimal <- false; doneMin <- true },
-              };
-              continue()
-            }
-          };
-          let k = @bestK;
-          let mmap = @bestModel;
-          let strDec = newStrModelDecoder(@bestRawModel);
-          let errStepMetaOpt: Option (Bool, String, String, Int) =
-            if (k == 0 && isTrueInModel(mmap, bmc.brInitErrSym)) {
-              let fb = match bmc.brInitErrDetail { Some(d) -> d, None -> "initial state error" };
-              Some((false, "protocolInit", pickObDetail(mmap, bmc.brInitErrObs, fb), 0))
-            } else if (k > 0) {
-              let hit = cell None;
-              let prevT = k - 1;
-              let jScan = cell 0;
-              forEach(actions, ((actNm, _)) -> {
-                let ai = @jScan;
-                let gSym = "v_proto_gerr_" + intToStr(prevT) + "_" + intToStr(ai);
-                let bSym = "v_proto_berr_" + intToStr(prevT) + "_" + intToStr(ai);
+                    None if (isTrueInModel(mmap, bSym)) -> {
+                      let fb = match mapGet(bmc.brErrMetas, bSym) { Some(m) -> m.semDetail, None -> "step safety error" };
+                      hit <- Some((false, actNm, resolveErrDetail(bmc.brErrObs, mmap, bSym, fb), ai))
+                    },
+                    _ -> (),
+                  };
+                  jScan <- ai + 1
+                });
                 match @hit {
-                  None if (isTrueInModel(mmap, gSym)) -> {
-                    let fb = match mapGet(bmc.brErrMetas, gSym) { Some(m) -> m.semDetail, None -> "guard safety error" };
-                    hit <- Some((true, actNm, resolveErrDetail(bmc.brErrObs, mmap, gSym, fb), ai))
+                  Some(h) -> Some(h),
+                  None -> {
+                    let ieSym = "v_proto_inv_err_" + intToStr(k);
+                    if (isTrueInModel(mmap, ieSym)) {
+                      let fb = match mapGet(bmc.brErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                      Some((false, "protocolInvariant", resolveErrDetail(bmc.brErrObs, mmap, ieSym, fb), -1))
+                    } else None
                   },
-                  None if (isTrueInModel(mmap, bSym)) -> {
-                    let fb = match mapGet(bmc.brErrMetas, bSym) { Some(m) -> m.semDetail, None -> "step safety error" };
-                    hit <- Some((false, actNm, resolveErrDetail(bmc.brErrObs, mmap, bSym, fb), ai))
-                  },
-                  _ -> (),
-                };
-                jScan <- ai + 1
-              });
-              match @hit {
-                Some(h) -> Some(h),
-                None -> {
-                  let ieSym = "v_proto_inv_err_" + intToStr(k);
-                  if (isTrueInModel(mmap, ieSym)) {
-                    let fb = match mapGet(bmc.brErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
-                    Some((false, "protocolInvariant", resolveErrDetail(bmc.brErrObs, mmap, ieSym, fb), -1))
-                  } else None
-                },
+                }
+              } else {
+                let ieSym = "v_proto_inv_err_0";
+                if (isTrueInModel(mmap, ieSym)) {
+                  let fb = match mapGet(bmc.brErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
+                  Some((false, "protocolInvariant", resolveErrDetail(bmc.brErrObs, mmap, ieSym, fb), -1))
+                } else None
+              };
+
+            let stateEndStep = match errStepMetaOpt {
+              Some((_, opNm, _, _)) if (k > 0 && opNm != "protocolInvariant") -> k - 1,
+              _ -> k,
+            };
+
+            let decodeComplete = cell true;
+            let traceRev = cell Nil;
+            if (!(k == 0 && match errStepMetaOpt { Some((_, "protocolInit", _, _)) -> true, _ -> false })) {
+              match decodeProtoValue(ctx, mmap, strDec, "proto_s_0", stateTy) {
+                Some((s0Json, s0Src)) ->
+                  traceRev <- [ProtocolTraceStep {
+                    ptsStep: 0, ptsOp: "init", ptsArgs: Nil,
+                    ptsState: s0Json, ptsStateExpr: s0Src,
+                  }],
+                None -> decodeComplete <- false,
+              };
+              for (ti = 1) {
+                if (@decodeComplete && ti <= stateEndStep) {
+                  let prevT = ti - 1;
+                  let actRaw = match mapGet(mmap, "v_proto_act_" + intToStr(prevT)) { Some(s) -> s, None -> "" };
+                  match parseInt(actRaw) {
+                    Err(_) -> decodeComplete <- false,
+                    Ok(actIdx) -> match (decodeActionArgsAt(ctx, mmap, strDec, actions, prevT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(ti), stateTy)) {
+                      (Some((actNm, argVals)), Some((stJson, stSrc))) ->
+                        traceRev <- Cons(ProtocolTraceStep {
+                          ptsStep: ti, ptsOp: actNm, ptsArgs: argVals,
+                          ptsState: stJson, ptsStateExpr: stSrc,
+                        }, @traceRev),
+                      _ -> decodeComplete <- false,
+                    },
+                  };
+                  continue(ti + 1)
+                }
               }
-            } else {
-              let ieSym = "v_proto_inv_err_0";
-              if (isTrueInModel(mmap, ieSym)) {
-                let fb = match mapGet(bmc.brErrMetas, ieSym) { Some(m) -> m.semDetail, None -> "invariant evaluation error" };
-                Some((false, "protocolInvariant", resolveErrDetail(bmc.brErrObs, mmap, ieSym, fb), -1))
-              } else None
             };
 
-          let stateEndStep = match errStepMetaOpt {
-            Some((_, opNm, _, _)) if (k > 0 && opNm != "protocolInvariant") -> k - 1,
-            _ -> k,
-          };
-
-          let decodeComplete = cell true;
-          let traceRev = cell Nil;
-          if (!(k == 0 && match errStepMetaOpt { Some((_, "protocolInit", _, _)) -> true, _ -> false })) {
-            match decodeProtoValue(ctx, mmap, strDec, "proto_s_0", stateTy) {
-              Some((s0Json, s0Src)) ->
-                traceRev <- [ProtocolTraceStep {
-                  ptsStep: 0, ptsOp: "init", ptsArgs: Nil,
-                  ptsState: s0Json, ptsStateExpr: s0Src,
-                }],
-              None -> decodeComplete <- false,
-            };
-            for (ti = 1) {
-              if (@decodeComplete && ti <= stateEndStep) {
-                let prevT = ti - 1;
-                let actRaw = match mapGet(mmap, "v_proto_act_" + intToStr(prevT)) { Some(s) -> s, None -> "" };
-                match parseInt(actRaw) {
-                  Err(_) -> decodeComplete <- false,
-                  Ok(actIdx) -> match (decodeActionArgsAt(ctx, mmap, strDec, actions, prevT, actIdx), decodeProtoValue(ctx, mmap, strDec, "proto_s_" + intToStr(ti), stateTy)) {
-                    (Some((actNm, argVals)), Some((stJson, stSrc))) ->
-                      traceRev <- Cons(ProtocolTraceStep {
-                        ptsStep: ti, ptsOp: actNm, ptsArgs: argVals,
-                        ptsState: stJson, ptsStateExpr: stSrc,
-                      }, @traceRev),
-                    _ -> decodeComplete <- false,
-                  },
+            let trace = listRev(@traceRev);
+            let isRealMode = ctx.vcFloatModel == FmReal;
+            let (obKind, obReason, obMsg, reproOpt, traceOutOpt) = match errStepMetaOpt {
+              Some((_, "protocolInit", det, _)) -> (
+                "protocol_init_safety", "protocol_init_error",
+                "`protocolInit` failed safety check (" + det + ")",
+                None, None
+              ),
+              Some((_, "protocolInvariant", det, _)) -> (
+                "protocol_invariant_safety", "protocol_invariant_error",
+                "`protocolInvariant` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                None, if (@decodeComplete) Some(trace) else None
+              ),
+              Some((true, actNm, det, actIdx)) -> {
+                let argsOpt = decodeActionArgsAt(ctx, mmap, strDec, actions, stateEndStep, actIdx);
+                let repro = if (isRealMode) None else match (@decodeComplete, argsOpt) {
+                  (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((true, actNm, argVals)))),
+                  _ -> None,
                 };
-                continue(ti + 1)
-              }
-            }
-          };
-
-          let trace = listRev(@traceRev);
-          let isRealMode = ctx.vcFloatModel == FmReal;
-          let (obKind, obReason, obMsg, reproOpt, traceOutOpt) = match errStepMetaOpt {
-            Some((_, "protocolInit", det, _)) -> (
-              "protocol_init_safety", "protocol_init_error",
-              "`protocolInit` failed safety check (" + det + ")",
-              None, None
-            ),
-            Some((_, "protocolInvariant", det, _)) -> (
-              "protocol_invariant_safety", "protocol_invariant_error",
-              "`protocolInvariant` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
-              None, if (@decodeComplete) Some(trace) else None
-            ),
-            Some((true, actNm, det, actIdx)) -> {
-              let argsOpt = decodeActionArgsAt(ctx, mmap, strDec, actions, stateEndStep, actIdx);
-              let repro = if (isRealMode) None else match (@decodeComplete, argsOpt) {
-                (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((true, actNm, argVals)))),
-                _ -> None,
-              };
-              let traceWithOp = match (@decodeComplete, argsOpt) {
-                (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
-                  ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
-                  ptsState: VStr("<guard_error>"), ptsStateExpr: "<guard_error>",
-                }])),
-                _ -> if (@decodeComplete) Some(trace) else None,
-              };
-              (
-                "protocol_guard_safety", "protocol_guard_error",
-                "guard of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
-                repro, traceWithOp
-              )
-            },
-            Some((false, actNm, det, actIdx)) -> {
-              let argsOpt = decodeActionArgsAt(ctx, mmap, strDec, actions, stateEndStep, actIdx);
-              let repro = if (isRealMode) None else match (@decodeComplete, argsOpt) {
-                (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((false, actNm, argVals)))),
-                _ -> None,
-              };
-              let traceWithOp = match (@decodeComplete, argsOpt) {
-                (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
-                  ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
-                  ptsState: VStr("<step_error>"), ptsStateExpr: "<step_error>",
-                }])),
-                _ -> if (@decodeComplete) Some(trace) else None,
-              };
-              (
-                "protocol_step_safety", "protocol_step_error",
-                "body of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
-                repro, traceWithOp
-              )
-            },
-            None -> {
-              let repro = if (isRealMode || !@decodeComplete) None else {
-                Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, k, None))
-              };
-              (
-                "protocol_invariant", "protocol_invariant_violated",
-                "protocol invariant `" + invSpec.fsName + "` violated at step " + intToStr(k),
-                repro, if (@decodeComplete) Some(trace) else None
-              )
-            },
-          };
-          let minSuffix =
-            if (@isMinimal) " (proven shortest)"
-            else " (minimization incomplete; shorter trace may exist)";
-          let hintMsg =
-            if (isRealMode)
-              "counterexample found under --float-model real (exact mathematical Real semantics; omitting native IEEE-754 repro_snippet — inspect `protocol_counterexample` or re-run with --float-model ieee)" + minSuffix
-            else match (traceOutOpt, reproOpt) {
-              (Some(_), Some(_)) -> "inspect `protocol_counterexample` and run `repro_snippet` to reproduce" + minSuffix,
-              (Some(_), None) ->
-                if (!@decodeComplete) "could not decode complete counterexample witness; omitting repro_snippet"
-                else "inspect `protocol_counterexample` to review the failing step" + minSuffix,
-              (None, Some(_)) -> "run `repro_snippet` to reproduce" + minSuffix,
-              (None, None) ->
-                if (!@decodeComplete) "could not decode complete counterexample witness"
-                else "review the reported error above" + minSuffix,
+                let traceWithOp = match (@decodeComplete, argsOpt) {
+                  (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
+                    ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
+                    ptsState: VStr("<guard_error>"), ptsStateExpr: "<guard_error>",
+                  }])),
+                  _ -> if (@decodeComplete) Some(trace) else None,
+                };
+                (
+                  "protocol_guard_safety", "protocol_guard_error",
+                  "guard of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                  repro, traceWithOp
+                )
+              },
+              Some((false, actNm, det, actIdx)) -> {
+                let argsOpt = decodeActionArgsAt(ctx, mmap, strDec, actions, stateEndStep, actIdx);
+                let repro = if (isRealMode) None else match (@decodeComplete, argsOpt) {
+                  (true, Some((_, argVals))) -> Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, stateEndStep, Some((false, actNm, argVals)))),
+                  _ -> None,
+                };
+                let traceWithOp = match (@decodeComplete, argsOpt) {
+                  (true, Some((_, argVals))) -> Some(listAppend(trace, [ProtocolTraceStep {
+                    ptsStep: stateEndStep + 1, ptsOp: actNm, ptsArgs: argVals,
+                    ptsState: VStr("<step_error>"), ptsStateExpr: "<step_error>",
+                  }])),
+                  _ -> if (@decodeComplete) Some(trace) else None,
+                };
+                (
+                  "protocol_step_safety", "protocol_step_error",
+                  "body of `protocolStep_" + actNm + "` failed safety check at step " + intToStr(stateEndStep) + " (" + det + ")",
+                  repro, traceWithOp
+                )
+              },
+              None -> {
+                let repro = if (isRealMode || !@decodeComplete) None else {
+                  Some(buildReproSnippet(shortFnName(initSpec.fsName), shortFnName(invSpec.fsName), trace, k, None))
+                };
+                (
+                  "protocol_invariant", "protocol_invariant_violated",
+                  "protocol invariant `" + invSpec.fsName + "` violated at step " + intToStr(k),
+                  repro, if (@decodeComplete) Some(trace) else None
+                )
+              },
             };
-          emitProtocolResult(
-            ObFailed, obKind, obReason, obMsg,
-            Some(hintMsg), Some(logic), traceOutOpt, reproOpt, Some(@isMinimal),
-            false, Nil, None
-          )
+            let minSuffix =
+              if (@isMinimal) " (proven shortest)"
+              else " (minimization incomplete; shorter trace may exist)";
+            let hintMsg =
+              if (isRealMode)
+                "counterexample found under --float-model real (exact mathematical Real semantics; omitting native IEEE-754 repro_snippet — inspect `protocol_counterexample` or re-run with --float-model ieee)" + minSuffix
+              else match (traceOutOpt, reproOpt) {
+                (Some(_), Some(_)) -> "inspect `protocol_counterexample` and run `repro_snippet` to reproduce" + minSuffix,
+                (Some(_), None) ->
+                  if (!@decodeComplete) "could not decode complete counterexample witness; omitting repro_snippet"
+                  else "inspect `protocol_counterexample` to review the failing step" + minSuffix,
+                (None, Some(_)) -> "run `repro_snippet` to reproduce" + minSuffix,
+                (None, None) ->
+                  if (!@decodeComplete) "could not decode complete counterexample witness"
+                  else "review the reported error above" + minSuffix,
+              };
+            emitProtocolResult(
+              ObFailed, obKind, obReason, obMsg,
+              Some(hintMsg), Some(logic), traceOutOpt, reproOpt, Some(@isMinimal),
+              false, Nil, None
+            )
+          }
         };
 
         match @sigErr {

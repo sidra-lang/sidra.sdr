@@ -11,8 +11,8 @@
 //     concurrently under a single `Poller` deadline so multi-megabyte queries
 //     never block on OS pipe buffer capacity.
 //   - Fail-closed isolation: any timeout, crash, I/O error, stderr output, or
-//     SMT `(error ...)` response terminates and reaps the worker immediately
-//     (`decideZ3WorkerLifecycle`) rather than returning it to the pool.
+//     SMT `(error ...)` response rejects the answer and terminates/reaps the
+//     worker immediately (`decideZ3ExchangeDisposition`).
 //   - Automatic capability probe: verifies interactive `-in` streaming on first
 //     use and cleanly falls back to one-shot file transport for non-interactive
 //     wrapper scripts.
@@ -36,7 +36,10 @@ use sys.poll.{
   interestRead, interestWrite, interestWithMode
 }
 use sys.time.monotonicNanos
-use verify.solver.route_kernel.{ZwaReuseReset, ZwaRecycleClose, decideZ3WorkerLifecycle}
+use verify.solver.route_kernel.{
+  Z3ExchangeDisposition, ZedAcceptAndReuse, ZedAcceptAndRecycle, ZedRejectAndRecycle,
+  decideZ3ExchangeDisposition
+}
 
 def kMaxQueriesPerWorker: Int = 256
 def kProbeTimeoutMs: Int = 250
@@ -53,6 +56,7 @@ data Z3Worker {
 
 data Z3PoolState {
   zpsIdle: List Z3Worker,
+  zpsActive: Int,
   zpsClosed: Bool,
   zpsSupported: Option Bool,
 }
@@ -73,7 +77,7 @@ pub data PoolRunResult {
 pub def newZ3Pool(bin: String, maxIdle: Int): Z3Pool =
   Z3Pool {
     zpBin: bin,
-    zpState: mvarNew(Z3PoolState { zpsIdle: Nil, zpsClosed: false, zpsSupported: None }),
+    zpState: mvarNew(Z3PoolState { zpsIdle: Nil, zpsActive: 0, zpsClosed: false, zpsSupported: None }),
     zpMaxIdle: if (maxIdle < 1) 1 else maxIdle,
   }
 
@@ -94,7 +98,12 @@ def closeZ3Worker(w: Z3Worker): Void = {
 pub def closeZ3Pool(pool: Z3Pool): Void = {
   let st = mvarTake(pool.zpState);
   let toClose = st.zpsIdle;
-  mvarPut(pool.zpState, Z3PoolState { zpsIdle: Nil, zpsClosed: true, zpsSupported: st.zpsSupported });
+  mvarPut(pool.zpState, Z3PoolState {
+    zpsIdle: Nil,
+    zpsActive: st.zpsActive,
+    zpsClosed: true,
+    zpsSupported: st.zpsSupported,
+  });
   forEach(toClose, closeZ3Worker)
 }
 
@@ -158,16 +167,26 @@ def matchDoneTailSuffixLen(outBuf: Bytes, doneTok: String): Option Int = {
   else None
 }
 
-data ExchangeOutcome {
-  ExOk(String),
-  ExTimeout,
-  ExBroken,
+data ExchangeReport {
+  erFrameComplete: Bool,
+  erIoOk: Bool,
+  erTimedOut: Bool,
+  erStderrEmpty: Bool,
+  erStdoutBody: String,
 }
 
 /// Multiplexed non-blocking stdin-write + stdout/stderr-drain exchange up to `doneTok`.
-def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: Int): ExchangeOutcome = {
+/// Always drains `stderr` synchronously after observing `doneTok` on `stdout` so any
+/// diagnostic written before the sentinel is observed deterministically.
+def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: Int): ExchangeReport = {
   match pollerNew() {
-    Err(_) -> ExBroken,
+    Err(_) -> ExchangeReport {
+      erFrameComplete: false,
+      erIoOk: false,
+      erTimedOut: false,
+      erStderrEmpty: true,
+      erStdoutBody: "",
+    },
     Ok(poller) -> {
       let regOk =
         match pollerRegister(poller, w.zwStdout, PollToken(1), interestWithMode(interestRead(), Level)) {
@@ -182,7 +201,13 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
         };
       if (!regOk) {
         pollerClose(poller);
-        ExBroken
+        ExchangeReport {
+          erFrameComplete: false,
+          erIoOk: false,
+          erTimedOut: false,
+          erStderrEmpty: true,
+          erStdoutBody: "",
+        }
       } else {
         let totalLen = strLen(payload);
         let writeOff = cell 0;
@@ -193,7 +218,10 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
         let evs = pollEventsNew(8);
         let deadlineNs = deadlineNsFromMs(timeoutMs);
         let done = cell false;
-        let outcome: Cell ExchangeOutcome = cell ExBroken;
+        let frameComplete = cell false;
+        let ioOk = cell true;
+        let timedOut = cell false;
+        let stdoutBody = cell "";
 
         let tryWriteProgress = () -> {
           let writing = cell true;
@@ -215,7 +243,7 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
                 Ready(_) -> writing <- false,
                 WouldBlock -> writing <- false,
                 IoErr(_) -> {
-                  outcome <- ExBroken;
+                  ioOk <- false;
                   done <- true;
                   writing <- false
                 },
@@ -236,8 +264,8 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
                     match matchDoneTailSuffixLen(outBuf, doneTok) {
                       Some(stripLen) -> {
                         let bodyEnd = bytesLen(outBuf) - stripLen;
-                        let bodyStr = if (bodyEnd > 0) bytesSliceToString(outBuf, 0, bodyEnd) else "";
-                        outcome <- ExOk(bodyStr);
+                        stdoutBody <- if (bodyEnd > 0) bytesSliceToString(outBuf, 0, bodyEnd) else "";
+                        frameComplete <- true;
                         done <- true;
                         reading <- false
                       },
@@ -247,13 +275,13 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
                 },
                 Ready(_) -> {
                   // EOF before sentinel: solver process exited unexpectedly.
-                  outcome <- ExBroken;
+                  ioOk <- false;
                   done <- true;
                   reading <- false
                 },
                 WouldBlock -> reading <- false,
                 IoErr(_) -> {
-                  outcome <- ExBroken;
+                  ioOk <- false;
                   done <- true;
                   reading <- false
                 },
@@ -266,7 +294,7 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
         let tryDrainStderr = () -> {
           let reading = cell true;
           for () {
-            if (@reading && !@done) {
+            if (@reading) {
               match pipeTryReadBytes(w.zwStderr, readScratch, 16384) {
                 Ready(n) if (n > 0) -> {
                   errSeen <- true
@@ -275,6 +303,7 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
                 WouldBlock -> reading <- false,
                 IoErr(_) -> {
                   errSeen <- true;
+                  ioOk <- false;
                   reading <- false
                 },
               };
@@ -294,17 +323,17 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
           if (!@done) {
             let waitMs = remainingWaitMs(deadlineNs);
             if (waitMs <= 0) {
-              outcome <- ExTimeout;
+              timedOut <- true;
               done <- true
             } else {
               match pollWait(poller, evs, AfterMs(waitMs)) {
                 Err(_) -> {
-                  outcome <- ExBroken;
+                  ioOk <- false;
                   done <- true
                 },
                 Ok(0) -> {
                   if (remainingWaitMs(deadlineNs) <= 0) {
-                    outcome <- ExTimeout;
+                    timedOut <- true;
                     done <- true
                   }
                 },
@@ -319,10 +348,16 @@ def exchangeOnWorker(w: Z3Worker, payload: String, doneTok: String, timeoutMs: I
           }
         };
 
+        // Final synchronous stderr drain after sentinel completion so any diagnostic
+        // written before `doneTok` is observed even when stdout stayed continuously readable.
+        tryDrainStderr();
         pollerClose(poller);
-        match @outcome {
-          ExOk(body) -> if (@errSeen) ExBroken else ExOk(body),
-          other -> other,
+        ExchangeReport {
+          erFrameComplete: @frameComplete,
+          erIoOk: @ioOk,
+          erTimedOut: @timedOut,
+          erStderrEmpty: !@errSeen,
+          erStdoutBody: @stdoutBody,
         }
       }
     },
@@ -333,8 +368,17 @@ def probeAndSpawnWorker(bin: String): Result (Option Z3Worker) String = {
   let w = spawnZ3Worker(bin)?;
   let tok = doneMarkerToken(0);
   let ping = "(echo \"" + tok + "\")\n";
-  match exchangeOnWorker(w, ping, tok, kProbeTimeoutMs) {
-    ExOk(body) if (strTrim(body) == "") -> Ok(Some(Z3Worker {
+  let rep = exchangeOnWorker(w, ping, tok, kProbeTimeoutMs);
+  let hasErr = strContains(rep.erStdoutBody, "(error ");
+  match decideZ3ExchangeDisposition(
+    rep.erFrameComplete,
+    rep.erIoOk,
+    rep.erStderrEmpty,
+    hasErr,
+    0,
+    kMaxQueriesPerWorker
+  ) {
+    ZedAcceptAndReuse if (strTrim(rep.erStdoutBody) == "") -> Ok(Some(Z3Worker {
       zwBin: w.zwBin,
       zwChild: w.zwChild,
       zwStdin: w.zwStdin,
@@ -350,39 +394,61 @@ def probeAndSpawnWorker(bin: String): Result (Option Z3Worker) String = {
   }
 }
 
-def returnOrCloseWorker(pool: Z3Pool, w: Z3Worker, ioOk: Bool, stderrEmpty: Bool, hasSolverErr: Bool): Void = {
-  let nextQ = w.zwQueries + 1;
-  match decideZ3WorkerLifecycle(ioOk, stderrEmpty, hasSolverErr, nextQ, kMaxQueriesPerWorker) {
-    ZwaRecycleClose -> closeZ3Worker(w),
-    ZwaReuseReset -> {
-      let updated = Z3Worker {
-        zwBin: w.zwBin,
-        zwChild: w.zwChild,
-        zwStdin: w.zwStdin,
-        zwStdout: w.zwStdout,
-        zwStderr: w.zwStderr,
-        zwEpoch: w.zwEpoch + 1,
-        zwQueries: nextQ,
-      };
-      let st = mvarTake(pool.zpState);
-      if (st.zpsClosed || len(st.zpsIdle) >= pool.zpMaxIdle) {
-        mvarPut(pool.zpState, st);
-        closeZ3Worker(updated)
-      } else {
-        mvarPut(pool.zpState, Z3PoolState {
-          zpsIdle: Cons(updated, st.zpsIdle),
-          zpsClosed: st.zpsClosed,
-          zpsSupported: st.zpsSupported,
-        })
-      }
-    },
+def releaseActiveSlot(pool: Z3Pool, newSupported: Option (Option Bool)): Void = {
+  let st = mvarTake(pool.zpState);
+  let nextActive = if (st.zpsActive > 0) st.zpsActive - 1 else 0;
+  let sup = match newSupported {
+    Some(v) -> v,
+    None -> st.zpsSupported,
+  };
+  mvarPut(pool.zpState, Z3PoolState {
+    zpsIdle: st.zpsIdle,
+    zpsActive: nextActive,
+    zpsClosed: st.zpsClosed,
+    zpsSupported: sup,
+  })
+}
+
+def releaseAndCloseWorker(pool: Z3Pool, w: Z3Worker): Void = {
+  releaseActiveSlot(pool, None);
+  closeZ3Worker(w)
+}
+
+def returnWorkerToPool(pool: Z3Pool, w: Z3Worker, nextQ: Int): Void = {
+  let updated = Z3Worker {
+    zwBin: w.zwBin,
+    zwChild: w.zwChild,
+    zwStdin: w.zwStdin,
+    zwStdout: w.zwStdout,
+    zwStderr: w.zwStderr,
+    zwEpoch: w.zwEpoch + 1,
+    zwQueries: nextQ,
+  };
+  let st = mvarTake(pool.zpState);
+  let nextActive = if (st.zpsActive > 0) st.zpsActive - 1 else 0;
+  if (st.zpsClosed || nextActive + len(st.zpsIdle) >= pool.zpMaxIdle) {
+    mvarPut(pool.zpState, Z3PoolState {
+      zpsIdle: st.zpsIdle,
+      zpsActive: nextActive,
+      zpsClosed: st.zpsClosed,
+      zpsSupported: st.zpsSupported,
+    });
+    closeZ3Worker(updated)
+  } else {
+    mvarPut(pool.zpState, Z3PoolState {
+      zpsIdle: Cons(updated, st.zpsIdle),
+      zpsActive: nextActive,
+      zpsClosed: st.zpsClosed,
+      zpsSupported: st.zpsSupported,
+    })
   }
 }
 
 /// Execute `script` (which must NOT include `(reset)` or a trailing sentinel echo) on
-/// a pooled persistent `z3 -in -smt2` worker. Automatically probes `-in` support on first
-/// use, falls back to one-shot file transport if unsupported, and recycles any worker
-/// that times out, emits stderr/SMT errors, or exceeds `kMaxQueriesPerWorker`.
+/// a pooled persistent `z3 -in -smt2` worker. Enforces the hard simultaneous worker cap
+/// `zpsActive + len(zpsIdle) <= zpMaxIdle` (`planZ3PoolCapacity`), probes `-in` support
+/// on first use, falls back to one-shot file transport if unsupported or at capacity,
+/// and applies `decideZ3ExchangeDisposition` for result acceptance and worker reuse.
 pub def poolRunZ3(pool: Z3Pool, script: String, timeoutMs: Int): PoolRunResult = {
   let st0 = mvarTake(pool.zpState);
   if (st0.zpsClosed) {
@@ -394,43 +460,66 @@ pub def poolRunZ3(pool: Z3Pool, script: String, timeoutMs: Int): PoolRunResult =
       PoolFallbackOneShot
     },
     None -> {
-      mvarPut(pool.zpState, st0);
-      match probeAndSpawnWorker(pool.zpBin) {
-        Err(e) -> PoolExecError(e),
-        Ok(None) -> {
-          let st1 = mvarTake(pool.zpState);
-          mvarPut(pool.zpState, Z3PoolState {
-            zpsIdle: st1.zpsIdle,
-            zpsClosed: st1.zpsClosed,
-            zpsSupported: Some(false),
-          });
-          PoolFallbackOneShot
-        },
-        Ok(Some(w)) -> {
-          let st1 = mvarTake(pool.zpState);
-          mvarPut(pool.zpState, Z3PoolState {
-            zpsIdle: st1.zpsIdle,
-            zpsClosed: st1.zpsClosed,
-            zpsSupported: Some(true),
-          });
-          runScriptOnWorker(pool, w, script, timeoutMs)
-        },
+      if (st0.zpsActive + len(st0.zpsIdle) >= pool.zpMaxIdle) {
+        mvarPut(pool.zpState, st0);
+        PoolFallbackOneShot
+      } else {
+        mvarPut(pool.zpState, Z3PoolState {
+          zpsIdle: st0.zpsIdle,
+          zpsActive: st0.zpsActive + 1,
+          zpsClosed: st0.zpsClosed,
+          zpsSupported: st0.zpsSupported,
+        });
+        match probeAndSpawnWorker(pool.zpBin) {
+          Err(e) -> {
+            releaseActiveSlot(pool, None);
+            PoolExecError(e)
+          },
+          Ok(None) -> {
+            releaseActiveSlot(pool, Some(Some(false)));
+            PoolFallbackOneShot
+          },
+          Ok(Some(w)) -> {
+            let st1 = mvarTake(pool.zpState);
+            mvarPut(pool.zpState, Z3PoolState {
+              zpsIdle: st1.zpsIdle,
+              zpsActive: st1.zpsActive,
+              zpsClosed: st1.zpsClosed,
+              zpsSupported: Some(true),
+            });
+            runScriptOnWorker(pool, w, script, timeoutMs)
+          },
+        }
       }
     },
     Some(true) -> match st0.zpsIdle {
       Cons(w, rest) -> {
         mvarPut(pool.zpState, Z3PoolState {
           zpsIdle: rest,
+          zpsActive: st0.zpsActive + 1,
           zpsClosed: st0.zpsClosed,
           zpsSupported: st0.zpsSupported,
         });
         runScriptOnWorker(pool, w, script, timeoutMs)
       },
       Nil -> {
-        mvarPut(pool.zpState, st0);
-        match spawnZ3Worker(pool.zpBin) {
-          Err(e) -> PoolExecError(e),
-          Ok(w) -> runScriptOnWorker(pool, w, script, timeoutMs),
+        if (st0.zpsActive >= pool.zpMaxIdle) {
+          mvarPut(pool.zpState, st0);
+          PoolFallbackOneShot
+        } else {
+          mvarPut(pool.zpState, Z3PoolState {
+            zpsIdle: Nil,
+            zpsActive: st0.zpsActive + 1,
+            zpsClosed: st0.zpsClosed,
+            zpsSupported: st0.zpsSupported,
+          });
+          match spawnZ3Worker(pool.zpBin) {
+            Err(e) -> {
+              releaseActiveSlot(pool, None);
+              PoolExecError(e)
+            },
+            Ok(w) -> runScriptOnWorker(pool, w, script, timeoutMs),
+          }
         }
       },
     },
@@ -442,20 +531,29 @@ def runScriptOnWorker(pool: Z3Pool, w: Z3Worker, script: String, timeoutMs: Int)
   let tok = doneMarkerToken(epoch);
   let prefix = if (w.zwQueries > 0) "(reset)\n" else "";
   let fullPayload = prefix + script + "(echo \"" + tok + "\")\n";
-  match exchangeOnWorker(w, fullPayload, tok, timeoutMs) {
-    ExOk(body) -> {
-      let trimmed = strTrim(body);
-      let hasErr = strContains(trimmed, "(error ");
-      returnOrCloseWorker(pool, w, true, true, hasErr);
-      if (hasErr) PoolOk("") else PoolOk(trimmed)
+  let rep = exchangeOnWorker(w, fullPayload, tok, timeoutMs);
+  let trimmed = strTrim(rep.erStdoutBody);
+  let hasErr = strContains(trimmed, "(error ");
+  let nextQ = w.zwQueries + 1;
+  match decideZ3ExchangeDisposition(
+    rep.erFrameComplete,
+    rep.erIoOk,
+    rep.erStderrEmpty,
+    hasErr,
+    nextQ,
+    kMaxQueriesPerWorker
+  ) {
+    ZedAcceptAndReuse -> {
+      returnWorkerToPool(pool, w, nextQ);
+      PoolOk(trimmed)
     },
-    ExTimeout -> {
-      returnOrCloseWorker(pool, w, false, true, true);
-      PoolTimeout
+    ZedAcceptAndRecycle -> {
+      releaseAndCloseWorker(pool, w);
+      PoolOk(trimmed)
     },
-    ExBroken -> {
-      returnOrCloseWorker(pool, w, false, false, true);
-      PoolOk("")
+    ZedRejectAndRecycle -> {
+      releaseAndCloseWorker(pool, w);
+      if (rep.erTimedOut) PoolTimeout else PoolOk("")
     },
   }
 }

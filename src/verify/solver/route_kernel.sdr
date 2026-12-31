@@ -4,13 +4,13 @@
 //
 // Single source of truth wired directly into:
 //   - `src/verify/solver/bv64_nia.sdr` (bit-exact BV -> QF_LIA/QF_NIA translation & width bounds)
-//   - `src/verify/solver.sdr` (iterated backward COI pruning & direct arithmetic routing)
-//   - `src/verify/solver/pool.sdr` & `src/verify/solver/workers.sdr` (persistent Z3 worker pool)
+//   - `src/verify/solver.sdr` (iterated backward COI pruning & direct/fallback arithmetic routing)
+//   - `src/verify/solver/pool.sdr` & `src/verify/solver/session.sdr` (persistent Z3 worker pool)
 
 use verify.solver.cas_kernel.{SolverProtocolKind, SpZ3, SpCvc, SpBitwuzla}
 
 // ============================================================================
-// 1. Direct Bit-Exact Arithmetic Logic Routing (`QF_BV` -> `QF_LIA` / `QF_NIA`)
+// 1. Direct & Fallback Bit-Exact Arithmetic Logic Routing (`QF_BV` -> `QF_LIA` / `QF_NIA`)
 // ============================================================================
 
 /// Original pruned SMT logic family before arithmetic translation.
@@ -30,8 +30,8 @@ pub data ArithRoutePlan {
 } : Eq
 
 /// Single source of truth deciding whether a bitvector obligation should route
-/// directly to bit-exact integer arithmetic (`QF_LIA`/`QF_UFLIA`/`QF_NIA`/`QF_UFNIA`)
-/// or stay in its original bitvector logic.
+/// to bit-exact integer arithmetic (`QF_LIA`/`QF_UFLIA`/`QF_NIA`/`QF_UFNIA`)
+/// or stay in its original bitvector logic (used by both direct and fallback paths).
 ///
 /// Soundness & solver-compatibility laws:
 ///   1. Non-`QF_BV`/`QF_AUFBV` logics (`QF_FP`, `QF_ABV`, `QF_LRA`, `ALL`) stay unchanged.
@@ -88,14 +88,12 @@ pub verified def classifyBvIntWidth(bits: Int): BvIntWidthKind
   else if (bits >= 1 && bits <= 63) BiwUnsignedSmall
   else BiwUnsupported
 
-/// Exact overflow-free upper bound `2^bits - 1` for unsigned widths `bits in 1..=63`.
+/// Exact overflow-free upper bound `2^bits - 1` for every unsigned width `bits in 1..=63`.
 /// Handles `bits == 63` explicitly without signed 64-bit shift overflow (`1 << 63`).
 pub verified def bvSmallUnsignedMax(bits: Int): Int
   requires bits >= 1 && bits <= 63
   ensures r -> r >= 1 && r <= 9223372036854775807
-  ensures r -> (bits == 1 ==> r == 1)
-  ensures r -> (bits == 8 ==> r == 255)
-  ensures r -> (bits == 16 ==> r == 65535)
+  ensures r -> (bits < 63 ==> (r == (1 << bits) - 1 && r + 1 == (1 << bits)))
   ensures r -> (bits == 63 ==> r == 9223372036854775807)
 = if (bits == 63) 9223372036854775807
   else (1 << bits) - 1
@@ -113,6 +111,19 @@ pub verified def normalizeBv32Signed(u: Int): Int
 // 3. Equisatisfiable Backward Cone-of-Influence (COI) Pruning Kernel
 // ============================================================================
 
+/// Explicit provenance of a UF binding assertion in an obligation.
+/// Eliminates syntactic shape-guessing so user `requires f(x) == a` equalities
+/// or budget-exhausted calls are never mistaken for unfolded pure function bodies.
+pub data UfBindProvenance {
+  /// Not a UF binding assertion (plain assumption, user equality, or scalar def).
+  UbpPlainAssertion,
+  /// UF binding whose function has at least one opaque, partial, non-linear, or un-unfolded call.
+  UbpOpaqueOrPartial,
+  /// UF binding whose function was explicitly recorded as cleanly, linearly, deterministically
+  /// unfolded at every single call site in the obligation.
+  UbpVerifiedCleanUnfold,
+} : Eq
+
 /// Equisatisfiable pruning verdict for a single background SMT assertion.
 pub data CoiKeepDecision {
   CkdKeep,
@@ -121,53 +132,61 @@ pub data CoiKeepDecision {
 } : Eq
 
 /// Single source of truth deciding whether a background assertion can be dropped
-/// while strictly preserving equisatisfiability (both `unsat` and `sat`) and
-/// counterexample model observability.
+/// while strictly preserving equisatisfiability (both `unsat` and `sat`), UF congruence,
+/// and counterexample model observability.
 ///
 /// Soundness laws:
-///   1. Non-definitional assertions (`!isDefEq && !isUfBind`) are NEVER dropped
+///   1. Non-definitional assertions (`!isDefEq && ufProv == UbpPlainAssertion`) are NEVER dropped
 ///      (preserves vacuous branch assumptions and SAT vacuity soundness).
 ///   2. Recursive definitions (`lhsInRhs`), undeclared LHS (`!lhsDeclaredConst`),
 ///      or model-observable `userVars` (`lhsIsUserVar`) are NEVER dropped as dead definitions.
 ///   3. A non-recursive (possibly implication-guarded) definition `(=> g (= sym rhs))`
 ///      whose LHS `sym` is a non-observable declared 0-ary constant with total reference count 1
 ///      is a tautological conservative extension (`exists sym. phi(sym) == true`) -> `CkdDropDeadDef`.
-///   4. A UF binding is dropped ONLY when `allowUfPrune == true` (disabled on SAT vacuity checks)
+///   4. A UF binding (`ufProv != UbpPlainAssertion`) is dropped ONLY when `allowUfPrune == true`
 ///      AND either the UF occurs only once (`ufRefCount == 1`, zero congruence) OR every single
-///      occurrence of that UF in the obligation has a matching-guard linear unfolded definition (`ufAllUnfolded`).
+///      occurrence of that UF has explicit `UbpVerifiedCleanUnfold` provenance.
 pub verified def decideCoiAssertionKeep(
   isDefEq: Bool,
-  isUfBind: Bool,
+  ufProv: UfBindProvenance,
   allowUfPrune: Bool,
   lhsDeclaredConst: Bool,
   lhsIsUserVar: Bool,
   lhsInRhs: Bool,
   lhsRefCount: Int,
-  ufRefCount: Int,
-  ufAllUnfolded: Bool
+  ufRefCount: Int
 ): CoiKeepDecision
   requires lhsRefCount >= 0 && ufRefCount >= 0
-  ensures r -> ((!isDefEq && !isUfBind) ==> r == CkdKeep)
-  ensures r -> ((isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1) ==> r == CkdDropDeadDef)
-  ensures r -> ((r == CkdDropDeadDef) ==> (isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1))
-  ensures r -> ((r == CkdDropSingleUf) ==> (isUfBind && allowUfPrune && (ufRefCount == 1 || ufAllUnfolded)))
+  ensures r -> ((!isDefEq && ufProv == UbpPlainAssertion) ==> r == CkdKeep)
+  ensures r -> ((isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1) <==> (r == CkdDropDeadDef))
+  ensures r -> ((r == CkdDropSingleUf) <==> (
+    !(isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1)
+    && ufProv != UbpPlainAssertion
+    && allowUfPrune
+    && (ufRefCount == 1 || ufProv == UbpVerifiedCleanUnfold)
+  ))
   ensures r -> (!allowUfPrune ==> r != CkdDropSingleUf)
-  ensures r -> ((lhsIsUserVar || lhsInRhs || !lhsDeclaredConst || lhsRefCount != 1) ==> r != CkdDropDeadDef)
+  ensures r -> ((ufProv == UbpOpaqueOrPartial && ufRefCount != 1) ==> r != CkdDropSingleUf)
 = if (isDefEq && lhsDeclaredConst && !lhsIsUserVar && !lhsInRhs && lhsRefCount == 1) CkdDropDeadDef
-  else if (isUfBind && allowUfPrune && (ufRefCount == 1 || ufAllUnfolded)) CkdDropSingleUf
+  else if (ufProv != UbpPlainAssertion && allowUfPrune && (ufRefCount == 1 || ufProv == UbpVerifiedCleanUnfold)) CkdDropSingleUf
   else CkdKeep
 
 // ============================================================================
-// 4. Persistent `z3 -in` Worker Pool Capacity & Health Governance
+// 4. Persistent `z3 -in` Worker Pool Capacity & Exchange Disposition Governance
 // ============================================================================
 
-/// Post-query lifecycle action for a persistent `z3 -in` worker process.
-pub data Z3WorkerAction {
-  ZwaReuseReset,
-  ZwaRecycleClose,
+/// Unified disposition for BOTH accepting a solver exchange result (for reporting/CAS)
+/// AND managing the underlying persistent `z3 -in` worker lifecycle.
+pub data Z3ExchangeDisposition {
+  /// Clean framed exchange strictly below `maxQueries`: accept result & return worker to pool.
+  ZedAcceptAndReuse,
+  /// Clean framed exchange at `maxQueries`: accept result, then terminate & reap worker to bound memory.
+  ZedAcceptAndRecycle,
+  /// Incomplete frame, I/O error, non-empty stderr, or SMT error: reject result (never publish) & terminate worker.
+  ZedRejectAndRecycle,
 } : Eq
 
-/// Compute the maximum number of persistent `z3 -in` worker processes permitted
+/// Compute the maximum number of simultaneous persistent `z3 -in` worker processes permitted
 /// for a solver session given solver protocol, verified real-Z3 banner,
 /// soft `RLIMIT_NOFILE`, and requested wave concurrency.
 ///
@@ -195,23 +214,27 @@ pub verified def planZ3PoolCapacity(
     if (c2 < 1) 1 else c2
   }
 
-/// Single source of truth for whether a persistent `z3 -in` worker may be returned
-/// to the pool for `(reset)` reuse or must be terminated and reaped immediately.
+/// Single source of truth unifying result acceptance and persistent `z3 -in` worker reuse.
 ///
 /// Fail-closed laws:
-///   1. Any I/O failure (`!ioOk`), non-empty stderr (`!stderrEmpty`), or SMT error
-///      response (`hasSolverErr`) ALWAYS recycles (`ZwaRecycleClose`).
-///   2. Reaching `maxQueries` (`queriesUsed >= maxQueries`) ALWAYS recycles to cap Z3 memory.
-///   3. Only clean executions strictly below `maxQueries` return `ZwaReuseReset`.
-pub verified def decideZ3WorkerLifecycle(
+///   1. Any missing frame sentinel (`!frameComplete`), I/O failure (`!ioOk`), non-empty stderr
+///      (`!stderrEmpty`), or SMT error response (`hasSolverErr`) ALWAYS returns `ZedRejectAndRecycle`
+///      (forbidding CAS proof publication AND immediately reaping the worker).
+///   2. Clean exchanges with `queriesUsed < maxQueries` return `ZedAcceptAndReuse`.
+///   3. Clean exchanges reaching `queriesUsed >= maxQueries` still accept the clean answer
+///      (`ZedAcceptAndRecycle`) while recycling the worker to cap Z3 memory growth.
+pub verified def decideZ3ExchangeDisposition(
+  frameComplete: Bool,
   ioOk: Bool,
   stderrEmpty: Bool,
   hasSolverErr: Bool,
   queriesUsed: Int,
   maxQueries: Int
-): Z3WorkerAction
+): Z3ExchangeDisposition
   requires queriesUsed >= 0 && maxQueries >= 1
-  ensures r -> ((!ioOk || !stderrEmpty || hasSolverErr || queriesUsed >= maxQueries) ==> r == ZwaRecycleClose)
-  ensures r -> ((ioOk && stderrEmpty && !hasSolverErr && queriesUsed < maxQueries) ==> r == ZwaReuseReset)
-= if (ioOk && stderrEmpty && !hasSolverErr && queriesUsed < maxQueries) ZwaReuseReset
-  else ZwaRecycleClose
+  ensures r -> ((!frameComplete || !ioOk || !stderrEmpty || hasSolverErr) <==> (r == ZedRejectAndRecycle))
+  ensures r -> ((frameComplete && ioOk && stderrEmpty && !hasSolverErr && queriesUsed < maxQueries) <==> (r == ZedAcceptAndReuse))
+  ensures r -> ((frameComplete && ioOk && stderrEmpty && !hasSolverErr && queriesUsed >= maxQueries) <==> (r == ZedAcceptAndRecycle))
+= if (!frameComplete || !ioOk || !stderrEmpty || hasSolverErr) ZedRejectAndRecycle
+  else if (queriesUsed < maxQueries) ZedAcceptAndReuse
+  else ZedAcceptAndRecycle

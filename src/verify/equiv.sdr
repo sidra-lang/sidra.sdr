@@ -39,7 +39,7 @@ use smt.{
 }
 use verify.solver.session.{selectSolver, hasProof, sessionRecordCached, sessionRecordSolved}
 use verify.solver.workers.{Unsat, Sat, Unknown, InvocationError, prepareSolverQuery, solveWithSessionStats}
-use verify.solver.bv64_nia.{bv64QueryToNia, routeQueryToBitExactArith}
+use verify.solver.bv64_nia.{fallbackBvQueryToArith, routeQueryToBitExactArith}
 use verify.solver.{
   FnSpec, PendingOb, ObStatus, ObProved, ObProvedBounded, ObFailed, ObUnknown, ObResult,
   obStatusStr, obVerdictStr, floatModelStr, boundAdtFinalStatus, boundAdtArmIsLive, equivHelperIsProved,
@@ -53,7 +53,7 @@ use verify.solver.{
   isStringType, isTupleType, isPureSmtIteType,
   unionCompleteStrs, unionStrLitVals,
   stWithDeclsAndPath, stWithPath, stWithVars,
-  pruneObligationSmt, parseSmtModelRaw, decodeModelValueForType,
+  pruneObligationSmtWithCleanUfs, parseSmtModelRaw, decodeModelValueForType,
   cleanSmtVal, flushPendingObligations
 }
 use verify.analysis.{
@@ -689,37 +689,51 @@ def querySingleEquivSmt(
   userVars: List (String, String),
   goal: String
 ): Result (String, Option String, Bool) String = {
-  let (origLogic, origBody, origExtra) = pruneObligationSmt(listRev(decls), listRev(path), goal, userVars);
-  let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
-  let runOnce = (lg: String, bd: String, ex: String) -> {
-    let bin = selectSolver(ctx.vcSolver, lg);
-    let q = prepareSolverQuery(ctx.vcSolver, 0, bin, ctx.vcTimeoutMs, lg, bd, ex, true, ctx.vcBoundAdtDepth > 0);
-    if (hasProof(q.proofEntry)) {
-      sessionRecordCached(ctx.vcSolver, 1);
-      Ok((lg, Unsat))
-    } else {
-      match solveWithSessionStats(ctx.vcSolver, [q], ctx.vcTimeoutMs) {
-        Err(e) -> Err(e),
-        Ok((results, st)) -> {
-          sessionRecordCached(ctx.vcSolver, st.ssCached);
-          sessionRecordSolved(ctx.vcSolver, st.ssSolved);
-          match mapGet(results, 0) {
-            Some(InvocationError(e)) -> Err(e),
-            Some(ans) -> Ok((lg, ans)),
-            None -> Err("missing SMT solver result"),
-          }
-        },
+  let runWithGuarded = (guardedMap: Map String Bool) -> {
+    let (origLogic, origBody, origExtra, usedGuardedUf) =
+      pruneObligationSmtWithCleanUfs(
+        listRev(decls), listRev(path), goal, userVars, true,
+        ctx.vcCleanUnfoldedRets, guardedMap
+      );
+    let (effLogic, effBody, effExtra, wasRouted) = routeQueryToBitExactArith(ctx.vcSolver, origLogic, origBody, origExtra);
+    let runOnce = (lg: String, bd: String, ex: String) -> {
+      let bin = selectSolver(ctx.vcSolver, lg);
+      let q = prepareSolverQuery(ctx.vcSolver, 0, bin, ctx.vcTimeoutMs, lg, bd, ex, true, ctx.vcBoundAdtDepth > 0);
+      if (hasProof(q.proofEntry)) {
+        sessionRecordCached(ctx.vcSolver, 1);
+        Ok((lg, Unsat))
+      } else {
+        match solveWithSessionStats(ctx.vcSolver, [q], ctx.vcTimeoutMs) {
+          Err(e) -> Err(e),
+          Ok((results, st)) -> {
+            sessionRecordCached(ctx.vcSolver, st.ssCached);
+            sessionRecordSolved(ctx.vcSolver, st.ssSolved);
+            match mapGet(results, 0) {
+              Some(InvocationError(e)) -> Err(e),
+              Some(ans) -> Ok((lg, ans)),
+              None -> Err("missing SMT solver result"),
+            }
+          },
+        }
       }
-    }
+    };
+    let res = match runOnce(effLogic, effBody, effExtra) {
+      Ok((_, Unknown)) ->
+        if (wasRouted) runOnce(origLogic, origBody, origExtra)
+        else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") match fallbackBvQueryToArith(ctx.vcSolver, origLogic, origBody, origExtra) {
+          Some((niaLogic, niaBody, niaExtra)) -> runOnce(niaLogic, niaBody, niaExtra),
+          None -> Ok((effLogic, Unknown)),
+        } else Ok((effLogic, Unknown)),
+      other -> other,
+    };
+    (res, usedGuardedUf)
   };
-  let finalRes = match runOnce(effLogic, effBody, effExtra) {
-    Ok((_, Unknown)) ->
-      if (wasRouted) runOnce(origLogic, origBody, origExtra)
-      else if (origLogic == "QF_BV" || origLogic == "QF_AUFBV") match bv64QueryToNia(origBody) {
-        Some((niaLogic, niaBody)) -> runOnce(niaLogic, niaBody, origExtra),
-        None -> Ok((effLogic, Unknown)),
-      } else Ok((effLogic, Unknown)),
-    other -> other,
+  let finalRes = match runWithGuarded(ctx.vcGuardedUnfoldedRets) {
+    (Ok((_, Sat(_))), true) -> {
+      let (res2, _) = runWithGuarded(mapNew());
+      res2
+    },
+    (res, _) -> res,
   };
   match finalRes {
     Err(e) -> Err(e),
@@ -767,6 +781,8 @@ def freshEquivCtxWith(
     vcStrictEquivCalls: strictCalls,
     vcInAutoProbe: false, vcAutoSummaries: scoped.vcAutoSummaries,
     vcNextSym: scoped.vcNextSym, vcSymTypes: scoped.vcSymTypes,
+    vcCleanUnfoldedRets: mapNew(), vcGuardedUnfoldedRets: mapNew(),
+    vcOpaqueCallCount: cell 0, vcGuardedCallCount: cell 0,
     vcHideUserVars: false, vcPendingObsRev: cell Nil,
     vcResultsRev: cell Nil, vcSolverErr: cell None,
   }
@@ -1316,6 +1332,8 @@ def checkSingleEquivPair(
                           poExtraHint: None,
                           poApproxSyms: ctxFastBase.vcApproxSyms,
                           poSymTypes: ctxFastBase.vcSymTypes,
+                          poCleanUnfoldedRets: ctxFastBase.vcCleanUnfoldedRets,
+                          poGuardedUnfoldedRets: ctxFastBase.vcGuardedUnfoldedRets,
                         }, @ctxFastBase.vcPendingObsRev);
                         fastCur <- stWithPath(st1, rs)
                       },
