@@ -39344,6 +39344,10 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wasm_js_size_wave12.sh
 PASS=$((PASS + 1))
 
+# 180b. JS backend MVar identity handle, TRMC return-join safety, and match-arm isolation threshold
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/js_mvar_and_match.sh
+PASS=$((PASS + 1))
+
 # 181. LLVM IR Stack & Lifetime Translation Validation (pure Sidra CFG/lattice verifier + Z3-verified kernels + fail-closed mutations)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/stack_lifetime_ir_tv.sh
 PASS=$((PASS + 1))

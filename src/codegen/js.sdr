@@ -69,9 +69,18 @@ use codegen.shared.{
 }
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtor, tryMatchTrmcLetCtor}
 use codegen.js.minify.{dedupJsFunctions, rewriteJsFnRefs, minifyJsModule}
+use codegen.js.kernel.{
+  JsBoundaryKind, JbkScalar, JbkHandle, JbkString, JbkClosure, JbkMutArray, JbkCell, JbkImmArray, JbkOther,
+  jsBoundaryCopiesByValue, jsBoundaryNeedsIdentity, jsIsHandleHead,
+  jsCanDirectReturnJoin, jsCanOmitMatchFallback, jsMatchIsolationThreshold, jsShouldIsolateMatchArms
+}
 pub use codegen.js.minify.{
   jsIsIdentStartByte, jsIsIdentPartByte, jsNeedsSepBetween, jsShortIdentLen, jsShortIdentChar,
   jsShouldDedup, jsCanDedupFn, jsShouldMinifyIdents, jsCanRenameIdent, jsCanUseShortName
+}
+pub use codegen.js.kernel.{
+  jsBoundaryCopiesByValue, jsBoundaryNeedsIdentity, jsIsHandleHead,
+  jsCanDirectReturnJoin, jsCanOmitMatchFallback, jsMatchIsolationThreshold, jsShouldIsolateMatchArms
 }
 
 // ============================================================================
@@ -229,6 +238,79 @@ def allArmsUnguarded(arms: List CoreArm): Bool = match arms {
     None -> allArmsUnguarded(rest),
     Some(_) -> false,
   },
+}
+
+def countTermLetPressure(tm: TaggedTerm, budget: Int): Int =
+  if (budget <= 0) 0
+  else match tm.tnode {
+    TmLet(_, rhs, body) -> {
+      let c1 = 1 + countTermLetPressure(rhs, budget - 1);
+      c1 + countTermLetPressure(body, budget - c1)
+    },
+    TmIf(c, t, e) -> {
+      let c1 = countTermLetPressure(c, budget);
+      let c2 = c1 + countTermLetPressure(t, budget - c1);
+      c2 + countTermLetPressure(e, budget - c2)
+    },
+    TmMatch(scrut, arms) -> {
+      let c1 = 1 + countTermLetPressure(scrut, budget - 1);
+      let rem = cell (budget - c1);
+      let acc = cell c1;
+      for arm in arms {
+        if (@rem > 0) {
+          let ca = countTermLetPressure(arm.caBody, @rem);
+          acc <- @acc + ca;
+          rem <- @rem - ca
+        }
+      };
+      @acc
+    },
+    TmJoin(js, entry) -> {
+      let c1 = 1 + countTermLetPressure(entry, budget - 1);
+      c1 + countTermLetPressure(js.jsBody, budget - c1)
+    },
+    TmBlock(es) -> {
+      let rem = cell budget;
+      let acc = cell 0;
+      for e in es {
+        if (@rem > 0) {
+          let ce = countTermLetPressure(e, @rem);
+          acc <- @acc + ce;
+          rem <- @rem - ce
+        }
+      };
+      @acc
+    },
+    TmWhile(c, b) -> {
+      let c1 = countTermLetPressure(c, budget);
+      c1 + countTermLetPressure(b, budget - c1)
+    },
+    TmApplyDir(_, args) -> {
+      let rem = cell budget;
+      let acc = cell 0;
+      for a in args {
+        if (@rem > 0) {
+          let ca = countTermLetPressure(a, @rem);
+          acc <- @acc + ca;
+          rem <- @rem - ca
+        }
+      };
+      @acc
+    },
+    _ -> 0,
+  }
+
+def countArmsLetPressure(arms: List CoreArm, budget: Int): Int = {
+  let rem = cell budget;
+  let acc = cell 0;
+  for arm in arms {
+    if (@rem > 0) {
+      let ca = countTermLetPressure(arm.caBody, @rem);
+      acc <- @acc + ca;
+      rem <- @rem - ca
+    }
+  };
+  @acc
 }
 
 data JsEmitCtx {
@@ -413,7 +495,8 @@ def emitPatternCondAndBinds(
   pat: Pattern,
   condsRev: Cell (List String),
   bindsRev: Cell (List (String, String)),
-  localsCell: Cell (List (String, String))
+  localsCell: Cell (List (String, String)),
+  unresolvedCell: Cell Bool
 ): Void = match pat {
   PatWild -> (),
   PatVar(vname, _) -> {
@@ -435,16 +518,16 @@ def emitPatternCondAndBinds(
       let et = match @ct { Cons(t, rt) -> { ct <- rt; t }, Nil -> TyVoid };
       match sp {
         PatWild -> (),
-        _ -> emitPatternCondAndBinds(ctx, scrutExpr + "[" + intToStr(i) + "]", et, sp, condsRev, bindsRev, localsCell),
+        _ -> emitPatternCondAndBinds(ctx, scrutExpr + "[" + intToStr(i) + "]", et, sp, condsRev, bindsRev, localsCell, unresolvedCell),
       }
     })
   },
   PatCtor(ctorName, subPats) -> {
     let (adtName, typeArgs) = extractAdtNameAndArgs(ctx.jcProg.coreAdtReg, scrutTy, ctorName);
     match mapGet(ctx.jcProg.coreAdtReg, adtName) {
-      None -> (),
+      None -> unresolvedCell <- true,
       Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
-        None -> (),
+        None -> unresolvedCell <- true,
         Some(vinfo) -> {
           match ainfo.variants {
             Cons(_, Nil) -> (),
@@ -457,7 +540,7 @@ def emitPatternCondAndBinds(
             match sp {
               PatWild -> (),
               _ -> emitPatternCondAndBinds(
-                ctx, scrutExpr + "." + variantFieldProp(Some(vinfo), i), ft, sp, condsRev, bindsRev, localsCell
+                ctx, scrutExpr + "." + variantFieldProp(Some(vinfo), i), ft, sp, condsRev, bindsRev, localsCell, unresolvedCell
               ),
             }
           })
@@ -465,7 +548,7 @@ def emitPatternCondAndBinds(
       },
     }
   },
-  PatStruct(_, _) -> (),
+  PatStruct(_, _) -> unresolvedCell <- true,
 }
 
 // ============================================================================
@@ -882,8 +965,8 @@ def tryEmitBuiltinJs(
         Some(BiConcAtomicStore) -> stmt(vs -> nthStr(vs, 0) + ".v = BigInt.asIntN(64, " + nthStr(vs, 1) + ")"),
         Some(BiConcAtomicAdd) -> call2("_sdr_atomicAdd"),
         Some(BiConcAtomicCas) -> call3("_sdr_atomicCas"),
-        Some(BiConcMVarNew) -> a(vs -> "{ full: true, v: " + nthStr(vs, 0) + " }"),
-        Some(BiConcMVarEmpty) -> a(_ -> "{ full: false, v: undefined }"),
+        Some(BiConcMVarNew) -> a(vs -> "new _sdr_MVar(true, " + nthStr(vs, 0) + ")"),
+        Some(BiConcMVarEmpty) -> a(_ -> "new _sdr_MVar(false, undefined)"),
         Some(BiConcMVarTake) -> call1("_sdr_mvarTake"),
         Some(BiConcMVarPut) -> call2("_sdr_mvarPut"),
         Some(BiConcMVarRead) -> call1("_sdr_mvarRead"),
@@ -1303,10 +1386,14 @@ def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), ta
       jcEmitLine(ctx, "}");
       ctx.jcJoins <- savedJoins
     } else {
-      let isReturnJoin = match (js.jsIsRec, target, js.jsParams, js.jsBody.tnode) {
-        (false, TgtReturn, Cons(vd, Nil), TmVar(vn)) -> vn == vd.vname,
+      let isRetTarget = match target { TgtReturn -> true, _ -> false };
+      let inTrmc = match ctx.jcTrmc { Some(_) -> true, None -> false };
+      let paramCount = match js.jsParams { Cons(_, Nil) -> 1, _ -> len(js.jsParams) };
+      let isIdentityBody = match (js.jsParams, js.jsBody.tnode) {
+        (Cons(vd, Nil), TmVar(vn)) -> vn == vd.vname,
         _ -> false,
       };
+      let isReturnJoin = jsCanDirectReturnJoin(js.jsIsRec, isRetTarget, inTrmc, paramCount, isIdentityBody);
       if (isReturnJoin) {
         ctx.jcJoins <- Cons((js.jsName, JsJoinTarget { jjLabel: lbl, jjParams: paramJs, jjIsLoop: false, jjIsReturn: true }), savedJoins);
         emitJsStmt(ctx, entryBody, locals, target);
@@ -1364,8 +1451,8 @@ def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), ta
       let argExprs = evalArgsJs(ctx, args, locals);
       if (tgt.jjIsReturn) {
         match argExprs {
-          Cons(ae, Nil) -> jcEmitLine(ctx, "return " + ae + ";"),
-          _ -> jcEmitLine(ctx, "return undefined;"),
+          Cons(ae, Nil) -> emitTargetResult(ctx, TgtReturn, ae),
+          _ -> emitTargetResult(ctx, TgtReturn, "undefined"),
         }
       } else {
         let tmpsRev: Cell (List String) = cell Nil;
@@ -1459,47 +1546,54 @@ def emitJsMatchArms(
         let condsRev: Cell (List String) = cell Nil;
         let bindsRev: Cell (List (String, String)) = cell Nil;
         let armLocals = cell locals;
-        emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals);
-        match listRev(@condsRev) {
-          Nil -> {
-            let binds = listRev(@bindsRev);
-            let directOpt = match (binds, arm.caBody.tnode) {
-              (Cons((bname, bexpr), Nil), TmVar(vn)) ->
-                match assocLookup(@armLocals, vn) {
-                  Some(jsNm) -> if (jsNm == bname) Some(bexpr) else None,
-                  None -> None,
-                },
-              _ -> None,
-            };
-            match directOpt {
-              Some(bexpr) -> emitTargetResult(ctx, target, bexpr),
-              None -> {
-                forEach(binds, ((bname, bexpr)) -> {
-                  jcEmitLine(ctx, "const " + bname + " = " + bexpr + ";")
-                });
-                emitJsStmt(ctx, arm.caBody, @armLocals, target)
+        let unresolved = cell false;
+        emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals, unresolved);
+        if (jsCanOmitMatchFallback(1, false, len(@condsRev), @unresolved)) {
+          let binds = listRev(@bindsRev);
+          let directOpt = match (binds, arm.caBody.tnode) {
+            (Cons((bname, bexpr), Nil), TmVar(vn)) ->
+              match assocLookup(@armLocals, vn) {
+                Some(jsNm) -> if (jsNm == bname) Some(bexpr) else None,
+                None -> None,
               },
-            };
-            true
-          },
-          _ -> false,
-        }
+            _ -> None,
+          };
+          match directOpt {
+            Some(bexpr) -> emitTargetResult(ctx, target, bexpr),
+            None -> {
+              forEach(binds, ((bname, bexpr)) -> {
+                jcEmitLine(ctx, "const " + bname + " = " + bexpr + ";")
+              });
+              emitJsStmt(ctx, arm.caBody, @armLocals, target)
+            },
+          };
+          true
+        } else false
       },
       Some(_) -> false,
     },
     _ -> false,
   };
-  let outlineReturnArms = !irrefHandled && !ctx.jcTcoActive && match (target, ctx.jcTrmc) {
-    (TgtReturn, None) -> len(arms) >= 4 && allArmsUnguarded(arms) && allJsJoinsReturn(@ctx.jcJoins),
-    _ -> false,
-  };
+  let isRetTarget = match target { TgtReturn -> true, _ -> false };
+  let inTrmc = match ctx.jcTrmc { Some(_) -> true, None -> false };
+  let armCount = len(arms);
+  let unguarded = allArmsUnguarded(arms);
+  let joinsRet = allJsJoinsReturn(@ctx.jcJoins);
+  let branchPressure =
+    if (!irrefHandled && isRetTarget && !ctx.jcTcoActive && !inTrmc && armCount >= 4 && unguarded && joinsRet)
+      countArmsLetPressure(arms, jsMatchIsolationThreshold())
+    else 0;
+  let outlineReturnArms = !irrefHandled && jsShouldIsolateMatchArms(
+    isRetTarget, ctx.jcTcoActive, inTrmc, armCount, unguarded, joinsRet, branchPressure
+  );
   if (outlineReturnArms) {
     let first = cell true;
     forEach(arms, (arm: CoreArm) -> {
       let condsRev: Cell (List String) = cell Nil;
       let bindsRev: Cell (List (String, String)) = cell Nil;
       let armLocals = cell locals;
-      emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals);
+      let unresolved = cell false;
+      emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals, unresolved);
       let condList = listRev(@condsRev);
       let kw = if (@first) "if" else "else if";
       first <- false;
@@ -1528,7 +1622,8 @@ def emitJsMatchArms(
       let condsRev: Cell (List String) = cell Nil;
       let bindsRev: Cell (List (String, String)) = cell Nil;
       let armLocals = cell locals;
-      emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals);
+      let unresolved = cell false;
+      emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals, unresolved);
       let condList = listRev(@condsRev);
       let condStr = match condList {
         Nil -> "!" + matchedVar,
@@ -1626,9 +1721,10 @@ def jsRuntimePreludeEntries(): List (List String, String) = [
   (["_sdr_s"], "function _sdr_s(s) { return _sdr_enc.encode(s); }\n"),
   (["_sdr_toJsStr"], "function _sdr_toJsStr(b) { return b instanceof Uint8Array ? _sdr_dec.decode(b) : String(b); }\n"),
   (["_sdr_fromJsStr"], "function _sdr_fromJsStr(s) { return s instanceof Uint8Array ? s : _sdr_enc.encode(String(s)); }\n"),
+  (["_sdr_MVar"], "class _sdr_MVar { constructor(full, v) { this.full = full; this.v = v; } }\n"),
   (["_sdr_isPtr"], "function _sdr_isPtr(v) { return v !== null && typeof v === \"object\" && v.buf instanceof Uint8Array && typeof v.off === \"number\"; }\n"),
-  (["_sdr_toJs"], "function _sdr_toJs(v) { if (v instanceof Uint8Array) return _sdr_dec.decode(v); if (v instanceof DataView) return new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); if (v === null || typeof v !== \"object\" || _sdr_isPtr(v)) return v; if (Array.isArray(v)) return v.map(_sdr_toJs); const o = {}; for (const k of Object.keys(v)) o[k] = _sdr_toJs(v[k]); return o; }\n"),
-  (["_sdr_fromJs"], "function _sdr_fromJs(v) { if (typeof v === \"string\") return _sdr_enc.encode(v); if (v instanceof DataView) return new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); if (v === null || typeof v !== \"object\" || v instanceof Uint8Array || _sdr_isPtr(v)) return v; if (Array.isArray(v)) return v.map(_sdr_fromJs); const o = {}; for (const k of Object.keys(v)) o[k] = _sdr_fromJs(v[k]); return o; }\n"),
+  (["_sdr_toJs"], "function _sdr_toJs(v) { if (v instanceof Uint8Array) return _sdr_dec.decode(v); if (v instanceof DataView) return new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); if (v === null || typeof v !== \"object\" || _sdr_isPtr(v) || (v instanceof _sdr_MVar)) return v; if (Array.isArray(v)) return v.map(_sdr_toJs); const o = {}; for (const k of Object.keys(v)) o[k] = _sdr_toJs(v[k]); return o; }\n"),
+  (["_sdr_fromJs"], "function _sdr_fromJs(v) { if (typeof v === \"string\") return _sdr_enc.encode(v); if (v instanceof DataView) return new DataView(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)); if (v === null || typeof v !== \"object\" || v instanceof Uint8Array || _sdr_isPtr(v) || (v instanceof _sdr_MVar)) return v; if (Array.isArray(v)) return v.map(_sdr_fromJs); const o = {}; for (const k of Object.keys(v)) o[k] = _sdr_fromJs(v[k]); return o; }\n"),
   (["_sdr_mutArrProxy"], "function _sdr_mutArrProxy(arr, fromElem, toElem) { return new Proxy(arr, { get(t, p, r) { const v = Reflect.get(t, p, r); return (typeof p === \"string\" && /^\\d+$/.test(p)) ? fromElem(v) : v; }, set(t, p, v, r) { return (typeof p === \"string\" && /^\\d+$/.test(p)) ? Reflect.set(t, p, toElem(v), r) : Reflect.set(t, p, v, r); } }); }\n"),
   (["_sdr_cellProxy"], "function _sdr_cellProxy(c, fromElem, toElem) { return { get v() { return fromElem(c.v); }, set v(x) { c.v = toElem(x); } }; }\n"),
   (["_sdr_strConcat"], "function _sdr_strConcat(a, b) { const r = new Uint8Array(a.length + b.length); r.set(a, 0); r.set(b, a.length); return r; }\n"),
@@ -1926,41 +2022,78 @@ def isJsScalarNoMarshal(ty: Type): Bool = match ty {
   _ -> false,
 }
 
+def classifyJsBoundaryKind(ty: Type): JsBoundaryKind = match ty {
+  TyVoid -> JbkScalar,
+  TyCon("String") -> JbkString,
+  TyCon(n) ->
+    if (jsIsHandleHead(n)) JbkHandle
+    else if (isJsScalarNoMarshal(ty)) JbkScalar
+    else JbkOther,
+  TyArr(_, _, _, _) -> JbkClosure,
+  TyComp(_, _) -> {
+    let base = tyConName(ty);
+    if (jsIsHandleHead(base)) JbkHandle
+    else if (base == "MutArray") JbkMutArray
+    else if (base == "Cell") JbkCell
+    else if (base == "ImmArray") JbkImmArray
+    else JbkOther
+  },
+  _ -> if (isJsScalarNoMarshal(ty)) JbkScalar else JbkOther,
+}
+
 def wrapJsBoundary(fromJs: Bool, ty: Type, expr: String, depth: Int): String = {
-  let fallback = if (fromJs) "_sdr_fromJs(" + expr + ")" else "_sdr_toJs(" + expr + ")";
-  match ty {
-    TyCon("String") -> (if (fromJs) "_sdr_fromJsStr(" else "_sdr_toJsStr(") + expr + ")",
-    TyArr(_, _, ps, r) -> {
-      let pNamesRev = cell Nil;
-      let pCallsRev = cell Nil;
-      let pPfx = if (fromJs) "$c" else "$r";
-      eachListIndexed(ps, (i: Int, pt: Type) -> {
-        let pn = pPfx + intToStr(depth) + "_" + intToStr(i);
-        pNamesRev <- Cons(pn, @pNamesRev);
-        pCallsRev <- Cons(wrapJsBoundary(!fromJs, pt, pn, depth + 1), @pCallsRev)
-      });
-      let fnVar = (if (fromJs) "$fn" else "$rfn") + intToStr(depth);
-      let callJs = "(" + fnVar + ")(" + strJoin(listRev(@pCallsRev), ", ") + ")";
-      "(((" + fnVar + ") => ((" + strJoin(listRev(@pNamesRev), ", ") + ") => " + wrapJsBoundary(fromJs, r, callJs, depth + 1) + "))(" + expr + "))"
+  let kind = classifyJsBoundaryKind(ty);
+  match kind {
+    JbkScalar -> expr,
+    JbkHandle -> expr,
+    JbkString -> (if (fromJs) "_sdr_fromJsStr(" else "_sdr_toJsStr(") + expr + ")",
+    JbkClosure -> match ty {
+      TyArr(_, _, ps, r) -> {
+        let pNamesRev = cell Nil;
+        let pCallsRev = cell Nil;
+        let pPfx = if (fromJs) "$c" else "$r";
+        eachListIndexed(ps, (i: Int, pt: Type) -> {
+          let pn = pPfx + intToStr(depth) + "_" + intToStr(i);
+          pNamesRev <- Cons(pn, @pNamesRev);
+          pCallsRev <- Cons(wrapJsBoundary(!fromJs, pt, pn, depth + 1), @pCallsRev)
+        });
+        let fnVar = (if (fromJs) "$fn" else "$rfn") + intToStr(depth);
+        let callJs = "(" + fnVar + ")(" + strJoin(listRev(@pCallsRev), ", ") + ")";
+        "(((" + fnVar + ") => ((" + strJoin(listRev(@pNamesRev), ", ") + ") => " + wrapJsBoundary(fromJs, r, callJs, depth + 1) + "))(" + expr + "))"
+      },
+      _ -> expr,
     },
-    TyComp(_, elemTy) -> {
-      let base = tyConName(ty);
-      if (base == "MutArray" || base == "Cell") {
-        if (isJsScalarNoMarshal(elemTy)) expr
+    JbkMutArray -> match ty {
+      TyComp(_, elemTy) ->
+        if (isJsScalarNoMarshal(elemTy) || jsIsHandleHead(tyConName(elemTy))) expr
         else {
           let x = "$e" + intToStr(depth);
-          let helper = if (base == "MutArray") "_sdr_mutArrProxy" else "_sdr_cellProxy";
-          helper + "(" + expr + ", (" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ", (" + x + ") => " + wrapJsBoundary(!fromJs, elemTy, x, depth + 1) + ")"
-        }
-      } else if (base == "ImmArray") {
-        if (isJsScalarNoMarshal(elemTy)) expr
+          "_sdr_mutArrProxy(" + expr + ", (" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ", (" + x + ") => " + wrapJsBoundary(!fromJs, elemTy, x, depth + 1) + ")"
+        },
+      _ -> expr,
+    },
+    JbkCell -> match ty {
+      TyComp(_, elemTy) ->
+        if (isJsScalarNoMarshal(elemTy) || jsIsHandleHead(tyConName(elemTy))) expr
+        else {
+          let x = "$e" + intToStr(depth);
+          "_sdr_cellProxy(" + expr + ", (" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ", (" + x + ") => " + wrapJsBoundary(!fromJs, elemTy, x, depth + 1) + ")"
+        },
+      _ -> expr,
+    },
+    JbkImmArray -> match ty {
+      TyComp(_, elemTy) ->
+        if (isJsScalarNoMarshal(elemTy) || jsIsHandleHead(tyConName(elemTy))) expr
         else {
           let x = "$e" + intToStr(depth);
           "(" + expr + ").map((" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ")"
-        }
-      } else fallback
+        },
+      _ -> expr,
     },
-    _ -> if (isJsScalarNoMarshal(ty)) expr else fallback,
+    JbkOther ->
+      if (jsBoundaryCopiesByValue(kind) && !jsBoundaryNeedsIdentity(kind))
+        (if (fromJs) "_sdr_fromJs(" else "_sdr_toJs(") + expr + ")"
+      else expr,
   }
 }
 
