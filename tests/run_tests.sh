@@ -40037,6 +40037,10 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/pco_l12_soundness.sh
 PASS=$((PASS + 1))
 
+# 195. Wave 3A Cycle-RC fast path & stdlib zero-alloc fast paths (std.map, std.sha256, std.sort, Z3 mutants)
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave3a_rc_stdlib_perf.sh
+PASS=$((PASS + 1))
+
 # 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration)
 "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr
 PASS=$((PASS + 1))

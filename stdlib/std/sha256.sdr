@@ -3,14 +3,15 @@
 // scalar fallback via native `compressBlocksPtr` override) with automatic pure-Sidra fallback
 // across `wasm-gc`, `js`, and interpreter targets.
 
-use std.bytes.{Bytes, ImmBytes, bytesNew, bytesZeroed, bytesSet, bytesPushByte, bytesToString, bytesWithPtr, bytesFromString, __immBytesWithReadPtr}
+use std.option.{Option, Some, None}
+use std.bytes.{Bytes, ImmBytes, bytesZeroed, bytesSet, bytesToString, bytesWithPtr, bytesFromString, __bytesWithSyncPtr, __immBytesWithReadPtr}
 
 pub opaque data Sha256 {
     shState: MutArray Int32,
     shBlock: Bytes,
     shBlockLen: Cell Int,
     shTotalBytes: Cell Int,
-    shWBuf: MutArray Int32,
+    shWBuf: Cell (Option (MutArray Int32)),
 }
 
 instance !Send Sha256
@@ -67,6 +68,35 @@ pub verified def sha256PadNeedsTwoBlocks(blockLen: Int): Bool
     requires 0 <= blockLen && blockLen < 64
     ensures r -> r <==> blockLen >= 56
 = blockLen + 1 > 56
+
+/// Verified FIPS 180-4 one-shot padding partition plan for `0 <= len <= 2^60 - 1`:
+/// returns `(fullBlocks, tailOff, tailLen, padBlocks)` proving exact byte conservation
+/// (`tailOff == fullBlocks * 64`, `tailOff + tailLen == len`, `0 <= tailLen < 64`),
+/// `padBlocks in {1, 2}` with `padBlocks == 2 <==> tailLen >= 56`, room for `0x80` + 8-byte
+/// big-endian bit length (`tailLen + 9 <= padBlocks * 64`), and overflow-free `len * 8`.
+pub verified def sha256OneShotPadPlan(len: Int): (Int, Int, Int, Int)
+    requires 0 <= len && len <= 1152921504606846975
+    ensures res -> match res {
+        (fullBlocks, tailOff, tailLen, padBlocks) ->
+            fullBlocks >= 0
+            && fullBlocks <= 18014398509481983
+            && tailOff == fullBlocks * 64
+            && tailOff >= 0 && tailOff <= len
+            && tailLen == len - tailOff
+            && 0 <= tailLen && tailLen < 64
+            && (padBlocks == 1 || padBlocks == 2)
+            && ((padBlocks == 2) <==> (tailLen >= 56))
+            && tailLen + 9 <= padBlocks * 64
+            && (padBlocks * 64 - 8) >= tailLen + 1
+            && len * 8 >= 0,
+    }
+= {
+    let fullBlocks = sha256FullBlocks(len);
+    let tailOff = fullBlocks * 64;
+    let tailLen = len - tailOff;
+    let padBlocks = if (sha256PadNeedsTwoBlocks(tailLen)) 2 else 1;
+    (fullBlocks, tailOff, tailLen, padBlocks)
+}
 
 verified def rotr32(x: Int32, n: Int): Int32 =
     (x >>> n) | (x << (32 - n))
@@ -173,18 +203,95 @@ def compressBlockPtrScalar(st: MutArray Int32, src: local Ptr, baseOff: Int, w: 
     arraySet(st, 7, arrayGet(st, 7) + h)
 }
 
-def compressBlocksPtr(st: MutArray Int32, src: local Ptr, off: Int, numBlocks: Int, w: MutArray Int32): Void = {
-    for (bi = 0) {
-        if (bi < numBlocks) {
-            let k = bi;
-            compressBlockPtrScalar(st, src, off + k * 64, w);
-            continue(k + 1)
+def compressBlocksPtr(st: MutArray Int32, src: local Ptr, off: Int, numBlocks: Int, wCell: Cell (Option (MutArray Int32))): Void =
+    if (numBlocks <= 0) ()
+    else {
+        let w = match @wCell {
+            Some(buf) -> buf,
+            None -> {
+                let buf = arrayNew(64, 0i32);
+                wCell <- Some(buf);
+                buf
+            },
+        };
+        for (bi = 0) {
+            if (bi < numBlocks) {
+                let k = bi;
+                compressBlockPtrScalar(st, src, off + k * 64, w);
+                continue(k + 1)
+            }
         }
     }
-}
 
 def compressCurBlock(ctx: Sha256): Void =
     bytesWithPtr(ctx.shBlock, (bp, _) -> compressBlocksPtr(ctx.shState, bp, 0, 1, ctx.shWBuf))
+
+def initStateArray(): MutArray Int32 = {
+    let st = arrayNew(8, 0i32);
+    arraySet(st, 0, 1779033703i32);
+    arraySet(st, 1, -1150833019i32);
+    arraySet(st, 2, 1013904242i32);
+    arraySet(st, 3, -1521486534i32);
+    arraySet(st, 4, 1359893119i32);
+    arraySet(st, 5, -1694144372i32);
+    arraySet(st, 6, 528734635i32);
+    arraySet(st, 7, 1541459225i32);
+    st
+}
+
+def writeStateToOutPtr(st: MutArray Int32, op: local Ptr): Void =
+    for (wi = 0) {
+        if (wi < 8) {
+            let k = wi;
+            let w = arrayGet(st, k);
+            let base = k * 4;
+            ptrSetByte(op, base, i32ToInt((w >>> 24) & 255i32));
+            ptrSetByte(op, base + 1, i32ToInt((w >>> 16) & 255i32));
+            ptrSetByte(op, base + 2, i32ToInt((w >>> 8) & 255i32));
+            ptrSetByte(op, base + 3, i32ToInt(w & 255i32));
+            continue(k + 1)
+        }
+    }
+
+// Portable pure-Sidra one-shot SHA-256 implementation for WasmGC, JS, and interpreter targets.
+// On native targets, codegen intercepts `std.sha256.digestPtrToOutPtr` directly to
+// `@sdr_sha256_oneshot` (zero heap allocations, stack-allocated state + padding, hardware SHA2).
+def digestPtrToOutPtr(src: local Ptr, len: Int, outPtr: local Ptr): Void = {
+    let effLen = if (len < 0) 0 else len;
+    if (effLen > 1152921504606846975) panic("sha256: input length overflow")
+    else {
+        let st = initStateArray();
+        let wCell: Cell (Option (MutArray Int32)) = cell None;
+        let (fullBlocks, tailOff, tailLen, padBlocks) = sha256OneShotPadPlan(effLen);
+        if (fullBlocks > 0) {
+            compressBlocksPtr(st, src, 0, fullBlocks, wCell)
+        } else ();
+        let padBytes = padBlocks * 64;
+        let padBuf = bytesZeroed(padBytes);
+        let bitLen = effLen * 8;
+        __bytesWithSyncPtr(padBuf, (pp, _) -> {
+            if (tailLen > 0) ptrCopyBytes(pp, 0, src, tailOff, tailLen) else ();
+            ptrSetByte(pp, tailLen, 128);
+            let lenOff = padBytes - 8;
+            ptrSetByte(pp, lenOff, (bitLen >>> 56) & 255);
+            ptrSetByte(pp, lenOff + 1, (bitLen >>> 48) & 255);
+            ptrSetByte(pp, lenOff + 2, (bitLen >>> 40) & 255);
+            ptrSetByte(pp, lenOff + 3, (bitLen >>> 32) & 255);
+            ptrSetByte(pp, lenOff + 4, (bitLen >>> 24) & 255);
+            ptrSetByte(pp, lenOff + 5, (bitLen >>> 16) & 255);
+            ptrSetByte(pp, lenOff + 6, (bitLen >>> 8) & 255);
+            ptrSetByte(pp, lenOff + 7, bitLen & 255);
+            compressBlocksPtr(st, pp, 0, padBlocks, wCell)
+        });
+        writeStateToOutPtr(st, outPtr)
+    }
+}
+
+// Portable pure-Sidra one-shot SHA-256 over `String` (intercepted to `@sdr_sha256_oneshot` on native).
+def digestStrToOutPtr(input: String, outPtr: local Ptr): Void = {
+    let buf = bytesFromString(input);
+    __bytesWithSyncPtr(buf, (sp, n) -> digestPtrToOutPtr(sp, n, outPtr))
+}
 
 /// Create a fresh SHA-256 streaming hash state.
 pub verified def sha256New(): Sha256 = {
@@ -202,7 +309,7 @@ pub verified def sha256New(): Sha256 = {
         shBlock: bytesZeroed(64),
         shBlockLen: cell 0,
         shTotalBytes: cell 0,
-        shWBuf: arrayNew(64, 0i32),
+        shWBuf: cell None,
     }
 }
 
@@ -300,74 +407,80 @@ def sha256FinalizeBlocks(ctx: Sha256): Void = {
 pub def sha256FinishBytes(ctx: Sha256): Bytes = {
     sha256FinalizeBlocks(ctx);
     let out = bytesZeroed(32);
-    bytesWithPtr(out, (op, _) -> {
-        for (wi = 0) {
-            if (wi < 8) {
-                let k = wi;
-                let w = arrayGet(ctx.shState, k);
-                let base = k * 4;
-                ptrSetByte(op, base, i32ToInt((w >>> 24) & 255i32));
-                ptrSetByte(op, base + 1, i32ToInt((w >>> 16) & 255i32));
-                ptrSetByte(op, base + 2, i32ToInt((w >>> 8) & 255i32));
-                ptrSetByte(op, base + 3, i32ToInt(w & 255i32));
-                continue(k + 1)
-            }
-        }
-    });
+    __bytesWithSyncPtr(out, (op, _) -> writeStateToOutPtr(ctx.shState, op));
     out
+}
+
+def digestBytesToHex(raw: Bytes): String = {
+    let hexBuf = bytesZeroed(64);
+    __bytesWithSyncPtr(raw, (rp, _) ->
+        __bytesWithSyncPtr(hexBuf, (hp, _) -> {
+            for (i = 0) {
+                if (i < 32) {
+                    let b = ptrByteAt(rp, i);
+                    ptrSetByte(hp, i * 2, hexLowerByte((b >>> 4) & 15));
+                    ptrSetByte(hp, i * 2 + 1, hexLowerByte(b & 15));
+                    continue(i + 1)
+                }
+            }
+        })
+    );
+    bytesToString(hexBuf)
 }
 
 /// Finalize `ctx` and return the 64-character lowercase hexadecimal SHA-256 digest.
 pub def sha256FinishHex(ctx: Sha256): String = {
     sha256FinalizeBlocks(ctx);
-    let out = bytesNew();
-    for (wi = 0) {
-        if (wi < 8) {
-            let w = arrayGet(ctx.shState, wi);
-            for (shift = 28) {
-                if (shift >= 0) {
-                    let s = shift;
-                    bytesPushByte(out, hexLowerByte(i32ToInt((w >>> s) & 15i32)));
-                    continue(s - 4)
-                }
-            };
-            continue(wi + 1)
+    let hexBuf = bytesZeroed(64);
+    __bytesWithSyncPtr(hexBuf, (hp, _) -> {
+        for (wi = 0) {
+            if (wi < 8) {
+                let w = arrayGet(ctx.shState, wi);
+                let base = wi * 8;
+                ptrSetByte(hp, base, hexLowerByte(i32ToInt((w >>> 28) & 15i32)));
+                ptrSetByte(hp, base + 1, hexLowerByte(i32ToInt((w >>> 24) & 15i32)));
+                ptrSetByte(hp, base + 2, hexLowerByte(i32ToInt((w >>> 20) & 15i32)));
+                ptrSetByte(hp, base + 3, hexLowerByte(i32ToInt((w >>> 16) & 15i32)));
+                ptrSetByte(hp, base + 4, hexLowerByte(i32ToInt((w >>> 12) & 15i32)));
+                ptrSetByte(hp, base + 5, hexLowerByte(i32ToInt((w >>> 8) & 15i32)));
+                ptrSetByte(hp, base + 6, hexLowerByte(i32ToInt((w >>> 4) & 15i32)));
+                ptrSetByte(hp, base + 7, hexLowerByte(i32ToInt(w & 15i32)));
+                continue(wi + 1)
+            }
         }
-    };
-    bytesToString(out)
+    });
+    bytesToString(hexBuf)
 }
 
 /// One-shot SHA-256 lowercase hex digest of `String`.
 pub def sha256Hex(input: String): String = {
-    let ctx = sha256New();
-    sha256Update(ctx, input);
-    sha256FinishHex(ctx)
+    let raw = bytesZeroed(32);
+    __bytesWithSyncPtr(raw, (dst, _) -> digestStrToOutPtr(input, dst));
+    digestBytesToHex(raw)
 }
 
 /// One-shot zero-copy SHA-256 lowercase hex digest of `Bytes`.
-pub def sha256HexBytes(input: Bytes): String = {
-    let ctx = sha256New();
-    sha256UpdateBytes(ctx, input);
-    sha256FinishHex(ctx)
-}
+pub def sha256HexBytes(input: Bytes): String =
+    digestBytesToHex(sha256DigestBytes(input))
 
 /// One-shot zero-copy SHA-256 lowercase hex digest of `ImmBytes` (including `sys.fs.mmapBytes`).
-pub def sha256HexImmBytes(input: ImmBytes): String = {
-    let ctx = sha256New();
-    sha256UpdateImmBytes(ctx, input);
-    sha256FinishHex(ctx)
-}
+pub def sha256HexImmBytes(input: ImmBytes): String =
+    digestBytesToHex(sha256DigestImmBytes(input))
 
 /// One-shot zero-copy 32-byte raw SHA-256 digest of `Bytes`.
 pub def sha256DigestBytes(input: Bytes): Bytes = {
-    let ctx = sha256New();
-    sha256UpdateBytes(ctx, input);
-    sha256FinishBytes(ctx)
+    let out = bytesZeroed(32);
+    __bytesWithSyncPtr(input, (src, n) ->
+        __bytesWithSyncPtr(out, (dst, _) -> digestPtrToOutPtr(src, n, dst))
+    );
+    out
 }
 
 /// One-shot zero-copy 32-byte raw SHA-256 digest of `ImmBytes`.
 pub def sha256DigestImmBytes(input: ImmBytes): Bytes = {
-    let ctx = sha256New();
-    sha256UpdateImmBytes(ctx, input);
-    sha256FinishBytes(ctx)
+    let out = bytesZeroed(32);
+    __immBytesWithReadPtr(input, (src, n) ->
+        __bytesWithSyncPtr(out, (dst, _) -> digestPtrToOutPtr(src, n, dst))
+    );
+    out
 }

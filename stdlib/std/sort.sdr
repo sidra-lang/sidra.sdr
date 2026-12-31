@@ -1,0 +1,390 @@
+// High-performance adaptive stable sorting (`std.sort`).
+//
+// Pure high-level Sidra implementation of adaptive driftsort:
+//   - Natural ascending / strictly-descending run detection: O(n) with zero scratch
+//     allocation on already-sorted and reverse-sorted arrays.
+//   - Small-slice insertion sort (`len <= 24`) with zero allocation.
+//   - Single upfront scratch allocation (`MutArray a`) shared across all partitions & merges.
+//   - Stable out-of-place partitioning with Tukey's ninther / median-of-3 pivot selection,
+//     3-way equal-element filtering for duplicate-heavy inputs, and guaranteed O(n log n)
+//     stable merge-sort fallback when partitions skew beyond `floor(log2(n))`.
+
+/// Verified half-open range bounds check `[lo, hi)` within an array of length `arrLen`.
+pub verified def sortRangeValid(arrLen: Int, lo: Int, hi: Int): Bool
+  ensures r ->
+  (r <==> (arrLen >= 0 && 0 <= lo && lo <= hi && hi <= arrLen))
+  && (r ==> (hi - lo >= 0 && hi - lo <= arrLen))
+  = arrLen >= 0 && 0 <= lo && lo <= hi && hi <= arrLen
+
+/// Verified overflow-free midpoint of `[lo, hi)`.
+pub verified def sortMidpoint(lo: Int, hi: Int): Int
+  requires 0 <= lo && lo <= hi
+  ensures m ->
+  lo <= m && m <= hi
+  && m == lo + ((hi - lo) >>> 1)
+  && ((hi - lo >= 2) ==> (lo < m && m < hi))
+  = lo + ((hi - lo) >>> 1)
+
+/// Verified integer `floor(log2(n))` for `n >= 1`, used to bound bad-partition steps
+/// before falling back to guaranteed `O(n log n)` stable merge sort.
+pub verified def sortFloorLog2(n: Int): Int
+  requires n >= 1
+  ensures r ->
+  0 <= r && r <= 62
+  && (n == 1 ==> r == 0)
+  && (n >= 2 ==> r >= 1)
+  && (n < 4 ==> r <= 1)
+  = {
+    for (v = n, lg = 0)
+      invariant v >= 1 && 0 <= lg && lg <= 62
+      invariant(n == 1) ==> (v == 1 && lg == 0)
+      invariant(n >= 2 && v == 1) ==> lg >= 1
+      invariant(n < 4 && v == 1) ==> lg <= 1
+      invariant(n < 4 && lg >= 1) ==> v == 1
+      invariant v <= (n >>> lg)
+      decreases v
+    {
+      if (v > 1 && lg < 62) continue(v >>> 1, lg + 1)
+      else lg
+    }
+  }
+
+/// Verified partition-balance predicate (`leftLen == 0 || rightLen == 0 || min(leftLen, rightLen) < len / 8`):
+/// detects degenerate or heavily skewed partitions so driftsort filters equal elements
+/// or consumes bad-partition budget before falling back to merge sort.
+pub verified def sortIsUnbalanced(len: Int, leftLen: Int, rightLen: Int): Bool
+  requires len >= 1 && leftLen >= 0 && rightLen >= 0 && leftLen + rightLen == len
+  ensures r ->
+  ((leftLen == 0 || rightLen == 0) ==> r)
+  && ((len >= 8) ==> (r <==> (leftLen < (len >>> 3) || rightLen < (len >>> 3))))
+  && (r <==> (leftLen == 0 || rightLen == 0 || leftLen < (len >>> 3) || rightLen < (len >>> 3)))
+  = {
+    let thresh = len >>> 3;
+    leftLen == 0 || rightLen == 0 || leftLen < thresh || rightLen < thresh
+  }
+
+/// Recursive subrange dispatch action for adaptive driftsort.
+pub data SortStepAction {
+  SsaDone,
+  SsaInsertion,
+  SsaMergeFallback,
+  SsaDriftPartition,
+} : Eq
+
+/// Verified subrange strategy selection:
+///   - `len <= 1` -> `SsaDone`
+///   - `2 <= len <= 24` -> `SsaInsertion` (in-place insertion sort)
+///   - `len > 24 && badRemaining == 0` -> `SsaMergeFallback` (guaranteed O(n log n) merge sort)
+///   - `len > 24 && badRemaining > 0` -> `SsaDriftPartition` (adaptive stable partition)
+pub verified def sortSelectStrategy(len: Int, badRemaining: Int): SortStepAction
+  requires len >= 0 && badRemaining >= 0
+  ensures act ->
+  ((len <= 1) <==> (act == SsaDone))
+  && ((len >= 2 && len <= 24) <==> (act == SsaInsertion))
+  && ((len > 24 && badRemaining == 0) <==> (act == SsaMergeFallback))
+  && ((len > 24 && badRemaining > 0) <==> (act == SsaDriftPartition))
+  = if (len <= 1) SsaDone
+  else if (len <= 24) SsaInsertion
+  else if (badRemaining == 0) SsaMergeFallback
+  else SsaDriftPartition
+
+def reverseRange(arr: MutArray a, lo: Int, hi: Int): Void =
+  for (l = lo, r = hi - 1) {
+    if (l < r) {
+      let tmp = arrayGet(arr, l);
+      arraySet(arr, l, arrayGet(arr, r));
+      arraySet(arr, r, tmp);
+      continue(l + 1, r - 1)
+    } else ()
+  }
+
+def copyArraySlice(src: MutArray a, srcOff: Int, dst: MutArray a, dstOff: Int, count: Int): Void =
+  for (i = 0) {
+    if (i < count) {
+      arraySet(dst, dstOff + i, arrayGet(src, srcOff + i));
+      continue(i + 1)
+    } else ()
+  }
+
+// Stable insertion sort extending an already-sorted prefix `[lo, sortedEnd)` to `[lo, hi)`.
+def insertionSortFrom(arr: MutArray a, lo: Int, sortedEnd: Int, hi: Int, cmp: (a, a) -> Int): Void =
+  for (i = sortedEnd) {
+    if (i < hi) {
+      let val = arrayGet(arr, i);
+      let prev = arrayGet(arr, i - 1);
+      if (cmp(prev, val) > 0) {
+        arraySet(arr, i, prev);
+        let pos = for (j = i - 1) {
+          if (j > lo) {
+            let cand = arrayGet(arr, j - 1);
+            if (cmp(cand, val) > 0) {
+              arraySet(arr, j, cand);
+              continue(j - 1)
+            } else j
+          } else j
+        };
+        arraySet(arr, pos, val)
+      } else ();
+      continue(i + 1)
+    } else ()
+  }
+
+def insertionSortRange(arr: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): Void =
+  if (hi - lo > 1) insertionSortFrom(arr, lo, lo + 1, hi, cmp) else ()
+
+// Detect a maximal natural run starting at `lo`:
+//   - If strictly descending (`cmp(a, b) > 0`), reverses the run in-place (preserving stability).
+//   - Otherwise scans the maximal non-decreasing prefix (`cmp(a, b) <= 0`).
+def detectNaturalRun(arr: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): Int =
+  if (hi - lo <= 1) hi
+  else if (cmp(arrayGet(arr, lo), arrayGet(arr, lo + 1)) > 0) {
+    let runEnd = for (i = lo + 2) {
+      if (i < hi && cmp(arrayGet(arr, i - 1), arrayGet(arr, i)) > 0) continue(i + 1)
+      else i
+    };
+    reverseRange(arr, lo, runEnd);
+    runEnd
+  } else {
+    for (i = lo + 2) {
+      if (i < hi && cmp(arrayGet(arr, i - 1), arrayGet(arr, i)) <= 0) continue(i + 1)
+      else i
+    }
+  }
+
+// Stable merge of adjacent sorted runs `arr[lo .. mid)` and `arr[mid .. hi)` using `scratch`.
+// Trims already-ordered boundaries and copies only the shorter half into `scratch`.
+def mergeRuns(arr: MutArray a, scratch: MutArray a, lo: Int, mid: Int, hi: Int, cmp: (a, a) -> Int): Void =
+  if (lo >= mid || mid >= hi) ()
+  else if (cmp(arrayGet(arr, mid - 1), arrayGet(arr, mid)) <= 0) ()
+  else {
+    let firstRight = arrayGet(arr, mid);
+    let effLo = for (l = lo) {
+      if (l < mid && cmp(arrayGet(arr, l), firstRight) <= 0) continue(l + 1)
+      else l
+    };
+    let lastLeft = arrayGet(arr, mid - 1);
+    let effHi = for (r = hi) {
+      if (r > mid && cmp(lastLeft, arrayGet(arr, r - 1)) <= 0) continue(r - 1)
+      else r
+    };
+    let leftLen = mid - effLo;
+    let rightLen = effHi - mid;
+    if (leftLen <= 0 || rightLen <= 0) ()
+    else if (leftLen <= rightLen) {
+      copyArraySlice(arr, effLo, scratch, 0, leftLen);
+      for (li = 0, ri = mid, out = effLo) {
+        if (li < leftLen && ri < effHi) {
+          let lv = arrayGet(scratch, li);
+          let rv = arrayGet(arr, ri);
+          if (cmp(lv, rv) <= 0) {
+            arraySet(arr, out, lv);
+            continue(li + 1, ri, out + 1)
+          } else {
+            arraySet(arr, out, rv);
+            continue(li, ri + 1, out + 1)
+          }
+        } else if (li < leftLen) {
+          copyArraySlice(scratch, li, arr, out, leftLen - li)
+        } else ()
+      }
+    } else {
+      copyArraySlice(arr, mid, scratch, 0, rightLen);
+      for (li = mid - 1, ri = rightLen - 1, out = effHi - 1) {
+        if (li >= effLo && ri >= 0) {
+          let lv = arrayGet(arr, li);
+          let rv = arrayGet(scratch, ri);
+          if (cmp(lv, rv) <= 0) {
+            arraySet(arr, out, rv);
+            continue(li, ri - 1, out - 1)
+          } else {
+            arraySet(arr, out, lv);
+            continue(li - 1, ri, out - 1)
+          }
+        } else if (ri >= 0) {
+          copyArraySlice(scratch, 0, arr, effLo, ri + 1)
+        } else ()
+      }
+    }
+  }
+
+// Guaranteed O(n log n) stable merge sort fallback reusing the upfront `scratch` buffer.
+def mergeSortRange(arr: MutArray a, scratch: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): Void = {
+  let n = hi - lo;
+  if (n <= 24) insertionSortRange(arr, lo, hi, cmp)
+  else {
+    let mid = sortMidpoint(lo, hi);
+    mergeSortRange(arr, scratch, lo, mid, cmp);
+    mergeSortRange(arr, scratch, mid, hi, cmp);
+    mergeRuns(arr, scratch, lo, mid, hi, cmp)
+  }
+}
+
+def median3Val(a: a, b: a, c: a, cmp: (a, a) -> Int): a =
+  if (cmp(a, b) <= 0) {
+    if (cmp(b, c) <= 0) b
+    else if (cmp(a, c) <= 0) c
+    else a
+  } else {
+    if (cmp(a, c) <= 0) a
+    else if (cmp(b, c) <= 0) c
+    else b
+  }
+
+def pickPivot(arr: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): a = {
+  let len = hi - lo;
+  let mid = sortMidpoint(lo, hi);
+  if (len > 128) {
+    let s = len >>> 3;
+    let m1 = median3Val(arrayGet(arr, lo), arrayGet(arr, lo + s), arrayGet(arr, lo + s * 2), cmp);
+    let m2 = median3Val(arrayGet(arr, mid - s), arrayGet(arr, mid), arrayGet(arr, mid + s), cmp);
+    let m3 = median3Val(arrayGet(arr, hi - 1 - s * 2), arrayGet(arr, hi - 1 - s), arrayGet(arr, hi - 1), cmp);
+    median3Val(m1, m2, m3, cmp)
+  } else {
+    median3Val(arrayGet(arr, lo), arrayGet(arr, mid), arrayGet(arr, hi - 1), cmp)
+  }
+}
+
+// Stable 2-way partition of `arr[lo .. hi)` around `pivot`:
+//   - `< pivot` stays in `arr[lo .. split)` in original relative order.
+//   - `>= pivot` goes to `arr[split .. hi)` in original relative order via `scratch`.
+// Returns `split`.
+def stablePartitionLt(arr: MutArray a, scratch: MutArray a, lo: Int, hi: Int, pivot: a, cmp: (a, a) -> Int): Int = {
+  let (wL, wR) = for (i = lo, l = lo, r = 0) {
+    if (i < hi) {
+      let x = arrayGet(arr, i);
+      if (cmp(x, pivot) < 0) {
+        arraySet(arr, l, x);
+        continue(i + 1, l + 1, r)
+      } else {
+        arraySet(scratch, r, x);
+        continue(i + 1, l, r + 1)
+      }
+    } else (l, r)
+  };
+  if (wR > 0) copyArraySlice(scratch, 0, arr, wL, wR) else ();
+  wL
+}
+
+// Stable equal-element filter over `arr[lo .. hi)` where all elements are `>= pivot`:
+//   - `== pivot` stays in `arr[lo .. eqEnd)` in original relative order (finalized!).
+//   - `> pivot` goes to `arr[eqEnd .. hi)` in original relative order via `scratch`.
+// Returns `eqEnd`.
+def stablePartitionEqGt(arr: MutArray a, scratch: MutArray a, lo: Int, hi: Int, pivot: a, cmp: (a, a) -> Int): Int = {
+  let (wEq, wGt) = for (i = lo, eq = lo, gt = 0) {
+    if (i < hi) {
+      let x = arrayGet(arr, i);
+      if (cmp(pivot, x) < 0) {
+        arraySet(scratch, gt, x);
+        continue(i + 1, eq, gt + 1)
+      } else {
+        arraySet(arr, eq, x);
+        continue(i + 1, eq + 1, gt)
+      }
+    } else (eq, gt)
+  };
+  if (wGt > 0) copyArraySlice(scratch, 0, arr, wEq, wGt) else ();
+  wEq
+}
+
+def driftsortRange(arr: MutArray a, scratch: MutArray a, lo: Int, hi: Int, badRem: Int, cmp: (a, a) -> Int): Void =
+  for (curLo = lo, curHi = hi, curBad = badRem) {
+    let len = curHi - curLo;
+    match sortSelectStrategy(len, curBad) {
+      SsaDone -> (),
+      SsaInsertion -> insertionSortRange(arr, curLo, curHi, cmp),
+      SsaMergeFallback -> mergeSortRange(arr, scratch, curLo, curHi, cmp),
+      SsaDriftPartition -> {
+        let pivot = pickPivot(arr, curLo, curHi, cmp);
+        let split = stablePartitionLt(arr, scratch, curLo, curHi, pivot, cmp);
+        let leftLen = split - curLo;
+        let rightLen = curHi - split;
+        if (sortIsUnbalanced(len, leftLen, rightLen)) {
+          // Strip all elements `== pivot` out of `arr[split .. curHi)` in O(rightLen)
+          // so duplicate-heavy slices converge rapidly without redundant recursion.
+          let eqEnd = stablePartitionEqGt(arr, scratch, split, curHi, pivot, cmp);
+          let gtLen = curHi - eqEnd;
+          let eqLen = eqEnd - split;
+          let nextBad = if (eqLen >= (len >>> 2)) curBad else curBad - 1;
+          if (leftLen <= gtLen) {
+            if (leftLen > 1) driftsortRange(arr, scratch, curLo, split, nextBad, cmp) else ();
+            continue(eqEnd, curHi, nextBad)
+          } else {
+            if (gtLen > 1) driftsortRange(arr, scratch, eqEnd, curHi, nextBad, cmp) else ();
+            continue(curLo, split, nextBad)
+          }
+        } else if (leftLen <= rightLen) {
+          driftsortRange(arr, scratch, curLo, split, curBad, cmp);
+          continue(split, curHi, curBad)
+        } else {
+          driftsortRange(arr, scratch, split, curHi, curBad, cmp);
+          continue(curLo, split, curBad)
+        }
+      },
+    }
+  }
+
+/// Stable in-place sort of half-open subrange `arr[lo .. hi)` using comparator `cmp`
+/// (`cmp(a, b) < 0` for `a < b`, `0` for equal, `> 0` for `a > b`).
+/// Panics if `lo < 0`, `lo > hi`, or `hi > arrayLen(arr)`.
+pub def sortArrayRangeBy(arr: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): Void = {
+  let nArr = arrayLen(arr);
+  if (!sortRangeValid(nArr, lo, hi)) panic("sortArrayRangeBy: invalid range")
+  else {
+    let len = hi - lo;
+    if (len <= 1) ()
+    else {
+      let runEnd = detectNaturalRun(arr, lo, hi, cmp);
+      if (runEnd >= hi) ()
+      else if (len <= 24) insertionSortFrom(arr, lo, runEnd, hi, cmp)
+      else {
+        let scratch = arrayNew(len, arrayGet(arr, lo));
+        let budget = sortFloorLog2(len);
+        if (runEnd - lo >= (len >>> 1)) {
+          driftsortRange(arr, scratch, runEnd, hi, budget, cmp);
+          mergeRuns(arr, scratch, lo, runEnd, hi, cmp)
+        } else {
+          driftsortRange(arr, scratch, lo, hi, budget, cmp)
+        }
+      }
+    }
+  }
+}
+
+/// Stable in-place sort of `arr` using comparator `cmp`.
+pub def sortArrayBy(arr: MutArray a, cmp: (a, a) -> Int): Void =
+  sortArrayRangeBy(arr, 0, arrayLen(arr), cmp)
+
+/// Stable in-place sort of half-open subrange `arr[lo .. hi)` using `Ord a`.
+pub def (Ord a) => sortArrayRange(arr: MutArray a, lo: Int, hi: Int): Void =
+  sortArrayRangeBy(arr, lo, hi, (x, y) -> compare(x, y))
+
+/// Stable in-place sort of `arr` using `Ord a`.
+pub def (Ord a) => sortArray(arr: MutArray a): Void =
+  sortArrayRange(arr, 0, arrayLen(arr))
+
+/// Stable in-place sort of `arr` by extracted key `key(elem)` using `Ord k`.
+pub def (Ord k) => sortArrayByKey(arr: MutArray a, key: a -> k): Void =
+  sortArrayRangeBy(arr, 0, arrayLen(arr), (x, y) -> compare(key(x), key(y)))
+
+/// Return `true` iff `arr[lo .. hi)` is non-decreasing according to `cmp`.
+/// Panics if `lo < 0`, `lo > hi`, or `hi > arrayLen(arr)`.
+pub def isSortedArrayRangeBy(arr: MutArray a, lo: Int, hi: Int, cmp: (a, a) -> Int): Bool = {
+  let nArr = arrayLen(arr);
+  if (!sortRangeValid(nArr, lo, hi)) panic("isSortedArrayRangeBy: invalid range")
+  else {
+    for (i = lo + 1) {
+      if (i < hi) {
+        if (cmp(arrayGet(arr, i - 1), arrayGet(arr, i)) > 0) false
+        else continue(i + 1)
+      } else true
+    }
+  }
+}
+
+/// Return `true` iff `arr` is non-decreasing according to `cmp`.
+pub def isSortedArrayBy(arr: MutArray a, cmp: (a, a) -> Int): Bool =
+  isSortedArrayRangeBy(arr, 0, arrayLen(arr), cmp)
+
+/// Return `true` iff `arr` is non-decreasing according to `Ord a`.
+pub def (Ord a) => isSortedArray(arr: MutArray a): Bool =
+  isSortedArrayBy(arr, (x, y) -> compare(x, y))

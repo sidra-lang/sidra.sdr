@@ -27,6 +27,7 @@ MODULES = [
     ("std.fmt", "std/fmt.sdr"),
     ("std.show", "std/show.sdr"),
     ("std.len", "std/len.sdr"),
+    ("std.sort", "std/sort.sdr"),
     ("std.vec", "std/vec.sdr"),
     ("std.hash", "std/hash.sdr"),
     ("std.map", "std/map.sdr"),

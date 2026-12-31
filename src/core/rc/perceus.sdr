@@ -2705,6 +2705,76 @@ def isPureNonMutatingReadBuiltin(name: String): Bool =
   || name == "bytesPushStr" || name == "$gs$bytesPushStr"
   || name == "bytesPush" || name == "$gs$bytesPush"
 
+def isStrictlyReadOnlyArraySafeBuiltin(name: String): Bool =
+  name == "strEq" || name == "$gs$strEq"
+  || name == "strCmp" || name == "$gs$strCmp"
+  || name == "strLen" || name == "$gs$strLen"
+  || name == "strHash" || name == "$gs$strHash"
+  || name == "strByteAt" || name == "$gs$strByteAt"
+  || name == "strStartsWith" || name == "$gs$strStartsWith"
+  || name == "strEndsWith" || name == "$gs$strEndsWith"
+  || name == "strContains" || name == "$gs$strContains"
+  || name == "strSlice" || name == "$gs$strSlice"
+  || name == "strConcat" || name == "$gs$strConcat"
+  || name == "strFromChar" || name == "$gs$strFromChar"
+  || name == "intToStr" || name == "$gs$intToStr"
+  || name == "floatToStr" || name == "$gs$floatToStr"
+  || name == "charToInt" || name == "$gs$charToInt"
+  || name == "intToChar" || name == "$gs$intToChar"
+  || name == "intToI32" || name == "$gs$intToI32"
+  || name == "i32ToInt" || name == "$gs$i32ToInt"
+  || name == "intToFloat" || name == "$gs$intToFloat"
+  || name == "floatToInt" || name == "$gs$floatToInt"
+  || name == "arrayLen" || name == "$gs$arrayLen"
+  || name == "immArrayLen" || name == "$gs$immArrayLen"
+  || name == "arrayGet" || name == "$gs$arrayGet"
+  || name == "immArrayGet" || name == "$gs$immArrayGet"
+  || name == "$rc_borrow_array_get" || name == "$rc_borrow_imm_array_get"
+  || name == "cellGet" || name == "$gs$cellGet"
+  || name == "$rc_borrow_cell_get"
+
+// Fail-closed check: returns `true` if `tm` may mutate any `MutArray`, invoke arbitrary
+// user code/finalizers, or transfer an RC-bearing value across a closure/loop jump.
+// Explicit match over every `Term` constructor ensures new variants fail closed.
+def termMayWriteArrayOrTransfer(pc: PerceusCtx, tm: TaggedTerm): Bool = match tm.tnode {
+  TmLit(_) -> false,
+  TmVar(_) -> false,
+  TmGlobalVar(_) -> false,
+  TmTuple(xs) -> any(xs, x -> termMayWriteArrayOrTransfer(pc, x)),
+  TmBlock(xs) -> any(xs, x -> termMayWriteArrayOrTransfer(pc, x)),
+  TmMakeCls(_, _, _) -> true,
+  TmApplyCls(_, _) -> true,
+  TmApplyDir(vd, args) ->
+    !isStrictlyReadOnlyArraySafeBuiltin(vd.vname)
+    || any(args, a -> termMayWriteArrayOrTransfer(pc, a)),
+  TmBin(_, l, r) -> termMayWriteArrayOrTransfer(pc, l) || termMayWriteArrayOrTransfer(pc, r),
+  TmUn(_, x) -> termMayWriteArrayOrTransfer(pc, x),
+  TmLet(_, v, b) -> termMayWriteArrayOrTransfer(pc, v) || termMayWriteArrayOrTransfer(pc, b),
+  TmIf(c, t, e) ->
+    termMayWriteArrayOrTransfer(pc, c)
+    || termMayWriteArrayOrTransfer(pc, t)
+    || termMayWriteArrayOrTransfer(pc, e),
+  TmWhile(_, _) -> true,
+  TmJoin(_, _) -> true,
+  TmJump(_, args) ->
+    any(args, a ->
+      rcTypeMode(pc.pcCls, schemeBody(a.tscm)) != RcNone
+      || termMayWriteArrayOrTransfer(pc, a)
+    ),
+  TmMatch(s, arms) ->
+    termMayWriteArrayOrTransfer(pc, s)
+    || any(arms, arm ->
+      termMayWriteArrayOrTransfer(pc, arm.caBody)
+      || match arm.caGuard { Some(g) -> termMayWriteArrayOrTransfer(pc, g), None -> false }
+    ),
+  TmMakeData(_, _, fs, _, _) -> any(fs, f -> termMayWriteArrayOrTransfer(pc, f)),
+  TmGetTag(x) -> termMayWriteArrayOrTransfer(pc, x),
+  TmRcDup(x, _) -> termMayWriteArrayOrTransfer(pc, x),
+  TmRcDrop(_, _) -> true,
+  TmRcReset(_, _, _, _, _, _) -> true,
+  TmRcReuse(_, _, _, _, _, _, _) -> true,
+}
+
 def evalCallArgs(
   pc: PerceusCtx,
   sp: Span,
@@ -4450,6 +4520,7 @@ def perceusPlanAndBindLetRhs(
   liveAfterVal: Map String Bool,
   pinnedOuter: Map String Bool,
   checkNoCellWrite: (String, Bool) -> Bool,
+  checkNoArrayWrite: () -> Bool,
   checkEphemeralUsedOwned: () -> Bool
 ): (TaggedTerm, Option TaggedTerm, Option RcStaticStorage) = {
   let addedValLiveRev: Cell (List String) = cell Nil;
@@ -4484,17 +4555,18 @@ def perceusPlanAndBindLetRhs(
       },
       None -> None,
     } else None;
-  let borrowImmArrLetOpt: Option (VarDecl, String, String, TaggedTerm, TaggedTerm) =
+  let borrowArrLetOpt: Option (Bool, VarDecl, String, String, TaggedTerm, TaggedTerm) =
     match borrowCellLetOpt {
       Some(_) -> None,
       None -> if (!isInlineAdtHost && !isImmBind && bindMode != RcNone) match matchBorrowedArrayGetExpr(val) {
-        Some((true, avd, arrTm, idxTm)) -> match arrTm.tnode {
+        Some((isImm, avd, arrTm, idxTm)) -> match arrTm.tnode {
           TmVar(arrNm) if (mapContains(env, arrNm) && isPureScalarNoRcTermCtx(pc.pcCls, idxTm)) -> {
             let arrOwner = match rootBorrowedParent(env, arrNm) { Some(p) -> p, None -> arrNm };
             let arrAlive = nm != arrNm && nm != arrOwner;
-            if (rcBorrowedArrayGetAllowed(false, true, false, arrAlive)
+            let noMutArr = if (isImm) false else (allowBorrowCell && checkNoArrayWrite());
+            if (rcBorrowedArrayGetAllowed(false, isImm, noMutArr, arrAlive)
               && letBorrowSafeForOwner(env, liveAfterVal, pinnedOuter, arrOwner, bodyHasRecTail)) {
-              Some((avd, arrNm, arrOwner, arrTm, idxTm))
+              Some((isImm, avd, arrNm, arrOwner, arrTm, idxTm))
             } else None
           },
           _ -> None,
@@ -4503,7 +4575,7 @@ def perceusPlanAndBindLetRhs(
       } else None,
     };
   let borrowAliasRootOpt: Option (String, String) =
-    match (borrowCellLetOpt, borrowImmArrLetOpt) {
+    match (borrowCellLetOpt, borrowArrLetOpt) {
       (None, None) -> if (!isInlineAdtHost && !isImmBind) match matchPureFieldProjRoot(val) {
         Some(srcVn) -> match mapGet(env, srcVn) {
           Some(srcVri) -> {
@@ -4525,7 +4597,7 @@ def perceusPlanAndBindLetRhs(
       _ -> None,
     };
   let borrowEphemeralAggOpt: Option (List String) =
-    match (borrowCellLetOpt, borrowImmArrLetOpt, borrowAliasRootOpt) {
+    match (borrowCellLetOpt, borrowArrLetOpt, borrowAliasRootOpt) {
       (None, None, None) ->
         tryPlanEphemeralBorrowAgg(
           pc, env, nm, vTy, val, bindMode,
@@ -4546,7 +4618,7 @@ def perceusPlanAndBindLetRhs(
   );
   forEach(borrowAliasRootOpt, ((srcVn, rootOwner)) -> { pushPinBoth(srcVn); pushPinBoth(rootOwner) });
   forEach(borrowCellLetOpt, ((_, cNm, cOwner, _)) -> { pushPinBoth(cNm); pushPinBoth(cOwner) });
-  forEach(borrowImmArrLetOpt, ((_, arrNm, arrOwner, _, _)) -> { pushPinBoth(arrNm); pushPinBoth(arrOwner) });
+  forEach(borrowArrLetOpt, ((_, _, arrNm, arrOwner, _, _)) -> { pushPinBoth(arrNm); pushPinBoth(arrOwner) });
   forEach(borrowEphemeralAggOpt, roots -> forEach(roots, pushPinBoth));
   let val2 = match borrowCellLetOpt {
     Some((cvd, _, _, origArg0)) -> TaggedTerm {
@@ -4554,11 +4626,14 @@ def perceusPlanAndBindLetRhs(
       tscm: val.tscm,
       tnode: TmApplyDir(VarDecl { vname: "$rc_borrow_cell_get", vscm: cvd.vscm }, [origArg0]),
     },
-    None -> match borrowImmArrLetOpt {
-      Some((avd, _, _, arrTm, idxTm)) -> TaggedTerm {
+    None -> match borrowArrLetOpt {
+      Some((isImm, avd, _, _, arrTm, idxTm)) -> TaggedTerm {
         tspan: val.tspan,
         tscm: val.tscm,
-        tnode: TmApplyDir(VarDecl { vname: "$rc_borrow_imm_array_get", vscm: avd.vscm }, [arrTm, idxTm]),
+        tnode: TmApplyDir(
+          VarDecl { vname: if (isImm) "$rc_borrow_imm_array_get" else "$rc_borrow_array_get", vscm: avd.vscm },
+          [arrTm, idxTm]
+        ),
       },
       None -> match borrowEphemeralAggOpt {
         Some(_) -> {
@@ -4590,8 +4665,8 @@ def perceusPlanAndBindLetRhs(
 
   let inheritedParent = match borrowCellLetOpt {
     Some((_, _, cOwner, _)) -> Some(cOwner),
-    None -> match borrowImmArrLetOpt {
-      Some((_, _, arrOwner, _, _)) -> Some(arrOwner),
+    None -> match borrowArrLetOpt {
+      Some((_, _, _, arrOwner, _, _)) -> Some(arrOwner),
       None -> match borrowAliasRootOpt {
         Some((_, rootOwner)) -> Some(rootOwner),
         None -> if (bindMode == RcNone && !isImmBind) match val.tnode {
@@ -4606,7 +4681,7 @@ def perceusPlanAndBindLetRhs(
   };
   let isOwnedBind = bindMode != RcNone
     && (match borrowCellLetOpt { Some(_) -> false, None -> true })
-    && (match borrowImmArrLetOpt { Some(_) -> false, None -> true })
+    && (match borrowArrLetOpt { Some(_) -> false, None -> true })
     && (match borrowAliasRootOpt { Some(_) -> false, None -> true })
     && (match borrowEphemeralAggOpt { Some(_) -> false, None -> true });
   let inheritedStackFvs = match borrowEphemeralAggOpt {
@@ -4877,6 +4952,7 @@ def perceusLetSingle(
           wantOwned || !resNeedsRc, bodyHasRecTail, nmUsedInBody,
           env, joins, bodyFvs, pinnedOuter,
           (directCellVar, targetLocal) -> !termCanWriteRcCellForTarget(pc, effBody, directCellVar, targetLocal),
+          () -> !termMayWriteArrayOrTransfer(pc, effBody),
           () -> scanNonRecJoinParamUsedOwned(pc, nm, effBody, buildKnownBorrowedJoinsMap(joins))
         );
 
@@ -4996,9 +5072,17 @@ def perceusLetChain(
         TmApplyDir(cvd, Cons(_, Nil)) -> cvd.vname == "cellGet" || cvd.vname == "$gs$cellGet",
         _ -> false,
       });
+      let hasBorrowArrCand = any(itemsRevList, ((_, _, _, v)) -> match matchBorrowedArrayGetExpr(v) {
+        Some((false, _, _, _)) -> true,
+        _ -> false,
+      });
+      let needLastUse = hasBorrowCellCand || hasBorrowArrCand;
       let itemWritesCellArr: MutArray Bool = arrayNew(if (hasBorrowCellCand) k else 1, false);
       let tailWritesCell = if (hasBorrowCellCand) termCanWriteRcCell(pc, finalTail) else true;
       let suffixWritesCellArr: MutArray Bool = arrayNew(if (hasBorrowCellCand) k else 1, true);
+      let itemWritesArrArr: MutArray Bool = arrayNew(if (hasBorrowArrCand) k else 1, false);
+      let tailWritesArr = if (hasBorrowArrCand) termMayWriteArrayOrTransfer(pc, finalTail) else true;
+      let suffixWritesArrArr: MutArray Bool = arrayNew(if (hasBorrowArrCand) k else 1, true);
       let suffixJumpsArr: MutArray Bool = arrayNew(k, false);
       let suffixRecTailArr: MutArray Bool = arrayNew(k, false);
       let fnIsCyclic = mapContains(pc.pcBorrows.rbtCyclicFns, pc.pcFnName);
@@ -5006,25 +5090,27 @@ def perceusLetChain(
       // Single refcounted live-set + last-use table across the entire let-chain (zero `mapClone`!).
       let chainCounts: Map String Int = mapWithCapacity(mapLen(liveAfter) + k + 8);
       let chainLive: Map String Bool = mapWithCapacity(mapLen(liveAfter) + k + 8);
-      let lastUseIdx: Map String Int = if (hasBorrowCellCand) mapWithCapacity(mapLen(liveAfter) + k + 8) else mapNew();
+      let lastUseIdx: Map String Int = if (needLastUse) mapWithCapacity(mapLen(liveAfter) + k + 8) else mapNew();
       mapForEach(liveAfter, (vn, _) -> {
         liveCountBump(chainCounts, chainLive, vn);
-        if (hasBorrowCellCand) mapInsert(lastUseIdx, vn, k + 1)
+        if (needLastUse) mapInsert(lastUseIdx, vn, k + 1)
       });
       let tailFvMap: Map String Bool = mapNew();
       collectFvsWithJoinsRec(finalTail, env, Nil, Some(chainNames), joins, hasJ, tailFvMap, cell None);
       mapForEach(tailFvMap, (vn, _) -> {
         liveCountBump(chainCounts, chainLive, vn);
-        if (hasBorrowCellCand && (mapGet(lastUseIdx, vn) ?? -1) < k) mapInsert(lastUseIdx, vn, k)
+        if (needLastUse && (mapGet(lastUseIdx, vn) ?? -1) < k) mapInsert(lastUseIdx, vn, k)
       });
       let itemFvsArr: MutArray (List String) = arrayNew(k, Nil);
       let writesAcc = cell tailWritesCell;
+      let writesArrAcc = cell tailWritesArr;
       let jumpsAcc = cell (termJumpsToActiveJoin(finalTail, joins));
       let recTailAcc = cell (termHasRecursiveTailCall(pc, finalTail));
       let rIdx = cell (k - 1);
       forEach(itemsRevList, ((_, _, _, v)) -> {
         let i = @rIdx;
         if (hasBorrowCellCand) arraySet(suffixWritesCellArr, i, @writesAcc);
+        if (hasBorrowArrCand) arraySet(suffixWritesArrArr, i, @writesArrAcc);
         arraySet(suffixJumpsArr, i, @jumpsAcc);
         arraySet(suffixRecTailArr, i, @recTailAcc);
         let fvm: Map String Bool = mapNew();
@@ -5033,13 +5119,18 @@ def perceusLetChain(
         mapForEach(fvm, (vn, _) -> {
           fvl <- Cons(vn, @fvl);
           liveCountBump(chainCounts, chainLive, vn);
-          if (hasBorrowCellCand && (mapGet(lastUseIdx, vn) ?? -1) < i) mapInsert(lastUseIdx, vn, i)
+          if (needLastUse && (mapGet(lastUseIdx, vn) ?? -1) < i) mapInsert(lastUseIdx, vn, i)
         });
         arraySet(itemFvsArr, i, @fvl);
         if (hasBorrowCellCand) {
           let vWrites = termCanWriteRcCell(pc, v);
           arraySet(itemWritesCellArr, i, vWrites);
           if (!@writesAcc && vWrites) writesAcc <- true
+        };
+        if (hasBorrowArrCand) {
+          let vWritesA = termMayWriteArrayOrTransfer(pc, v);
+          arraySet(itemWritesArrArr, i, vWritesA);
+          if (!@writesArrAcc && vWritesA) writesArrAcc <- true
         };
         if (!@jumpsAcc && termJumpsToActiveJoin(v, joins)) jumpsAcc <- true;
         recTailAcc <- letSuffixHasRecTailStep(pc, fnIsCyclic, @recTailAcc, v);
@@ -5110,6 +5201,47 @@ def perceusLetChain(
                   if (targetLocal) termCanWriteRcCellForTarget(pc, finalTail, directCellVar, true)
                   else tailWritesCell;
                 match rcBorrowCellWindowStep(anyLiveAt(k), tWrites, false) {
+                  BcwsFailWrite -> okWin <- false,
+                  _ -> (),
+                }
+              };
+              @okWin
+            },
+          () ->
+            if (!hasBorrowArrCand) false
+            else if (!arrayGet(suffixWritesArrArr, i)) true
+            else {
+              let derived: Map String Bool = mapNew();
+              mapInsert(derived, nm, true);
+              let anyLiveAt = (minUseIdx: Int) -> {
+                let hit = cell false;
+                mapForEach(derived, (dk, _) ->
+                  if ((mapGet(lastUseIdx, dk) ?? -1) >= minUseIdx) hit <- true
+                );
+                @hit
+              };
+              let okWin = cell true;
+              let j = cell (i + 1);
+              for () {
+                if (@j < k && @okWin) {
+                  let curJ = @j;
+                  let (jVd, _) = arrayGet(itemsArr, curJ);
+                  let step = rcBorrowCellWindowStep(
+                    anyLiveAt(curJ),
+                    arrayGet(itemWritesArrArr, curJ),
+                    rcTypeMode(pc.pcCls, schemeBody(jVd.vscm)) != RcNone
+                  );
+                  match step {
+                    BcwsStopOk -> j <- k,
+                    BcwsFailWrite -> { okWin <- false; j <- k },
+                    BcwsAdvanceTrack -> { mapInsert(derived, jVd.vname, true); j <- curJ + 1 },
+                    BcwsAdvanceSkip -> j <- curJ + 1,
+                  };
+                  continue()
+                }
+              };
+              if (@okWin) {
+                match rcBorrowCellWindowStep(anyLiveAt(k), tailWritesArr, false) {
                   BcwsFailWrite -> okWin <- false,
                   _ -> (),
                 }

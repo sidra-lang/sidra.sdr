@@ -30,10 +30,18 @@ pub opaque data Map k v {
 
 instance !Send (Map k v)
 
-// Low word: live entries. High word: live entries plus tombstones.
+// Low word (bits 0..31): live entries (`0..805306368`).
+// High 30 bits (bits 32..61): live entries plus tombstones (`0..805306368`).
+// Bit 62 (`4611686018427387904`): re-entrant mutation watch flag for single-probe
+// callback operations (`mapGetOrInsertWith`/`mapUpdate`/`mapModify`); every structural
+// write commits `packCounts` (or `0` in `mapClear`), clearing bit 62 to `0`.
 verified def packCounts(len: Int, used: Int): Int
   requires 0 <= len && len <= used && used <= 805306368
-  ensures r -> r >= 0 && (r & 4294967295) == len && (r >>> 32) == used
+  ensures r -> r >= 0
+    && (r & 4294967295) == len
+    && ((r >>> 32) & 1073741823) == used
+    && (r >>> 32) == used
+    && (r & 4611686018427387904) == 0
 = (used << 32) | len
 
 verified def liveCount(counts: Int): Int
@@ -41,10 +49,29 @@ verified def liveCount(counts: Int): Int
 = counts & 4294967295
 
 verified def usedCount(counts: Int): Int
-  ensures r -> r == (counts >>> 32)
-  ensures r -> (counts & 4294967295) >= 0
+  ensures r -> r == ((counts >>> 32) & 1073741823)
+  ensures r -> (counts >= 0 && (counts & 4611686018427387904) == 0)
   ==> ((r << 32) | (counts & 4294967295)) == counts
-  = counts >>> 32
+  = (counts >>> 32) & 1073741823
+
+/// Verified single-probe watch-bit query on packed `Map.counts`.
+pub verified def mapCountsHasWatch(counts: Int): Bool
+  ensures r -> r <==> ((counts & 4611686018427387904) != 0)
+= (counts & 4611686018427387904) != 0
+
+/// Verified watch-bit set transition: activates bit 62 while preserving `liveCount` and `usedCount`.
+pub verified def mapCountsSetWatch(counts: Int): Int
+  ensures r -> mapCountsHasWatch(r)
+    && liveCount(r) == liveCount(counts)
+    && usedCount(r) == usedCount(counts)
+= counts | 4611686018427387904
+
+/// Verified watch-bit clear transition: clears bit 62 while preserving `liveCount` and `usedCount`.
+pub verified def mapCountsClearWatch(counts: Int): Int
+  ensures r -> !mapCountsHasWatch(r)
+    && liveCount(r) == liveCount(counts)
+    && usedCount(r) == usedCount(counts)
+= counts & (-4611686018427387905)
 
 verified def ctrlEmpty(): Int = 0
 verified def ctrlDeleted(): Int = 64
@@ -201,6 +228,16 @@ def newTable(capacity: Int): Table k v = {
   }
 }
 
+def slotKeyAt(slots: MutArray (MapSlot k v), slot: Int, cap: Int): k = {
+  let entry = arrayGet(slots, mapSlotMasked(slot, cap));
+  entry.msKey
+}
+
+def slotValAt(slots: MutArray (MapSlot k v), slot: Int, cap: Int): v = {
+  let entry = arrayGet(slots, mapSlotMasked(slot, cap));
+  entry.msVal
+}
+
 /// Create an empty map. There is no table allocation until the first insertion.
 pub verified def mapNew(): Map k v = Map {
   table: cell None,
@@ -240,7 +277,8 @@ def (Hash k) => lookupSlot(ctrl: MutArray Int, slots: MutArray (MapSlot k v), ke
     for (group = g0, word = w0, hits = matchTag(w0, broadcast), step = 0) {
       if (hits != 0) {
         let (slot, nextHits) = mapNextHitSlot(group, hits);
-        if (arrayGet(slots, mapSlotMasked(slot, cap)).msKey == key) slot
+        let entry = arrayGet(slots, mapSlotMasked(slot, cap));
+        if (entry.msKey == key) slot
         else continue(group, word, nextHits, step)
       } else if (matchEmpty(word) != 0 || step + 1 >= groups) -1
       else {
@@ -293,7 +331,8 @@ def (Hash k) => findSlot(ctrl: MutArray Int, slots: MutArray (MapSlot k v), key:
     for (group = g0, word = w0, hits = matchTag(w0, broadcast), step = 0, first = -1) {
       if (hits != 0) {
         let (slot, nextHits) = mapNextHitSlot(group, hits);
-        if (arrayGet(slots, mapSlotMasked(slot, cap)).msKey == key) slot
+        let entry = arrayGet(slots, mapSlotMasked(slot, cap));
+        if (entry.msKey == key) slot
         else continue(group, word, nextHits, step, first)
       } else {
         let available = if (first >= 0) first else {
@@ -432,6 +471,86 @@ pub verified def mapInsertFastPlan(
   else if (!isFreshEmpty || used < limit) (MiaWriteSlot, len + 1, if (isFreshEmpty) used + 1 else used)
   else (MiaNeedGrow, len, used)
 
+/// Single-probe read-modify-write routing outcome consumed by `mapModify` / `mapUpdate`.
+pub data MapModifyAction {
+  MmaNoop,
+  MmaUpdateExisting,
+  MmaWriteSlot,
+  MmaRemoveSlot,
+  MmaNeedGrow,
+  MmaReprobeInsert,
+  MmaReprobeRemove,
+} : Eq
+
+/// Verified single-probe read-modify-write state transition and `(len, used)` count update:
+///   - Re-entrant structural mutation during callback (`!epochUnchanged`):
+///     routes to `MmaReprobeInsert` / `MmaReprobeRemove` with counts untouched.
+///   - Absent key + `None` (`!slotFound && !wantInsert`): `MmaNoop`, counts unchanged.
+///   - Present key + `Some` (`slotFound && wantInsert`): `MmaUpdateExisting`, counts unchanged.
+///   - Present key + `None` (`slotFound && !wantInsert`): `MmaRemoveSlot`, `len - 1`,
+///     and `used - 1` iff the control group already contains an `EMPTY` lane (`groupHasEmpty`).
+///   - Absent key + `Some` (`!slotFound && wantInsert`): delegates capacity admission to
+///     `mapInsertFastPlan` (`MmaWriteSlot` vs `MmaNeedGrow`).
+pub verified def mapModifyFastPlan(
+  hasTable: Bool,
+  slotFound: Bool,
+  wantInsert: Bool,
+  isFreshEmpty: Bool,
+  groupHasEmpty: Bool,
+  epochUnchanged: Bool,
+  len: Int,
+  used: Int,
+  limit: Int
+): (MapModifyAction, Int, Int)
+  requires len >= 0 && used >= len && limit >= 0
+  requires len < 4611686018427387903 && used < 4611686018427387903
+  requires(hasTable && epochUnchanged && slotFound) ==> len >= 1
+  requires(hasTable && epochUnchanged && !slotFound && !isFreshEmpty) ==> used > len
+  ensures res -> match res {
+    (act, nLen, nUsed) ->
+      nLen >= 0 && nUsed >= nLen
+      && ((!hasTable || !epochUnchanged) ==> (
+        (wantInsert ==> act == MmaReprobeInsert)
+        && (!wantInsert ==> act == MmaReprobeRemove)
+        && nLen == len && nUsed == used
+      ))
+      && ((hasTable && epochUnchanged && !slotFound && !wantInsert) ==> (
+        act == MmaNoop && nLen == len && nUsed == used
+      ))
+      && ((hasTable && epochUnchanged && slotFound && wantInsert) ==> (
+        act == MmaUpdateExisting && nLen == len && nUsed == used
+      ))
+      && ((hasTable && epochUnchanged && slotFound && !wantInsert) ==> (
+        act == MmaRemoveSlot
+        && nLen == len - 1
+        && (groupHasEmpty ==> nUsed == used - 1)
+        && (!groupHasEmpty ==> nUsed == used)
+      ))
+      && ((hasTable && epochUnchanged && !slotFound && wantInsert && (!isFreshEmpty || used < limit)) ==> (
+        act == MmaWriteSlot
+        && nLen == len + 1
+        && (isFreshEmpty ==> nUsed == used + 1)
+        && (!isFreshEmpty ==> nUsed == used)
+      ))
+      && ((hasTable && epochUnchanged && !slotFound && wantInsert && isFreshEmpty && used >= limit) ==> (
+        act == MmaNeedGrow && nLen == len && nUsed == used
+      ))
+  }
+= if (!hasTable || !epochUnchanged) {
+  (if (wantInsert) MmaReprobeInsert else MmaReprobeRemove, len, used)
+} else if (slotFound) {
+  if (wantInsert) (MmaUpdateExisting, len, used)
+  else (MmaRemoveSlot, len - 1, if (groupHasEmpty) used - 1 else used)
+} else if (!wantInsert) {
+  (MmaNoop, len, used)
+} else {
+  let (iAct, nLen, nUsed) = mapInsertFastPlan(true, false, isFreshEmpty, len, used, limit);
+  match iAct {
+    MiaWriteSlot -> (MmaWriteSlot, nLen, nUsed),
+    _ -> (MmaNeedGrow, len, used),
+  }
+}
+
 // Read-only on `table` cell so Perceus borrows `@table` with zero RC dup/drop on the hot path.
 def (Hash k) => mapInsertFast(m: Map k v, key: k, val: v, h: Int, tag: Int): Bool = match m {
   Map { table: table, counts: counts } -> match @table {
@@ -447,8 +566,8 @@ def (Hash k) => mapInsertFast(m: Map k v, key: k, val: v, h: Int, tag: Int): Boo
         match act {
           MiaUpdateExisting -> {
             if (cap > 0) {
-              let prev = arrayGet(slots, mapSlotMasked(slot, cap));
-              let updated = MapSlot { msKey: prev.msKey, msVal: val };
+              let prevKey = slotKeyAt(slots, slot, cap);
+              let updated = MapSlot { msKey: prevKey, msVal: val };
               arraySet(slots, mapSlotMasked(slot, cap), updated)
             } else ();
             true
@@ -516,6 +635,214 @@ pub def (Hash k) => mapInsert(m: Map k v, key: k, val: v): Void = {
   let h = hash(key);
   let tag = h2Tag(h);
   if (!mapInsertFast(m, key, val, h, tag)) mapInsertGrow(m, key, val, h, tag) else ()
+}
+
+/// Single-probe lookup or lazy insert: returns the existing value for `key` without calling
+/// `makeVal`, or invokes `makeVal()`, inserts the result in the already-probed slot (falling
+/// back safely if `makeVal` structurally mutates `m`), and returns it.
+pub def (Hash k) => mapGetOrInsertWith(m: Map k v, key: k, makeVal: () -> v / e): v / e = match m {
+  Map { table: table, counts: counts } -> {
+    let h = hash(key);
+    let tag = h2Tag(h);
+    match @table {
+      None -> {
+        let v = makeVal();
+        if (!mapInsertFast(m, key, v, h, tag)) mapInsertGrow(m, key, v, h, tag) else ();
+        v
+      },
+      Some(Table { tCtrl: ctrl, tSlots: slots }) -> {
+        let slot = findSlot(ctrl, slots, key, h);
+        let cap = arrayLen(slots);
+        if (slot >= 0 && cap > 0) {
+          slotValAt(slots, slot, cap)
+        } else {
+          let c0 = @counts;
+          let prevWatch = mapCountsHasWatch(c0);
+          counts <- mapCountsSetWatch(c0);
+          defer {
+            if (!prevWatch && mapCountsHasWatch(@counts)) {
+              counts <- mapCountsClearWatch(@counts)
+            } else ()
+          };
+          let v = makeVal();
+          let postCounts = @counts;
+          let unchanged = mapCountsHasWatch(postCounts);
+          let len = liveCount(postCounts);
+          let used = usedCount(postCounts);
+          let groups = arrayLen(ctrl);
+          let target = ~slot;
+          let g = target >>> 3;
+          let lane = target & 7;
+          let w = if (groups > 0) arrayGet(ctrl, mapSlotMasked(g, groups)) else 0;
+          let fresh = ((w >>> (lane << 3)) & 255) == ctrlEmpty();
+          let limit = if (cap > 0) loadLimit(cap) else 0;
+          let (act, nextLen, nextUsed) = mapModifyFastPlan(
+            cap > 0 && groups > 0, false, true, fresh, false, unchanged, len, used, limit
+          );
+          match act {
+            MmaWriteSlot -> {
+              let entry = MapSlot { msKey: key, msVal: v };
+              arraySet(slots, mapSlotMasked(target, cap), entry);
+              let nextW = setCtrlByte(w, lane, tag);
+              arraySet(ctrl, mapSlotMasked(g, groups), nextW);
+              counts <- packCounts(nextLen, nextUsed);
+              v
+            },
+            MmaNeedGrow -> {
+              mapInsertGrow(m, key, v, h, tag);
+              v
+            },
+            _ -> {
+              mapInsert(m, key, v);
+              v
+            },
+          }
+        }
+      },
+    }
+  },
+}
+
+/// Single-probe lookup or insert of `defaultVal`: returns the existing value for `key`,
+/// or inserts and returns `defaultVal` without rehashing.
+pub def (Hash k) => mapGetOrInsert(m: Map k v, key: k, defaultVal: v): v =
+  mapGetOrInsertWith(m, key, () -> defaultVal)
+
+/// Single-probe read-modify-write update: probes `key` once, passes `Some(oldVal)` or `None`
+/// to `f`, commits the returned value directly into the probed slot (handling re-entrant
+/// structural mutations safely), and returns the new value.
+pub def (Hash k) => mapUpdate(m: Map k v, key: k, f: Option v -> v / e): v / e = match m {
+  Map { table: table, counts: counts } -> {
+    let h = hash(key);
+    let tag = h2Tag(h);
+    match @table {
+      None -> {
+        let newVal = f(None);
+        if (!mapInsertFast(m, key, newVal, h, tag)) mapInsertGrow(m, key, newVal, h, tag) else ();
+        newVal
+      },
+      Some(Table { tCtrl: ctrl, tSlots: slots }) -> {
+        let slot = findSlot(ctrl, slots, key, h);
+        let cap = arrayLen(slots);
+        let groups = arrayLen(ctrl);
+        let found = slot >= 0 && cap > 0;
+        let oldOpt = if (found) Some(slotValAt(slots, slot, cap)) else None;
+        let c0 = @counts;
+        let prevWatch = mapCountsHasWatch(c0);
+        counts <- mapCountsSetWatch(c0);
+        defer {
+          if (!prevWatch && mapCountsHasWatch(@counts)) {
+            counts <- mapCountsClearWatch(@counts)
+          } else ()
+        };
+        let newVal = f(oldOpt);
+        let postCounts = @counts;
+        let unchanged = mapCountsHasWatch(postCounts);
+        let len = liveCount(postCounts);
+        let used = usedCount(postCounts);
+        let target = if (found) slot else ~slot;
+        let g = target >>> 3;
+        let lane = target & 7;
+        let w = if (groups > 0) arrayGet(ctrl, mapSlotMasked(g, groups)) else 0;
+        let fresh = !found && (((w >>> (lane << 3)) & 255) == ctrlEmpty());
+        let limit = if (cap > 0) loadLimit(cap) else 0;
+        let (act, nextLen, nextUsed) = mapModifyFastPlan(
+          cap > 0 && groups > 0, found, true, fresh, false, unchanged, len, used, limit
+        );
+        match act {
+          MmaUpdateExisting -> {
+            let prevKey = slotKeyAt(slots, slot, cap);
+            arraySet(slots, mapSlotMasked(slot, cap), MapSlot { msKey: prevKey, msVal: newVal });
+            newVal
+          },
+          MmaWriteSlot -> {
+            arraySet(slots, mapSlotMasked(target, cap), MapSlot { msKey: key, msVal: newVal });
+            let nextW = setCtrlByte(w, lane, tag);
+            arraySet(ctrl, mapSlotMasked(g, groups), nextW);
+            counts <- packCounts(nextLen, nextUsed);
+            newVal
+          },
+          MmaNeedGrow -> {
+            mapInsertGrow(m, key, newVal, h, tag);
+            newVal
+          },
+          _ -> {
+            mapInsert(m, key, newVal);
+            newVal
+          },
+        }
+      },
+    }
+  },
+}
+
+/// Single-probe general entry transform: probes `key` once, passes `Some(oldVal)` or `None`
+/// to `f`, and inserts/updates (`Some(v)`) or removes (`None`) in place without a second hash.
+pub def (Hash k) => mapModify(m: Map k v, key: k, f: Option v -> Option v / e): Void / e = match m {
+  Map { table: table, counts: counts } -> {
+    let h = hash(key);
+    let tag = h2Tag(h);
+    match @table {
+      None -> match f(None) {
+        Some(newVal) -> if (!mapInsertFast(m, key, newVal, h, tag)) mapInsertGrow(m, key, newVal, h, tag) else (),
+        None -> (),
+      },
+      Some(Table { tCtrl: ctrl, tSlots: slots }) -> {
+        let slot = findSlot(ctrl, slots, key, h);
+        let cap = arrayLen(slots);
+        let groups = arrayLen(ctrl);
+        let found = slot >= 0 && cap > 0;
+        let oldOpt = if (found) Some(slotValAt(slots, slot, cap)) else None;
+        let c0 = @counts;
+        let prevWatch = mapCountsHasWatch(c0);
+        counts <- mapCountsSetWatch(c0);
+        defer {
+          if (!prevWatch && mapCountsHasWatch(@counts)) {
+            counts <- mapCountsClearWatch(@counts)
+          } else ()
+        };
+        let resOpt = f(oldOpt);
+        let wantIns = match resOpt { Some(_) -> true, None -> false };
+        let postCounts = @counts;
+        let unchanged = mapCountsHasWatch(postCounts);
+        let len = liveCount(postCounts);
+        let used = usedCount(postCounts);
+        let target = if (found) slot else ~slot;
+        let g = target >>> 3;
+        let lane = target & 7;
+        let w = if (groups > 0) arrayGet(ctrl, mapSlotMasked(g, groups)) else 0;
+        let fresh = !found && (((w >>> (lane << 3)) & 255) == ctrlEmpty());
+        let grpEmpty = found && (matchEmpty(w) != 0);
+        let limit = if (cap > 0) loadLimit(cap) else 0;
+        let (act, nextLen, nextUsed) = mapModifyFastPlan(
+          cap > 0 && groups > 0, found, wantIns, fresh, grpEmpty, unchanged, len, used, limit
+        );
+        match (act, resOpt) {
+          (MmaNoop, _) -> (),
+          (MmaUpdateExisting, Some(newVal)) -> {
+            let prevKey = slotKeyAt(slots, slot, cap);
+            arraySet(slots, mapSlotMasked(slot, cap), MapSlot { msKey: prevKey, msVal: newVal })
+          },
+          (MmaWriteSlot, Some(newVal)) -> {
+            arraySet(slots, mapSlotMasked(target, cap), MapSlot { msKey: key, msVal: newVal });
+            let nextW = setCtrlByte(w, lane, tag);
+            arraySet(ctrl, mapSlotMasked(g, groups), nextW);
+            counts <- packCounts(nextLen, nextUsed)
+          },
+          (MmaRemoveSlot, _) -> {
+            let nextW = setCtrlByte(w, lane, if (grpEmpty) ctrlEmpty() else ctrlDeleted());
+            arraySet(ctrl, mapSlotMasked(g, groups), nextW);
+            __arrayClearSlot(slots, mapSlotMasked(slot, cap));
+            counts <- packCounts(nextLen, nextUsed)
+          },
+          (MmaNeedGrow, Some(newVal)) -> mapInsertGrow(m, key, newVal, h, tag),
+          (MmaReprobeInsert, Some(newVal)) -> mapInsert(m, key, newVal),
+          (MmaReprobeRemove, _) -> { let _ = mapRemove(m, key); () },
+          _ -> (),
+        }
+      },
+    }
+  },
 }
 
 /// Remove a key, release its key and value, and return whether it was present.
@@ -604,11 +931,11 @@ pub def mapEntries(m: Map k v): Vec (k, v) =
 
 /// Snapshot the live keys in unspecified order.
 pub def mapKeys(m: Map k v): Vec k =
-  mapProject(m, (slots, i) -> arrayGet(slots, i).msKey)
+  mapProject(m, (slots, i) -> { let e = arrayGet(slots, i); e.msKey })
 
 /// Snapshot the live values in unspecified order.
 pub def mapValues(m: Map k v): Vec v =
-  mapProject(m, (slots, i) -> arrayGet(slots, i).msVal)
+  mapProject(m, (slots, i) -> { let e = arrayGet(slots, i); e.msVal })
 
 /// Visit every live `(key, val)` pair in unspecified order without allocating a snapshot `Vec`.
 pub def mapForEach(m: Map k v, f: (k, v) -> Void / e): Void / e = match m {
@@ -678,7 +1005,7 @@ pub def mapClone(m: Map k v): Map k v = match m {
           };
           Map {
             table: cell Some(Table { tCtrl: ctrl, tSlots: slots }),
-            counts: cell snapCounts,
+            counts: cell mapCountsClearWatch(snapCounts),
           }
         }
       },
@@ -742,7 +1069,7 @@ pub def mapMapValues(m: Map k v, f: v -> v2 / e): Map k v2 / e = match m {
           };
           Map {
             table: cell Some(Table { tCtrl: ctrl, tSlots: outSlots }),
-            counts: cell snapCounts,
+            counts: cell mapCountsClearWatch(snapCounts),
           }
         }
       },
@@ -802,15 +1129,12 @@ pub verified def internerNew(): Interner =
   Interner { toId: mapNew(), toStr: vecNew() }
 
 /// Return the stable ID of a string, inserting it if absent.
-pub def intern(pool: Interner, s: String): Int = match mapGet(pool.toId, s) {
-  Some(existing) -> existing,
-  None -> {
+pub def intern(pool: Interner, s: String): Int =
+  mapGetOrInsertWith(pool.toId, s, () -> {
     let nextId = vecLen(pool.toStr);
     vecPush(pool.toStr, s);
-    mapInsert(pool.toId, s, nextId);
     nextId
-  },
-}
+  })
 
 /// Resolve a symbol ID, or return the empty string if it is out of range.
 pub def internerResolve(pool: Interner, id: Int): String =
