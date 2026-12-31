@@ -40049,5 +40049,9 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/pco_l34_soundness.sh
 PASS=$((PASS + 1))
 
+# 197. Incremental `--dev` `dev_cgu_cache` post-Core ADT registry, effect guard, fiber & baked-global parity
+CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/dev_cgu_cache_consistency.sh
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

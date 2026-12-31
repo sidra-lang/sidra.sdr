@@ -10,20 +10,21 @@ use par_pool.{computeChunkLayout, parMapChunksWithInit}
 use host_ffi.resolveWorkerMaxJobs
 use builtins.{isCFnPtrTypedIntrinsic, isFreestandingMode}
 use ast.{
-  Span, Type, TyVoid, TyArr, VisPublic, stripAllModesDeep,
-  ScmMono, ScmPoly, ScmPolyConstrained,
+  Span, Type, TyVoid, TyCon, TyComp, TyArr, VisPublic, stripAllModesDeep,
+  isEffEmptyType, typesEqual,
+  Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
   schemeBody, schemeTypeParams, sortUniqueStrings, listContainsStr, patBoundNames,
   LitStr, LitUnit,
   ItForm, ItExtern, ItAlias, ItEffect, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExHandle, ExContract, EnsuresClause,
   AttrExport, AttrCtor, AttrVerified,
   VarDecl,
-  Plate, eachChild, anyChild
+  Plate, eachChild, anyChild, anyNode, mapChildren
 }
 use diag.{diagGetFile, diagTakeDeniedErrors, diagSetErrors, diagFormatErrorList}
 use sym.{SymTable, SymId, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, TypeInvMeta, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
 use infer.unify.{ParConceptSnap, ParInstanceSnap}
-use core.ir.{TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, extractTrustedSendAdts}
+use core.ir.{TaggedTerm, CoreArm, TmLit, TmVar, TmGlobalVar, TmLet, TmMatch, TmMakeCls, TmApplyDir, TmApplyCls, ContractMode, extractTrustedSendAdts, unrollEffRowCore}
 use core.purity.{pureTotalIntrinsicNames, coreTermMayHaveSideEffectsWithMemo}
 use core.{
   ContractKeep, ContractErase, ContractCheck, parseContractMode, coreNeedsDevTailRecLowering,
@@ -52,6 +53,7 @@ use core.sum.fuseSumWriters
 use core.pure_licm.optimizePureLicmAndCse
 use core.ctfe.{optimizeCoreCtfe, makeLabelFolder}
 use codegen.trmc.{analyzeTrmcFunction}
+use dev_cgu_cache.kernel.{devDirtyLoweringDecision, DdlProceed, DdlFallbackFull}
 
 def coreFormHasHandle(f: Form): Bool = match f.node {
   ExHandle(_, _, _) -> true,
@@ -1475,13 +1477,94 @@ def scanDirtyIncrementalTerm(
     }
   }
 
+def effRowHasConcreteEffect(eff: Type): Bool =
+  if (isEffEmptyType(eff)) false
+  else match unrollEffRowCore(eff) {
+    (Cons(_, _), _) -> true,
+    _ -> false,
+  }
+
+def typeHasUnerasedEffect(effReg: Map String EffectInfo, hasProgramEffects: Bool, ty: Type): Bool =
+  anyNode(ty, t -> match t {
+    TyCon("Resume") -> true,
+    TyCon("Never") -> hasProgramEffects,
+    TyCon(n) -> mapContains(effReg, n),
+    TyComp(TyComp(TyCon("$EffCons"), _), _) -> true,
+    TyArr(_, eff, _, _) -> effRowHasConcreteEffect(eff),
+    _ -> false,
+  })
+
+def schemeHasUnerasedEffect(effReg: Map String EffectInfo, hasProgramEffects: Bool, scm: Scheme): Bool =
+  typeHasUnerasedEffect(effReg, hasProgramEffects, schemeBody(scm))
+
+def formHasUnerasedEffect(effReg: Map String EffectInfo, hasProgramEffects: Bool, f: Form): Bool =
+  anyNode(f, sub ->
+    schemeHasUnerasedEffect(effReg, hasProgramEffects, sub.ty)
+    || (match sub.annot { Some(s) -> schemeHasUnerasedEffect(effReg, hasProgramEffects, s), None -> false })
+    || match sub.node {
+      ExHandle(_, _, _) -> true,
+      ExAbs(ps, rt, effOpt, _) ->
+        any(ps, (p: VarDecl) -> schemeHasUnerasedEffect(effReg, hasProgramEffects, p.vscm))
+        || (match rt { Some(t) -> typeHasUnerasedEffect(effReg, hasProgramEffects, t), None -> false })
+        || (match effOpt { Some(e) -> effRowHasConcreteEffect(e) || typeHasUnerasedEffect(effReg, hasProgramEffects, e), None -> false }),
+      ExLet(vd, _, _) -> schemeHasUnerasedEffect(effReg, hasProgramEffects, vd.vscm),
+      _ -> false,
+    }
+  )
+
+def termHasUnerasedEffect(effReg: Map String EffectInfo, hasProgramEffects: Bool, tm: TaggedTerm): Bool =
+  if (schemeHasUnerasedEffect(effReg, hasProgramEffects, tm.tscm)) true
+  else match tm.tnode {
+    TmApplyDir(vd, args) ->
+      strStartsWith(vd.vname, "$eff_")
+      || strStartsWith(vd.vname, "sdr_fiber_")
+      || schemeHasUnerasedEffect(effReg, hasProgramEffects, vd.vscm)
+      || any(args, a -> termHasUnerasedEffect(effReg, hasProgramEffects, a)),
+    TmLet(vd, v, b) ->
+      schemeHasUnerasedEffect(effReg, hasProgramEffects, vd.vscm)
+      || termHasUnerasedEffect(effReg, hasProgramEffects, v)
+      || termHasUnerasedEffect(effReg, hasProgramEffects, b),
+    TmMakeCls(vd, _, b) ->
+      schemeHasUnerasedEffect(effReg, hasProgramEffects, vd.vscm)
+      || termHasUnerasedEffect(effReg, hasProgramEffects, b),
+    _ -> anyChild(tm, c -> termHasUnerasedEffect(effReg, hasProgramEffects, c)),
+  }
+
+def fnDefHasUnerasedEffect(effReg: Map String EffectInfo, hasProgramEffects: Bool, fd: FunDef): Bool =
+  schemeHasUnerasedEffect(effReg, hasProgramEffects, fd.fnScm)
+  || any(fd.fnParams, (p: VarDecl) -> schemeHasUnerasedEffect(effReg, hasProgramEffects, p.vscm))
+  || any(fd.fnFvs, (fv: VarDecl) -> schemeHasUnerasedEffect(effReg, hasProgramEffects, fv.vscm))
+  || termHasUnerasedEffect(effReg, hasProgramEffects, fd.fnBody)
+
+def normalizeCoreAbiType(ty: Type): Type = match stripAllModesDeep(ty) {
+  TyArr(_, _, ps, r) -> TyArr(TyVoid, TyVoid, map(ps, normalizeCoreAbiType), normalizeCoreAbiType(r)),
+  TyComp(b, a) -> TyComp(normalizeCoreAbiType(b), normalizeCoreAbiType(a)),
+  t -> mapChildren(t, normalizeCoreAbiType),
+}
+
+def varDeclTypesEqual(xs: List VarDecl, ys: List VarDecl): Bool = match (xs, ys) {
+  (Nil, Nil) -> true,
+  (Cons(a, ar), Cons(b, br)) ->
+    typesEqual(normalizeCoreAbiType(schemeBody(a.vscm)), normalizeCoreAbiType(schemeBody(b.vscm)))
+    && varDeclTypesEqual(ar, br),
+  _ -> false,
+}
+
+def coreFnAbiSigMatches(a: FunDef, b: FunDef): Bool =
+  typesEqual(normalizeCoreAbiType(schemeBody(a.fnScm)), normalizeCoreAbiType(schemeBody(b.fnScm)))
+  && varDeclTypesEqual(a.fnParams, b.fnParams)
+  && varDeclTypesEqual(a.fnFvs, b.fnFvs)
+
 /// Incrementally lower ONLY the monomorphic in-bucket functions of `dirtyFids` for `--dev` (`-O0`)
-/// builds against pre-cached Core ABI signatures, verifying that every discovered monomorphization
-/// instantiation and every referenced function/global already exists in the pruned snapshot and
-/// running contract + conc + tailrec passes strictly on the dirty functions.
+/// builds against pre-cached Core ABI signatures and the persisted post-Core ADT registry,
+/// verifying via `devDirtyLoweringDecision` that no dirty definition requires effect lowering,
+/// owns a cross-bucket `$pco_fast` clone, drifts from a cached non-lifted Core ABI signature,
+/// invalidates a pruned-global purity witness, or references a pruned symbol.
 pub def lowerDirtyDefsToCoreIncremental(
   inf: InferOutput,
   dirtyFids: Map Int Bool,
+  coreAdtReg: Map String AdtInfo,
+  coreAdtNames: Vec String,
   savedConcreteFns: Map String FunDef,
   savedGlobals: List GlobalValDef,
   savedExterns: Map String ExternDef,
@@ -1490,7 +1573,8 @@ pub def lowerDirtyDefsToCoreIncremental(
   contractMode: String
 ): Result (Map String FunDef, List String, Map String Bool, List String) String = {
   let parsedContractMode = parseContractMode(contractMode);
-  let (ctorMap, _) = buildCtorMap(inf.adtReg, vecToList(inf.adtNames));
+  let hasProgramEffects = mapLen(inf.effectReg) > 0;
+  let (ctorMap, _) = buildCtorMap(coreAdtReg, vecToList(coreAdtNames));
 
   let savedGlobalValSet: Map String Bool = mapNew();
   let globalValSet: Map String Bool = mapNew();
@@ -1581,13 +1665,14 @@ pub def lowerDirtyDefsToCoreIncremental(
   let (kSyms, kInstanceByConcept) = buildInstanceTable(inf.instanceReg);
   let ctx = newKCtx(
     "", kGlobalFns, globalValSet, savedExterns, kTopDirect, mapNew(),
-    inf.adtReg, inf.adtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
+    coreAdtReg, coreAdtNames, inf.adtInvs, mapNew(), inf.defModOwner, ctorMap, inf.conceptReg, inf.instanceReg,
     inf.constraintInstances, inf.defAutoConstraints, kSyms, kInstanceByConcept,
     inf.conceptMethods, inf.effectReg, parsedContractMode, mapNew(), mapNew(), None
   );
 
   // Lower ONLY monomorphic, non-main, non-global, non-instance ItForms from `dirtyFids`
   let badDirtyReason: Cell (Option String) = cell None;
+  let dirtyUsesEffects = cell false;
   forEach(inf.defs, (d: Def) -> if (match @badDirtyReason { None -> true, Some(_) -> false }) match d.item {
     ItForm(f) if (mapContains(dirtyFids, d.dpos.fileId)) -> {
       let isGlobal = mapContains(globalValSet, d.ident);
@@ -1596,6 +1681,8 @@ pub def lowerDirtyDefsToCoreIncremental(
         ()
       } else if (strStartsWith(d.ident, "__inst_")) {
         badDirtyReason <- Some("sdrcgu:inst:" + d.ident)
+      } else if (formHasUnerasedEffect(inf.effectReg, hasProgramEffects, f)) {
+        dirtyUsesEffects <- true
       } else if (!lowerSingleTopDef(ctx, d, f, false)) {
         badDirtyReason <- Some("sdrcgu:node:" + d.ident)
       }
@@ -1692,11 +1779,24 @@ pub def lowerDirtyDefsToCoreIncremental(
                     }
                   },
                 };
-                if (@prunedGlobDepImpure) Err("sdrcgu:pruned_glob_dep_impure")
-                else {
-                  let dirtyLive: Map String Bool = mapNew();
-                  let wl: Cell (List String) = cell Nil;
-                  let missingRef = cell false;
+                let hasCrossBucketPcoFast = any(dirtyNames2, fnm -> mapContains(savedConcreteFns, fnm + "$pco_fast"));
+                let existingSigDrifted = any(dirtyNames2, fnm ->
+                  if (mapContains(ctx.kLiftedFnSet, fnm)) false
+                  else match (mapGet(dirtyFns2, fnm), mapGet(savedConcreteFns, fnm)) {
+                    (Some(newFd), Some(savedFd)) -> !coreFnAbiSigMatches(newFd, savedFd),
+                    _ -> false,
+                  }
+                );
+                let loweredHasEffect =
+                  @dirtyUsesEffects
+                  || any(dirtyNames2, fnm -> match mapGet(dirtyFns2, fnm) {
+                    Some(fd) -> fnDefHasUnerasedEffect(inf.effectReg, hasProgramEffects, fd),
+                    None -> false,
+                  });
+                let dirtyLive: Map String Bool = mapNew();
+                let wl: Cell (List String) = cell Nil;
+                let missingRef = cell false;
+                if (!loweredHasEffect && !hasCrossBucketPcoFast && !existingSigDrifted && !@prunedGlobDepImpure) {
                   forEach(dirtyNames2, fnm ->
                     if (mapContains(savedConcreteFns, fnm) && !mapContains(dirtyLive, fnm)) {
                       mapInsert(dirtyLive, fnm, true);
@@ -1727,15 +1827,24 @@ pub def lowerDirtyDefsToCoreIncremental(
                       };
                       continue()
                     }
-                  };
-                  if (@missingRef) Err("sdrcgu:missing_pruned_ref")
-                  else {
+                  }
+                };
+                match devDirtyLoweringDecision(
+                  loweredHasEffect, hasCrossBucketPcoFast, existingSigDrifted, @prunedGlobDepImpure, @missingRef
+                ) {
+                  DdlFallbackFull ->
+                    if (loweredHasEffect) Err("sdrcgu:effect_in_dirty_def")
+                    else if (hasCrossBucketPcoFast) Err("sdrcgu:pco_fast_clone")
+                    else if (existingSigDrifted) Err("sdrcgu:sig_drift")
+                    else if (@prunedGlobDepImpure) Err("sdrcgu:pruned_glob_dep_impure")
+                    else Err("sdrcgu:missing_pruned_ref"),
+                  DdlProceed -> {
                     let liveDirtyNames = filter(dirtyNames2, fnm -> mapContains(dirtyLive, fnm));
                     forEach(dirtyNames2, fnm ->
                       if (!mapContains(dirtyLive, fnm)) { let _ = mapRemove(dirtyFns2, fnm); () }
                     );
                     Ok((dirtyFns2, liveDirtyNames, ctx.kLiftedFnSet, listRev(@extraPrunedGlobDepsRev)))
-                  }
+                  },
                 }
               },
             }
