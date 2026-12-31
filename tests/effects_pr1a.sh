@@ -56,21 +56,13 @@ expect_check_err() {
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02i_resume_3param_soundness)
 
 # 2j. `!Send (Resume a r e)` prevents sending continuation across `fiberSpawn`
-cat > "$TMP_DIR/t02j_resume_not_send.sdr" << 'EOF'
-use std.conc.{fiberSpawn, fiberAwait}
-effect Ask { def ask(): Int }
-
-def bad(f: () -> Int / Ask): Int =
-    match f() {
-        effect Ask.ask(), k -> fiberAwait(fiberSpawn(() -> resumeWith(k, 1))),
-    }
-EOF
-expect_check_err "t02j_resume_not_send" "$TMP_DIR/t02j_resume_not_send.sdr" "Send.*Resume|Resume.*Send"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02j_resume_not_send)
 
 # 2k. `fiberSpawn` rejects effectful closure
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02k_fiberspawn_rejects_effects)
 
 # 2l. `verified def` rejects effectful body and effectful contracts
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02l_verified_def_rejects_effects)
 cat > "$TMP_DIR/t02l_verified_pure.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }
 
@@ -79,7 +71,6 @@ verified def bad(x: Int): Int
     ensures res -> res >= 0
 = Clock.nowMs()
 EOF
-expect_check_err "t02l_verified_def_rejects_effects" "$TMP_DIR/t02l_verified_pure.sdr" "error\[effect\]"
 
 # 2m. Core lowering (`-e`) compiles Layer 3 explicit `, k` handlers on native LLVM target (PR 3)
 cat > "$TMP_DIR/t02m_core_guard.sdr" << 'EOF'

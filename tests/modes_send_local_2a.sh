@@ -359,32 +359,7 @@ fi
 #    - 20-level diamond DAG linear complexity
 #    - Cross-module `.sdri` cache consistency + J=1 vs J=4 parity
 # ============================================================================
-cat > "$TMP_DIR/order_indep_a.sdr" << 'EOF'
-data PairA { first: Int ->[local] Int, second: Int -> Int }
-def runA(f: Int ->[local] Int, g: Int -> Int): Int = {
-    let p = PairA { first: f, second: g };
-    (p.first)(1) + (p.second)(2)
-}
-def main(): Void = {
-    let c = local cell 10;
-    let _ = runA(local x -> x + @c, x -> x + 1);
-    ()
-}
-EOF
-cat > "$TMP_DIR/order_indep_b.sdr" << 'EOF'
-data PairB { second: Int -> Int, first: Int ->[local] Int }
-def runB(g: Int -> Int, f: Int ->[local] Int): Int = {
-    let p = PairB { second: g, first: f };
-    (p.first)(1) + (p.second)(2)
-}
-def main(): Void = {
-    let c = local cell 10;
-    let _ = runB(x -> x + 1, local x -> x + @c);
-    ()
-}
-EOF
-assert_check_ok "order_indep_a" "$TMP_DIR/order_indep_a.sdr"
-assert_check_ok "order_indep_b" "$TMP_DIR/order_indep_b.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (order_indep_a, order_indep_b)
 
 # 20-level diamond DAG of mode flows (must remain linear, never 2^20 blowup!)
 # Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (diamond_dag_linear_j1, diamond_dag_linear_j4)
@@ -528,25 +503,7 @@ assert_eq "r1_p1_2_pos_native" "42" "$("$TMP_DIR/r1_p1_2_pos$EXE_EXT")"
 # P1-4: (multi-shot `multi k` removed in Wave C1a; one-shot L3-Fiber tuple check retained above)
 
 # P1-5: Pattern exhaustiveness strips `$Mode` on `local` tuples and `local` ADTs
-cat > "$TMP_DIR/r1_p1_5_exhaust_local.sdr" << 'EOF'
-use sys.ffi.{byteAt, setByte}
-use std.str.intToStr
-data Box { Box { x: Int, y: String } }
-
-def main(): Void = {
-    let pair = (local stackBytes(64), 1);
-    let (p, n) = pair;
-    setByte(p, 0, 40);
-    let b = local Box { x: 1, y: "a" };
-    let v = match b {
-        Box { x, y } -> x + n + byteAt(p, 0),
-    };
-    printLn(intToStr(v))
-}
-EOF
-assert_check_ok "r1_p1_5_check" "$TMP_DIR/r1_p1_5_exhaust_local.sdr"
-"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_5$EXE_EXT" "$TMP_DIR/r1_p1_5_exhaust_local.sdr"
-assert_eq "r1_p1_5_native" "42" "$("$TMP_DIR/r1_p1_5$EXE_EXT")"
+# Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_5_check, r1_p1_5_native)
 
 # P1-6: LLVM `local cell` exact `lifetime.start/end` size (`i32` -> 4, `Bool` -> 1) and no unpaired start in arg position
 cat > "$TMP_DIR/r1_p1_6_local_cell_lt.sdr" << 'EOF'

@@ -233,26 +233,7 @@ fi
 PASS=$((PASS + 1))
 
 # Astra R5 regression: HktBox with callback (implicit mode param) wrapped by inline-derived `Outer a : Eq`
-cat > "$TMP_DIR/hkt_cb_outer.sdr" << 'EOF'
-instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
-data HktBox f { inner: f Int, cb: Option (Int -> Int) }
-instance (Eq (f Int)) => Eq (HktBox f)
-data HktBoxRev f { cb: Option (Int -> Int), inner: f Int }
-instance (Eq (f Int)) => Eq (HktBoxRev f)
-data Outer a { wrapped: HktBox (Result a) } : Eq
-data OuterRev a { wrapped: HktBoxRev (Result a) } : Eq
-def main(): Void = {
-    let x: Outer Int = Outer { wrapped: HktBox { inner: Ok(1), cb: None } };
-    let y: Outer Int = Outer { wrapped: HktBox { inner: Ok(2), cb: None } };
-    let rx: OuterRev Int = OuterRev { wrapped: HktBoxRev { cb: None, inner: Ok(1) } };
-    let ry: OuterRev Int = OuterRev { wrapped: HktBoxRev { cb: None, inner: Ok(2) } };
-    printLn(if ((x == x) && !(x == y) && (rx == rx) && !(rx == ry)) "hkt_cb_ok" else "hkt_cb_bad")
-}
-EOF
-SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j1$EXE_EXT" "$TMP_DIR/hkt_cb_outer.sdr"
-assert_eq "ml_cleanup_hkt_cb_outer_j1" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j1$EXE_EXT")"
-SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/hkt_cb_outer_j4$EXE_EXT" "$TMP_DIR/hkt_cb_outer.sdr"
-assert_eq "ml_cleanup_hkt_cb_outer_j4" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j4$EXE_EXT")"
+# Migrated 2 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (hkt_cb_outer_j1, hkt_cb_outer_j4)
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_hkt_cb_outer_noeq)
 
@@ -261,39 +242,7 @@ assert_eq "ml_cleanup_hkt_cb_outer_j4" "hkt_cb_ok" "$("$TMP_DIR/hkt_cb_outer_j4$
 
 # 10-parameter cyclic rotation (must converge via visited set without truncating `j`)
 # plus 10-ADT reverse-declaration-order mutual recursion ring
-cat > "$TMP_DIR/rot10_pos.sdr" << 'EOF'
-data Rot a b c d e f g h i j {
-    Stop,
-    Item(a),
-    Turn(Rot b c d e f g h i j a),
-} : Eq
-
-data R10 a { R10End, R10Next(R9 a) } : Eq
-data R9  a { R9End,  R9Next(R8 a)  } : Eq
-data R8  a { R8End,  R8Next(R7 a)  } : Eq
-data R7  a { R7End,  R7Next(R6 a)  } : Eq
-data R6  a { R6End,  R6Next(R5 a)  } : Eq
-data R5  a { R5End,  R5Next(R4 a)  } : Eq
-data R4  a { R4End,  R4Next(R3 a)  } : Eq
-data R3  a { R3End,  R3Next(R2 a)  } : Eq
-data R2  a { R2End,  R2Next(R1 a)  } : Eq
-data R1  a { R1Val(a), R1Wrap(R10 a) } : Eq
-
-def main(): Void = {
-    let r1: Rot Int Int Int Int Int Int Int Int Int Int =
-        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(42))))))))));
-    let r2: Rot Int Int Int Int Int Int Int Int Int Int =
-        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(42))))))))));
-    let r3: Rot Int Int Int Int Int Int Int Int Int Int =
-        Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Turn(Item(99))))))))));
-    let m1: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(7))))))))));
-    let m2: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(7))))))))));
-    let m3: R10 Int = R10Next(R9Next(R8Next(R7Next(R6Next(R5Next(R4Next(R3Next(R2Next(R1Val(8))))))))));
-    printLn(if ((r1 == r2) && !(r1 == r3) && (m1 == m2) && !(m1 == m3)) "rot10_ok" else "rot10_bad")
-}
-EOF
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/rot10_pos_bin$EXE_EXT" "$TMP_DIR/rot10_pos.sdr"
-assert_eq "ml_cleanup_rot10_and_rev_ring_pos" "rot10_ok" "$("$TMP_DIR/rot10_pos_bin$EXE_EXT")"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (rot10_pos)
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_rot10_j_noeq)
 
@@ -310,47 +259,9 @@ assert_eq "ml_cleanup_rot10_and_rev_ring_pos" "rot10_ok" "$("$TMP_DIR/rot10_pos_
 
 # Wrapper around record with implicit mode param (callback field) or explicit KCap/KEff param
 # must still derive `Eq a` cleanly in both declaration orders and under SIDRA_JOBS=1/4
-cat > "$TMP_DIR/mode_wrap_fwd.sdr" << 'EOF'
-instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
-instance Eq (String -> Int / e) { def (==)(_, _) = true }
-data Inner a { v: a, cb: Option (Int -> Int) } : Eq
-data Outer a { box: Inner a } : Eq
-data CapInner m a { cv: a, ccb: Option (Int ->[m] Int) } : Eq
-data CapOuter m a { cbox: CapInner m a } : Eq
-data EffInner e a { ev: a, ecb: Option (String -> Int / e) } : Eq
-data EffOuter e a { ebox: EffInner e a } : Eq
-def main(): Void = {
-    let x: Outer Int = Outer { box: Inner { v: 1, cb: None } };
-    let y: Outer Int = Outer { box: Inner { v: 2, cb: None } };
-    let cf: Int ->[Send] Int = (n) -> n;
-    let cx = CapOuter { cbox: CapInner { cv: 3, ccb: Some(cf) } };
-    let cy = CapOuter { cbox: CapInner { cv: 4, ccb: Some(cf) } };
-    let ef: String -> Int / {} = (_) -> 1;
-    let ex = EffOuter { ebox: EffInner { ev: 5, ecb: Some(ef) } };
-    let ey = EffOuter { ebox: EffInner { ev: 6, ecb: Some(ef) } };
-    let ok = (x == x) && !(x == y) && (cx == cx) && !(cx == cy) && (ex == ex) && !(ex == ey);
-    printLn(if (ok) "wrap_ok" else "wrap_bad")
-}
-EOF
-SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_fwd_j1$EXE_EXT" "$TMP_DIR/mode_wrap_fwd.sdr"
-assert_eq "ml_cleanup_mode_wrap_fwd_j1" "wrap_ok" "$("$TMP_DIR/mode_wrap_fwd_j1$EXE_EXT")"
-SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_fwd_j4$EXE_EXT" "$TMP_DIR/mode_wrap_fwd.sdr"
-assert_eq "ml_cleanup_mode_wrap_fwd_j4" "wrap_ok" "$("$TMP_DIR/mode_wrap_fwd_j4$EXE_EXT")"
+# Migrated 2 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (mode_wrap_fwd_j1, mode_wrap_fwd_j4)
 
-cat > "$TMP_DIR/mode_wrap_rev.sdr" << 'EOF'
-instance Eq (Int ->[m] Int) { def (==)(_, _) = true }
-data Outer a { box: Inner a } : Eq
-data Inner a { v: a, cb: Option (Int -> Int) } : Eq
-def main(): Void = {
-    let x: Outer Int = Outer { box: Inner { v: 1, cb: None } };
-    let y: Outer Int = Outer { box: Inner { v: 2, cb: None } };
-    printLn(if (x == x && !(x == y)) "wrap_rev_ok" else "wrap_rev_bad")
-}
-EOF
-SIDRA_JOBS=1 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_j1$EXE_EXT" "$TMP_DIR/mode_wrap_rev.sdr"
-assert_eq "ml_cleanup_mode_wrap_rev_j1" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j1$EXE_EXT")"
-SIDRA_JOBS=4 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mode_wrap_rev_j4$EXE_EXT" "$TMP_DIR/mode_wrap_rev.sdr"
-assert_eq "ml_cleanup_mode_wrap_rev_j4" "wrap_rev_ok" "$("$TMP_DIR/mode_wrap_rev_j4$EXE_EXT")"
+# Migrated 2 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (mode_wrap_rev_j1, mode_wrap_rev_j4)
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_mode_wrap_noeq)
 
@@ -469,19 +380,7 @@ EOF
 assert_eq "ml_cleanup_void_direct_import_shadow" "42" "$("$TMP_DIR/void_direct_import_bin$EXE_EXT")"
 
 # Local root-module shadowing of `Void` makes bare `Void -> Int` 1-arg while `() -> Int` stays 0-arg
-cat > "$TMP_DIR/void_root_shadow.sdr" << 'EOF'
-use std.str.intToStr
-data Void { LocalVoid(Int) }
-def callLocal(f: Void -> Int, x: Void): Int = f(x)
-def callNullary(f: () -> Int): Int = f()
-def main() = {
-    let a = callLocal((v) -> match v { LocalVoid(n) -> n }, LocalVoid(13));
-    let b = callNullary(() -> 4);
-    printLn(intToStr(a + b))
-}
-EOF
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/void_root_shadow_bin$EXE_EXT" "$TMP_DIR/void_root_shadow.sdr"
-assert_eq "ml_cleanup_void_root_shadow" "17" "$("$TMP_DIR/void_root_shadow_bin$EXE_EXT")"
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (void_root_shadow)
 
 # Negative arity checks for bare `Void -> Int`, explicit `(Void) -> Int`, and `CFnPtr`
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_void_bare_rejects_1arg)
