@@ -114,20 +114,26 @@ SIDRA_NATIVE_TARGET=linux-x86_64 "$SIDRA" build --no-project --no-cache --backen
 SIDRA_NATIVE_TARGET=linux-arm64 "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3A/cross_arm64.o" "$TMPDIR_P3A/cross_elf.sdr"
 
 OBJDUMP_BIN=""
-for cand in llvm-objdump /opt/homebrew/Cellar/llvm@20/20.1.8/bin/llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump objdump; do
+OBJDUMP_MULTIARCH=0
+for cand in llvm-objdump-20 llvm-objdump /opt/homebrew/Cellar/llvm@20/20.1.8/bin/llvm-objdump /opt/homebrew/opt/llvm/bin/llvm-objdump; do
     if command -v "$cand" >/dev/null 2>&1; then
         OBJDUMP_BIN="$cand"
+        OBJDUMP_MULTIARCH=1
         break
     elif [ -x "$cand" ]; then
         OBJDUMP_BIN="$cand"
+        OBJDUMP_MULTIARCH=1
         break
     fi
 done
+if [ -z "$OBJDUMP_BIN" ] && command -v objdump >/dev/null 2>&1; then
+    OBJDUMP_BIN="objdump"
+fi
 
-if python3 - "$TMPDIR_P3A/cross_x64.o" "$TMPDIR_P3A/cross_arm64.o" "$OBJDUMP_BIN" <<'PY'
+if python3 - "$TMPDIR_P3A/cross_x64.o" "$TMPDIR_P3A/cross_arm64.o" "$OBJDUMP_BIN" "$OBJDUMP_MULTIARCH" "$UNAME_M" <<'PY'
 import struct, subprocess, sys
 
-x64_path, arm64_path, objdump_bin = sys.argv[1], sys.argv[2], sys.argv[3]
+x64_path, arm64_path, objdump_bin, multiarch_flag, host_arch = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1", sys.argv[5]
 
 def parse_elf64(path, expected_machine, expected_text_relocs, expected_data_reloc):
     data = open(path, "rb").read()
@@ -226,14 +232,16 @@ parse_elf64(x64_path, 62, [2, 4], 1)     # EM_X86_64: R_X86_64_PC32(2), R_X86_64
 parse_elf64(arm64_path, 183, [275, 277, 283], 257)  # EM_AARCH64: ADR_PREL_PG_HI21(275), ADD_ABS_LO12_NC(277), CALL26(283), ABS64(257)
 
 if objdump_bin:
-    dis_x64 = subprocess.check_output([objdump_bin, "-d", "-r", x64_path], text=True)
-    assert "<unknown>" not in dis_x64 and "(bad)" not in dis_x64, f"invalid x86_64 encoding in disassembly:\n{dis_x64[:1200]}"
-    assert "pushq" in dis_x64 and "callq" in dis_x64 and "retq" in dis_x64 and "leaq" in dis_x64
-    assert "R_X86_64_PLT32" in dis_x64 and "R_X86_64_PC32" in dis_x64
+    if multiarch_flag or host_arch in ("x86_64", "amd64"):
+        dis_x64 = subprocess.check_output([objdump_bin, "-d", "-r", x64_path], text=True)
+        assert "<unknown>" not in dis_x64 and "(bad)" not in dis_x64, f"invalid x86_64 encoding in disassembly:\n{dis_x64[:1200]}"
+        assert "push" in dis_x64 and "call" in dis_x64 and "ret" in dis_x64 and "lea" in dis_x64, f"missing x86_64 mnemonics:\n{dis_x64[:1200]}"
+        assert "R_X86_64_PLT32" in dis_x64 and "R_X86_64_PC32" in dis_x64
 
-    dis_arm = subprocess.check_output([objdump_bin, "-d", "-r", arm64_path], text=True)
-    assert "<unknown>" not in dis_arm and ".word" not in dis_arm, f"invalid arm64 encoding in disassembly:\n{dis_arm[:1200]}"
-    assert "adrp" in dis_arm and "R_AARCH64_CALL26" in dis_arm and "R_AARCH64_ADR_PREL_PG_HI21" in dis_arm
+    if multiarch_flag or host_arch in ("aarch64", "arm64"):
+        dis_arm = subprocess.check_output([objdump_bin, "-d", "-r", arm64_path], text=True)
+        assert "<unknown>" not in dis_arm and ".word" not in dis_arm, f"invalid arm64 encoding in disassembly:\n{dis_arm[:1200]}"
+        assert "adrp" in dis_arm and "R_AARCH64_CALL26" in dis_arm and "R_AARCH64_ADR_PREL_PG_HI21" in dis_arm
 PY
 then
     echo "[PASS] 01_cross_target_elf64_and_disasm (EM_X86_64 & EM_AARCH64 headers, .bss, .init_array, .symtab, .rela, disasm)"
