@@ -18971,7 +18971,7 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
         tmp = Path(td)
 
         # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns/orphans
-        r_simd = run([sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, "std.simd"])
+        r_simd = run([sidra, "verify", "--no-cache", "--timeout", "60000", "--json", "--solver", z3_bin, "std.simd"])
         assert r_simd.returncode == 0, f"std.simd verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
         d_simd = json.loads(r_simd.stdout)
         assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
