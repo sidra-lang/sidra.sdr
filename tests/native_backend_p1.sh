@@ -783,7 +783,68 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 21. Z3 negative mutation checks on ARM64 encoding, ABI, handle-box, and FFI marshaling kernels
+# 21. Nested single-field transparent wrapper ADT pattern matching (`Outer(Inner(n))`)
+run_oracle "21_nested_newtype_match" <<'EOF'
+data Inner(Int)
+data Outer(Inner)
+def readOuter(x: Outer): Int = match x { Outer(Inner(n)) -> n }
+def main(): Int = readOuter(Outer(Inner(42)))
+EOF
+
+# 22. User-defined `extern data Bytes` fail-closed rejection (must not alias `std.bytes.Bytes`)
+cat > "$TMPDIR_P1/22_user_bytes_fail.sdr" <<'EOF'
+extern data Bytes { x: Float, y: Float }
+extern "sum_bytes" def sumBytes(b: Bytes): Float
+def main(): Int = floatToInt(sumBytes(Bytes { x: 1.0, y: 2.0 }))
+EOF
+set +e
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/22_user_bytes.o" "$TMPDIR_P1/22_user_bytes_fail.sdr" >/dev/null 2>&1
+USER_BYTES_RC=$?
+set -e
+if [ "$USER_BYTES_RC" -ne 0 ]; then
+    echo "[PASS] 22_user_extern_bytes_fail_closed (rejected rc=$USER_BYTES_RC)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 22_user_extern_bytes_fail_closed: user extern data Bytes was not rejected"
+    FAIL=$((FAIL + 1))
+fi
+
+# 23. `std.bytes.Bytes` FFI borrow guard during C callback invoking `bytesFreeze`
+cat > "$TMPDIR_P1/aux_freeze.c" <<'EOF'
+extern void take_snapshot(void);
+void edit_bytes_cb(char *p) { take_snapshot(); p[0] = 'B'; }
+EOF
+clang -c "$TMPDIR_P1/aux_freeze.c" -o "$TMPDIR_P1/aux_freeze.o"
+
+cat > "$TMPDIR_P1/23_bytes_ffi_freeze.sdr" <<'EOF'
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesFreeze, immBytesEmpty, immBytesToString}
+def buf: Bytes = bytesNew()
+def snap = cell immBytesEmpty()
+pub extern "take_snapshot" def takeSnapshot(): Void = snap <- bytesFreeze(buf)
+extern "edit_bytes_cb" def editBytesCb(b: Bytes): Void
+def main(): Void = {
+    bytesPushStr(buf, "A");
+    editBytesCb(buf);
+    printLn(immBytesToString(@snap))
+}
+EOF
+"$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P1/23_llvm.o" "$TMPDIR_P1/23_bytes_ffi_freeze.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P1/23_nat.o" "$TMPDIR_P1/23_bytes_ffi_freeze.sdr"
+clang "$TMPDIR_P1/23_llvm.o" "$TMPDIR_P1/aux_freeze.o" "$RUNTIME" -lm -o "$TMPDIR_P1/23_llvm"
+clang "$TMPDIR_P1/23_nat.o" "$TMPDIR_P1/aux_freeze.o" "$RUNTIME" -lm -o "$TMPDIR_P1/23_nat"
+"$TMPDIR_P1/23_llvm" > "$TMPDIR_P1/23_llvm.out"
+"$TMPDIR_P1/23_nat" > "$TMPDIR_P1/23_nat.out"
+
+if cmp -s "$TMPDIR_P1/23_llvm.out" "$TMPDIR_P1/23_nat.out" \
+   && [ "$(cat "$TMPDIR_P1/23_nat.out")" = "A" ]; then
+    echo "[PASS] 23_bytes_ffi_borrow_guard ($(cat "$TMPDIR_P1/23_nat.out"))"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 23_bytes_ffi_borrow_guard (llvm='$(cat "$TMPDIR_P1/23_llvm.out")' nat='$(cat "$TMPDIR_P1/23_nat.out")')"
+    FAIL=$((FAIL + 1))
+fi
+
+# 24. Z3 negative mutation checks on ARM64 encoding, ABI, handle-box, FFI, and CLI kernels
 MUT_FAIL=0
 check_mutant_rejected() {
     mname="$1"
@@ -793,7 +854,7 @@ check_mutant_rejected() {
     mrc=$?
     set -e
     if [ "$mrc" -eq 0 ]; then
-        echo "[FAIL] 21_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
+        echo "[FAIL] 24_verified_mutants: mutant '$mname' was NOT refuted by Z3!"
         MUT_FAIL=1
     fi
 }
@@ -878,14 +939,52 @@ pub verified def classifyNativeFfiArgMarshal(expKind: NativeCAbiKind, actKind: N
     _ -> FfmDirect,
   }
 """)
+
+# Standalone mutant for classifyNativeFfiArgMarshal (wrong Option Ptr marshaling)
+(tmp / "mut_ffi_optptr.sdr").write_text("""
+pub data NativeCAbiKind { CakVoid, CakInt64, CakInt32, CakBool, CakChar, CakFloat64, CakFloat32, CakPtr, CakOptionPtr, CakString, CakForeignPtr, CakBytes, CakUnsupported } : Eq
+pub data NativeFfiArgMarshal { FfmDirect, FfmStrToCStr, FfmForeignPtrRaw, FfmBytesRawBuf, FfmReject } : Eq
+pub verified def nativeCAbiKindAllowed(kind: NativeCAbiKind, isParam: Bool): Bool
+  ensures ok -> (kind == CakUnsupported ==> !ok) && (kind == CakVoid ==> (ok <==> !isParam)) && (kind == CakBytes ==> (ok <==> isParam)) && ((kind != CakUnsupported && kind != CakVoid && kind != CakBytes) ==> ok)
+  = match kind { CakUnsupported -> false, CakVoid -> !isParam, CakBytes -> isParam, _ -> true }
+pub verified def classifyNativeFfiArgMarshal(expKind: NativeCAbiKind, actKind: NativeCAbiKind, isForeignBoxLink: Bool): NativeFfiArgMarshal
+  ensures m ->
+  ((!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) ==> m == FfmReject)
+  && (((expKind == CakPtr || expKind == CakOptionPtr) && (actKind == CakPtr || actKind == CakOptionPtr)) ==> m == FfmDirect)
+  = if (!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) FfmReject
+  else match (expKind, actKind) {
+    (CakOptionPtr, CakOptionPtr) -> FfmBytesRawBuf,
+    _ -> FfmDirect,
+  }
+""")
+
+# Standalone mutant for nativeBackendCliErrorCode (out-of-range error code 6)
+(tmp / "mut_cli_code6.sdr").write_text("""
+pub verified def nativeBackendCliErrorCode(
+  isNativeBackend: Bool, targetIsNative: Bool, emitIr: Bool, emitBc: Bool,
+  freestanding: Bool, outIsBc: Bool, isDarwinArm64: Bool, noMain: Bool,
+  hasBootSym: Bool, hasExports: Bool, isArchive: Bool, isScriptOrEval: Bool
+): Int
+  ensures code ->
+  (0 <= code && code <= 5)
+  && (!isNativeBackend ==> code == 0)
+  && ((isNativeBackend && targetIsNative && !(emitIr || emitBc || freestanding || outIsBc) && isDarwinArm64 && !(noMain || hasBootSym || hasExports || isArchive) && isScriptOrEval) ==> code == 5)
+  = if (!isNativeBackend) 0
+  else if (!targetIsNative) 1
+  else if (emitIr || emitBc || freestanding || outIsBc) 2
+  else if (!isDarwinArm64) 3
+  else if (noMain || hasBootSym || hasExports || isArchive) 4
+  else if (isScriptOrEval) 6
+  else 0
+""")
 PY
 
-for m in enc_addsub_imm6 enc_logical_imm6 enc_ldur_mode enc_csel_op mut_darwin_step mut_niche_kind mut_gc_box mut_ffi_marshal; do
+for m in enc_addsub_imm6 enc_logical_imm6 enc_ldur_mode enc_csel_op mut_darwin_step mut_niche_kind mut_gc_box mut_ffi_marshal mut_ffi_optptr mut_cli_code6; do
     check_mutant_rejected "$m" "$TMPDIR_P1/${m}.sdr"
 done
 
 if [ "$MUT_FAIL" -eq 0 ]; then
-    echo "[PASS] 21_verified_mutants (8/8 encoding, ABI, handle-box & FFI mutants refuted by Z3)"
+    echo "[PASS] 24_verified_mutants (10/10 encoding, ABI, handle-box, FFI & CLI mutants refuted by Z3)"
     PASS=$((PASS + 1))
 else
     FAIL=$((FAIL + 1))

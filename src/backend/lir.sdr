@@ -43,7 +43,11 @@ use core.layout.{
   unboxedAdtSpecIn, nullableBoxedAdtSpecIn, unwrapTransparentTypeIn, findNullNicheSentinel
 }
 use core.rc.classify.{RcTypeKind, RtkNone, RtkHeapPtr, RtkAggregate, classifyRcTypeKindIn, typeMayFormCycleIn}
-use core.rc.kernel.{RcMode, RcNone, rcLocalBindingStorageClass, rcLocalDataUsesStack, rcExternIsForeignBoxLink}
+use core.rc.kernel.{
+  RcMode, RcNone, rcLocalBindingStorageClass, rcLocalDataUsesStack, rcExternIsForeignBoxLink,
+  BytesFfiMetaAccess, BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell,
+  rcBytesFfiMetaPlan, rcBytesMetaBorrowMask, rcBytesMetaGenMask
+}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{
   rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
@@ -167,7 +171,9 @@ pub verified def classifyNativeFfiArgMarshal(
   && ((expKind == CakForeignPtr && actKind == CakForeignPtr && !isForeignBoxLink) ==> m == FfmForeignPtrRaw)
   && (((expKind == CakBytes || (expKind == CakPtr && actKind == CakBytes) || (expKind == CakOptionPtr && actKind == CakBytes)) && nativeCAbiKindAllowed(actKind, true)) ==> m == FfmBytesRawBuf)
   && (((expKind == CakString || (expKind == CakPtr && actKind == CakString) || (expKind == CakOptionPtr && actKind == CakString)) && nativeCAbiKindAllowed(actKind, true)) ==> m == FfmStrToCStr)
-  && ((expKind == CakPtr && actKind == CakPtr) ==> m == FfmDirect)
+  && (((expKind == CakPtr || expKind == CakOptionPtr) && (actKind == CakPtr || actKind == CakOptionPtr)) ==> m == FfmDirect)
+  && ((nativeCAbiKindAllowed(expKind, true) && nativeCAbiKindAllowed(actKind, true)
+    && expKind != CakBytes && expKind != CakString && expKind != CakPtr && expKind != CakOptionPtr && expKind != CakForeignPtr) ==> m == FfmDirect)
   = if (!nativeCAbiKindAllowed(expKind, true) || !nativeCAbiKindAllowed(actKind, true)) FfmReject
   else match (expKind, actKind) {
     (CakPtr, CakForeignPtr) -> FfmForeignPtrRaw,
@@ -1504,8 +1510,9 @@ def emitPatCheckAndBind(
             match resolveAdtRepr(mc, valTy) {
               Some(NarZst) -> locals,
               Some(NarTransparent(inner)) ->
-                match subPats {
-                  Cons(sp, Nil) -> emitPatCheckAndBind(fc, valReg, inner, sp, locals, failBlk),
+                match (subPats, ftys) {
+                  (Cons(sp, Nil), Cons(ft, Nil)) -> emitPatCheckAndBind(fc, valReg, ft, sp, locals, failBlk),
+                  (Cons(sp, Nil), _) -> emitPatCheckAndBind(fc, valReg, inner, sp, locals, failBlk),
                   _ -> locals,
                 },
               Some(NarEnum) -> {
@@ -2628,6 +2635,69 @@ def tryLowerBuiltinCall(
   }
 }
 
+def isStdBytesAdt(mc: LowerModCtx, name: String): Bool =
+  name == "std.bytes.Bytes"
+  && match mapGet(mc.lmProg.coreAdtReg, name) {
+    Some(ai) -> match ai.variants {
+      Cons(vi, Nil) -> match vi.fieldTypes {
+        Cons(TyComp(TyCon("Cell"), TyCon("ForeignPtr")), _) -> true,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    None -> false,
+  }
+
+def stdBytesHasMetaField(mc: LowerModCtx): Bool =
+  match mapGet(mc.lmProg.coreAdtReg, "std.bytes.Bytes") {
+    Some(ai) -> match ai.variants {
+      Cons(vi, Nil) -> match vi.fieldTypes {
+        Cons(_, Cons(_, Cons(_, Cons(TyComp(TyCon("Cell"), TyCon("Int")), _)))) -> true,
+        _ -> false,
+      },
+      _ -> false,
+    },
+    None -> false,
+  }
+
+def emitBytesFfiBorrowEnterNative(fc: LowerFnCtx, metaCellPtr: Int): Void = {
+  let mc = fc.lfcMod;
+  let borrowMask = emitConstI64(fc, rcBytesMetaBorrowMask());
+  let genMask = emitConstI64(fc, rcBytesMetaGenMask());
+  let st0 = freshVReg(fc, RcGp);
+  emit(fc, LiLoad(st0, metaCellPtr, 0, Lw64));
+  let b0 = emitIntBin(fc, IbAnd, st0, borrowMask, false);
+  let ok = emitIntCmp(fc, IcULt, b0, borrowMask, false);
+  let okBlk = newBlock(fc);
+  let ovBlk = newBlock(fc);
+  emitTerm(fc, LtBranch(ok, okBlk, ovBlk));
+  setBlock(fc, ovBlk);
+  let ovMsg = emitSymAddr(fc, internStringLit(mc, "Bytes active borrow limit exceeded"));
+  emitVoidCall(fc, "sdr_panic_len", [(ovMsg, RcGp)]);
+  emitTerm(fc, LtUnreachable);
+  setBlock(fc, okBlk);
+  let hi0 = emitIntBin(fc, IbAnd, st0, genMask, false);
+  let b1 = emitIntBin(fc, IbAdd, b0, emitConstI64(fc, 1), false);
+  let st1 = emitIntBin(fc, IbOr, hi0, b1, false);
+  emit(fc, LiStore(st1, metaCellPtr, 0, Lw64))
+}
+
+def emitBytesFfiBorrowExitNative(fc: LowerFnCtx, metaCellPtr: Int): Void = {
+  let borrowMask = emitConstI64(fc, rcBytesMetaBorrowMask());
+  let genMask = emitConstI64(fc, rcBytesMetaGenMask());
+  let st0 = freshVReg(fc, RcGp);
+  emit(fc, LiLoad(st0, metaCellPtr, 0, Lw64));
+  let b0 = emitIntBin(fc, IbAnd, st0, borrowMask, false);
+  let zero = emitConstI64(fc, 0);
+  let pos = emitIntCmp(fc, IcUGt, b0, zero, false);
+  let bDec = emitIntBin(fc, IbSub, b0, emitConstI64(fc, 1), false);
+  let bNext = freshVReg(fc, RcGp);
+  emit(fc, LiSelect(bNext, pos, bDec, zero, RcGp));
+  let hi0 = emitIntBin(fc, IbAnd, st0, genMask, false);
+  let st1 = emitIntBin(fc, IbOr, hi0, bNext, false);
+  emit(fc, LiStore(st1, metaCellPtr, 0, Lw64))
+}
+
 def classifyCAbiType(mc: LowerModCtx, ty: Type): NativeCAbiKind =
   if (isVoidTy(ty)) CakVoid
   else match unwrapTy(mc, ty) {
@@ -2644,7 +2714,7 @@ def classifyCAbiType(mc: LowerModCtx, ty: Type): NativeCAbiKind =
     TyCon("GCHandle") -> CakInt64,
     TyCon("String") -> CakString,
     TyCon("ForeignPtr") -> CakForeignPtr,
-    TyCon(n) if (n == "std.bytes.Bytes" || n == "Bytes") -> CakBytes,
+    TyCon(n) if (isStdBytesAdt(mc, n)) -> CakBytes,
     TyComp(TyCon(optNm), inner) if (optNm == "std.option.Option" || optNm == "Option") ->
       match unwrapTy(mc, inner) {
         TyCon("Ptr") -> CakOptionPtr,
@@ -2666,10 +2736,13 @@ def callArgKindForCAbi(k: NativeCAbiKind): CallArgKind = match k {
 def emitMarshalExternArg(
   fc: LowerFnCtx,
   v: Int,
+  bytesTy: Type,
   expKind: NativeCAbiKind,
   actKind: NativeCAbiKind,
   isForeignBoxLink: Bool,
-  extLink: String
+  extLink: String,
+  pinnedOwnersRev: Cell (List Int),
+  borrowedMetaRev: Cell (List Int)
 ): Int = {
   let mc = fc.lfcMod;
   match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
@@ -2677,11 +2750,38 @@ def emitMarshalExternArg(
     FfmStrToCStr -> emitSidraStrToCStr(fc, v),
     FfmForeignPtrRaw -> emitCall(fc, "rc_foreign_ptr_get", [(v, RcGp)], RcGp),
     FfmBytesRawBuf -> {
-      // `std.bytes.Bytes` field 0 is `dataCell: Cell ForeignPtr`
+      // `std.bytes.Bytes` field 0 is `dataCell: Cell ForeignPtr`, optional field 3 is `metaCell: Cell Int`
       let dataCell = freshVReg(fc, RcGp);
       emit(fc, LiLoad(dataCell, v, 0, Lw64));
       let fp = freshVReg(fc, RcGp);
       emit(fc, LiLoad(fp, dataCell, 0, Lw64));
+      let hasMeta = stdBytesHasMetaField(mc);
+      let isUnboxed = isStackAggTy(mc, bytesTy);
+      let (needsOwnerPin, metaAccess, metaIdx) = rcBytesFfiMetaPlan(false, true, hasMeta, isUnboxed, false, false);
+      if (needsOwnerPin) {
+        emitVoidCall(fc, "rc_dup", [(fp, RcGp)]);
+        pinnedOwnersRev <- Cons(fp, @pinnedOwnersRev)
+      };
+      match metaAccess {
+        BfMetaExtractCell -> {
+          let metaCell = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(metaCell, v, metaIdx * 8, Lw64));
+          emitVoidCall(fc, "rc_dup", [(metaCell, RcGp)]);
+          pinnedOwnersRev <- Cons(metaCell, @pinnedOwnersRev);
+          emitBytesFfiBorrowEnterNative(fc, metaCell);
+          borrowedMetaRev <- Cons(metaCell, @borrowedMetaRev)
+        },
+        BfMetaBoxedCell -> {
+          let metaCell = freshVReg(fc, RcGp);
+          emit(fc, LiLoad(metaCell, v, metaIdx * 8, Lw64));
+          emitVoidCall(fc, "rc_dup", [(metaCell, RcGp)]);
+          pinnedOwnersRev <- Cons(metaCell, @pinnedOwnersRev);
+          emitBytesFfiBorrowEnterNative(fc, metaCell);
+          borrowedMetaRev <- Cons(metaCell, @borrowedMetaRev)
+        },
+        BfMetaNone -> (),
+        BfMetaInlineSlot -> (),
+      };
       emitCall(fc, "rc_foreign_ptr_get", [(fp, RcGp)], RcGp)
     },
     FfmReject -> {
@@ -2717,15 +2817,18 @@ def lowerExternCall(
         strStartsWith(ext.extLink, "gc_foreign_ptr_")
       );
       let cArgsRev: Cell (List (Int, CallArgKind)) = cell Nil;
+      let pinnedOwnersRev: Cell (List Int) = cell Nil;
+      let borrowedMetaRev: Cell (List Int) = cell Nil;
       eachZippedIndexed(args, paramTys, (_i: Int, a: TaggedTerm, pty: Type) -> {
+        let actTy = schemeBody(a.tscm);
         let expKind = classifyCAbiType(mc, pty);
-        let actKind = classifyCAbiType(mc, schemeBody(a.tscm));
+        let actKind = classifyCAbiType(mc, actTy);
         match classifyNativeFfiArgMarshal(expKind, actKind, isForeignBoxLink) {
           FfmReject ->
             setLowerErr(mc, "native backend Phase 1: unsupported C FFI parameter ABI type in extern '" + ext.extLink + "'"),
           _ -> {
             let v = lowerTerm(fc, a, locals);
-            let cVal = emitMarshalExternArg(fc, v, expKind, actKind, isForeignBoxLink, ext.extLink);
+            let cVal = emitMarshalExternArg(fc, v, actTy, expKind, actKind, isForeignBoxLink, ext.extLink, pinnedOwnersRev, borrowedMetaRev);
             cArgsRev <- Cons((cVal, callArgKindForCAbi(expKind)), @cArgsRev)
           },
         }
@@ -2748,6 +2851,8 @@ def lowerExternCall(
           r
         },
       };
+      forEach(@borrowedMetaRev, metaCell -> emitBytesFfiBorrowExitNative(fc, metaCell));
+      forEach(@pinnedOwnersRev, ownerPtr -> emitVoidCall(fc, "rc_drop", [(ownerPtr, RcGp)]));
       match retKind {
         CakString -> emitCStrToSidraStr(fc, rawRes),
         CakInt32 -> {
