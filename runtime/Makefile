@@ -23,7 +23,7 @@ SIDRA_READY := $(if $(filter 1,$(shell test -x "$(SIDRA)" && echo 1)),1,0)
 ifeq ($(SIDRA_READY),1)
   RUNTIME_COMPILER_DEP := $(SIDRA)
 else ifeq ($(STAGE0_SIDRA_EXPLICIT),1)
-  RUNTIME_COMPILER_DEP := $(STAGE0_SIDRA)
+  RUNTIME_COMPILER_DEP :=
 else
   RUNTIME_COMPILER_DEP := ensure-stage0
 endif

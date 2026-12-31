@@ -23,6 +23,7 @@ if [ "$IS_WIN" != "1" ]; then
     OUT_DIR="$TMP_DIR/out"
     mkdir -p "$WORK_DIR/build/stage0/bin" "$OUT_DIR"
     cp -R "$REPO_ROOT/runtime" "$WORK_DIR/runtime"
+    rm -f "$WORK_DIR/runtime/"*.ll "$WORK_DIR/runtime/"*.o
     cp -R "$REPO_ROOT/bootstrap" "$WORK_DIR/bootstrap"
     CALL_LOG="$TMP_DIR/compiler_calls.log"
     cat > "$WORK_DIR/build/stage0/bin/sidra" <<EOF
@@ -111,6 +112,7 @@ PY
     ASAN_OUT="$TMP_DIR/asan_out"
     mkdir -p "$ASAN_WORK/build" "$ASAN_OUT"
     cp -R "$REPO_ROOT/runtime" "$ASAN_WORK/runtime"
+    rm -f "$ASAN_WORK/runtime/"*.ll "$ASAN_WORK/runtime/"*.o
     ASAN_SUPPORTED=0
     cat > "$TMP_DIR/asan_probe.c" <<'EOF'
 int main(void) { return 0; }

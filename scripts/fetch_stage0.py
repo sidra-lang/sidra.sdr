@@ -139,7 +139,7 @@ def _verify_install_files(dest: Path, expected_meta: dict, plat: str) -> bool:
         return False
     try:
         actual = json.loads(stamp_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return False
     if not isinstance(actual, dict) or actual.get("schema_version") != 1:
         return False
