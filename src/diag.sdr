@@ -14,9 +14,9 @@ use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecLen, vecGetOr}
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{intToStr, strStartsWith, strJoin}
 use std.path.pathJoin
-use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
+use std.conc.{AtomicInt, atomicNew, atomicLoad, atomicStore, atomicAdd, MVar, mvarNew, mvarTake, mvarPut, mvarRead}
 use sys.io.eprintLn
-use host_ffi.isAbsOrDrivePath
+use host_ffi.{isAbsOrDrivePath, hostThreadKey}
 use host_path.{sidraHomeDir, canonicalizePath}
 use ast.Span
 
@@ -123,6 +123,7 @@ data DiagFilesState {
         dfPkgPrefix: String,
         dfLineTables: ImmArray (Option (ImmArray Int)),
         dfLineTrie: IntTrie (ImmArray Int),
+        dfBuiltinPathIds: List (String, Int),
     },
 }
 
@@ -187,6 +188,7 @@ def emptyDiagFilesState(): DiagFilesState = DiagFilesState {
     dfPkgPrefix: "",
     dfLineTables: emptyLineTablesArr(),
     dfLineTrie: ITNil,
+    dfBuiltinPathIds: Nil,
 }
 
 def emptyDiagState(): DiagState = DiagState {
@@ -206,11 +208,6 @@ def gDiagLastErrorRecords: MVar (List DiagRecord) = mvarNew(Nil)
 def gDiagLastErrorEntries: MVar (List (String, Option DiagRecord)) = mvarNew(Nil)
 def gDiagFormattedRecs: MVar (List (String, DiagRecord)) = mvarNew(Nil)
 def gDiagParallelActive: AtomicInt = atomicNew(0)
-
-def updateDiagState(f: DiagState -> DiagState): Void = {
-    let st = mvarTake(gDiagState);
-    mvarPut(gDiagState, f(st))
-}
 
 // ============================================================================
 // Reusable Lint Configuration & Enforcement (`-W` / `-Wno-` / `-D` / `[lints]`)
@@ -236,6 +233,73 @@ def emptyDeniedState(): DeniedState = DeniedState { dnErrorsRev: Nil, dnSpec: sp
 def gDiagLints: MVar LintState = mvarNew(LintState { lsLevels: defaultLintLevels(), lsCliOverrides: Nil })
 def gDiagDenied: MVar DeniedState = mvarNew(emptyDeniedState())
 
+// Per-OS-thread diagnostic isolation slots for concurrent in-process `sidra compiletest`.
+// Zero overhead when `gDiagThreadSlotsActive == 0`.
+data ThreadDiagSlot {
+    tdsState: DiagState,
+    tdsLastErrors: List String,
+    tdsLastErrorRecords: List DiagRecord,
+    tdsLastErrorEntries: List (String, Option DiagRecord),
+    tdsFormattedRecs: List (String, DiagRecord),
+    tdsLints: LintState,
+    tdsDenied: DeniedState,
+}
+
+def gDiagThreadSlotsActive: AtomicInt = atomicNew(0)
+def gDiagThreadSlots: MVar (List (Int, ThreadDiagSlot)) = mvarNew(Nil)
+
+pub def diagHasActiveThreadSlot(): Bool = atomicLoad(gDiagThreadSlotsActive) != 0
+
+def findThreadSlot(slots: List (Int, ThreadDiagSlot), tid: Int): Option ThreadDiagSlot = match slots {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == tid) Some(v) else findThreadSlot(rest, tid),
+}
+
+def removeThreadSlot(slots: List (Int, ThreadDiagSlot), tid: Int): (List (Int, ThreadDiagSlot), Option ThreadDiagSlot) = {
+    let rev: Cell (List (Int, ThreadDiagSlot)) = cell Nil;
+    let found: Cell (Option ThreadDiagSlot) = cell None;
+    forEach(slots, ((k, v)) ->
+        if (k == tid) found <- Some(v)
+        else rev <- Cons((k, v), @rev)
+    );
+    (listRev(@rev), @found)
+}
+
+def readOptThreadSlot(onSlot: ThreadDiagSlot -> r, fallback: () -> r): r =
+    if (atomicLoad(gDiagThreadSlotsActive) == 0) fallback()
+    else match findThreadSlot(mvarRead(gDiagThreadSlots), hostThreadKey()) {
+        Some(slot) -> onSlot(slot),
+        None -> fallback(),
+    }
+
+def updateOptThreadSlot(onSlot: ThreadDiagSlot -> (ThreadDiagSlot, r), fallback: () -> r): r =
+    if (atomicLoad(gDiagThreadSlotsActive) == 0) fallback()
+    else {
+        let tid = hostThreadKey();
+        let slots = mvarTake(gDiagThreadSlots);
+        let (rest, foundOpt) = removeThreadSlot(slots, tid);
+        match foundOpt {
+            Some(slot) -> {
+                let (nextSlot, res) = onSlot(slot);
+                mvarPut(gDiagThreadSlots, Cons((tid, nextSlot), rest));
+                res
+            },
+            None -> {
+                mvarPut(gDiagThreadSlots, slots);
+                fallback()
+            },
+        }
+    }
+
+def updateDiagState(f: DiagState -> DiagState): Void =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot { ..slot, tdsState: f(slot.tdsState) }, ()),
+        () -> {
+            let st = mvarTake(gDiagState);
+            mvarPut(gDiagState, f(st))
+        }
+    )
+
 pub def diagLintKnown(name: String): Bool =
     name == "deprecated" || name == "style" || name == "unused-result"
     || name == "effect-accidental-l3" || name == "effect-l3" || name == "all"
@@ -259,18 +323,79 @@ def applyLintOverridesList(base: List (String, LintLevel), items: List (String, 
             else applyLintOverridesList(setLintInList(base, nm, lvl), tl),
     }
 
+/// Execute `act()` on the current OS thread with completely isolated per-thread
+/// diagnostic state (errors, captured warnings, speculative warning buffer, denied
+/// lint errors, and lint levels). Returns `(actResult, capturedErrors, capturedWarnings)`.
+pub def diagWithThreadSlot(
+    lintOverrides: List (String, LintLevel),
+    captureWarns: Bool,
+    act: () -> r
+): Result (r, List String, List String) String = {
+    let lvls = applyLintOverridesList(defaultLintLevels(), lintOverrides)?;
+    let tid = hostThreadKey();
+    let initSlot = ThreadDiagSlot {
+        tdsState: DiagState { ..emptyDiagState(), dsCaptureWarns: captureWarns },
+        tdsLastErrors: Nil,
+        tdsLastErrorRecords: Nil,
+        tdsLastErrorEntries: Nil,
+        tdsFormattedRecs: Nil,
+        tdsLints: LintState { lsLevels: lvls, lsCliOverrides: lintOverrides },
+        tdsDenied: emptyDeniedState(),
+    };
+    let prevSlots = mvarTake(gDiagThreadSlots);
+    let (cleanedSlots, _) = removeThreadSlot(prevSlots, tid);
+    mvarPut(gDiagThreadSlots, Cons((tid, initSlot), cleanedSlots));
+    let _ = atomicAdd(gDiagThreadSlotsActive, 1);
+    let slotRemoved = cell false;
+    defer {
+        if (!@slotRemoved) {
+            let curSlots = mvarTake(gDiagThreadSlots);
+            let (afterSlots, _) = removeThreadSlot(curSlots, tid);
+            mvarPut(gDiagThreadSlots, afterSlots);
+            let _ = atomicAdd(gDiagThreadSlotsActive, -1);
+            slotRemoved <- true
+        }
+    };
+    let res = act();
+    let curSlots = mvarTake(gDiagThreadSlots);
+    let (afterSlots, doneOpt) = removeThreadSlot(curSlots, tid);
+    mvarPut(gDiagThreadSlots, afterSlots);
+    let _ = atomicAdd(gDiagThreadSlotsActive, -1);
+    slotRemoved <- true;
+    let (errs, warns) = match doneOpt {
+        Some(s) -> (s.tdsLastErrors, listRev(s.tdsState.dsWarnsRev)),
+        None -> (Nil, Nil),
+    };
+    Ok((res, errs, warns))
+}
+
 def lookupLintInList(xs: List (String, LintLevel), name: String): LintLevel = match xs {
     Nil -> LintWarn,
     Cons((k, v), tl) -> if (k == name) v else lookupLintInList(tl, name),
 }
 
-pub def diagLintLevel(name: String): LintLevel = lookupLintInList((mvarRead(gDiagLints)).lsLevels, name)
+pub def diagLintLevel(name: String): LintLevel =
+    readOptThreadSlot(
+        slot -> lookupLintInList(slot.tdsLints.lsLevels, name),
+        () -> lookupLintInList((mvarRead(gDiagLints)).lsLevels, name)
+    )
 
 pub def diagSetCliLints(overrides: List (String, LintLevel)): Result Void String = {
     let lvls = applyLintOverridesList(defaultLintLevels(), overrides)?;
     let _ = mvarTake(gDiagLints);
     mvarPut(gDiagLints, LintState { lsLevels: lvls, lsCliOverrides: overrides });
     Ok(())
+}
+
+/// Reset process-global lint levels back to defaults plus CLI overrides (clearing any
+/// project manifest `[lints]` applied by a previous `verify --batch` item).
+pub def diagResetToCliLints(): Void = {
+    let st = mvarTake(gDiagLints);
+    let lvls = match applyLintOverridesList(defaultLintLevels(), st.lsCliOverrides) {
+        Ok(ls) -> ls,
+        Err(_) -> defaultLintLevels(),
+    };
+    mvarPut(gDiagLints, LintState { lsLevels: lvls, lsCliOverrides: st.lsCliOverrides })
 }
 
 pub def diagApplyManifestLints(mfLints: List (String, String)): Result Void String = {
@@ -298,8 +423,12 @@ pub def diagApplyManifestLints(mfLints: List (String, String)): Result Void Stri
 def lintLvlTag(l: LintLevel): String = match l { LintAllow -> "a", LintWarn -> "w", LintDeny -> "d" }
 
 pub def diagLintFingerprint(): String = {
+    let lvls = readOptThreadSlot(
+        slot -> slot.tdsLints.lsLevels,
+        () -> (mvarRead(gDiagLints)).lsLevels
+    );
     let b = bytesNew();
-    forEach((mvarRead(gDiagLints)).lsLevels, ((k, v)) -> {
+    forEach(lvls, ((k, v)) -> {
         bytesPushStr(b, k);
         bytesPushByte(b, 58);
         bytesPushStr(b, lintLvlTag(v));
@@ -308,23 +437,46 @@ pub def diagLintFingerprint(): String = {
     bytesToString(b)
 }
 
-pub def diagTakeDeniedErrors(): List String = {
-    let ds = mvarTake(gDiagDenied);
-    let active = specIsActive(ds.dnSpec);
-    let out =
-        if (active) listAppend(listRev(ds.dnErrorsRev), listRev(ds.dnSpec.sbRev))
-        else listRev(ds.dnErrorsRev);
-    mvarPut(gDiagDenied, if (active) ds else emptyDeniedState());
-    out
-}
+pub def diagTakeDeniedErrors(): List String =
+    updateOptThreadSlot(
+        slot -> {
+            let ds = slot.tdsDenied;
+            let active = specIsActive(ds.dnSpec);
+            let out =
+                if (active) listAppend(listRev(ds.dnErrorsRev), listRev(ds.dnSpec.sbRev))
+                else listRev(ds.dnErrorsRev);
+            let nextDs = if (active) ds else emptyDeniedState();
+            (ThreadDiagSlot { ..slot, tdsDenied: nextDs }, out)
+        },
+        () -> {
+            let ds = mvarTake(gDiagDenied);
+            let active = specIsActive(ds.dnSpec);
+            let out =
+                if (active) listAppend(listRev(ds.dnErrorsRev), listRev(ds.dnSpec.sbRev))
+                else listRev(ds.dnErrorsRev);
+            mvarPut(gDiagDenied, if (active) ds else emptyDeniedState());
+            out
+        }
+    )
 
-def diagRecordDeniedError(formattedErr: String): Void = {
-    let ds = mvarTake(gDiagDenied);
-    mvarPut(gDiagDenied,
-        if (specIsActive(ds.dnSpec)) DeniedState { ..ds, dnSpec: specPush(ds.dnSpec, formattedErr) }
-        else DeniedState { ..ds, dnErrorsRev: Cons(formattedErr, ds.dnErrorsRev) });
-    updateDiagState(st -> DiagState { ..st, dsWarnSeq: st.dsWarnSeq + 1 })
-}
+def diagRecordDeniedError(formattedErr: String): Void =
+    updateOptThreadSlot(
+        slot -> {
+            let ds = slot.tdsDenied;
+            let nextDs =
+                if (specIsActive(ds.dnSpec)) DeniedState { ..ds, dnSpec: specPush(ds.dnSpec, formattedErr) }
+                else DeniedState { ..ds, dnErrorsRev: Cons(formattedErr, ds.dnErrorsRev) };
+            let st = slot.tdsState;
+            (ThreadDiagSlot { ..slot, tdsDenied: nextDs, tdsState: DiagState { ..st, dsWarnSeq: st.dsWarnSeq + 1 } }, ())
+        },
+        () -> {
+            let ds = mvarTake(gDiagDenied);
+            mvarPut(gDiagDenied,
+                if (specIsActive(ds.dnSpec)) DeniedState { ..ds, dnSpec: specPush(ds.dnSpec, formattedErr) }
+                else DeniedState { ..ds, dnErrorsRev: Cons(formattedErr, ds.dnErrorsRev) });
+            updateDiagState(st -> DiagState { ..st, dsWarnSeq: st.dsWarnSeq + 1 })
+        }
+    )
 
 pub def diagEmitLintSpanHint(kind: String, sp: Span, msg: String, hint: String): Void =
     match diagLintLevel(kind) {
@@ -414,6 +566,7 @@ pub def diagPrebuildLineTables(): Void = {
         dfPkgPrefix: fs.dfPkgPrefix,
         dfLineTables: arrayFreeze(tbls),
         dfLineTrie: ITNil,
+        dfBuiltinPathIds: fs.dfBuiltinPathIds,
     })
 }
 
@@ -439,7 +592,8 @@ pub def diagReset(): Void = {
     })
 }
 
-pub def diagWarnSeq(): Int = (mvarRead(gDiagState)).dsWarnSeq
+pub def diagWarnSeq(): Int =
+    readOptThreadSlot(slot -> slot.tdsState.dsWarnSeq, () -> (mvarRead(gDiagState)).dsWarnSeq)
 
 pub def diagRestoreWarnSeq(n: Int): Void =
     updateDiagState(st -> DiagState { ..st, dsWarnSeq: n })
@@ -447,83 +601,134 @@ pub def diagRestoreWarnSeq(n: Int): Void =
 pub def diagSetCaptureWarnings(enable: Bool): Void =
     updateDiagState(st -> DiagState { ..st, dsCaptureWarns: enable, dsWarnsRev: Nil, dsWarnRecsRev: Nil })
 
-pub def diagTakeCapturedWarnings(): Vec String = {
-    let st = mvarTake(gDiagState);
-    let ws = listRev(st.dsWarnsRev);
-    mvarPut(gDiagState, DiagState { ..st, dsWarnsRev: Nil });
-    listToVecInOrder(ws)
-}
+pub def diagTakeCapturedWarnings(): Vec String =
+    updateOptThreadSlot(
+        slot -> {
+            let st = slot.tdsState;
+            let ws = listRev(st.dsWarnsRev);
+            (ThreadDiagSlot { ..slot, tdsState: DiagState { ..st, dsWarnsRev: Nil } }, listToVecInOrder(ws))
+        },
+        () -> {
+            let st = mvarTake(gDiagState);
+            let ws = listRev(st.dsWarnsRev);
+            mvarPut(gDiagState, DiagState { ..st, dsWarnsRev: Nil });
+            listToVecInOrder(ws)
+        }
+    )
 
-pub def diagTakeCapturedWarnRecs(): Vec DiagRecord = {
-    let st = mvarTake(gDiagState);
-    let rs = listRev(st.dsWarnRecsRev);
-    mvarPut(gDiagState, DiagState { ..st, dsWarnRecsRev: Nil });
-    listToVecInOrder(rs)
-}
+pub def diagTakeCapturedWarnRecs(): Vec DiagRecord =
+    updateOptThreadSlot(
+        slot -> {
+            let st = slot.tdsState;
+            let rs = listRev(st.dsWarnRecsRev);
+            (ThreadDiagSlot { ..slot, tdsState: DiagState { ..st, dsWarnRecsRev: Nil } }, listToVecInOrder(rs))
+        },
+        () -> {
+            let st = mvarTake(gDiagState);
+            let rs = listRev(st.dsWarnRecsRev);
+            mvarPut(gDiagState, DiagState { ..st, dsWarnRecsRev: Nil });
+            listToVecInOrder(rs)
+        }
+    )
 
-pub def diagBeginSpeculativeWarnings(): Void = {
-    updateDiagState(st -> DiagState { ..st, dsSpec: specBegin(st.dsSpec, (st.dsLastDiag, st.dsLastWarnRec)) });
-    let ds = mvarTake(gDiagDenied);
-    mvarPut(gDiagDenied, DeniedState { ..ds, dnSpec: specBegin(ds.dnSpec, ()) })
-}
+pub def diagBeginSpeculativeWarnings(): Void =
+    updateOptThreadSlot(
+        slot -> {
+            let st = slot.tdsState;
+            let ds = slot.tdsDenied;
+            (ThreadDiagSlot {
+                ..slot,
+                tdsState: DiagState { ..st, dsSpec: specBegin(st.dsSpec, (st.dsLastDiag, st.dsLastWarnRec)) },
+                tdsDenied: DeniedState { ..ds, dnSpec: specBegin(ds.dnSpec, ()) },
+            }, ())
+        },
+        () -> {
+            updateDiagState(st -> DiagState { ..st, dsSpec: specBegin(st.dsSpec, (st.dsLastDiag, st.dsLastWarnRec)) });
+            let ds = mvarTake(gDiagDenied);
+            mvarPut(gDiagDenied, DeniedState { ..ds, dnSpec: specBegin(ds.dnSpec, ()) })
+        }
+    )
 
 pub def diagCommitSpeculativeWarnings(): Void = {
-    let st = mvarTake(gDiagState);
     let toPrint: Cell (List (String, Option DiagRecord)) = cell Nil;
-    let (nextSpec, flushedOpt) = specCommit(st.dsSpec);
-    let nextSt = match flushedOpt {
-        None -> DiagState { ..st, dsSpec: nextSpec },
-        Some(ordered) ->
-            if (st.dsCaptureWarns) {
-                let wsRev = cell st.dsWarnsRev;
-                let rsRev = cell st.dsWarnRecsRev;
-                forEach(ordered, ((msg, recOpt)) -> {
-                    wsRev <- Cons(msg, @wsRev);
-                    match recOpt {
-                        Some(r) -> rsRev <- Cons(r, @rsRev),
-                        None -> (),
-                    }
-                });
-                DiagState { ..st, dsWarnsRev: @wsRev, dsWarnRecsRev: @rsRev, dsSpec: nextSpec }
-            } else {
-                toPrint <- ordered;
-                DiagState { ..st, dsSpec: nextSpec }
+    let commitBoth = (st: DiagState, ds: DeniedState) -> {
+        let (nextSpec, flushedOpt) = specCommit(st.dsSpec);
+        let nextSt = match flushedOpt {
+            None -> DiagState { ..st, dsSpec: nextSpec },
+            Some(ordered) ->
+                if (st.dsCaptureWarns) {
+                    let wsRev = cell st.dsWarnsRev;
+                    let rsRev = cell st.dsWarnRecsRev;
+                    forEach(ordered, ((msg, recOpt)) -> {
+                        wsRev <- Cons(msg, @wsRev);
+                        match recOpt {
+                            Some(r) -> rsRev <- Cons(r, @rsRev),
+                            None -> (),
+                        }
+                    });
+                    DiagState { ..st, dsWarnsRev: @wsRev, dsWarnRecsRev: @rsRev, dsSpec: nextSpec }
+                } else {
+                    toPrint <- ordered;
+                    DiagState { ..st, dsSpec: nextSpec }
+                },
+        };
+        let (nextDnSpec, dnFlushedOpt) = specCommit(ds.dnSpec);
+        let nextDs = match dnFlushedOpt {
+            None -> DeniedState { ..ds, dnSpec: nextDnSpec },
+            Some(ordered) -> {
+                let errsRev = cell ds.dnErrorsRev;
+                forEach(ordered, e -> errsRev <- Cons(e, @errsRev));
+                DeniedState { dnErrorsRev: @errsRev, dnSpec: nextDnSpec }
             },
+        };
+        (nextSt, nextDs)
     };
-    mvarPut(gDiagState, nextSt);
-    forEach(@toPrint, ((msg, _)) -> eprintLn(msg));
-    let ds = mvarTake(gDiagDenied);
-    let (nextDnSpec, dnFlushedOpt) = specCommit(ds.dnSpec);
-    let nextDs = match dnFlushedOpt {
-        None -> DeniedState { ..ds, dnSpec: nextDnSpec },
-        Some(ordered) -> {
-            let errsRev = cell ds.dnErrorsRev;
-            forEach(ordered, e -> errsRev <- Cons(e, @errsRev));
-            DeniedState { dnErrorsRev: @errsRev, dnSpec: nextDnSpec }
+    updateOptThreadSlot(
+        slot -> {
+            let (nextSt, nextDs) = commitBoth(slot.tdsState, slot.tdsDenied);
+            (ThreadDiagSlot { ..slot, tdsState: nextSt, tdsDenied: nextDs }, ())
         },
-    };
-    mvarPut(gDiagDenied, nextDs)
+        () -> {
+            let st = mvarTake(gDiagState);
+            let ds = mvarTake(gDiagDenied);
+            let (nextSt, nextDs) = commitBoth(st, ds);
+            mvarPut(gDiagDenied, nextDs);
+            mvarPut(gDiagState, nextSt)
+        }
+    );
+    forEach(@toPrint, ((msg, _)) -> eprintLn(msg))
 }
 
 pub def diagDiscardSpeculativeWarnings(): Void = {
-    updateDiagState(st -> {
+    let discardBoth = (st: DiagState, ds: DeniedState) -> {
         let (nextSpec, metaOpt) = specDiscard(st.dsSpec);
-        match metaOpt {
+        let nextSt = match metaOpt {
             None -> DiagState { ..st, dsSpec: nextSpec },
             Some((savedLastDiag, savedLastWarn)) ->
                 DiagState { ..st, dsLastDiag: savedLastDiag, dsLastWarnRec: savedLastWarn, dsSpec: nextSpec },
+        };
+        let (nextDnSpec, _) = specDiscard(ds.dnSpec);
+        (nextSt, DeniedState { ..ds, dnSpec: nextDnSpec })
+    };
+    updateOptThreadSlot(
+        slot -> {
+            let (nextSt, nextDs) = discardBoth(slot.tdsState, slot.tdsDenied);
+            (ThreadDiagSlot { ..slot, tdsState: nextSt, tdsDenied: nextDs }, ())
+        },
+        () -> {
+            let st = mvarTake(gDiagState);
+            let ds = mvarTake(gDiagDenied);
+            let (nextSt, nextDs) = discardBoth(st, ds);
+            mvarPut(gDiagDenied, nextDs);
+            mvarPut(gDiagState, nextSt)
         }
-    });
-    let ds = mvarTake(gDiagDenied);
-    let (nextDnSpec, _) = specDiscard(ds.dnSpec);
-    mvarPut(gDiagDenied, DeniedState { ..ds, dnSpec: nextDnSpec })
+    )
 }
 
 pub def diagEmitWarn(msg: String): Void = {
-    let st = mvarTake(gDiagState);
-    let recOpt = st.dsLastWarnRec;
     let shouldPrint = cell false;
-    let nextSt =
+    let stepWarn = (st: DiagState) -> {
+        let recOpt = st.dsLastWarnRec;
         if (specIsActive(st.dsSpec)) {
             DiagState {
                 ..st,
@@ -546,12 +751,14 @@ pub def diagEmitWarn(msg: String): Void = {
         } else {
             shouldPrint <- true;
             DiagState { ..st, dsLastWarnRec: None, dsWarnSeq: st.dsWarnSeq + 1 }
-        };
-    mvarPut(gDiagState, nextSt);
+        }
+    };
+    updateDiagState(stepWarn);
     if (@shouldPrint) eprintLn(msg) else ()
 }
 
-pub def diagLastError(): Option DiagRecord = (mvarRead(gDiagState)).dsLastDiag
+pub def diagLastError(): Option DiagRecord =
+    readOptThreadSlot(slot -> slot.tdsState.dsLastDiag, () -> (mvarRead(gDiagState)).dsLastDiag)
 
 def lookupFormattedDiagRec(pool: List (String, DiagRecord), formattedErr: String): Option DiagRecord = {
     let cur = cell pool;
@@ -575,70 +782,133 @@ def lookupFormattedDiagRec(pool: List (String, DiagRecord), formattedErr: String
     @found
 }
 
-pub def diagSetErrorRecords(recs: List DiagRecord): Void = {
-    let _ = mvarTake(gDiagLastErrorRecords);
-    mvarPut(gDiagLastErrorRecords, recs)
-}
+pub def diagSetErrorRecords(recs: List DiagRecord): Void =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot { ..slot, tdsLastErrorRecords: recs }, ()),
+        () -> {
+            let _ = mvarTake(gDiagLastErrorRecords);
+            mvarPut(gDiagLastErrorRecords, recs)
+        }
+    )
 
-pub def diagTakeErrorRecords(): List DiagRecord = {
-    let recs = mvarTake(gDiagLastErrorRecords);
-    mvarPut(gDiagLastErrorRecords, Nil);
-    recs
-}
+pub def diagTakeErrorRecords(): List DiagRecord =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot { ..slot, tdsLastErrorRecords: Nil }, slot.tdsLastErrorRecords),
+        () -> {
+            let recs = mvarTake(gDiagLastErrorRecords);
+            mvarPut(gDiagLastErrorRecords, Nil);
+            recs
+        }
+    )
 
-pub def diagTakeErrorEntries(): List (String, Option DiagRecord) = {
-    let entries = mvarTake(gDiagLastErrorEntries);
-    mvarPut(gDiagLastErrorEntries, Nil);
-    entries
-}
+pub def diagTakeErrorEntries(): List (String, Option DiagRecord) =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot { ..slot, tdsLastErrorEntries: Nil }, slot.tdsLastErrorEntries),
+        () -> {
+            let entries = mvarTake(gDiagLastErrorEntries);
+            mvarPut(gDiagLastErrorEntries, Nil);
+            entries
+        }
+    )
 
-pub def diagSetErrors(errs: List String): Void = {
-    let _ = mvarTake(gDiagLastErrors);
-    mvarPut(gDiagLastErrors, errs);
-    match errs {
-        Nil -> {
-            diagSetErrorRecords(Nil);
-            let _ = mvarTake(gDiagLastErrorEntries);
-            mvarPut(gDiagLastErrorEntries, Nil)
+pub def diagSetErrors(errs: List String): Void =
+    updateOptThreadSlot(
+        slot -> match errs {
+            Nil -> (ThreadDiagSlot {
+                ..slot,
+                tdsLastErrors: Nil,
+                tdsLastErrorRecords: Nil,
+                tdsLastErrorEntries: Nil,
+            }, ()),
+            _ -> {
+                let pool = slot.tdsFormattedRecs;
+                let recsRev: Cell (List DiagRecord) = cell Nil;
+                let entriesRev: Cell (List (String, Option DiagRecord)) = cell Nil;
+                forEach(errs, e -> {
+                    let recOpt = lookupFormattedDiagRec(pool, e);
+                    entriesRev <- Cons((e, recOpt), @entriesRev);
+                    match recOpt {
+                        Some(r) -> recsRev <- Cons(r, @recsRev),
+                        None -> (),
+                    }
+                });
+                let nextLast = match errs {
+                    Cons(e0, _) -> lookupFormattedDiagRec(pool, e0),
+                    Nil -> None,
+                };
+                (ThreadDiagSlot {
+                    ..slot,
+                    tdsLastErrors: errs,
+                    tdsLastErrorRecords: listRev(@recsRev),
+                    tdsLastErrorEntries: listRev(@entriesRev),
+                    tdsState: DiagState { ..slot.tdsState, dsLastDiag: nextLast },
+                }, ())
+            },
         },
-        _ -> {
-            let pool = mvarRead(gDiagFormattedRecs);
-            let recsRev: Cell (List DiagRecord) = cell Nil;
-            let entriesRev: Cell (List (String, Option DiagRecord)) = cell Nil;
-            forEach(errs, e -> {
-                let recOpt = lookupFormattedDiagRec(pool, e);
-                entriesRev <- Cons((e, recOpt), @entriesRev);
-                match recOpt {
-                    Some(r) -> recsRev <- Cons(r, @recsRev),
-                    None -> (),
-                }
-            });
-            let recs = listRev(@recsRev);
-            diagSetErrorRecords(recs);
-            let _ = mvarTake(gDiagLastErrorEntries);
-            mvarPut(gDiagLastErrorEntries, listRev(@entriesRev));
+        () -> {
+            let _ = mvarTake(gDiagLastErrors);
+            mvarPut(gDiagLastErrors, errs);
             match errs {
-                Cons(e0, _) -> match lookupFormattedDiagRec(pool, e0) {
-                    Some(r0) -> diagRestoreLastError(Some(r0)),
-                    None -> diagRestoreLastError(None),
+                Nil -> {
+                    let _ = mvarTake(gDiagLastErrorRecords);
+                    mvarPut(gDiagLastErrorRecords, Nil);
+                    let _ = mvarTake(gDiagLastErrorEntries);
+                    mvarPut(gDiagLastErrorEntries, Nil)
                 },
-                Nil -> (),
+                _ -> {
+                    let pool = mvarRead(gDiagFormattedRecs);
+                    let recsRev: Cell (List DiagRecord) = cell Nil;
+                    let entriesRev: Cell (List (String, Option DiagRecord)) = cell Nil;
+                    forEach(errs, e -> {
+                        let recOpt = lookupFormattedDiagRec(pool, e);
+                        entriesRev <- Cons((e, recOpt), @entriesRev);
+                        match recOpt {
+                            Some(r) -> recsRev <- Cons(r, @recsRev),
+                            None -> (),
+                        }
+                    });
+                    let recs = listRev(@recsRev);
+                    let _ = mvarTake(gDiagLastErrorRecords);
+                    mvarPut(gDiagLastErrorRecords, recs);
+                    let _ = mvarTake(gDiagLastErrorEntries);
+                    mvarPut(gDiagLastErrorEntries, listRev(@entriesRev));
+                    match errs {
+                        Cons(e0, _) -> match lookupFormattedDiagRec(pool, e0) {
+                            Some(r0) -> diagRestoreLastError(Some(r0)),
+                            None -> diagRestoreLastError(None),
+                        },
+                        Nil -> (),
+                    }
+                },
             }
-        },
-    }
-}
+        }
+    )
 
-pub def diagTakeErrors(): List String = {
-    let errs = mvarTake(gDiagLastErrors);
-    mvarPut(gDiagLastErrors, Nil);
-    errs
-}
+pub def diagTakeErrors(): List String =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot { ..slot, tdsLastErrors: Nil }, slot.tdsLastErrors),
+        () -> {
+            let errs = mvarTake(gDiagLastErrors);
+            mvarPut(gDiagLastErrors, Nil);
+            errs
+        }
+    )
 
-pub def diagClearErrors(): Void = {
-    diagSetErrors(Nil);
-    let _ = mvarTake(gDiagFormattedRecs);
-    mvarPut(gDiagFormattedRecs, Nil)
-}
+pub def diagClearErrors(): Void =
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot {
+            ..slot,
+            tdsLastErrors: Nil,
+            tdsLastErrorRecords: Nil,
+            tdsLastErrorEntries: Nil,
+            tdsFormattedRecs: Nil,
+        }, ()),
+        () -> {
+            diagSetErrors(Nil);
+            let _ = mvarTake(gDiagFormattedRecs);
+            mvarPut(gDiagFormattedRecs, Nil)
+        }
+    )
 
 pub def diagFormatErrorList(errs: List String): String = match errs {
     Nil -> "",
@@ -654,7 +924,7 @@ pub def diagResolveErrors(fallbackMsg: String, errs: List String): List String =
 pub def diagClearParallelRecords(): Void = ()
 
 pub def diagRestoreParallelLastError(formattedErr: String): Void = {
-    let pool = mvarRead(gDiagFormattedRecs);
+    let pool = readOptThreadSlot(slot -> slot.tdsFormattedRecs, () -> mvarRead(gDiagFormattedRecs));
     match lookupFormattedDiagRec(pool, formattedErr) {
         Some(r) -> diagRestoreLastError(Some(r)),
         None -> (),
@@ -674,26 +944,51 @@ pub data DiagErrSnapshot {
     },
 }
 
-pub def diagSnapshotErrorState(): DiagErrSnapshot = DiagErrSnapshot {
-    desLastDiag: diagLastError(),
-    desFormattedRecsLen: len(mvarRead(gDiagFormattedRecs)),
-    desErrors: mvarRead(gDiagLastErrors),
-    desErrorRecords: mvarRead(gDiagLastErrorRecords),
-    desErrorEntries: mvarRead(gDiagLastErrorEntries),
-}
+pub def diagSnapshotErrorState(): DiagErrSnapshot =
+    readOptThreadSlot(
+        slot -> DiagErrSnapshot {
+            desLastDiag: slot.tdsState.dsLastDiag,
+            desFormattedRecsLen: len(slot.tdsFormattedRecs),
+            desErrors: slot.tdsLastErrors,
+            desErrorRecords: slot.tdsLastErrorRecords,
+            desErrorEntries: slot.tdsLastErrorEntries,
+        },
+        () -> DiagErrSnapshot {
+            desLastDiag: diagLastError(),
+            desFormattedRecsLen: len(mvarRead(gDiagFormattedRecs)),
+            desErrors: mvarRead(gDiagLastErrors),
+            desErrorRecords: mvarRead(gDiagLastErrorRecords),
+            desErrorEntries: mvarRead(gDiagLastErrorEntries),
+        }
+    )
 
-pub def diagRestoreErrorState(snap: DiagErrSnapshot): Void = {
-    diagRestoreLastError(snap.desLastDiag);
-    let _ = mvarTake(gDiagLastErrors);
-    mvarPut(gDiagLastErrors, snap.desErrors);
-    diagSetErrorRecords(snap.desErrorRecords);
-    let _ = mvarTake(gDiagLastErrorEntries);
-    mvarPut(gDiagLastErrorEntries, snap.desErrorEntries);
-    let recs = mvarTake(gDiagFormattedRecs);
-    let curLen = len(recs);
-    let nextRecs = if (curLen > snap.desFormattedRecsLen) dropListPrefix(recs, curLen - snap.desFormattedRecsLen) else recs;
-    mvarPut(gDiagFormattedRecs, nextRecs)
-}
+pub def diagRestoreErrorState(snap: DiagErrSnapshot): Void =
+    updateOptThreadSlot(
+        slot -> {
+            let curLen = len(slot.tdsFormattedRecs);
+            let nextRecs = if (curLen > snap.desFormattedRecsLen) dropListPrefix(slot.tdsFormattedRecs, curLen - snap.desFormattedRecsLen) else slot.tdsFormattedRecs;
+            (ThreadDiagSlot {
+                ..slot,
+                tdsState: DiagState { ..slot.tdsState, dsLastDiag: snap.desLastDiag },
+                tdsLastErrors: snap.desErrors,
+                tdsLastErrorRecords: snap.desErrorRecords,
+                tdsLastErrorEntries: snap.desErrorEntries,
+                tdsFormattedRecs: nextRecs,
+            }, ())
+        },
+        () -> {
+            diagRestoreLastError(snap.desLastDiag);
+            let _ = mvarTake(gDiagLastErrors);
+            mvarPut(gDiagLastErrors, snap.desErrors);
+            diagSetErrorRecords(snap.desErrorRecords);
+            let _ = mvarTake(gDiagLastErrorEntries);
+            mvarPut(gDiagLastErrorEntries, snap.desErrorEntries);
+            let recs = mvarTake(gDiagFormattedRecs);
+            let curLen = len(recs);
+            let nextRecs = if (curLen > snap.desFormattedRecsLen) dropListPrefix(recs, curLen - snap.desFormattedRecsLen) else recs;
+            mvarPut(gDiagFormattedRecs, nextRecs)
+        }
+    )
 
 pub def canonicalUnifyPath(p: String): String =
     canonicalizePath(p)
@@ -760,8 +1055,50 @@ pub def diagRegisterFile(path: String, src: String): Int =
         registerFileInternal(SourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false }, FcRelPathNeedsRecheck, None)
     }
 
-pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int =
-    registerFileInternal(SourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true }, FcBuiltinStdlib, None)
+def lookupBuiltinPathId(entries: List (String, Int), path: String): Option Int = match entries {
+    Nil -> None,
+    Cons((p, fid), rest) -> if (p == path) Some(fid) else lookupBuiltinPathId(rest, path),
+}
+
+pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int = {
+    let fs = mvarTake(gDiagFiles);
+    let existingFid = match lookupBuiltinPathId(fs.dfBuiltinPathIds, path) {
+        Some(fid) -> {
+            let frozenN = immArrayLen(fs.dfFrozen);
+            let sfOpt =
+                if (fid >= 1 && fid <= frozenN) Some(immArrayGet(fs.dfFrozen, fid - 1))
+                else if (fid > frozenN) intTrieGet(fs.dfFilesTrie, fid - 1)
+                else None;
+            match sfOpt {
+                Some(sf) if (sf.sfPath == path && sf.sfContent == src) -> Some(fid),
+                _ -> None,
+            }
+        },
+        None -> None,
+    };
+    match existingFid {
+        Some(fid) -> {
+            mvarPut(gDiagFiles, fs);
+            fid
+        },
+        None -> {
+            let sf = SourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true };
+            let idx = immArrayLen(fs.dfFrozen) + fs.dfPendingLen;
+            let nextPendingLen = fs.dfPendingLen + 1;
+            let count = idx + 1;
+            mvarPut(gDiagFiles, DiagFilesState {
+                ..fs,
+                dfPendingRev: Cons(sf, fs.dfPendingRev),
+                dfPendingLen: nextPendingLen,
+                dfFilesTrie: intTrieSet(fs.dfFilesTrie, idx, sf),
+                dfBuiltinPendingRev: Cons(FcBuiltinStdlib, fs.dfBuiltinPendingRev),
+                dfBuiltinTrie: intTrieSet(fs.dfBuiltinTrie, idx, FcBuiltinStdlib),
+                dfBuiltinPathIds: Cons((path, count), fs.dfBuiltinPathIds),
+            });
+            count
+        },
+    }
+}
 
 pub def diagIsBuiltinFile(fileId: Int): Bool = {
     let fs = mvarRead(gDiagFiles);
@@ -1098,11 +1435,20 @@ def formatDiagInternal(kind: String, fileId: Int, startByte: Int, endByte: Int, 
         drNotes: notes,
     };
     let formatted = formatDiagCommon("error", tag, fileId, startByte, endByte, msg, notes, hintOpt, showNear);
-    let curPool = mvarTake(gDiagFormattedRecs);
-    mvarPut(gDiagFormattedRecs, Cons((formatted, rec), curPool));
-    if (atomicLoad(gDiagParallelActive) == 0) {
-        updateDiagState(st -> DiagState { ..st, dsLastDiag: Some(rec) })
-    };
+    updateOptThreadSlot(
+        slot -> (ThreadDiagSlot {
+            ..slot,
+            tdsFormattedRecs: Cons((formatted, rec), slot.tdsFormattedRecs),
+            tdsState: DiagState { ..slot.tdsState, dsLastDiag: Some(rec) },
+        }, ()),
+        () -> {
+            let curPool = mvarTake(gDiagFormattedRecs);
+            mvarPut(gDiagFormattedRecs, Cons((formatted, rec), curPool));
+            if (atomicLoad(gDiagParallelActive) == 0) {
+                updateDiagState(st -> DiagState { ..st, dsLastDiag: Some(rec) })
+            }
+        }
+    );
     formatted
 }
 

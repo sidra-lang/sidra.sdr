@@ -39981,17 +39981,15 @@ fi
 echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
 
-# 187. Pure-Sidra compiletest suite (pilot + Phase 2 migrated declarative cases)
+# 187. Pure-Sidra compiletest suite (built-in in-process `sidra compiletest` + neg regressions)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
-    CT_BIN="$TMP_DIR/compiletest$EXE_EXT"
-    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_BIN" tools/compiletest.sdr
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
-        "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
+        CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
     else
-        "$CT_BIN" --dir tests/cases --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60
+        CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60
     fi
     if [ "$IS_WIN" != "1" ]; then
-        CC="$CC" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" COMPILETEST_BIN="$CT_BIN" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
+        CC="$CC" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
     fi
     PASS=$((PASS + 1))
 else
@@ -40001,16 +39999,14 @@ fi
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, stdout_file)
 _CT_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
 if [ "$_CT_SUBSET" = "platform" ]; then
-    CT_PLAT_BIN="$TMP_DIR/compiletest_plat$EXE_EXT"
-    CC="$CC" "$SIDRA_BIN" build --no-project --src-root tools -O2 --runtime "$SIDRA_RUNTIME" -o "$CT_PLAT_BIN" tools/compiletest.sdr
     CT_SKIP_ARG=""
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
         CT_SKIP_ARG="--skip-verify"
     fi
     for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop; do
-        "$CT_PLAT_BIN" --dir "tests/cases/migrated/$_plat_suite" --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
+        CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
     done
-    "$CT_PLAT_BIN" --dir tests/cases/run --filter stdout_file.sdr --compiler "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
+    CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
     echo "PASS [compiletest_platform_subset]: all platform compiletest suites passed"
     PASS=$((PASS + 1))
 else
