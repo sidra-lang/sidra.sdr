@@ -334,6 +334,561 @@ fi
 echo "PASS [fmt_2sp_fold_and_guards]: 2-space indent, AST-verified '{' folding, P1-1 exit/stmt guards, & idempotency verified"
 PASS=$((PASS + 1))
 
+# Unary-minus, contextual-keyword, AST condition-paren, and branch-restore regressions
+cat > "$TMP_DIR/unary_minus_cases.sdr" << 'EOF'
+pub opaque data Pos {
+  x: Int,
+}
+  invariant r -> -1 <= r.x
+
+def whileInvNeg(r: Int): Int = {
+  let k = cell (r - 1);
+  while (@k >= 0)
+    invariant -1 <= @k
+    decreases @k + 1
+  { k <- @k - 1 };
+  @k
+}
+
+def whileMultiLineInvNeg(r: Int): Int = {
+  let k = cell (r - 1);
+  while (@k >= 0 &&
+    @k < r)
+    invariant -1 <= @k
+    decreases @k + 1
+  { k <- @k - 1 };
+  @k
+}
+
+def whileMultiLineBraceNl(x: Int): Int = {
+  while (x > 0 &&
+    x < 5)
+  {
+    ()
+  };
+  x
+}
+
+def contractNeg(x: Int): Int
+  requires -1 <= x
+  ensures -1 <= x
+  decreases -x
+= x
+
+def exitNeg(): Int = boundary done {
+  exit done -1
+}
+
+def exitDoneIfMl(x: Int): Int = boundary done {
+  exit done if (x > 0)
+    1
+  else 0
+}
+
+def exitDoneIfMlNeg(x: Int): Int = boundary done {
+  exit done if (x > 0 &&
+    x < 5) -1
+  else -2
+}
+
+def noElseMultiLineIf(x: Int): Int = {
+  if (x > 0 &&
+    x < 5)
+    printLn("yes")
+  x
+}
+
+def noElseMultiLineIfSemiNeg(x: Int): Int = {
+  if (x > 0 &&
+    x < 5)
+    printLn("yes");
+  -1
+}
+
+def matchGuardMlBinSub(x: Int): Int = match x {
+  y
+  if (y +
+    1) - 1 > 0 -> 1,
+  _ -> 0,
+}
+
+def matchGuardMlBinSubTight(x: Int): Int = match x {
+  y
+  if (y +
+    1) -1 > 0 -> 1,
+  _ -> 0,
+}
+
+def matchGuardInnerIfSub(x: Int, a: Bool): Int = match x {
+  y if (if (a) y else 0) - 1 > 0 -> 1,
+  _ -> 0,
+}
+
+def multiLineIfNeg(a: Int): Int =
+  if (a <= 0) -1
+  else if (a == 2 ||
+           a == 3) -3
+  else {
+    0
+  }
+
+def multiLineIfNegNext(a: Int): Int =
+  if (a == 2 ||
+      a == 3)
+    -3
+  else 0
+
+def multiLineIfCommentNeg(a: Int): Int =
+  if (a == 2 ||
+      a == 3) // note
+    -3
+  else 0
+
+def multiLineIfParenRhs(a: Int): Int =
+  if (a == 2 ||
+      a == 3) (1 + 2)
+  else 0
+
+def multiLineIfNested(a: Int, b: Int): Int =
+  if (a == 1 &&
+      (if (b == 1) true else false)) -3
+  else 0
+
+def multiLineIfBraceNl(a: Int): Int = {
+  if (a == 1 ||
+    a == 2)
+  {
+    1
+  }
+  else
+  {
+    2
+  }
+}
+
+def multiLineIfCommentBraceNl(a: Int): Int = {
+  if (a == 1 ||
+    a == 2) // comment
+  {
+    ()
+  };
+  a
+}
+
+def openParenNewlineIf(a: Int): Int =
+  if (
+    a == 2
+  ) -3
+  else 0
+
+def parenWrappedIfMl(a: Int): Int = (if (a == 2 ||
+  a == 3) -3
+  else 0)
+
+def parenNegSpaced(): Int = (- 1)
+
+def doubleParenNegSpaced(): Int = ((- 1))
+
+def parenNegTight(): Int = (-1)
+
+def unaryVsBinaryEdges(invariant: Int, x: Int): Int = {
+  let a = - 1;
+  let b = - 1.5;
+  let c = -0.0;
+  let d = -9223372036854775808;
+  let e = ~-1;
+  let f = ~- 1;
+  let g = - -1;
+  let h = - - 1;
+  let i = invariant - 1;
+  let j = x -1;
+  let _ = (b, c, d, e, f, g, h, i, j);
+  a
+}
+
+def identSubBlock(invariant: Int): Int = {
+  invariant - 1
+}
+
+def parenSubNewline(a: Int, b: Int): Int = (a
+  + b)
+  - 1
+
+def branchPostfixCont(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else "0"
+
+def branchPostfixBoth(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else
+    x
+    .toStr()
+
+def branchPostfixComment(x: Int): String = {
+  if (x > 0)
+    x
+    // note
+    .toStr()
+  else "0"
+}
+
+def branchPostfixTrailingComment(x: Int): String = {
+  if (x > 0)
+    x
+    .toStr() // done
+  else "0"
+}
+
+def branchBinAddCont(x: Int): Int =
+  if (x > 0)
+    x
+    + 1
+  else 0
+
+def main(): Void = {
+  let _ = whileInvNeg(2);
+  let _ = whileMultiLineInvNeg(2);
+  let _ = whileMultiLineBraceNl(0);
+  let _ = contractNeg(0);
+  let _ = exitNeg();
+  let _ = exitDoneIfMl(1);
+  let _ = exitDoneIfMlNeg(1);
+  let _ = noElseMultiLineIf(1);
+  let _ = noElseMultiLineIfSemiNeg(1);
+  let _ = matchGuardMlBinSub(1);
+  let _ = matchGuardMlBinSubTight(1);
+  let _ = matchGuardInnerIfSub(1, true);
+  let _ = multiLineIfNeg(3);
+  let _ = multiLineIfNegNext(3);
+  let _ = multiLineIfCommentNeg(3);
+  let _ = multiLineIfParenRhs(3);
+  let _ = multiLineIfNested(1, 1);
+  let _ = multiLineIfBraceNl(1);
+  let _ = multiLineIfCommentBraceNl(1);
+  let _ = openParenNewlineIf(2);
+  let _ = parenWrappedIfMl(3);
+  let _ = parenNegSpaced();
+  let _ = doubleParenNegSpaced();
+  let _ = parenNegTight();
+  let _ = unaryVsBinaryEdges(5, 3);
+  let _ = identSubBlock(4);
+  let _ = parenSubNewline(1, 2);
+  let _ = branchPostfixCont(1);
+  let _ = branchPostfixBoth(1);
+  let _ = branchPostfixComment(1);
+  let _ = branchPostfixTrailingComment(1);
+  let _ = branchBinAddCont(1);
+  ()
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/unary_minus_cases.sdr" >/dev/null
+"$SIDRA_ABS" fmt --write "$TMP_DIR/unary_minus_cases.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/unary_minus_cases.sdr"
+"$SIDRA_ABS" check --no-project "$TMP_DIR/unary_minus_cases.sdr" >/dev/null
+cp "$TMP_DIR/unary_minus_cases.sdr" "$TMP_DIR/unary_minus_pass1.sdr"
+"$SIDRA_ABS" fmt --write "$TMP_DIR/unary_minus_cases.sdr"
+diff -u "$TMP_DIR/unary_minus_pass1.sdr" "$TMP_DIR/unary_minus_cases.sdr"
+
+"$PYTHON" - "$TMP_DIR/unary_minus_cases.sdr" << 'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+expected_blocks = [
+    """pub opaque data Pos {
+  x: Int,
+}
+  invariant r -> -1 <= r.x""",
+    """def whileInvNeg(r: Int): Int = {
+  let k = cell (r - 1);
+  while (@k >= 0)
+    invariant -1 <= @k
+    decreases @k + 1
+  { k <- @k - 1 };
+  @k
+}""",
+    """def whileMultiLineInvNeg(r: Int): Int = {
+  let k = cell (r - 1);
+  while (@k >= 0 &&
+    @k < r)
+    invariant -1 <= @k
+    decreases @k + 1
+  { k <- @k - 1 };
+  @k
+}""",
+    """def whileMultiLineBraceNl(x: Int): Int = {
+  while (x > 0 &&
+    x < 5) {
+    ()
+  };
+  x
+}""",
+    """def contractNeg(x: Int): Int
+  requires -1 <= x
+  ensures -1 <= x
+  decreases -x
+= x""",
+    """def exitNeg(): Int = boundary done {
+  exit done -1
+}""",
+    """def exitDoneIfMl(x: Int): Int = boundary done {
+  exit done if (x > 0)
+    1
+  else 0
+}""",
+    """def exitDoneIfMlNeg(x: Int): Int = boundary done {
+  exit done if (x > 0 &&
+    x < 5) -1
+  else -2
+}""",
+    """def noElseMultiLineIf(x: Int): Int = {
+  if (x > 0 &&
+    x < 5)
+    printLn("yes")
+  x
+}""",
+    """def noElseMultiLineIfSemiNeg(x: Int): Int = {
+  if (x > 0 &&
+    x < 5)
+    printLn("yes");
+  -1
+}""",
+    """def matchGuardMlBinSub(x: Int): Int = match x {
+  y
+  if (y +
+    1) - 1 > 0 -> 1,
+  _ -> 0,
+}""",
+    """def matchGuardMlBinSubTight(x: Int): Int = match x {
+  y
+  if (y +
+    1) - 1 > 0 -> 1,
+  _ -> 0,
+}""",
+    """def matchGuardInnerIfSub(x: Int, a: Bool): Int = match x {
+  y if (if (a) y else 0) - 1 > 0 -> 1,
+  _ -> 0,
+}""",
+    """def multiLineIfNeg(a: Int): Int =
+  if (a <= 0) -1
+  else if (a == 2 ||
+    a == 3) -3
+  else {
+    0
+  }""",
+    """def multiLineIfNegNext(a: Int): Int =
+  if (a == 2 ||
+    a == 3)
+    -3
+  else 0""",
+    """def multiLineIfCommentNeg(a: Int): Int =
+  if (a == 2 ||
+    a == 3) // note
+    -3
+  else 0""",
+    """def multiLineIfParenRhs(a: Int): Int =
+  if (a == 2 ||
+    a == 3) (1 + 2)
+  else 0""",
+    """def multiLineIfNested(a: Int, b: Int): Int =
+  if (a == 1 &&
+    (if (b == 1) true else false)) -3
+  else 0""",
+    """def multiLineIfBraceNl(a: Int): Int = {
+  if (a == 1 ||
+    a == 2) {
+    1
+  }
+  else {
+    2
+  }
+}""",
+    """def multiLineIfCommentBraceNl(a: Int): Int = {
+  if (a == 1 ||
+    a == 2) // comment
+    {
+      ()
+    };
+  a
+}""",
+    """def openParenNewlineIf(a: Int): Int =
+  if (
+    a == 2
+  ) -3
+  else 0""",
+    """def parenWrappedIfMl(a: Int): Int = (if (a == 2 ||
+  a == 3) -3
+  else 0)""",
+    "def parenNegSpaced(): Int = (- 1)",
+    "def doubleParenNegSpaced(): Int = ((- 1))",
+    "def parenNegTight(): Int = (-1)",
+    """def unaryVsBinaryEdges(invariant: Int, x: Int): Int = {
+  let a = - 1;
+  let b = - 1.5;
+  let c = -0.0;
+  let d = -9223372036854775808;
+  let e = ~-1;
+  let f = ~- 1;
+  let g = - -1;
+  let h = - - 1;
+  let i = invariant - 1;
+  let j = x - 1;
+  let _ = (b, c, d, e, f, g, h, i, j);
+  a
+}""",
+    # Note: line-leading `invariant` identifier indent (+1 level via `isContractClauseWord`) is pre-existing main behavior;
+    # this assertion checks that binary `- 1` spacing and AST equivalence are preserved.
+    """def identSubBlock(invariant: Int): Int = {
+    invariant - 1
+}""",
+    """def parenSubNewline(a: Int, b: Int): Int = (a
+  + b)
+  - 1""",
+    """def branchPostfixCont(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else "0\"""",
+    """def branchPostfixBoth(x: Int): String =
+  if (x > 0)
+    x
+    .toStr()
+  else
+    x
+    .toStr()""",
+    """def branchPostfixComment(x: Int): String = {
+  if (x > 0)
+    x
+    // note
+    .toStr()
+  else "0"
+}""",
+    """def branchPostfixTrailingComment(x: Int): String = {
+  if (x > 0)
+    x
+    .toStr() // done
+  else "0"
+}""",
+    """def branchBinAddCont(x: Int): Int =
+  if (x > 0)
+    x
+    + 1
+  else 0""",
+]
+for block in expected_blocks:
+    assert block in src, f"missing expected formatted block:\n{block}\n--- GOT ---\n{src}"
+PY
+
+# R2 P1-1 regression: script-tail synthetic `LitUnit` sharing span with `- 1` / `- 1.5` must NOT collapse space
+"$PYTHON" - "$SIDRA_ABS" "$TMP_DIR" << 'PY'
+import pathlib, subprocess, sys
+sidra, td = sys.argv[1], pathlib.Path(sys.argv[2])
+cases = [
+    ("script_neg_int_spaced", "data T { Foo }\n- 1\n"),
+    ("script_neg_float_spaced", "data T { Foo }\n- 1.5\n"),
+    ("script_neg_int_tight", "data T { Foo }\n-1\n"),
+    ("script_neg_float_tight", "data T { Foo }\n-1.5\n"),
+]
+for name, src in cases:
+    p = td / f"{name}.sdr"
+    p.write_text(src, encoding="utf-8")
+    r1 = subprocess.run([sidra, "fmt", "--stdout", str(p)], capture_output=True, text=True)
+    assert r1.returncode == 0, f"FAIL [{name}] pass1:\n{r1.stderr}"
+    assert r1.stdout == src, f"FAIL [{name}] mismatch:\n--- GOT ---\n{r1.stdout!r}\n--- EXP ---\n{src!r}"
+    p2 = td / f"{name}.p2.sdr"
+    p2.write_text(r1.stdout, encoding="utf-8")
+    chk = subprocess.run([sidra, "fmt", "--check", str(p2)], capture_output=True, text=True)
+    assert chk.returncode == 0, f"FAIL [{name}] fmt --check:\n{chk.stderr}"
+PY
+
+# R3 P1-1 regressions: `instance` value member RHS AST facts + nested `if` outer branchEnd preservation
+cat > "$TMP_DIR/r3_instance_nested_if.sdr" << 'EOF'
+concept Limit a {
+  def limit: a
+}
+
+instance Limit Int {
+  def limit = if (true)
+    -1
+  else 0
+}
+
+concept LimitParen a {
+  def limitParen: a
+}
+
+instance LimitParen Int {
+  def limitParen = if (true) (1 + 2) else 0
+}
+
+def nestedIfOuterBranchEnd(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    if (b)
+      x
+      .toStr()
+    else
+      "b"
+  else
+    "a"
+
+def nestedIfOuterBranchBlock(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    (if (b)
+      x
+    else 0)
+    .toStr()
+  else "a"
+
+def main(): Void = {
+  let _ = nestedIfOuterBranchEnd(true, true, 1);
+  let _ = nestedIfOuterBranchBlock(true, true, 1);
+  ()
+}
+EOF
+"$SIDRA_ABS" check --no-project "$TMP_DIR/r3_instance_nested_if.sdr" >/dev/null
+"$SIDRA_ABS" fmt --write "$TMP_DIR/r3_instance_nested_if.sdr"
+"$SIDRA_ABS" fmt --check "$TMP_DIR/r3_instance_nested_if.sdr"
+cp "$TMP_DIR/r3_instance_nested_if.sdr" "$TMP_DIR/r3_instance_nested_if_p1.sdr"
+"$SIDRA_ABS" fmt --write "$TMP_DIR/r3_instance_nested_if.sdr"
+diff -u "$TMP_DIR/r3_instance_nested_if_p1.sdr" "$TMP_DIR/r3_instance_nested_if.sdr"
+"$PYTHON" - "$TMP_DIR/r3_instance_nested_if.sdr" << 'PY'
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+expected = [
+    """instance Limit Int {
+  def limit = if (true)
+    -1
+  else 0
+}""",
+    """instance LimitParen Int {
+  def limitParen = if (true) (1 + 2) else 0
+}""",
+    """def nestedIfOuterBranchEnd(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    if (b)
+      x
+      .toStr()
+    else
+      "b"
+  else
+    "a\"""",
+    """def nestedIfOuterBranchBlock(a: Bool, b: Bool, x: Int): String =
+  if (a)
+    (if (b)
+      x
+      else 0)
+    .toStr()
+  else "a\"""",
+]
+for block in expected:
+    assert block in src, f"missing expected R3 block:\n{block}\n--- GOT ---\n{src}"
+PY
+
+echo "PASS [fmt_unary_minus_and_multiline_cond]: unary minus, contextual keywords, AST cond parens, branch restore, script tail, & idempotency verified"
+PASS=$((PASS + 1))
+
 # ============================================================================
 # 2. `sidra init` Starter Kit + P1-2, P1-3, P1-4, P1-5 regressions
 # ============================================================================
@@ -738,6 +1293,11 @@ with tempfile.TemporaryDirectory() as td:
     # Unmutated positive baselines in exact same invocation mode.
     for path, fn in [
         (root / "src/fmt/kernel.sdr", "shouldFoldLeadingLBrace"),
+        (root / "src/fmt/kernel.sdr", "fmtCondCloseEffect"),
+        (root / "src/fmt/kernel.sdr", "fmtPostLineHangingAction"),
+        (root / "src/fmt/kernel.sdr", "classifyFmtMinusRole"),
+        (root / "src/fmt/kernel.sdr", "fmtUnaryNeedsSpaceBefore"),
+        (root / "src/fmt/kernel.sdr", "fmtResolvedSpaceBefore"),
         (root / "src/pkg/init_kernel.sdr", "classifyLstatKind"),
         (root / "src/pkg/init_kernel.sdr", "classifyRequiredPath"),
         (root / "src/pkg/init_kernel.sdr", "shouldInstallPreCommitHook"),
@@ -748,9 +1308,19 @@ with tempfile.TemporaryDirectory() as td:
         assert ok.returncode == 0, f"positive baseline failed for {fn}:\n{ok.stdout}\n{ok.stderr}"
 
     cases = [
-        (root / "src/fmt/kernel.sdr", "    && !newlineSensitive\n", "", "shouldFoldLeadingLBrace", "fmt_nl_guard"),
-        (root / "src/fmt/kernel.sdr", "    && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
-        (root / "src/fmt/kernel.sdr", "    && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
+        (root / "src/fmt/kernel.sdr", "  && !newlineSensitive\n", "", "shouldFoldLeadingLBrace", "fmt_nl_guard"),
+        (root / "src/fmt/kernel.sdr", "  && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
+        (root / "src/fmt/kernel.sdr", "  && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
+        (root / "src/fmt/kernel.sdr", "if (!hasEntry || poppedKind == FckNone) {", "if (!hasEntry) {", "fmtCondCloseEffect", "fmt_cond_close_grouping"),
+        (root / "src/fmt/kernel.sdr", "else if (poppedKind == FckWhile) {", "else if (false) {", "fmtCondCloseEffect", "fmt_cond_close_while"),
+        (root / "src/fmt/kernel.sdr", "    if (stillInsideBranch) FhaKeep\n", "    if (false) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_inside_branch"),
+        (root / "src/fmt/kernel.sdr", "  else if (wasIfHanging) FhaClearBranch\n", "  else if (wasIfHanging) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_no_else"),
+        (root / "src/fmt/kernel.sdr", "    if (wasIfHanging) FhaClearBranch else FhaKeep", "    if (wasIfHanging) FhaClearAll else FhaKeep", "fmtPostLineHangingAction", "fmt_hanging_else_keep_eq"),
+        (root / "src/fmt/kernel.sdr", "  if (hasAstRole) astRole\n", "  if (false) astRole\n", "classifyFmtMinusRole", "fmt_minus_ast_authoritative"),
+        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (role == FmrUnaryPrefix && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_unary_spaced_neg"),
+        (root / "src/fmt/kernel.sdr", "nextIsSym || ((role == FmrUnaryNeg || role == FmrUnaryPrefix) && trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "nextIsSym || (trailingMinusRole == FmrUnaryNeg && nextIsNumLit)", "fmtUnaryNeedsSpaceBefore", "fmt_neg_lit_space"),
+        (root / "src/fmt/kernel.sdr", "    classifyFmtMinusRole(hasAstRole, astRole, prevClosedCond, unaryPrefixCtx),", "    classifyFmtMinusRole(false, astRole, prevClosedCond, unaryPrefixCtx),", "fmtResolvedSpaceBefore", "fmt_resolved_drops_ast"),
+        (root / "src/fmt/kernel.sdr", "    trailingMinusRole\n  )", "    FmrUnaryNeg\n  )", "fmtResolvedSpaceBefore", "fmt_resolved_prefix_tight"),
         (root / "src/pkg/init_kernel.sdr", "    && hookEntryKind == FekMissing", "", "shouldInstallPreCommitHook", "init_lstat_missing"),
         (root / "src/pkg/init_kernel.sdr", "    isRepoRootEqProj\n    && ", "", "shouldInstallPreCommitHook", "init_repo_root"),
         (root / "src/pkg/init_kernel.sdr", "    && !hasCustomHooksPath\n", "", "shouldInstallPreCommitHook", "init_custom_hooks"),
@@ -770,7 +1340,7 @@ with tempfile.TemporaryDirectory() as td:
         assert r.returncode != 0 and "error[verify]" in combined and fn in combined and "error[import]" not in combined, (
             f"mutant {label} did not trigger error[verify] for {fn} (rc={r.returncode}):\n{combined}"
         )
-print("PASS [kernel_mutants]: 11/11 body-only negative mutants triggered error[verify]")
+print(f"PASS [kernel_mutants]: {len(cases)}/{len(cases)} body-only negative mutants triggered error[verify]")
 PY
     PASS=$((PASS + 1))
 fi
