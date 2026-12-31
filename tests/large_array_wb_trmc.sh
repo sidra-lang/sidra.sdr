@@ -425,8 +425,8 @@ FLT_PUSH_IR="$(extract_fn_ir "$TMP_DIR/wb_suite.ll" "@__sdr_fn_floatedBytesPushF
 import re, sys
 body = sys.argv[1]
 assert body, "missing floatedBytesPushFreshWrite IR"
-m_ens = re.search(r"call fastcc void @[^\n]*ensureExtra[^\n]*", body)
-assert m_ens is not None, f"missing ensureExtra call in floatedBytesPushFreshWrite:\n{body}"
+m_ens = re.search(r"call fastcc void @[^\n]*(?:ensureExtra|growExtraSlow)[^\n]*", body)
+assert m_ens is not None, f"missing ensureExtra/growExtraSlow call in floatedBytesPushFreshWrite:\n{body}"
 pushes = list(re.finditer(r"call fastcc void @[^\n]*bytesPushStr[^\n]*", body))
 assert len(pushes) == 2, f"expected 2 segmented bytesPushStr calls in floatedBytesPushFreshWrite, got {len(pushes)}:\n{body}"
 assert m_ens.start() < pushes[0].start() < pushes[1].start(), (

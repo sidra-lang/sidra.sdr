@@ -19203,7 +19203,7 @@ data Mu { Mu(Apply Box Mu) }
 
 // Cap boundary: pointer-broken recursive ADTs > 16B stay boxed so Result/Option/Vec stay compact
 data BigRec { BigRec(Int, Int, List BigRec) }
-data BigRecSum { BRSLeaf(Int), BRSNode(Vec BigRecSum) }
+data BigRecSum { BRSLeaf(Int), BRSNode(Int, Int, Vec BigRecSum) }
 
 def makeRose(x: Int, cs: List (Rose Int)): Rose Int = Rose(x, cs)
 def roseOptId(o: Option (Rose Int)): Option (Rose Int) = o
@@ -19300,8 +19300,8 @@ def main(): Void = {
     };
     let vs: Vec BigRecSum = vecNew();
     vecPush(vs, BRSLeaf(11));
-    let brs = match bigRecSumId(BRSNode(vs)) {
-        BRSNode(v) -> match vecGetOr(v, 0, BRSLeaf(0)) { BRSLeaf(x) -> x, _ -> 0 },
+    let brs = match bigRecSumId(BRSNode(0, 0, vs)) {
+        BRSNode(_, _, v) -> match vecGetOr(v, 0, BRSLeaf(0)) { BRSLeaf(x) -> x, _ -> 0 },
         _ -> 0,
     };
     // Keep unused cycle helper functions referenced so LLVM IR retains their signatures
@@ -36240,8 +36240,9 @@ for raw_fn in ("cmpPtrInt", "readPtrOnly", "touchForeignPtr"):
 
 for wb_fn in ("setFirstStr", "wrapSetFirstStr"):
     hdr_wb = fn_def(ir, wb_fn).splitlines()[0]
-    p0_wb = fn_params(hdr_wb)[0]
-    assert "nocapture" not in p0_wb, f"arraySet GC write-barrier param0 in {wb_fn} must NOT get nocapture: {hdr_wb}"
+    p0_wb, p1_wb = fn_params(hdr_wb)[0], fn_params(hdr_wb)[1]
+    assert "nocapture" in p0_wb, f"Perceus arraySet container param0 in {wb_fn} should get nocapture: {hdr_wb}"
+    assert "nocapture" not in p1_wb, f"arraySet stored value param1 in {wb_fn} must NOT get nocapture: {hdr_wb}"
 
 hdr_nr_imm = fn_def(ir, "takeImmNonReg").splitlines()[0]
 p0_nr_imm = fn_params(hdr_nr_imm)[0]
@@ -36972,7 +36973,8 @@ m_sh = re.search(r"define [^\n]*@__sdr_fn_shadowedWithForeign\([^\n]*\n(.*?)\n\}
 assert m_sh, "missing shadowedWithForeign"
 assert "launder.invariant.group" not in m_sh.group(1), "shadowed withForeignPtr must NOT stack-promote escaping closure"
 m_wf = re.search(r'define [^\n]*@"?__sdr_fn_(?:\$root\.)?withForeignPtr"?\(([^\n]*)\)', neg_ir)
-assert m_wf and "nocapture" not in m_wf.group(1), f"shadowed withForeignPtr param must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
+wf_params = [p.strip() for p in m_wf.group(1).split(",")] if m_wf else []
+assert m_wf and len(wf_params) >= 2 and "nocapture" not in wf_params[1], f"shadowed withForeignPtr stored callback param1 must NOT be nocapture: {m_wf.group(1) if m_wf else None}"
 PYEOF
 assert_eq "sys_poll_all" "SYS_POLL_ALL_OK" "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_THREADS=4 "$T122_DIR/sys_poll_test$EXE_EXT")"
 if [ "$(uname -s)" = "Darwin" ]; then

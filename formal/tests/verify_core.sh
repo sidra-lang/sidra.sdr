@@ -503,9 +503,9 @@ core = (root / "pointer_arrays.sdrcore").read_text()
 assert '(let "slots"' in core
 for fn_name in (
     "$gs$borrow$0$std.vec.vecPushFast_String",
-    "$gs$borrow$0$std.vec.vecPushGrow_String",
+    "$gs$borrow$0$std.vec.vecPush_String",
     "$gs$borrow$0$std.vec.vecPushFast_Token",
-    "$gs$borrow$0$std.vec.vecPushGrow_Token",
+    "$gs$borrow$0$std.vec.vecPush_Token",
 ):
     assert re.search(
         rf'\(container "{re.escape(fn_name)}" \(params 0\)[^\n]*\(slots "arrCell" "lenCell"\)',
