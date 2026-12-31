@@ -522,7 +522,7 @@ def main(): Void = {
     let stress = deepXmmStress(1.25);
     printLn(
         intToStr(eqNan) + "|" + intToStr(neNan) + "|" + intToStr(ltNan) + "|"
-        + intToStr(if (inf > 1e300) 1 else 0) + "|" + intToStr(bitsNz) + "|" + intToStr(bitsF32) + "|"
+        + intToStr(if (inf > 1.0e300) 1 else 0) + "|" + intToStr(bitsNz) + "|" + intToStr(bitsF32) + "|"
         + floatToStr(stress) + "|" + floatToStr(f32ToFloat(f32v))
     )
 }
@@ -531,8 +531,6 @@ EOF
 # 5. 20-arg positional + stack spill + closures + ADTs + RC zero-leak
 run_oracle "05_20arg_spill_and_rc_zero_leak" <<'EOF'
 use std.str.{intToStr, floatToStr}
-
-extern "rc_live_count" def rcLiveCount(): Int
 
 data Tree { Leaf(Int), Node(Tree, Tree) }
 
@@ -565,13 +563,15 @@ def workOnce(k: Int): Int = {
 
 def main(): Void = {
     let warm = workOnce(1);
-    let live0 = rcLiveCount();
+    let live0 = gcHeapLiveBytes();
     let total = for (i = 0, acc = 0) {
         if (i < 50) continue(i + 1, acc + workOnce(i % 5))
         else acc
     };
-    let live1 = rcLiveCount();
-    printLn(intToStr(warm) + "|" + intToStr(total) + "|leak=" + intToStr(live1 - live0))
+    let live1 = gcHeapLiveBytes();
+    let leak = live1 - live0;
+    if (leak != 0) panic("unexpected RC heap leak: " + intToStr(leak));
+    printLn(intToStr(warm) + "|" + intToStr(total) + "|leak=" + intToStr(leak))
 }
 EOF
 
@@ -579,7 +579,6 @@ EOF
 cat > "$TMPDIR_P3B/win64_cabi_helper.c" <<'EOF'
 #include <stdint.h>
 #include <stdarg.h>
-#include <stdio.h>
 #include <emmintrin.h>
 
 typedef struct { uint8_t a; } S1;
@@ -667,6 +666,7 @@ EOF
 
 cat > "$TMPDIR_P3B/06_win64_cabi.sdr" <<'EOF'
 use std.str.{intToStr, floatToStr}
+use sys.ffi.{fnPtrTyped}
 
 extern data S1 { a: Char }
 extern data S2 { a: Char, b: Char }
@@ -688,10 +688,9 @@ extern "c_s12" def cS12(x: S12, k: Int32): S12
 extern "c_s16_sret_mixed" def cS16SretMixed(d: Float, k: Int, inp: S16, m: Int): S16
 extern "c_s24_sret_many" def cS24SretMany(a: Int, b: Float, inp: S24, c: Int, d: Float): S24
 extern "c_win64_vararg" def cWin64Vararg(tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
-extern "c_get_vararg_fp" def cGetVarargFp(): CFnPtr
-extern fnptr def callVarargFp(fp: CFnPtr, tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
+extern ptr def callVarargFp(fp: CFnPtr ((Int, Float, Int, Float, Int, Float) -> Int), tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
 extern "c_cell_out_s16" def cCellOutS16(a: Int, b: Float, out: Cell S16): Void
-extern "c_invoke_cb_check_xmm" def cInvokeCbCheckXmm(cb: CFnPtr, inp: S16): Int
+extern "c_invoke_cb_check_xmm" def cInvokeCbCheckXmm(cb: CFnPtr ((Float, Int, S16, Int) -> S16), inp: S16): Int
 
 def sidraS16Cb(d: Float, k: Int, inp: S16, m: Int): S16 = {
     // Exercise heavy FP register pressure inside callback to test Win64 XMM6..XMM15 save/restore
@@ -719,11 +718,11 @@ def main(): Void = {
     let r16 = cS16SretMixed(1.5, 10, s16Orig, 20);
     let r24 = cS24SretMany(5, 6.0, S24 { x: 10, y: 20, z: 30 }, 7, 8.0);
     let vaDir = cWin64Vararg(100, 1.5, 20, 2.5, 30, 3.5);
-    let vaInd = callVarargFp(cGetVarargFp(), 100, 1.5, 20, 2.5, 30, 3.5);
+    let vaInd = callVarargFp(fnPtrTyped(cWin64Vararg), 100, 1.5, 20, 2.5, 30, 3.5);
     let outCell: Cell S16 = cell (S16 { a: 0, b: 0.0 });
     cCellOutS16(9, 4.0, outCell);
     let outVal = @outCell;
-    let cbRes = cInvokeCbCheckXmm(cFnPtr(sidraS16Cb), S16 { a: 5, b: 1.5 });
+    let cbRes = cInvokeCbCheckXmm(fnPtrTyped(sidraS16Cb), S16 { a: 5, b: 1.5 });
     printLn(
         intToStr(charToInt(r1.a)) + "|"
         + intToStr(charToInt(r2.a)) + "," + intToStr(charToInt(r2.b)) + "|"
@@ -742,8 +741,10 @@ def main(): Void = {
 EOF
 
 CABI_OK=0
-if "$SIDRA" build --no-project --no-cache -O0 --runtime "$RUNTIME" --link-flag "$TMPDIR_P3B/win64_cabi_helper.o" -o "$TMPDIR_P3B/06_llvm${EXE_EXT}" "$TMPDIR_P3B/06_win64_cabi.sdr" >/dev/null 2>"$TMPDIR_P3B/06_llvm.err" \
-&& "$SIDRA" build --no-project --no-cache --backend=native --runtime "$RUNTIME" --link-flag "$TMPDIR_P3B/win64_cabi_helper.o" -o "$TMPDIR_P3B/06_nat${EXE_EXT}" "$TMPDIR_P3B/06_win64_cabi.sdr" >/dev/null 2>"$TMPDIR_P3B/06_nat.err"; then
+if "$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P3B/06_llvm.o" "$TMPDIR_P3B/06_win64_cabi.sdr" >/dev/null 2>"$TMPDIR_P3B/06_llvm.err" \
+&& "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3B/06_nat.o" "$TMPDIR_P3B/06_win64_cabi.sdr" >/dev/null 2>"$TMPDIR_P3B/06_nat.err" \
+&& "$CC" "$TMPDIR_P3B/06_llvm.o" "$TMPDIR_P3B/win64_cabi_helper.o" "$RUNTIME" -lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216 -o "$TMPDIR_P3B/06_llvm${EXE_EXT}" 2>>"$TMPDIR_P3B/06_llvm.err" \
+&& "$CC" "$TMPDIR_P3B/06_nat.o" "$TMPDIR_P3B/win64_cabi_helper.o" "$RUNTIME" -lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216 -o "$TMPDIR_P3B/06_nat${EXE_EXT}" 2>>"$TMPDIR_P3B/06_nat.err"; then
     "$TMPDIR_P3B/06_llvm${EXE_EXT}" > "$TMPDIR_P3B/06_llvm.out" 2>&1
     "$TMPDIR_P3B/06_nat${EXE_EXT}" > "$TMPDIR_P3B/06_nat.out" 2>&1
     if cmp -s "$TMPDIR_P3B/06_llvm.out" "$TMPDIR_P3B/06_nat.out"; then
@@ -846,9 +847,15 @@ fi
 
 # 9. `std.conc` (atomic, MVar, Chan, spawn/await, Fiber, parTabulate, Actor) + L3 algebraic effects
 run_oracle "09_conc_fiber_actor_effects" <<'EOF'
-use std.conc.{atomicNew, atomicAdd, atomicLoad, mvarEmpty, mvarPut, mvarTake, chanNew, chanSend, chanRecv, spawn, await, parTabulate, immArrayLen, immArrayGet, actorSpawn, actorSend, actorCall, actorStop}
-use std.fiber.{fiberSpawn, fiberYield, fiberAwait}
 use std.str.intToStr
+use std.conc.{
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    chanNew, chanSend, chanRecv,
+    spawn, await,
+    fiberSpawn, fiberYield, fiberAwait,
+    actorSpawn, actorSend, actorCall, actorStop
+}
 
 effect Yield { def emit(x: Int): Int }
 
