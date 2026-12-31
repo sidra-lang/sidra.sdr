@@ -93,14 +93,12 @@ LEAN_SELF_HOSTED_RE = re.compile(
 WINDOWS_RE = re.compile(
     r"^(?:"
     r"runtime/"
-    r"|tests/"
-    r"|tools/ir_stack_verify(?:\.sdr|/)"
-    r"|src/(?:codegen\.sdr|codegen/|sidra\.sdr|pkg\.sdr|host_ffi\.sdr|loader\.sdr|sdri_cache\.sdr|build_cache\.sdr|dev_cgu_cache\.sdr|cache_bin\.sdr|cache_store\.sdr|cache_store/)"
     r"|stdlib/sys/"
+    r"|src/(?:host_ffi\.sdr|pkg\.sdr|loader\.sdr)"
+    r"|tests/.*(?:win|crlf|fmt_init_lsp)"
     r"|Makefile$"
-    r"|scripts/package_release\.sh$"
-    r"|scripts/ci_classify\.py$"
-    r"|\.github/(?:workflows/ci\.yml|actions/)"
+    r"|scripts/"
+    r"|\.github/"
     r")"
 )
 
