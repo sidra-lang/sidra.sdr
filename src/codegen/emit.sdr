@@ -1,0 +1,388 @@
+// L1 Algebraic Effect Contexts (`EmitMod`, `EmitFn`) & Thin IR Builder Wrappers (`codegen.emit`)
+//
+// Provides two minimal, orthogonal Layer 1 Reader effects eliminating explicit `(mctx, fctx)`
+// threading across codegen passes while remaining 100% compatible with parallel CGU emission
+// (each parallel worker / function runs under its own scoped handler with zero global state).
+//
+// High-frequency IR builders (`emitLine*`, `emitAssign*`, `appendBlock`, `emitLoad`, ...) are
+// ordinary functions over `EmitMod` / `EmitFn` rather than effect operations, keeping each
+// effect interface to a single Reader operation so Wave E0 `$effspec$` specializes and unpacks
+// evidence to direct `ptr` parameters with zero closure allocation or indirect dispatch.
+
+use std.option.{Option}
+use std.bytes.{Bytes}
+use ast.{Type}
+use codegen.purity_kernel.{FieldSlotKind}
+use codegen.par_emit.{ParSymRef, MetaRef}
+use codegen.ir.{
+    ModEmitCtx, FnEmitCtx, CodegenLayoutCtx, BindingStorage, LoweredBytes, PayloadBase,
+    newFnEmitCtx as irNewFnEmitCtx,
+    formatX64SimdAttr as irFormatX64SimdAttr,
+    availableSynthName as irAvailableSynthName,
+    reserveShortName as irReserveShortName,
+    rcNoInlineCallAttr as irRcNoInlineCallAttr,
+    ensureRcAllocFastHelper as irEnsureRcAllocFastHelper,
+    rcCallee as irRcCallee,
+    profHotTrue as irProfHotTrue,
+    profColdTrue as irProfColdTrue,
+    tbaaAdtTag as irTbaaAdtTag,
+    tbaaClsField as irTbaaClsField,
+    tbaaImmArrElem as irTbaaImmArrElem,
+    llvmZeroValForType as irLlvmZeroValForType,
+    emittedAdtStorageWithOff as irEmittedAdtStorageWithOff,
+    emittedInlinePayload as irEmittedInlinePayload,
+    recordFreestandingError as irRecordFreestandingError,
+    defineNamedInlineHelper as irDefineNamedInlineHelper,
+    defineSharedNormalHelper as irDefineSharedNormalHelper,
+    defineSharedNoInlineHelper as irDefineSharedNoInlineHelper,
+    defineSharedColdNoInlineHelper as irDefineSharedColdNoInlineHelper,
+    getOrEmitSynthRunner as irGetOrEmitSynthRunner,
+    appendBlock as irAppendBlock,
+    setInsertBlock as irSetInsertBlock,
+    getInsertBlock as irGetInsertBlock,
+    blockLabel as irBlockLabel,
+    emitLine as irEmitLine,
+    emitLine2 as irEmitLine2,
+    emitLine3 as irEmitLine3,
+    emitLine4 as irEmitLine4,
+    emitLine5 as irEmitLine5,
+    emitLine6 as irEmitLine6,
+    emitTermLine as irEmitTermLine,
+    emitTermLine2 as irEmitTermLine2,
+    emitTermLine3 as irEmitTermLine3,
+    emitTermLine4 as irEmitTermLine4,
+    emitTermLine5 as irEmitTermLine5,
+    emitAssign as irEmitAssign,
+    emitAssign2 as irEmitAssign2,
+    emitAssign3 as irEmitAssign3,
+    emitAssign4 as irEmitAssign4,
+    emitAssign5 as irEmitAssign5,
+    emitAssign6 as irEmitAssign6,
+    emitAssign7 as irEmitAssign7,
+    emitBeginLine as irEmitBeginLine,
+    emitBeginAssign as irEmitBeginAssign,
+    emitEndLine as irEmitEndLine,
+    emitPushSymRef as irEmitPushSymRef,
+    emitBr as irEmitBr,
+    emitCondBr as irEmitCondBr,
+    emitCondBrProf as irEmitCondBrProf,
+    emitEntryAlloca as irEmitEntryAlloca,
+    emitGep as irEmitGep,
+    emitStructFieldPtr as irEmitStructFieldPtr,
+    emitAdtPayloadPtr as irEmitAdtPayloadPtr,
+    emitLoad as irEmitLoad,
+    emitLoadMeta as irEmitLoadMeta,
+    emitInvariantLoadMeta as irEmitInvariantLoadMeta,
+    emitStore as irEmitStore,
+    emitStoreMeta as irEmitStoreMeta,
+    emitInvariantStoreMeta as irEmitInvariantStoreMeta,
+    emitAtomicPtrSafeStoreMeta as irEmitAtomicPtrSafeStoreMeta,
+    emitLaunderInvariantGroup as irEmitLaunderInvariantGroup,
+    emitLifetimeEnd as irEmitLifetimeEnd,
+    operandType as irOperandType,
+    packStructFieldVal as irPackStructFieldVal,
+    unpackStructFieldVal as irUnpackStructFieldVal,
+    emitClosureFnSlot as irEmitClosureFnSlot,
+    emitClosureFvsPtr as irEmitClosureFvsPtr,
+    emitCallRetOrVoid as irEmitCallRetOrVoid,
+    loadOwnedBuffer as irLoadOwnedBuffer,
+    getOrEmitRcTlsReg as irGetOrEmitRcTlsReg,
+    payloadBase as irPayloadBase,
+    emitPayloadStoreSlot as irEmitPayloadStoreSlot,
+    emitRcAllocNoscanFixed as irEmitRcAllocNoscanFixed,
+    emitAtomicBytes as irEmitAtomicBytes,
+    emitScopeRelease as irEmitScopeRelease
+}
+
+// ============================================================================
+// 1. Minimal Orthogonal L1 Reader Effects & Scoped Handlers
+// ============================================================================
+
+/// Module-level codegen context Reader effect (`ModEmitCtx`).
+pub effect EmitMod {
+    def modCtx(): ModEmitCtx,
+}
+
+/// Function-level IR builder cursor Reader effect (`FnEmitCtx`).
+pub effect EmitFn {
+    def fnCtx(): FnEmitCtx,
+}
+
+/// Run `body` with `EmitMod` bound to `mctx`.
+pub def withEmitMod(mctx: ModEmitCtx, body: () -> a / {EmitMod | e}): a / e =
+    match body() {
+        effect EmitMod.modCtx() -> resume(mctx),
+    }
+
+/// Run `body` with `EmitFn` bound to `fctx`.
+pub def withEmitFn(fctx: FnEmitCtx, body: () -> a / {EmitFn | e}): a / e =
+    match body() {
+        effect EmitFn.fnCtx() -> resume(fctx),
+    }
+
+/// Run `body` with both `EmitMod` and `EmitFn` bound to `(mctx, fctx)`.
+pub def withEmitCtx(mctx: ModEmitCtx, fctx: FnEmitCtx, body: () -> a / {EmitMod, EmitFn | e}): a / e =
+    withEmitMod(mctx, () -> withEmitFn(fctx, body))
+
+/// Access the active `ModEmitCtx`.
+pub def curModCtx(): ModEmitCtx / EmitMod = EmitMod.modCtx()
+
+/// Access the active `FnEmitCtx`.
+pub def curFnCtx(): FnEmitCtx / EmitFn = EmitFn.fnCtx()
+
+/// Access the active `CodegenLayoutCtx`.
+pub def curLayout(): CodegenLayoutCtx / EmitMod = EmitMod.modCtx().mcLayout
+
+// ============================================================================
+// 2. Module-Level (`EmitMod`) Thin Helpers
+// ============================================================================
+
+pub def newFnEmitCtx(fnName: String): FnEmitCtx / EmitMod =
+    irNewFnEmitCtx(EmitMod.modCtx(), fnName)
+
+pub def formatX64SimdAttr(): String / EmitMod =
+    irFormatX64SimdAttr(EmitMod.modCtx())
+
+pub def availableSynthName(base: String): String / EmitMod =
+    irAvailableSynthName(EmitMod.modCtx(), base)
+
+pub def reserveShortName(implementation: Bool): String / EmitMod =
+    irReserveShortName(EmitMod.modCtx(), implementation)
+
+pub def rcNoInlineCallAttr(): String / EmitMod =
+    irRcNoInlineCallAttr(EmitMod.modCtx())
+
+pub def ensureRcAllocFastHelper(): ParSymRef / EmitMod =
+    irEnsureRcAllocFastHelper(EmitMod.modCtx())
+
+pub def rcCallee(sym: String): String / EmitMod =
+    irRcCallee(EmitMod.modCtx(), sym)
+
+pub def profHotTrue(): MetaRef / EmitMod =
+    irProfHotTrue(EmitMod.modCtx())
+
+pub def profColdTrue(): MetaRef / EmitMod =
+    irProfColdTrue(EmitMod.modCtx())
+
+pub def tbaaAdtTag(): MetaRef / EmitMod =
+    irTbaaAdtTag(EmitMod.modCtx())
+
+pub def tbaaClsField(): MetaRef / EmitMod =
+    irTbaaClsField(EmitMod.modCtx())
+
+pub def tbaaImmArrElem(elemTy: Type): MetaRef / EmitMod =
+    irTbaaImmArrElem(EmitMod.modCtx(), elemTy)
+
+pub def llvmZeroValForType(ty: Type): String / EmitMod =
+    irLlvmZeroValForType(EmitMod.modCtx(), ty)
+
+pub def emittedAdtStorageWithOff(name: String, args: List Type): (String, Int, Int) / EmitMod =
+    irEmittedAdtStorageWithOff(EmitMod.modCtx(), name, args)
+
+pub def emittedInlinePayload(ty: Type, name: String, args: List Type): (String, Int, List Type, String) / EmitMod =
+    irEmittedInlinePayload(EmitMod.modCtx(), ty, name, args)
+
+pub def recordFreestandingError(msg: String): Void / EmitMod =
+    irRecordFreestandingError(EmitMod.modCtx().mcFreestanding, msg)
+
+pub def defineNamedInlineHelper(
+    key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): ParSymRef / EmitMod =
+    irDefineNamedInlineHelper(EmitMod.modCtx(), key, name, result, params, body)
+
+pub def defineSharedNormalHelper(
+    key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): ParSymRef / EmitMod =
+    irDefineSharedNormalHelper(EmitMod.modCtx(), key, name, result, params, body)
+
+pub def defineSharedNoInlineHelper(
+    key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): ParSymRef / EmitMod =
+    irDefineSharedNoInlineHelper(EmitMod.modCtx(), key, name, result, params, body)
+
+pub def defineSharedColdNoInlineHelper(
+    key: String, name: String, result: String, params: String, body: FnEmitCtx -> Void
+): ParSymRef / EmitMod =
+    irDefineSharedColdNoInlineHelper(EmitMod.modCtx(), key, name, result, params, body)
+
+pub def getOrEmitSynthRunner(
+    reuseKey: String, retSig: String, paramsSig: String, buildBody: FnEmitCtx -> Void
+): ParSymRef / EmitMod =
+    irGetOrEmitSynthRunner(EmitMod.modCtx(), reuseKey, retSig, paramsSig, buildBody)
+
+// ============================================================================
+// 3. Function-Level (`EmitFn`) IR Builder Thin Helpers
+// ============================================================================
+
+pub def appendBlock(prefix: String): Int / EmitFn =
+    irAppendBlock(EmitFn.fnCtx(), prefix)
+
+pub def setInsertBlock(blkIdx: Int): Void / EmitFn =
+    irSetInsertBlock(EmitFn.fnCtx(), blkIdx)
+
+pub def getInsertBlock(): Int / EmitFn =
+    irGetInsertBlock(EmitFn.fnCtx())
+
+pub def blockLabel(blkIdx: Int): String / EmitFn =
+    irBlockLabel(EmitFn.fnCtx(), blkIdx)
+
+pub def emitLine(line: String): Void / EmitFn =
+    irEmitLine(EmitFn.fnCtx(), line)
+
+pub def emitLine2(a: String, b: String): Void / EmitFn =
+    irEmitLine2(EmitFn.fnCtx(), a, b)
+
+pub def emitLine3(a: String, b: String, c: String): Void / EmitFn =
+    irEmitLine3(EmitFn.fnCtx(), a, b, c)
+
+pub def emitLine4(a: String, b: String, c: String, d: String): Void / EmitFn =
+    irEmitLine4(EmitFn.fnCtx(), a, b, c, d)
+
+pub def emitLine5(a: String, b: String, c: String, d: String, e: String): Void / EmitFn =
+    irEmitLine5(EmitFn.fnCtx(), a, b, c, d, e)
+
+pub def emitLine6(a: String, b: String, c: String, d: String, e: String, f: String): Void / EmitFn =
+    irEmitLine6(EmitFn.fnCtx(), a, b, c, d, e, f)
+
+pub def emitTermLine(line: String): Void / EmitFn =
+    irEmitTermLine(EmitFn.fnCtx(), line)
+
+pub def emitTermLine2(a: String, b: String): Void / EmitFn =
+    irEmitTermLine2(EmitFn.fnCtx(), a, b)
+
+pub def emitTermLine3(a: String, b: String, c: String): Void / EmitFn =
+    irEmitTermLine3(EmitFn.fnCtx(), a, b, c)
+
+pub def emitTermLine4(a: String, b: String, c: String, d: String): Void / EmitFn =
+    irEmitTermLine4(EmitFn.fnCtx(), a, b, c, d)
+
+pub def emitTermLine5(a: String, b: String, c: String, d: String, e: String): Void / EmitFn =
+    irEmitTermLine5(EmitFn.fnCtx(), a, b, c, d, e)
+
+pub def emitAssign(rhs: String): String / EmitFn =
+    irEmitAssign(EmitFn.fnCtx(), rhs)
+
+pub def emitAssign2(a: String, b: String): String / EmitFn =
+    irEmitAssign2(EmitFn.fnCtx(), a, b)
+
+pub def emitAssign3(a: String, b: String, c: String): String / EmitFn =
+    irEmitAssign3(EmitFn.fnCtx(), a, b, c)
+
+pub def emitAssign4(a: String, b: String, c: String, d: String): String / EmitFn =
+    irEmitAssign4(EmitFn.fnCtx(), a, b, c, d)
+
+pub def emitAssign5(a: String, b: String, c: String, d: String, e: String): String / EmitFn =
+    irEmitAssign5(EmitFn.fnCtx(), a, b, c, d, e)
+
+pub def emitAssign6(a: String, b: String, c: String, d: String, e: String, f: String): String / EmitFn =
+    irEmitAssign6(EmitFn.fnCtx(), a, b, c, d, e, f)
+
+pub def emitAssign7(a: String, b: String, c: String, d: String, e: String, f: String, g: String): String / EmitFn =
+    irEmitAssign7(EmitFn.fnCtx(), a, b, c, d, e, f, g)
+
+pub def emitBeginLine(): Option Bytes / EmitFn =
+    irEmitBeginLine(EmitFn.fnCtx())
+
+pub def emitBeginAssign(): (String, Option Bytes) / EmitFn =
+    irEmitBeginAssign(EmitFn.fnCtx())
+
+pub def emitEndLine(terminate: Bool): Void / EmitFn =
+    irEmitEndLine(EmitFn.fnCtx(), terminate)
+
+pub def emitPushSymRef(buf: Bytes, r: ParSymRef): Void / EmitFn =
+    irEmitPushSymRef(EmitFn.fnCtx(), buf, r)
+
+pub def emitBr(targetBlk: Int): Void / EmitFn =
+    irEmitBr(EmitFn.fnCtx(), targetBlk)
+
+pub def emitCondBr(condVal: String, thenBlk: Int, elseBlk: Int): Void / EmitFn =
+    irEmitCondBr(EmitFn.fnCtx(), condVal, thenBlk, elseBlk)
+
+pub def emitCondBrProf(condVal: String, thenBlk: Int, elseBlk: Int, profRef: MetaRef): Void / EmitFn =
+    irEmitCondBrProf(EmitFn.fnCtx(), condVal, thenBlk, elseBlk, profRef)
+
+pub def emitEntryAlloca(llvmTy: String): String / EmitFn =
+    irEmitEntryAlloca(EmitFn.fnCtx(), llvmTy)
+
+pub def emitGep(elemTy: String, basePtr: String, idx64Val: String): String / EmitFn =
+    irEmitGep(EmitFn.fnCtx(), elemTy, basePtr, idx64Val)
+
+pub def emitStructFieldPtr(structTy: String, basePtr: String, fieldIdx: Int): String / EmitFn =
+    irEmitStructFieldPtr(EmitFn.fnCtx(), structTy, basePtr, fieldIdx)
+
+pub def emitAdtPayloadPtr(adtStorageTy: String, adtPtr: String, payloadOff: Int): String / EmitFn =
+    irEmitAdtPayloadPtr(EmitFn.fnCtx(), adtStorageTy, adtPtr, payloadOff)
+
+pub def emitLoad(llvmTy: String, ptrVal: String): String / EmitFn =
+    irEmitLoad(EmitFn.fnCtx(), llvmTy, ptrVal)
+
+pub def emitLoadMeta(llvmTy: String, ptrVal: String, tbaaRef: MetaRef, rangeRef: MetaRef): String / EmitFn =
+    irEmitLoadMeta(EmitFn.fnCtx(), llvmTy, ptrVal, tbaaRef, rangeRef)
+
+pub def emitInvariantLoadMeta(llvmTy: String, ptrVal: String, tbaaRef: MetaRef, rangeRef: MetaRef): String / EmitFn =
+    irEmitInvariantLoadMeta(EmitFn.fnCtx(), llvmTy, ptrVal, tbaaRef, rangeRef)
+
+pub def emitStore(llvmTy: String, val: String, ptrVal: String): Void / EmitFn =
+    irEmitStore(EmitFn.fnCtx(), llvmTy, val, ptrVal)
+
+pub def emitStoreMeta(llvmTy: String, val: String, ptrVal: String, tbaaRef: MetaRef): Void / EmitFn =
+    irEmitStoreMeta(EmitFn.fnCtx(), llvmTy, val, ptrVal, tbaaRef)
+
+pub def emitInvariantStoreMeta(llvmTy: String, val: String, ptrVal: String, tbaaRef: MetaRef): Void / EmitFn =
+    irEmitInvariantStoreMeta(EmitFn.fnCtx(), llvmTy, val, ptrVal, tbaaRef)
+
+pub def emitAtomicPtrSafeStoreMeta(ty: Type, llvmTy: String, val: String, ptrVal: String, tbaaRef: MetaRef): Void / EmitFn =
+    irEmitAtomicPtrSafeStoreMeta(EmitFn.fnCtx(), ty, llvmTy, val, ptrVal, tbaaRef)
+
+pub def emitLaunderInvariantGroup(ptrVal: String): String / EmitFn =
+    irEmitLaunderInvariantGroup(EmitFn.fnCtx(), ptrVal)
+
+pub def emitLifetimeEnd(sizeBytes: Int, ptrReg: String): Void / EmitFn =
+    irEmitLifetimeEnd(EmitFn.fnCtx(), sizeBytes, ptrReg)
+
+pub def operandType(ty: String): String / EmitFn =
+    irOperandType(EmitFn.fnCtx(), ty)
+
+pub def packStructFieldVal(ty: Type, val: String): String / EmitFn =
+    irPackStructFieldVal(EmitFn.fnCtx(), ty, val)
+
+pub def unpackStructFieldVal(ty: Type, rawVal: String): String / EmitFn =
+    irUnpackStructFieldVal(EmitFn.fnCtx(), ty, rawVal)
+
+pub def emitClosureFnSlot(clsPtr: String): String / EmitFn =
+    irEmitClosureFnSlot(EmitFn.fnCtx(), clsPtr)
+
+pub def emitClosureFvsPtr(clsPtr: String): String / EmitFn =
+    irEmitClosureFvsPtr(EmitFn.fnCtx(), clsPtr)
+
+pub def emitCallRetOrVoid(retLlvm: String, fnRef: String, argsStr: String): String / EmitFn =
+    irEmitCallRetOrVoid(EmitFn.fnCtx(), retLlvm, fnRef, argsStr)
+
+pub def loadOwnedBuffer(cellPtr: String): LoweredBytes / EmitFn =
+    irLoadOwnedBuffer(EmitFn.fnCtx(), cellPtr)
+
+// ============================================================================
+// 4. Combined (`EmitMod`, `EmitFn`) Thin Helpers
+// ============================================================================
+
+pub def getOrEmitRcTlsReg(): Option String / {EmitMod, EmitFn} =
+    irGetOrEmitRcTlsReg(EmitMod.modCtx(), EmitFn.fnCtx())
+
+pub def payloadBase(
+    ptr: String, outer: String, outerOff: Int, fields: String, fieldTys: List Type, singleUse: Bool
+): PayloadBase / {EmitMod, EmitFn} =
+    irPayloadBase(EmitMod.modCtx(), EmitFn.fnCtx(), ptr, outer, outerOff, fields, fieldTys, singleUse)
+
+pub def emitPayloadStoreSlot(
+    base: PayloadBase, index: Int, field: Type, val: String, slotKind: FieldSlotKind
+): Void / {EmitMod, EmitFn} =
+    irEmitPayloadStoreSlot(EmitMod.modCtx(), EmitFn.fnCtx(), base, index, field, val, slotKind)
+
+pub def emitRcAllocNoscanFixed(byteSz: Int): String / {EmitMod, EmitFn} =
+    irEmitRcAllocNoscanFixed(EmitMod.modCtx(), EmitFn.fnCtx(), byteSz)
+
+pub def emitAtomicBytes(storage: BindingStorage, byteSize: String, zeroInit: Bool): LoweredBytes / {EmitMod, EmitFn} =
+    irEmitAtomicBytes(EmitMod.modCtx(), EmitFn.fnCtx(), storage, byteSize, zeroInit)
+
+pub def emitScopeRelease(alloc: LoweredBytes, ty: Type): Void / {EmitMod, EmitFn} =
+    irEmitScopeRelease(EmitMod.modCtx(), EmitFn.fnCtx(), alloc, ty)

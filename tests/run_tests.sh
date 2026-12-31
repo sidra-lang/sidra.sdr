@@ -11645,7 +11645,7 @@ def main(): Void = {
         escRegionScopes: mapNew(),
         escRegionCallees: mapNew(),
     };
-    let env = newLayoutEnv(adtReg, mapNew(), mapNew(), true, true, (_: String) -> false, mapNew(), mapNew());
+    let env = newLayoutEnv(adtReg, mapNew(), mapNew(), true, true, mapNew(), mapNew(), mapNew());
     let lc = CodegenLayoutCtx {
         clcEnv: env,
         clcAdtReg: adtReg,

@@ -1402,6 +1402,9 @@ def _submit_d1_tasks(
         (repo_root / "src" / "core" / "purity" / "scc_kernel.sdr", [
             "deepImmTarjanEdgeStep", "deepImmSccMergeMember", "deepImmSccMergeEdge",
         ], 18),
+        (repo_root / "src" / "core" / "hof" / "eff_spec_kernel.sdr", [
+            "effSpecQuotaDecision", "effPureL1ClosedCanCache",
+        ], 2),
         (repo_root / "src" / "codegen" / "rc_layout.sdr", [
             "rcStructFieldByteOffset", "rcStructNextCursor", "rcBatchChunkSize",
             "rcReuseFieldStoreSite", "rcLoopSiteStep", "rcPtrSiteInlineStep",

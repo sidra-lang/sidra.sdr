@@ -1591,4 +1591,178 @@ PYEOF
 (cd "$TMP_DIR/opaque_helper" && "$ABS_SIDRA_BIN" build --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_r2_opaque$EXE_EXT")
 assert_eq "e0_r2_opaque_ffi" "342:348" "$("$TMP_DIR/e0_r2_opaque$EXE_EXT")"
 
+# ============================================================================
+# 10. L1 Context-Effect Codegen Regressions:
+#    10a. Polymorphic Reader handler (`withMod`/`withFn`/`withCtx`) instantiated
+#         at multiple return types deduplicates to 1 `$effspec$` per callee via
+#         structural op canonicalization (`coEffOpCanonKey`), with 0 indirect
+#         calls, 0 closure allocs, and identical `SIDRA_JOBS=1` vs `4` IR.
+#    10b. Wide-record (>32 fields) field projection inside an L1-effectful fn
+#         specializes cleanly without `PatWild` inflation.
+#    10c. Large (>400-node) pure-L1 fn using nested pure-L1 handler combinator
+#         with sub-effect coercion (`EmitFn` -> `{EmitMod, EmitFn}`) and
+#         `withForeignPtr` specializes cleanly, while `withForeignPtr` with an
+#         unknown callback potentially invoking L2 stays rejected.
+# ============================================================================
+
+"$PYTHON" - "$TMP_DIR/e0_ctx_reader.sdr" << 'PYEOF'
+import sys
+wide_fields = "\n".join(f"    w{i}: Int," for i in range(40))
+wide_init = ", ".join(f"w{i}: base + {i}" for i in range(40))
+arms44 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 2})," for i in range(44))
+src = f"""use std.str.intToStr
+use std.bytes.{{Bytes, bytesNew, bytesPushStr, bytesLen}}
+
+data WideCtx {{
+{wide_fields}
+    wBuf: Bytes,
+}}
+
+data FnCtx {{
+    fScale: Int,
+}}
+
+effect EmitMod {{ def modCtx(): WideCtx }}
+effect EmitFn {{ def fnCtx(): FnCtx }}
+
+def withMod(m: WideCtx, body: () -> a / {{EmitMod | e}}): a / e =
+    match body() {{ effect EmitMod.modCtx() -> resume(m) }}
+
+def withFn(f: FnCtx, body: () -> a / {{EmitFn | e}}): a / e =
+    match body() {{ effect EmitFn.fnCtx() -> resume(f) }}
+
+def withCtx(m: WideCtx, f: FnCtx, body: () -> a / {{EmitMod, EmitFn | e}}): a / e =
+    withMod(m, () -> withFn(f, body))
+
+def readWideSum(n: Int, acc: Int): Int / {{EmitMod, EmitFn}} =
+    if (n <= 0) acc
+    else {{
+        let m = EmitMod.modCtx();
+        let f = EmitFn.fnCtx();
+        let s = m.w0 + m.w17 + m.w39 + f.fScale;
+        readWideSum(n - 1, acc + s)
+    }}
+
+def emitFnOnlyHelper(n: Int): Int / EmitFn =
+    if (n <= 0) 0 else EmitFn.fnCtx().fScale + emitFnOnlyHelper(n - 1)
+
+def largePureL1Ctx(n: Int, tag: Int, acc: Int): Int / {{EmitMod, EmitFn}} = {{
+    let bias = match tag {{
+{arms44}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) {{
+        let m = EmitMod.modCtx();
+        bytesPushStr(m.wBuf, "ok");
+        acc + bias + bytesLen(m.wBuf)
+    }} else {{
+        let m = EmitMod.modCtx();
+        let f = EmitFn.fnCtx();
+        // Nested pure-L1 handler combinator with sub-effect coercion (EmitFn -> {{EmitMod, EmitFn}})
+        let sub = withCtx(m, f, () -> emitFnOnlyHelper(2));
+        largePureL1Ctx(n - 1, tag + 1, acc + bias + sub + m.w20)
+    }}
+}}
+
+pub def runInt(base: Int, scale: Int): Int = {{
+    let m = WideCtx {{ {wide_init}, wBuf: bytesNew() }};
+    let f = FnCtx {{ fScale: scale }};
+    withCtx(m, f, () -> readWideSum(3, 0) + largePureL1Ctx(3, 1, 0))
+}}
+
+pub def runStr(base: Int, scale: Int): String = {{
+    let m = WideCtx {{ {wide_init}, wBuf: bytesNew() }};
+    let f = FnCtx {{ fScale: scale }};
+    withCtx(m, f, () -> intToStr(readWideSum(2, 0)))
+}}
+
+def main(): Void = printLn(intToStr(runInt(1, 5)) + ":" + runStr(2, 3))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+SIDRA_JOBS=1 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_ctx_reader_j1.ll" "$TMP_DIR/e0_ctx_reader.sdr"
+SIDRA_JOBS=4 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_ctx_reader_j4.ll" "$TMP_DIR/e0_ctx_reader.sdr"
+diff -u "$TMP_DIR/e0_ctx_reader_j1.ll" "$TMP_DIR/e0_ctx_reader_j4.ll"
+"$PYTHON" - "$TMP_DIR/e0_ctx_reader_j1.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+read_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_readWideSum\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(read_specs) == 1, f"polymorphic withCtx should canonicalize readWideSum to 1 $effspec$, got {len(read_specs)}"
+fn = read_specs[0]
+assert "{ ptr, ptr }" not in fn.splitlines()[0], f"readWideSum$effspec$ kept $EffRec$: {fn.splitlines()[0]}"
+assert "@rc_alloc" not in fn, f"readWideSum$effspec$ kept @rc_alloc:\n{fn}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', fn), f"readWideSum$effspec$ kept indirect call:\n{fn}"
+
+large_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_largePureL1Ctx\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(large_specs) == 1, f"expected 1 largePureL1Ctx$effspec$, got {len(large_specs)}"
+lfn = large_specs[0]
+assert "{ ptr, ptr }" not in lfn.splitlines()[0], f"largePureL1Ctx$effspec$ kept $EffRec$: {lfn.splitlines()[0]}"
+assert not re.findall(r'call [^\n]*%[\w.]+\(', lfn), f"largePureL1Ctx$effspec$ kept indirect call:\n{lfn}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_ctx_reader$EXE_EXT" "$TMP_DIR/e0_ctx_reader.sdr"
+assert_eq "e0_ctx_reader_o2" "447:130" "$("$TMP_DIR/e0_ctx_reader$EXE_EXT")"
+
+# 10c negative soundness guard: `withForeignPtr` with unknown callback `cb` must NOT pass pure-L1
+"$PYTHON" - "$TMP_DIR/e0_withfp_guard.sdr" << 'PYEOF'
+import sys
+arms48 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(48))
+arms16 = "\n".join(f"        {i} -> (tag + {i}) * (tag + {i + 3})," for i in range(16))
+src = f"""use std.str.intToStr
+use sys.ffi.{{foreignAlloc, withForeign}}
+
+effect Step {{ def step(x: Int): Int }}
+effect Stop {{ def stop(): Never }}
+
+def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n
+
+def callFpCb(fp: ForeignPtr, cb: (local Ptr) ->[local] Int): Int = withForeign(fp, cb)
+
+def aMixedFp(n: Int, tag: Int, acc: Int, fp: ForeignPtr, cb: (local Ptr) ->[local] Int): Int / Step = {{
+    let bias = match tag {{
+{arms48}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else aMixedFp(n - 1, tag + 1, acc + bias + callFpCb(fp, cb) + Step.step(n), fp, cb)
+}}
+
+def zPure(n: Int, tag: Int, acc: Int): Int / Step = {{
+    let bias = match tag {{
+{arms16}
+        _ -> tag + 1,
+    }};
+    if (n <= 0) acc + bias
+    else zPure(n - 1, tag + 1, acc + bias + Step.step(n))
+}}
+
+pub def runMixed(n: Int, t: Int): Int = {{
+    let fp = foreignAlloc(8);
+    let cb = (_p: local Ptr) -> match localStop(n) {{
+        v -> v,
+        effect Stop.stop() -> 7,
+    }};
+    match aMixedFp(n, t, 0, fp, cb) {{ effect Step.step(x) -> resume(x + 1) }}
+}}
+
+pub def runPure(n: Int, t: Int): Int =
+    match zPure(n, t, 0) {{ effect Step.step(x) -> resume(x + 7) }}
+
+def main(): Void = printLn(intToStr(runMixed(4, 1)) + ":" + intToStr(runPure(4, 1)))
+"""
+open(sys.argv[1], "w", encoding="utf-8").write(src)
+PYEOF
+
+"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/e0_withfp_guard.ll" "$TMP_DIR/e0_withfp_guard.sdr"
+"$PYTHON" - "$TMP_DIR/e0_withfp_guard.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1], encoding="utf-8").read()
+mixed_specs = re.findall(r'^define [^\n]*@"?__sdr_fn_aMixedFp\$effspec\$[^"\s(]*"?\(', ir, re.M)
+assert not mixed_specs, f"withForeignPtr with unknown callback must NOT trigger relaxed pure-L1 budget: {mixed_specs}"
+pure_specs = re.findall(r'^(define [^\n]*@"?__sdr_fn_zPure\$effspec\$[^"\s(]*"?\([^\n]*\{(?:.*?)^\})', ir, re.M | re.S)
+assert len(pure_specs) == 1, f"withfp_guard: expected 1 zPure$effspec$, found {len(pure_specs)}"
+PYEOF
+"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e0_withfp_guard$EXE_EXT" "$TMP_DIR/e0_withfp_guard.sdr"
+assert_eq "e0_withfp_guard" "352:348" "$("$TMP_DIR/e0_withfp_guard$EXE_EXT")"
+
 echo "PASS [wave_e0_l1_spec]: all L1 static handler specialization & evidence unpacking checks passed!"
