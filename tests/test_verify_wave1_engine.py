@@ -55,15 +55,6 @@ def _check_route_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> int
     orig_src = kernel_path.read_text(encoding="utf-8")
 
     # Cold positive check of the intact kernel module first.
-    r_pos = _run([
-        sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-        "--src-root", str(repo_root), str(kernel_path),
-    ])
-    assert r_pos.returncode == 0, f"route_kernel.sdr failed cold verify:\n{r_pos.stdout}\n{r_pos.stderr}"
-    d_pos = json.loads(r_pos.stdout)
-    assert d_pos["ok"] is True and d_pos["failed"] == 0 and d_pos["unknown"] == 0 and d_pos["proved"] >= 50, d_pos
-
-    # Body-only negative mutants (contracts preserved verbatim; each must be refuted).
     mutants = [
         (
             "decideArithRoute_allow_bitwuzla",
@@ -199,21 +190,49 @@ def _check_route_kernel_mutants(sidra: str, z3_bin: str, repo_root: Path) -> int
         ),
     ]
 
-    with tempfile.TemporaryDirectory(prefix="sidra_wave1_mut_") as td:
-        tmp = Path(td)
-        for name, fn_name, old_s, new_s in mutants:
-            assert old_s in orig_src, f"mutant anchor missing for {name}"
-            mutated = orig_src.replace(old_s, new_s, 1)
-            assert mutated != orig_src, f"no-op mutation for {name}"
-            mp = tmp / f"{name}.sdr"
-            mp.write_text(mutated, encoding="utf-8", newline="\n")
-            rm = _run([
-                sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-                "--src-root", str(repo_root), "--fn", fn_name, str(mp),
-            ])
-            assert rm.returncode == 1, f"route_kernel mutant {name} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            assert dm["ok"] is False and dm["failed"] >= 1, (name, dm)
+    # Cold positive check + all 22 body-only negative mutants in one `verify --batch` process
+    # (sharing stdlib `.sdri`, ParsedModMemCache, and the persistent `z3 -in` worker pool).
+    batch_jobs: list[dict] = [
+        {
+            "id": "pos",
+            "file": str(kernel_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+        }
+    ]
+    for name, fn_name, old_s, new_s in mutants:
+        assert orig_src.count(old_s) == 1, f"mutant anchor count!=1 for {name}"
+        assert old_s != new_s, f"no-op mutation for {name}"
+        batch_jobs.append({
+            "id": f"mut:{name}",
+            "file": str(kernel_path),
+            "no_cache": True,
+            "src_root": str(repo_root),
+            "fn": [fn_name],
+            "replacements": [{"path": str(kernel_path), "old": old_s, "new": new_s}],
+        })
+    manifest = "\n".join(json.dumps(j) for j in batch_jobs) + "\n"
+    rb = subprocess.run(
+        [sidra, "verify", "--batch", "--json", "--solver", z3_bin, "-"],
+        input=manifest,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    payload = json.loads(rb.stdout)
+    rows: dict[str, tuple[int, dict]] = {}
+    for item in payload.get("results", []):
+        rows[item["id"]] = (int(item["exit_code"]), item.get("result", item))
+    assert len(rows) == len(batch_jobs), f"batch row count mismatch ({len(rows)} vs {len(batch_jobs)}):\n{rb.stderr}"
+
+    ec_pos, d_pos = rows["pos"]
+    assert ec_pos == 0, f"route_kernel.sdr failed cold verify:\n{d_pos}"
+    assert d_pos["ok"] is True and d_pos["failed"] == 0 and d_pos["unknown"] == 0 and d_pos["proved"] >= 50, d_pos
+
+    for name, _fn_name, _old_s, _new_s in mutants:
+        ec_m, dm = rows[f"mut:{name}"]
+        assert ec_m == 1, f"route_kernel mutant {name} unexpectedly passed:\n{dm}"
+        assert dm["ok"] is False and dm["failed"] >= 1, (name, dm)
     return len(mutants)
 
 
@@ -977,6 +996,84 @@ pub verified def mulId(x: Int, y: Int): Int
         assert "QF_LIA" not in logged and "QF_UFLIA" not in logged, f"QF_LIA leaked to pinned bitwuzla:\n{logged}"
 
 
+def _check_batch_persistent_pool_reuse(sidra: str, z3_bin: str) -> None:
+    """Verify `sidra verify --batch` keeps the persistent `z3 -in` worker pool alive across
+    multiple batch jobs (never closing the session after job 1) and cleanly reaps it on exit."""
+    if os.name != "posix":
+        return
+
+    with tempfile.TemporaryDirectory(prefix="sidra_batch_pool_") as td:
+        tmp = Path(td)
+        inv_log = tmp / "z3_invocations.log"
+        pid_log = tmp / "z3_pids.log"
+        wrapper = tmp / "z3_pool_probe"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, sys
+args = sys.argv[1:]
+with open({str(inv_log)!r}, "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\\n")
+if "-in" in args:
+    with open({str(pid_log)!r}, "a", encoding="utf-8") as f:
+        f.write(str(os.getpid()) + "\\n")
+os.execv({z3_bin!r}, [{z3_bin!r}, *args])
+""", encoding="utf-8", newline="\n")
+        wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+
+        jobs = []
+        for idx, (ok_case, rhs) in enumerate([
+            (True, "x + 1"),
+            (True, "x + 2"),
+            (False, "x + 99"),
+            (True, "x + 4"),
+        ], start=1):
+            fp = str(tmp / f"job_{idx}.sdr")
+            src = (
+                f"pub verified def f{idx}(x: Int): Int\n"
+                f"    requires x >= 0 && x <= 1000\n"
+                f"    ensures r -> r == x + {idx}\n"
+                f"= {rhs}\n"
+            )
+            jobs.append({
+                "id": f"j{idx}",
+                "file": fp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": fp, "content": src}],
+            })
+        manifest = "\n".join(json.dumps(j) for j in jobs) + "\n"
+        env = _clean_cache_env(tmp / "cache", {"SIDRA_JOBS": "1"})
+        rb = subprocess.run(
+            [sidra, "verify", "--batch", "--json", "--solver", str(wrapper), "-"],
+            input=manifest,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert rb.returncode == 1, f"expected rc=1 (3 ok, 1 refuted), got {rb.returncode}:\n{rb.stdout}\n{rb.stderr}"
+        payload = json.loads(rb.stdout)
+        rows = {item["id"]: (int(item["exit_code"]), item.get("result", item)) for item in payload.get("results", [])}
+        assert rows["j1"][0] == 0 and rows["j2"][0] == 0 and rows["j3"][0] == 1 and rows["j4"][0] == 0, rows
+
+        invocations = [l.strip() for l in inv_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert invocations == ["--version", "-in -smt2"], (
+            f"expected strictly 1 version probe + 1 persistent `z3 -in` worker across 4 batch jobs, got: {invocations}"
+        )
+        pids = [int(l.strip()) for l in pid_log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(pids) == 1, pids
+        # Confirm `defer closeSolverSession` reaped the persistent `z3 -in` worker cleanly on exit.
+        import time
+        reaped = False
+        for _ in range(50):
+            try:
+                os.kill(pids[0], 0)
+            except ProcessLookupError:
+                reaped = True
+                break
+            time.sleep(0.02)
+        assert reaped, f"persistent z3 -in worker pid {pids[0]} still alive after `verify --batch` exited"
+
+
 def test_verify_wave1_smt_engine(sidra: str, z3_bin: str, repo_root: Path) -> None:
     n_muts = _check_route_kernel_mutants(sidra, z3_bin, repo_root)
     _check_bit_exact_twos_complement_and_coi(sidra, z3_bin)
@@ -987,9 +1084,10 @@ def test_verify_wave1_smt_engine(sidra: str, z3_bin: str, repo_root: Path) -> No
     _check_same_line_joined_sentinel_rejected(sidra)
     _check_persistent_poller_reuse_and_model_exchange(sidra, z3_bin)
     _check_bv_nia_fallback_and_pinned_bitwuzla(sidra, z3_bin)
+    _check_batch_persistent_pool_reuse(sidra, z3_bin)
     print(
         f"PASS [verify_wave1_smt_engine]: route_kernel mutants ({n_muts}) + bit-exact QF_LIA/QF_NIA wraparound "
-        f"+ COI UF congruence/BV-fallback + Tseitin protocol + z3 -in pool Poller/sentinel/stderr/cap + BV->NIA fallback verified"
+        f"+ COI UF congruence/BV-fallback + Tseitin protocol + z3 -in pool Poller/sentinel/stderr/cap/batch-reuse + BV->NIA fallback verified"
     )
 
 

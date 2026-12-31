@@ -88,6 +88,159 @@ def run(
     return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, env=env, cwd=cwd, timeout=timeout)
 
 
+def _chunk_list(items: list, chunk_size: int) -> list[list]:
+    if chunk_size <= 0:
+        return [items] if items else []
+    return [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
+
+
+def _make_batch_mutation(path: Path, base_text: str, old_s: str, new_s: str, label: str) -> dict:
+    """Build an in-memory `replacements` (exact single match) or `overlays` (first-match) spec."""
+    cnt = base_text.count(old_s)
+    assert cnt >= 1, f"mutant anchor not found for {label}"
+    p_str = str(path)
+    if cnt == 1:
+        return {"replacements": [{"path": p_str, "old": old_s, "new": new_s}]}
+    return {"overlays": [{"path": p_str, "content": base_text.replace(old_s, new_s, 1)}]}
+
+
+def _proto_priority_fn_field(base_text: str, old_s: str) -> dict:
+    """Return `{\"fn\": [step_fn]}` when `old_s` lies inside a `protocolStep_<op>` definition.
+
+    Used as an inductive-step action-ordering hint (`--protocol --induction --fn ...`) so the
+    mutated action is checked first while still checking all remaining actions if it passes.
+    """
+    idx = base_text.find(old_s)
+    if idx < 0:
+        return {}
+    matches = list(re.finditer(r"^\s*(?:pub\s+)?(?:verified\s+)?def\s+([A-Za-z0-9_]+)\s*\(", base_text[:idx], re.M))
+    if matches and matches[-1].group(1).startswith("protocolStep_"):
+        return {"fn": [matches[-1].group(1)]}
+    return {}
+
+
+def _apply_cli_flags_to_batch_job(job: dict, flags: list[str]) -> dict:
+    """Translate standard `sidra verify` CLI flag list into JSONL batch job fields."""
+    out = dict(job)
+    fns: list[str] = list(out.get("fn", []))
+    equivs: list[str] = list(out.get("equiv", []))
+    allow_unwired: list[str] = list(out.get("allow_unwired", []))
+    i = 0
+    while i < len(flags):
+        a = flags[i]
+        if a == "--fn" and i + 1 < len(flags):
+            fns.append(flags[i + 1])
+            i += 2
+        elif a == "--equiv" and i + 1 < len(flags):
+            equivs.append(flags[i + 1])
+            i += 2
+        elif a == "--allow-unwired" and i + 1 < len(flags):
+            allow_unwired.append(flags[i + 1])
+            i += 2
+        elif a.startswith("--allow-unwired="):
+            allow_unwired.append(a.split("=", 1)[1])
+            i += 1
+        elif a == "--src-root" and i + 1 < len(flags):
+            out["src_root"] = flags[i + 1]
+            i += 2
+        elif a == "--timeout" and i + 1 < len(flags):
+            out["timeout"] = int(flags[i + 1])
+            i += 2
+        elif a == "--steps" and i + 1 < len(flags):
+            out["steps"] = int(flags[i + 1])
+            i += 2
+        elif a == "--bound-adt" and i + 1 < len(flags):
+            out["bound_adt"] = int(flags[i + 1])
+            i += 2
+        elif a == "--float-model" and i + 1 < len(flags):
+            out["float_model"] = flags[i + 1]
+            i += 2
+        elif a == "--freestanding":
+            out["freestanding"] = True
+            i += 1
+        elif a == "--no-project":
+            out["no_project"] = True
+            i += 1
+        elif a == "--no-cache":
+            out["no_cache"] = True
+            i += 1
+        elif a == "--no-implicit":
+            out["no_implicit"] = True
+            i += 1
+        elif a == "--protocol":
+            out["protocol"] = True
+            i += 1
+        elif a == "--induction":
+            out["induction"] = True
+            i += 1
+        elif a == "--no-vacuity":
+            out["no_vacuity"] = True
+            i += 1
+        elif a == "--all":
+            out["all"] = True
+            i += 1
+        elif a == "--check-wired":
+            out["check_wired"] = True
+            i += 1
+        elif a == "--allow-pub-unwired":
+            out["allow_pub_unwired"] = True
+            i += 1
+        else:
+            raise ValueError(f"Unsupported verify CLI flag for batch job: {a!r} in {flags!r}")
+    if fns:
+        out["fn"] = fns
+    if equivs:
+        out["equiv"] = equivs
+    if allow_unwired:
+        out["allow_unwired"] = allow_unwired
+    return out
+
+
+def _run_verify_batch(
+    sidra: str,
+    z3_bin: str,
+    jobs: list[dict],
+    *,
+    common_flags: list[str] | None = None,
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> dict[str, tuple[int, dict]]:
+    """Run multiple `sidra verify` jobs in one process via `sidra verify --batch --json -`."""
+    assert jobs, "_run_verify_batch requires at least one job"
+    cmd = [sidra, "verify", "--batch", "--json", "--solver", z3_bin]
+    c_flags = list(common_flags or [])
+    if "--timeout" not in c_flags:
+        cmd.extend(["--timeout", "15000"])
+    cmd.extend(c_flags)
+    cmd.append("-")
+    manifest = "\n".join(json.dumps(j, separators=(",", ":")) for j in jobs) + "\n"
+    r = subprocess.run(
+        cmd,
+        input=manifest,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=cwd,
+        timeout=timeout,
+    )
+    assert r.stdout.strip().startswith("{"), (
+        f"verify --batch produced non-JSON output (rc={r.returncode}):\nstdout:\n{r.stdout[:2000]}\nstderr:\n{r.stderr[:2000]}"
+    )
+    payload = json.loads(r.stdout)
+    assert payload.get("batch") is True and payload.get("total") == len(jobs), (
+        f"verify --batch summary mismatch: expected total={len(jobs)}, got {payload}"
+    )
+    results = payload.get("results", [])
+    assert len(results) == len(jobs), f"verify --batch results length mismatch: {len(results)} != {len(jobs)}"
+    out: dict[str, tuple[int, dict]] = {}
+    for item in results:
+        jid = item["id"]
+        assert jid not in out, f"duplicate verify --batch job id: {jid}"
+        out[jid] = (int(item["exit_code"]), item["result"])
+    return out
+
+
 def fn_ir_block(ir_text: str, fn_name: str) -> str:
     start = -1
     for marker in (f"@__sdr_fn_{fn_name}(", f"@\"__sdr_fn_{fn_name}\"(", f"@{fn_name}("):
@@ -1100,40 +1253,57 @@ def _submit_d1_tasks(
         }
         missing_vdefs = sorted(src_vdefs - verified_file_fns)
         assert not missing_vdefs, f"D1 whole-repo auto-discovery missed verified defs: {missing_vdefs}"
+        core_resolved = str((repo_root / "src" / "core.sdr").resolve())
+        for oz_fn in ("coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"):
+            assert (core_resolved, oz_fn) in verified_file_fns, f"Core -Oz kernel `{oz_fn}` missing from whole-repo --check-wired proof"
         print(f"PASS [d1_whole_repo_wired]: {repo_json['proved']} obligations proved across {repo_json['functions']} src/ kernels (0 orphans)")
 
-    def _d1_spec_helper_batch(sh_path: Path, sh_fns: list[str], min_obs: int) -> None:
-        sh_args: list[str] = []
-        for fn_nm in sh_fns:
-            sh_args.extend(["--fn", fn_nm])
-        r_sh = run(
-            [sidra_abs, "verify", "--json", "--solver", z3_bin, *sh_args, str(sh_path)],
-            cwd=repo_root,
-        )
-        assert r_sh.returncode == 0, f"D1 spec helper batch {sh_path.name} failed:\n{r_sh.stdout}\n{r_sh.stderr}"
-        sh_json = json.loads(r_sh.stdout)
-        assert (
-            sh_json["ok"] is True
-            and sh_json["failed"] == 0
-            and sh_json["unknown"] == 0
-            and sh_json["functions"] == len(sh_fns)
-            and sh_json["proved"] >= min_obs
-        ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
+    def _d1_spec_helper_group(items: list[tuple[Path, list[str], int]]) -> None:
+        jobs = [
+            {"id": f"sh:{idx}:{sh_path.name}", "file": str(sh_path), "fn": sh_fns}
+            for idx, (sh_path, sh_fns, _min_obs) in enumerate(items)
+        ]
+        res = _run_verify_batch(sidra_abs, z3_bin, jobs, cwd=repo_root)
+        for idx, (sh_path, sh_fns, min_obs) in enumerate(items):
+            ec, sh_json = res[f"sh:{idx}:{sh_path.name}"]
+            assert ec == 0, f"D1 spec helper batch {sh_path.name} failed:\n{sh_json}"
+            assert (
+                sh_json["ok"] is True
+                and sh_json["failed"] == 0
+                and sh_json["unknown"] == 0
+                and sh_json["functions"] == len(sh_fns)
+                and sh_json["proved"] >= min_obs
+            ), f"D1 unexpected spec helper summary for {sh_path.name}: {sh_json}"
 
     def _d1_tv_wired_and_fn_filter() -> None:
-        r_tv_wired = run(
+        res = _run_verify_batch(
+            sidra_abs,
+            z3_bin,
             [
-                sidra_abs, "verify", "--check-wired", "--no-project",
-                "--src-root", str(repo_root / "tools"),
-                "--json", "--solver", z3_bin,
-                str(repo_root / "tools" / "ir_stack_verify.sdr"),
+                {
+                    "id": "tv_wired",
+                    "file": str(repo_root / "tools" / "ir_stack_verify.sdr"),
+                    "check_wired": True,
+                    "no_project": True,
+                    "src_root": str(repo_root / "tools"),
+                },
+                {
+                    "id": "diag_clamp",
+                    "file": str(repo_root / "src" / "diag.sdr"),
+                    "src_root": str(repo_root / "src"),
+                    "fn": ["clampOffset"],
+                },
+                {
+                    "id": "diag_miss",
+                    "file": str(repo_root / "src" / "diag.sdr"),
+                    "src_root": str(repo_root / "src"),
+                    "fn": ["definitely_not_a_real_fn_xyz"],
+                },
             ],
             cwd=repo_root,
         )
-        assert r_tv_wired.returncode == 0, (
-            f"D1 tools/ir_stack_verify.sdr --check-wired failed:\n{r_tv_wired.stdout}\n{r_tv_wired.stderr}"
-        )
-        tv_wired_json = json.loads(r_tv_wired.stdout)
+        ec_tv, tv_wired_json = res["tv_wired"]
+        assert ec_tv == 0, f"D1 tools/ir_stack_verify.sdr --check-wired failed:\n{tv_wired_json}"
         assert (
             tv_wired_json["ok"] is True
             and tv_wired_json["check_wired"] is True
@@ -1145,18 +1315,11 @@ def _submit_d1_tasks(
             and tv_wired_json["proved"] >= 32
         ), f"D1 unexpected ir_stack_verify summary: {tv_wired_json}"
 
-        r_vk_sub = run([
-            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root / "src"),
-            "--fn", "clampOffset", str(repo_root / "src" / "diag.sdr"),
-        ])
-        assert r_vk_sub.returncode == 0, f"D1 --fn clampOffset failed:\n{r_vk_sub.stdout}\n{r_vk_sub.stderr}"
-        vk_sub_json = json.loads(r_vk_sub.stdout)
+        ec_sub, vk_sub_json = res["diag_clamp"]
+        assert ec_sub == 0, f"D1 --fn clampOffset failed:\n{vk_sub_json}"
         assert vk_sub_json["ok"] is True and vk_sub_json["functions"] == 1 and vk_sub_json["proved"] >= 1
-        r_vk_miss = run([
-            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root / "src"),
-            "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
-        ])
-        assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
+        ec_miss, vk_miss_json = res["diag_miss"]
+        assert ec_miss != 0, f"D1 --fn nonexistent should fail, got 0:\n{vk_miss_json}"
         print(f"PASS [d1_tv_wired]: {tv_wired_json['proved']} obligations proved across {tv_wired_json['functions']} tools/ir_stack_verify kernels (0 orphans)")
 
     def _d1_conc() -> None:
@@ -1199,39 +1362,49 @@ def _submit_d1_tasks(
     def _d1_pco_theorems() -> None:
         pco_thms = repo_root / "verify" / "pco_soundness_theorems.sdr"
         assert pco_thms.exists(), f"Missing {pco_thms}"
-        r_pco = run([
-            sidra, "verify", "--json", "--solver", z3_bin,
-            "--src-root", str(repo_root),
-            "--fn", "pcoSubConstStrictlyLtSound64", "--fn", "pcoSubConstStrictlyLtSound32",
-            "--fn", "pcoDivLoweringUnsignedSound64", "--fn", "pcoIntervalRangeMetaSound64",
-            "--fn", "pcoShadowedLocalNeverMapsToParam", "--fn", "pcoFloatNanIsolation",
-            "--fn", "pcoMatchArmNestedAndGuardSound",
-            "--fn", "pcoTotalPureFailClosedSound", "--fn", "pcoCorePurityUpgradeSound",
-            "--fn", "pcoDceSound", "--fn", "pcoLlvmAttrPlansSound",
-            "--fn", "pcoPeFloatIsolationSound", "--fn", "pcoPeDivRemSound64",
-            "--fn", "pcoPeDivRemSound32", "--fn", "pcoPeShiftBoundsSound",
-            "--fn", "pcoPeBudgetMonotoneSound", "--fn", "pcoPeEvalInt64DivRemSound",
-            "--fn", "pcoPeEvalInt64ShiftSound",
-            str(pco_thms),
-        ])
-        assert r_pco.returncode == 0, f"D1 pco_soundness_theorems failed:\n{r_pco.stdout}\n{r_pco.stderr}"
-        pco_json = json.loads(r_pco.stdout)
-        assert pco_json["ok"] is True and pco_json["failed"] == 0 and pco_json["unknown"] == 0 and pco_json["proved"] >= 22, pco_json
         pco_equiv = repo_root / "verify" / "pco_l34_equiv.sdr"
         assert pco_equiv.exists(), f"Missing {pco_equiv}"
-        r_eq = run([
-            sidra, "verify", "--json", "--solver", z3_bin,
-            "--src-root", str(repo_root),
-            "--equiv", "peEvalDivSafeImpl=peEvalDivSafeSpec",
-            "--equiv", "peEvalRemSafeImpl=peEvalRemSafeSpec",
-            "--equiv", "peEvalShiftMaskImpl=peEvalShiftMaskSpec",
-            "--equiv", "clampRangeFast0_100=clampRangeSpec0_100",
-            "--equiv", "safeDivPairConstFoldFast=safeDivPairConstFoldSpec",
-            "--equiv", "optScoreConstFast=optScoreConstSpec",
-            str(pco_equiv),
-        ])
-        assert r_eq.returncode == 0, f"D1 pco_l34_equiv failed:\n{r_eq.stdout}\n{r_eq.stderr}"
-        eq_json = json.loads(r_eq.stdout)
+        res = _run_verify_batch(
+            sidra,
+            z3_bin,
+            [
+                {
+                    "id": "pco_theorems",
+                    "file": str(pco_thms),
+                    "src_root": str(repo_root),
+                    "fn": [
+                        "pcoSubConstStrictlyLtSound64", "pcoSubConstStrictlyLtSound32",
+                        "pcoDivLoweringUnsignedSound64", "pcoIntervalRangeMetaSound64",
+                        "pcoShadowedLocalNeverMapsToParam", "pcoFloatNanIsolation",
+                        "pcoMatchArmNestedAndGuardSound",
+                        "pcoTotalPureFailClosedSound", "pcoCorePurityUpgradeSound",
+                        "pcoDceSound", "pcoLlvmAttrPlansSound",
+                        "pcoPeFloatIsolationSound", "pcoPeDivRemSound64",
+                        "pcoPeDivRemSound32", "pcoPeShiftBoundsSound",
+                        "pcoPeBudgetMonotoneSound", "pcoPeEvalInt64DivRemSound",
+                        "pcoPeEvalInt64ShiftSound",
+                    ],
+                },
+                {
+                    "id": "pco_equiv",
+                    "file": str(pco_equiv),
+                    "src_root": str(repo_root),
+                    "equiv": [
+                        "peEvalDivSafeImpl=peEvalDivSafeSpec",
+                        "peEvalRemSafeImpl=peEvalRemSafeSpec",
+                        "peEvalShiftMaskImpl=peEvalShiftMaskSpec",
+                        "clampRangeFast0_100=clampRangeSpec0_100",
+                        "safeDivPairConstFoldFast=safeDivPairConstFoldSpec",
+                        "optScoreConstFast=optScoreConstSpec",
+                    ],
+                },
+            ],
+        )
+        ec_pco, pco_json = res["pco_theorems"]
+        assert ec_pco == 0, f"D1 pco_soundness_theorems failed:\n{pco_json}"
+        assert pco_json["ok"] is True and pco_json["failed"] == 0 and pco_json["unknown"] == 0 and pco_json["proved"] >= 22, pco_json
+        ec_eq, eq_json = res["pco_equiv"]
+        assert ec_eq == 0, f"D1 pco_l34_equiv failed:\n{eq_json}"
         assert eq_json["ok"] is True and eq_json["failed"] == 0 and eq_json["unknown"] == 0 and eq_json["proved"] >= 6, eq_json
 
     def _d1_pat_binds_target() -> None:
@@ -1246,100 +1419,135 @@ def _submit_d1_tasks(
 
     def _d1_run_protocol(p_name: str, p_path: Path, extra_cli: list[str], also_check_no_vac: bool = False) -> None:
         assert p_path.exists(), f"Missing {p_path}"
-        r_pr = run([
-            sidra, "verify", "--no-project", *extra_cli,
-            "--protocol", "--induction",
-            "--json", "--solver", z3_bin, str(p_path),
-        ])
-        assert r_pr.returncode == 0, f"D1 {p_name} verify failed:\n{r_pr.stdout}\n{r_pr.stderr}"
-        pr_json = json.loads(r_pr.stdout)
+        base_job = _apply_cli_flags_to_batch_job(
+            {
+                "id": f"{p_name}:vac",
+                "file": str(p_path),
+                "no_project": True,
+                "protocol": True,
+                "induction": True,
+            },
+            extra_cli,
+        )
+        jobs = [base_job]
+        if also_check_no_vac:
+            nv_job = dict(base_job)
+            nv_job["id"] = f"{p_name}:no_vac"
+            nv_job["no_vacuity"] = True
+            jobs.append(nv_job)
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        ec_pr, pr_json = res[f"{p_name}:vac"]
+        assert ec_pr == 0, f"D1 {p_name} verify failed:\n{pr_json}"
         assert pr_json["ok"] is True and pr_json["failed"] == 0 and pr_json["unknown"] == 0, pr_json
         assert pr_json["obligations"][0]["reason"] == "protocol_proved_inductive", pr_json
         assert pr_json["vacuity_checked"] is True and pr_json["vacuous_actions"] == [], pr_json
         if also_check_no_vac:
-            r_nv = run([
-                sidra, "verify", "--no-project", *extra_cli,
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(p_path),
-            ])
-            assert r_nv.returncode == 0, f"D1 {p_name} --no-vacuity failed:\n{r_nv.stdout}\n{r_nv.stderr}"
-            nv_json = json.loads(r_nv.stdout)
+            ec_nv, nv_json = res[f"{p_name}:no_vac"]
+            assert ec_nv == 0, f"D1 {p_name} --no-vacuity failed:\n{nv_json}"
             assert nv_json["ok"] is True and nv_json["vacuity_checked"] is False and nv_json["vacuous_actions"] == [], nv_json
 
-    def _d1_run_inline_mutant(km_name: str, km_src: str, extra_cli: list[str] | None = None) -> None:
-        with tempfile.TemporaryDirectory(prefix=f"sidra_km_{km_name}_") as td:
-            km_p = Path(td) / f"km_{km_name}.sdr"
-            km_p.write_text(km_src, encoding="utf-8", newline="\n")
-            r_km = run([sidra, "verify", "--no-project", "--no-cache", *(extra_cli or []), "--json", "--solver", z3_bin, str(km_p)])
-            assert r_km.returncode != 0, f"D1 kernel mutant {km_name} unexpectedly passed:\n{r_km.stdout}\n{r_km.stderr}"
-            d_km = json.loads(r_km.stdout)
-            assert d_km["ok"] is False and d_km["failed"] >= 1, (km_name, d_km)
+    def _d1_run_inline_mutant_batch(items: list[tuple[str, str]]) -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_km_batch_") as td:
+            td_p = Path(td)
+            jobs = []
+            for km_name, km_src in items:
+                km_p = str(td_p / f"km_{km_name}.sdr")
+                jobs.append({
+                    "id": km_name,
+                    "file": km_p,
+                    "no_project": True,
+                    "no_cache": True,
+                    "overlays": [{"path": km_p, "content": km_src}],
+                })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for km_name, _km_src in items:
+                ec, d_km = res[km_name]
+                assert ec != 0, f"D1 kernel mutant {km_name} unexpectedly passed:\n{d_km}"
+                assert d_km["ok"] is False and d_km["failed"] >= 1, (km_name, d_km)
 
-    def _d1_run_proto_mutant(
-        p_name: str,
-        p_base: str,
-        mname: str,
-        old_s: str,
-        new_s: str,
-        extra_cli: list[str],
-        ok_reasons: tuple[str, ...],
+    def _d1_run_proto_mutant_batch(
+        items: list[tuple[str, Path, str, str, str, str, list[str], tuple[str, ...]]]
     ) -> None:
-        assert old_s in p_base, f"{p_name} mutant anchor not found for {mname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_pm_{mname}_") as td:
-            mp = Path(td) / f"{mname}.sdr"
-            mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                *extra_cli,
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"{p_name} mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+        jobs = []
+        for p_name, p_path, p_base, mname, old_s, new_s, extra_cli, _ok_reasons in items:
+            mut = _make_batch_mutation(p_path, p_base, old_s, new_s, f"{p_name}:{mname}")
+            job = _apply_cli_flags_to_batch_job(
+                {
+                    "id": mname,
+                    "file": str(p_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                    **_proto_priority_fn_field(p_base, old_s),
+                    **mut,
+                },
+                extra_cli,
+            )
+            jobs.append(job)
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for p_name, _p_path, _p_base, mname, _old_s, _new_s, _extra_cli, ok_reasons in items:
+            ec, dm = res[mname]
+            assert ec == 1, f"{p_name} mutant {mname} unexpectedly passed:\n{dm}"
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in ok_reasons, (mname, dm)
 
-    def _d1_run_tv_kernel_mutant(tv_kernel_base: str, tv_proto_base: str, kmname: str, kold: str, knew: str) -> None:
-        assert kold in tv_kernel_base, f"TV kernel mutant anchor not found for {kmname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_tvk_{kmname}_") as td:
-            km_root = Path(td)
-            (km_root / "tools" / "ir_stack_verify").mkdir(parents=True, exist_ok=True)
-            (km_root / "verify").mkdir(parents=True, exist_ok=True)
-            (km_root / "tools" / "ir_stack_verify" / "kernel.sdr").write_text(
-                tv_kernel_base.replace(kold, knew, 1), encoding="utf-8", newline="\n"
-            )
-            km_proto = km_root / "verify" / "stack_lifetime_tv_protocol.sdr"
-            km_proto.write_text(tv_proto_base, encoding="utf-8", newline="\n")
-            rkm = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(km_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(km_proto),
-            ])
-            assert rkm.returncode == 1, f"TV kernel mutant {kmname} unexpectedly passed:\n{rkm.stdout}\n{rkm.stderr}"
-            dkm = json.loads(rkm.stdout)
+    def _d1_run_tv_kernel_mutant_batch(
+        tv_kernel_path: Path, tv_kernel_base: str, tv_proto_path: Path, items: list[tuple[str, str, str]]
+    ) -> None:
+        jobs = []
+        for kmname, kold, knew in items:
+            mut = _make_batch_mutation(tv_kernel_path, tv_kernel_base, kold, knew, f"tv_kmut:{kmname}")
+            jobs.append({
+                "id": kmname,
+                "file": str(tv_proto_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+                **mut,
+            })
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for kmname, _kold, _knew in items:
+            ec, dkm = res[kmname]
+            assert ec == 1, f"TV kernel mutant {kmname} unexpectedly passed:\n{dkm}"
             assert dkm["ok"] is False and dkm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (kmname, dkm)
 
-    def _d1_run_file_mutant(mname: str, mpath: Path, old_s: str, new_s: str, mflags: list[str]) -> None:
-        msrc = mpath.read_text(encoding="utf-8")
-        assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_fm_{mname}_") as td:
-            mp = Path(td) / f"{mname}_{mpath.name}"
-            mp.write_text(msrc.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--no-cache", "--json", "--solver", z3_bin,
-                "--src-root", str(repo_root), *mflags, str(mp),
-            ])
-            assert rm.returncode != 0, f"w2a mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+    def _d1_run_file_mutant_batch(items: list[tuple[str, Path, str, str, list[str]]]) -> None:
+        base_cache: dict[Path, str] = {}
+        jobs = []
+        for mname, mpath, old_s, new_s, mflags in items:
+            msrc = base_cache.get(mpath)
+            if msrc is None:
+                msrc = mpath.read_text(encoding="utf-8")
+                base_cache[mpath] = msrc
+            assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
+            job = _apply_cli_flags_to_batch_job(
+                {
+                    "id": mname,
+                    "file": str(mpath),
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "replacements": [{"path": str(mpath), "old": old_s, "new": new_s}],
+                },
+                mflags,
+            )
+            jobs.append(job)
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for mname, _mpath, _old_s, _new_s, _mflags in items:
+            ec, dm = res[mname]
+            assert ec != 0, f"w2a mutant {mname} unexpectedly passed:\n{dm}"
             assert dm["ok"] is False and dm["failed"] > 0, (mname, dm)
 
+    inline_pre_mutants: list[tuple[str, str]] = []
     rel = (repo_root / "src/core/facts/rel.sdr").read_text(encoding="utf-8")
     slack = rel[rel.index("pub verified def initialStrictSlack("):].split("\n\n", 1)[0]
     assert slack.count("else (0 - off) - 1") == 1
-    futs.append(pool.submit(_d1_run_inline_mutant, "reverse_index_slack",
-                            slack.replace("else (0 - off) - 1", "else 0 - off")))
+    inline_pre_mutants.append(("reverse_index_slack", slack.replace("else (0 - off) - 1", "else 0 - off")))
 
     state_src = (repo_root / "src/ast/state_for.sdr").read_text(encoding="utf-8")
     for label, old, new in [
@@ -1357,7 +1565,7 @@ def _submit_d1_tasks(
         ("state_slot_barrier_tail", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
     ]:
         assert state_src.count(old) == 1, f"anchor count!=1 for {label}"
-        futs.append(pool.submit(_d1_run_inline_mutant, label, state_src.replace(old, new, 1)))
+        inline_pre_mutants.append((label, state_src.replace(old, new, 1)))
 
     loops_src = (repo_root / "src/core/facts/loops.sdr").read_text(encoding="utf-8")
     loops_bound_block = loops_src[loops_src.index("pub data InitBoundRole {"):loops_src.index("def findLenOwnerArrId(")]
@@ -1367,7 +1575,7 @@ def _submit_d1_tasks(
         ("dec_rel_ignores_step_safe", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (step >= 1) IbtUpperOnly else IbtNone,"),
     ]:
         assert loops_bound_block.count(old) == 1, f"anchor count!=1 for {label}"
-        futs.append(pool.submit(_d1_run_inline_mutant, label, loops_bound_block.replace(old, new, 1)))
+        inline_pre_mutants.append((label, loops_bound_block.replace(old, new, 1)))
 
     solver_src = (repo_root / "src/verify/solver.sdr").read_text(encoding="utf-8")
     entry_block = solver_src[solver_src.index("pub data LoopEntryEdgeAction {"):solver_src.index("pub data JoinIncoming {")]
@@ -1383,16 +1591,19 @@ def _submit_d1_tasks(
         ("container_merge_ignores_map_dom", "let domAct = if (!hasDom || domAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let domAct = if (!hasDom || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
     ]:
         assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
-        futs.append(pool.submit(_d1_run_inline_mutant, label, entry_block.replace(old, new, 1)))
+        inline_pre_mutants.append((label, entry_block.replace(old, new, 1)))
 
-    # Submit heaviest positive D1 jobs first (LPT order)
-    futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=245))
-    futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=60))
-    futs.append(pool.submit(_d1_pco_theorems, name="d1_pco_theorems", weight=20))
-    futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=30))
-    futs.append(pool.submit(_d1_conc, name="d1_conc", weight=20))
-    futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=15))
-    for sh_path, sh_fns, min_obs in [
+    for idx, chunk in enumerate(_chunk_list(inline_pre_mutants, 13), start=1):
+        futs.append(pool.submit(_d1_run_inline_mutant_batch, chunk, name=f"d1_inline_muts:pre_{idx}", weight=9))
+
+    # Submit heaviest positive D1 jobs first (LPT order; weights calibrated to cold-run timings)
+    futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=78))
+    futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=21))
+    futs.append(pool.submit(_d1_pco_theorems, name="d1_pco_theorems", weight=2))
+    futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=3))
+    futs.append(pool.submit(_d1_conc, name="d1_conc", weight=2))
+    futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=5))
+    spec_helper_items = [
         (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
         (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError", "stateChildPolicy"], 16),
         (repo_root / "src/verify/solver.sdr", [
@@ -1453,8 +1664,10 @@ def _submit_d1_tasks(
             "rcDropDescChildPolicy", "rcDescCanUseFlatSharedName", "rcFlatWalkStepBudget",
             "rcDescEntryCanReuse",
         ], 23),
-    ]:
-        futs.append(pool.submit(_d1_spec_helper_batch, sh_path, sh_fns, min_obs))
+    ]
+    _sh_weights = {1: 17, 2: 12, 3: 2, 4: 3}
+    for idx, chunk in enumerate(_chunk_list(spec_helper_items, 4), start=1):
+        futs.append(pool.submit(_d1_spec_helper_group, chunk, name=f"d1_spec_helpers:batch_{idx}", weight=_sh_weights.get(idx, 8)))
 
     conc_rt_root = repo_root / "runtime" / "src"
     tv_proto_path = repo_root / "verify" / "stack_lifetime_tv_protocol.sdr"
@@ -1468,6 +1681,18 @@ def _submit_d1_tasks(
     purity_scc_proto_path = repo_root / "verify" / "purity_scc_protocol.sdr"
     pco_arg_eval_proto_path = repo_root / "verify" / "pco_arg_eval_protocol.sdr"
 
+    _proto_weights = {
+        "loop_entry_protocol": 11,
+        "join_param_phase_protocol": 9,
+        "pco_arg_eval_protocol": 7,
+        "stack_lifetime_tv_protocol": 7,
+        "wiring_cfa_protocol": 3,
+        "conc_actor_lifecycle_protocol": 3,
+        "wiring_cfa_fields_protocol": 2,
+        "purity_scc_protocol": 2,
+        "frontend_cas_protocol": 2,
+        "single_flight_protocol": 2,
+    }
     for p_name, p_path, extra_cli, also_nv in [
         ("stack_lifetime_tv_protocol", tv_proto_path, ["--src-root", str(repo_root)], False),
         ("conc_actor_lifecycle_protocol", conc_proto_path, ["--freestanding", "--src-root", str(conc_rt_root), "--steps", "3"], False),
@@ -1480,7 +1705,7 @@ def _submit_d1_tasks(
         ("purity_scc_protocol", purity_scc_proto_path, ["--src-root", str(repo_root / "src")], True),
         ("pco_arg_eval_protocol", pco_arg_eval_proto_path, ["--src-root", str(repo_root / "src"), "--steps", "3"], True),
     ]:
-        futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=25))
+        futs.append(pool.submit(_d1_run_protocol, p_name, p_path, extra_cli, also_nv, name=f"d1_proto:{p_name}", weight=_proto_weights.get(p_name, 5)))
 
     if not run_mutants:
         return futs
@@ -1604,8 +1829,7 @@ def _submit_d1_tasks(
             "def main(): Void = ()\n",
         ),
     ]
-    for km_name, km_src in kernel_mutants:
-        futs.append(pool.submit(_d1_run_inline_mutant, km_name, km_src))
+    futs.append(pool.submit(_d1_run_inline_mutant_batch, kernel_mutants, name="d1_inline_muts:kernel_1", weight=2))
 
     std_proto_reasons = ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant")
 
@@ -1642,10 +1866,14 @@ def _submit_d1_tasks(
             "def protocolStep_closureUse(s: TvProtoState): TvProtoState\n    requires !s.exitedClean && s.staticKind == SkLive\n= match ErrOk {",
         ),
     ]
-    for mname, old_s, new_s in tv_proto_mutants:
-        futs.append(pool.submit(_d1_run_proto_mutant, "stack_lifetime_tv", tv_proto_base, mname, old_s, new_s, ["--src-root", str(repo_root)], std_proto_reasons))
+    tv_proto_batch = [
+        ("stack_lifetime_tv", tv_proto_path, tv_proto_base, mname, old_s, new_s, ["--src-root", str(repo_root)], std_proto_reasons)
+        for mname, old_s, new_s in tv_proto_mutants
+    ]
+    futs.append(pool.submit(_d1_run_proto_mutant_batch, tv_proto_batch, name="d1_proto_muts:stack_lifetime_tv", weight=5))
 
-    tv_kernel_base = (repo_root / "tools" / "ir_stack_verify" / "kernel.sdr").read_text(encoding="utf-8")
+    tv_kernel_path = repo_root / "tools" / "ir_stack_verify" / "kernel.sdr"
+    tv_kernel_base = tv_kernel_path.read_text(encoding="utf-8")
     tv_kernel_mutants = [
         (
             "tv_kmut_lt_start_size_valid",
@@ -1750,8 +1978,10 @@ def _submit_d1_tasks(
             "= ErrOk",
         ),
     ]
-    for kmname, kold, knew in tv_kernel_mutants:
-        futs.append(pool.submit(_d1_run_tv_kernel_mutant, tv_kernel_base, tv_proto_base, kmname, kold, knew))
+    futs.append(pool.submit(
+        _d1_run_tv_kernel_mutant_batch, tv_kernel_path, tv_kernel_base, tv_proto_path, tv_kernel_mutants,
+        name="d1_proto_muts:tv_kernel", weight=5,
+    ))
 
     w5a_proto_specs = [
         (
@@ -1777,10 +2007,12 @@ def _submit_d1_tasks(
             ],
         ),
     ]
+    w5a_proto_batch = []
     for p_name, p_path, p_extra_cli, p_mutants in w5a_proto_specs:
         p_base = p_path.read_text(encoding="utf-8")
         for mname, old_s, new_s in p_mutants:
-            futs.append(pool.submit(_d1_run_proto_mutant, p_name, p_base, mname, old_s, new_s, p_extra_cli, std_proto_reasons))
+            w5a_proto_batch.append((p_name, p_path, p_base, mname, old_s, new_s, p_extra_cli, std_proto_reasons))
+    futs.append(pool.submit(_d1_run_proto_mutant_batch, w5a_proto_batch, name="d1_proto_muts:conc_actor", weight=3))
 
     cfa_proto_specs = [
         (
@@ -1896,31 +2128,36 @@ def _submit_d1_tasks(
             ],
         ),
     ]
+    cfa_proto_batch = []
     for c_name, c_path, c_mutants in cfa_proto_specs:
         c_base = c_path.read_text(encoding="utf-8")
         for mname, old_s, new_s in c_mutants:
-            futs.append(pool.submit(_d1_run_proto_mutant, c_name, c_base, mname, old_s, new_s, ["--src-root", str(repo_root / "src")], std_proto_reasons))
+            cfa_proto_batch.append((c_name, c_path, c_base, mname, old_s, new_s, ["--src-root", str(repo_root / "src")], std_proto_reasons))
+    futs.append(pool.submit(_d1_run_proto_mutant_batch, cfa_proto_batch, name="d1_proto_muts:wiring_cfa", weight=2))
 
     jp_base = jp_proto.read_text(encoding="utf-8")
     jp_reasons = ("inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant", "protocol_step_error")
-    for mname, old_s, new_s in [
-        (
-            "jp_finish_drop_shadow_guard",
-            "    requires s.jpesPhase == JppPreShadowing && s.jpesShadowed == s.jpesTotal && s.jpesInvarAliases == 0",
-            "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases == 0",
-        ),
-        (
-            "jp_record_alias_in_preshadow",
-            "    requires joinPhaseCanAliasInvar(s, true, true, true, true, true)",
-            "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases < s.jpesTotal",
-        ),
-        (
-            "jp_freeze_in_preshadow",
-            "    requires s.jpesPhase == JppInvarResolving && s.jpesShadowed == s.jpesTotal",
-            "    requires s.jpesPhase == JppPreShadowing",
-        ),
-    ]:
-        futs.append(pool.submit(_d1_run_proto_mutant, "join_param_phase", jp_base, mname, old_s, new_s, ["--src-root", str(repo_root)], jp_reasons))
+    jp_proto_batch = [
+        ("join_param_phase", jp_proto, jp_base, mname, old_s, new_s, ["--src-root", str(repo_root)], jp_reasons)
+        for mname, old_s, new_s in [
+            (
+                "jp_finish_drop_shadow_guard",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesShadowed == s.jpesTotal && s.jpesInvarAliases == 0",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases == 0",
+            ),
+            (
+                "jp_record_alias_in_preshadow",
+                "    requires joinPhaseCanAliasInvar(s, true, true, true, true, true)",
+                "    requires s.jpesPhase == JppPreShadowing && s.jpesInvarAliases < s.jpesTotal",
+            ),
+            (
+                "jp_freeze_in_preshadow",
+                "    requires s.jpesPhase == JppInvarResolving && s.jpesShadowed == s.jpesTotal",
+                "    requires s.jpesPhase == JppPreShadowing",
+            ),
+        ]
+    ]
+    futs.append(pool.submit(_d1_run_proto_mutant_batch, jp_proto_batch, name="d1_proto_muts:join_param_phase", weight=18))
 
     w2a_mutants = [
         (
@@ -3163,8 +3400,42 @@ def _submit_d1_tasks(
             ["--fn", "validateCaseIndexBinding"],
         ),
     ]
-    for mname, mpath, old_s, new_s, mflags in w2a_mutants:
-        futs.append(pool.submit(_d1_run_file_mutant, mname, mpath, old_s, new_s, mflags))
+    # Group file mutants by source file to maximize ParsedModMemCache + baseSourceCache
+    # reuse, splitting heavy-import compiler modules into small parallel batches while
+    # packing fast leaf kernels together.
+    heavy_import_stems = {"protocol", "layout", "env", "rel", "scalar", "loops", "purity", "intrinsics", "workers", "par_pool"}
+    w2a_by_file: dict[Path, list[tuple[str, Path, str, str, list[str]]]] = {}
+    for entry in w2a_mutants:
+        w2a_by_file.setdefault(entry[1], []).append(entry)
+    w2a_batches: list[tuple[str, list[tuple[str, Path, str, str, list[str]]], int]] = []
+    heavy_buf: list[tuple[str, Path, str, str, list[str]]] = []
+    small_buf: list[tuple[str, Path, str, str, list[str]]] = []
+    for mpath, entries in w2a_by_file.items():
+        base_tag = f"{mpath.parent.name}_{mpath.stem}"
+        if mpath.stem in heavy_import_stems:
+            if len(entries) >= 4:
+                for c_idx, chunk in enumerate(_chunk_list(entries, 4), start=1):
+                    w = 33 if mpath.stem == "protocol" else (17 if len(chunk) >= 4 else 5)
+                    w2a_batches.append((f"{base_tag}_{c_idx}", chunk, w))
+            else:
+                if heavy_buf and len(heavy_buf) + len(entries) > 5:
+                    w2a_batches.append((f"heavy_{len(w2a_batches) + 1}", heavy_buf, 26))
+                    heavy_buf = []
+                heavy_buf.extend(entries)
+        elif len(entries) >= 8:
+            for c_idx, chunk in enumerate(_chunk_list(entries, 14), start=1):
+                w2a_batches.append((f"{base_tag}_{c_idx}", chunk, 2))
+        else:
+            if small_buf and len(small_buf) + len(entries) > 14:
+                w2a_batches.append((f"misc_{len(w2a_batches) + 1}", small_buf, 3))
+                small_buf = []
+            small_buf.extend(entries)
+    if heavy_buf:
+        w2a_batches.append((f"heavy_{len(w2a_batches) + 1}", heavy_buf, 22))
+    if small_buf:
+        w2a_batches.append((f"misc_{len(w2a_batches) + 1}", small_buf, 3))
+    for b_label, b_items, b_weight in w2a_batches:
+        futs.append(pool.submit(_d1_run_file_mutant_batch, b_items, name=f"d1_file_muts:{b_label}", weight=b_weight))
 
     return futs
 
@@ -3177,21 +3448,42 @@ def _submit_d1_rc_w1_w3(
     rc_mt_kernel_path = repo_root / "src" / "core" / "rc" / "mt_kernel.sdr"
     assert rc_mt_kernel_path.exists(), f"Missing {rc_mt_kernel_path}"
 
-    def _run_hdr_proto(extra_flags: list[str], expect_vac: bool) -> None:
-        r_rhp = run([
-            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
-            "--protocol", "--induction", *extra_flags,
-            "--json", "--solver", z3_bin, str(rc_hdr_proto_path),
-        ])
-        assert r_rhp.returncode == 0, f"D1 rc_header_protocol verify failed ({extra_flags}):\n{r_rhp.stdout}\n{r_rhp.stderr}"
-        rhp_json = json.loads(r_rhp.stdout)
-        assert rhp_json["ok"] is True and rhp_json["failed"] == 0 and rhp_json["unknown"] == 0, rhp_json
-        assert rhp_json["obligations"][0]["reason"] == "protocol_proved_inductive", rhp_json
-        assert rhp_json["vacuity_checked"] is expect_vac and rhp_json["vacuous_actions"] == [], rhp_json
+    def _run_hdr_proto_both() -> None:
+        res = _run_verify_batch(
+            sidra,
+            z3_bin,
+            [
+                {
+                    "id": "no_vac",
+                    "file": str(rc_hdr_proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                },
+                {
+                    "id": "vac",
+                    "file": str(rc_hdr_proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                },
+            ],
+        )
+        for jid, expect_vac in (("no_vac", False), ("vac", True)):
+            ec, rhp_json = res[jid]
+            assert ec == 0, f"D1 rc_header_protocol verify failed ({jid}):\n{rhp_json}"
+            assert rhp_json["ok"] is True and rhp_json["failed"] == 0 and rhp_json["unknown"] == 0, rhp_json
+            assert rhp_json["obligations"][0]["reason"] == "protocol_proved_inductive", rhp_json
+            assert rhp_json["vacuity_checked"] is expect_vac and rhp_json["vacuous_actions"] == [], rhp_json
 
-    pool.submit(_run_hdr_proto, ["--no-vacuity"], False, name="d1_rc_w1_w3:rc_hdr_proto_no_vac", weight=25)
-    pool.submit(_run_hdr_proto, [], True, name="d1_rc_w1_w3:rc_hdr_proto_vac", weight=35)
+    pool.submit(_run_hdr_proto_both, name="d1_rc_w1_w3:rc_hdr_proto", weight=16)
 
     rc_hdr_mutants = [
         (
@@ -3270,64 +3562,78 @@ def _submit_d1_rc_w1_w3(
             "        workerMtAutoPending: if (casWon) callbackRequeuedMtPending else s.workerMtAutoPending,\n        workerMtBudgetRem: s.workerMtBudgetRem,",
         ),
     ]
-    def _run_hdr_mutant(rc_hdr_base: str, mname: str, old_s: str, new_s: str) -> None:
-        assert old_s in rc_hdr_base, f"RC header mutant anchor not found for {mname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_rchdr_{mname}_") as td:
-            mp = Path(td) / f"{mname}.sdr"
-            mp.write_text(rc_hdr_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"RC header mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+    def _run_hdr_mutant_batch(rc_hdr_base: str, items: list[tuple[str, str, str]]) -> None:
+        jobs = [
+            {
+                "id": mname,
+                "file": str(rc_hdr_proto_path),
+                "timeout": 30000,
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+                **_proto_priority_fn_field(rc_hdr_base, old_s),
+                **_make_batch_mutation(rc_hdr_proto_path, rc_hdr_base, old_s, new_s, f"rc_hdr:{mname}"),
+            }
+            for mname, old_s, new_s in items
+        ]
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for mname, _old_s, _new_s in items:
+            ec, dm = res[mname]
+            assert ec == 1, f"RC header mutant {mname} unexpectedly passed:\n{dm}"
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
 
     if run_mutants:
         rc_hdr_base = rc_hdr_proto_path.read_text(encoding="utf-8")
-        for mname, old_s, new_s in rc_hdr_mutants:
-            pool.submit(_run_hdr_mutant, rc_hdr_base, mname, old_s, new_s, name=f"d1_rc_w1_w3:hdr_mut:{mname}", weight=15)
+        for idx, chunk in enumerate(_chunk_list(rc_hdr_mutants, 8), start=1):
+            pool.submit(_run_hdr_mutant_batch, rc_hdr_base, chunk, name=f"d1_rc_w1_w3:hdr_mut_{idx}", weight=7)
+
+    mt_k_base = rc_mt_kernel_path.read_text(encoding="utf-8")
 
     def _run_mt_equiv() -> None:
-        r_mteq = run([
-            sidra, "verify", "--no-project", "--no-cache",
-            "--src-root", str(repo_root / "src"),
-            "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
-            "--equiv", "rcDropStOnlyFast=rcDropBiasedOnSt",
-            "--equiv", "rcDupBiasedFast=rcDupBiasedSpec",
-            "--equiv", "rcDropBiasedFast=rcDropBiasedSpec",
-            "--json", "--solver", z3_bin, str(rc_mt_kernel_path),
-        ])
-        assert r_mteq.returncode == 0, f"D1 mt_kernel --equiv verify failed:\n{r_mteq.stdout}\n{r_mteq.stderr}"
-        mteq_json = json.loads(r_mteq.stdout)
-        assert mteq_json["ok"] is True and mteq_json["failed"] == 0 and mteq_json["unknown"] == 0 and mteq_json["proved"] >= 4, mteq_json
-        _safe_print(f"PASS [d1_rc_w1_w3:mt_equiv]: {mteq_json['proved']} obligations proved")
-
-    pool.submit(_run_mt_equiv, name="d1_rc_w1_w3:mt_equiv", weight=20)
-
-    if run_mutants:
-        mt_k_base = rc_mt_kernel_path.read_text(encoding="utf-8")
-
-        def _run_mt_equiv_mut() -> None:
+        jobs = [
+            {
+                "id": "mt_equiv",
+                "file": str(rc_mt_kernel_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root / "src"),
+                "equiv": [
+                    "rcDupStOnlyFast=rcDupBiasedOnSt",
+                    "rcDropStOnlyFast=rcDropBiasedOnSt",
+                    "rcDupBiasedFast=rcDupBiasedSpec",
+                    "rcDropBiasedFast=rcDropBiasedSpec",
+                ],
+            }
+        ]
+        if run_mutants:
             mt_eq_old = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483646) rc + 1 else rc\n}"
             mt_eq_new = "pub def rcDupStOnlyFast(rc: Int): Int\n    requires rc >= 0 && rc <= 2147483647\n    ensures r -> r >= 0 && r <= 2147483647\n= {\n    let t = (rc - 1) & 4294967295;\n    if (t < 2147483645) rc + 1 else rc\n}"
-            assert mt_eq_old in mt_k_base, "mt_kernel equiv mutant anchor missing"
-            with tempfile.TemporaryDirectory(prefix="sidra_mteq_mut_") as td:
-                mt_eq_mut = Path(td) / "mt_kernel_equiv_mut.sdr"
-                mt_eq_mut.write_text(mt_k_base.replace(mt_eq_old, mt_eq_new, 1), encoding="utf-8", newline="\n")
-                rm_eq = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--equiv", "rcDupStOnlyFast=rcDupBiasedOnSt",
-                    "--json", "--solver", z3_bin, str(mt_eq_mut),
-                ])
-                assert rm_eq.returncode == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{rm_eq.stdout}\n{rm_eq.stderr}"
+            jobs.append({
+                "id": "mt_equiv_mut",
+                "file": str(rc_mt_kernel_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root / "src"),
+                "equiv": ["rcDupStOnlyFast=rcDupBiasedOnSt"],
+                **_make_batch_mutation(rc_mt_kernel_path, mt_k_base, mt_eq_old, mt_eq_new, "mt_equiv_mut"),
+            })
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        ec_eq, mteq_json = res["mt_equiv"]
+        assert ec_eq == 0, f"D1 mt_kernel --equiv verify failed:\n{mteq_json}"
+        assert mteq_json["ok"] is True and mteq_json["failed"] == 0 and mteq_json["unknown"] == 0 and mteq_json["proved"] >= 4, mteq_json
+        if run_mutants:
+            ec_m, m_json = res["mt_equiv_mut"]
+            assert ec_m == 1, f"mt_kernel --equiv mutant unexpectedly passed:\n{m_json}"
+        _safe_print(f"PASS [d1_rc_w1_w3:mt_equiv]: {mteq_json['proved']} obligations proved")
 
-        pool.submit(_run_mt_equiv_mut, name="d1_rc_w1_w3:mt_equiv_mut", weight=12)
+    pool.submit(_run_mt_equiv, name="d1_rc_w1_w3:mt_equiv", weight=2)
+
+    if run_mutants:
 
         # Wave P1 & P3 negative mutants covering every production ST/MT, semantic-key, UInt16,
         # actor-thunk, slot-sync, field-mode, CGU-cache, borrow-sig-deps, and linkonce-symbol decision kernel
@@ -3603,24 +3909,54 @@ def _submit_d1_rc_w1_w3(
             ),
         ]
 
-        def _run_track_a_kernel_mutant(base_src: str, mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in base_src, f"Track A kernel mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_ta_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(base_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"Track A kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
+        def _run_track_a_kernel_mutant_batch(
+            items: list[tuple[Path, str, str, str, str, str]]
+        ) -> None:
+            jobs = [
+                {
+                    "id": mname,
+                    "file": str(fpath),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "fn": [fn_nm],
+                    **_make_batch_mutation(fpath, base_src, old_s, new_s, f"track_a:{mname}"),
+                }
+                for fpath, base_src, mname, old_s, new_s, fn_nm in items
+            ]
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for _fpath, _base_src, mname, _old_s, _new_s, fn_nm in items:
+                ec, dm = res[mname]
+                assert ec == 1, f"Track A kernel mutant {mname} unexpectedly passed:\n{dm}"
                 assert dm["ok"] is False and dm["failed"] >= 1 and dm["unknown"] == 0, (mname, dm)
                 failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
                 assert any(ob.get("fn") == fn_nm and ob.get("status") == "failed" and ob.get("reason") == "counterexample_found" for ob in failed_obs), (mname, failed_obs)
 
-        for mname, old_s, new_s, fn_nm in purity_k_mutants:
-            pool.submit(_run_track_a_kernel_mutant, purity_k_base, mname, old_s, new_s, fn_nm, name=f"d1_track_a:purity:{mname}", weight=8)
+        def _run_strict_single_ob_mutant_batch(
+            fpath: Path, base_src: str, tag: str, items: list[tuple[str, str, str, str]]
+        ) -> None:
+            jobs = [
+                {
+                    "id": mname,
+                    "file": str(fpath),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "fn": [fn_nm],
+                    **_make_batch_mutation(fpath, base_src, old_s, new_s, f"{tag}:{mname}"),
+                }
+                for mname, old_s, new_s, fn_nm in items
+            ]
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s, fn_nm in items:
+                ec, dm = res[mname]
+                assert ec == 1, f"{tag} mutant {mname} unexpectedly passed:\n{dm}"
+                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
+                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
+                assert len(failed_obs) == 1, (mname, dm)
+                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
+                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
+                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
 
         fusion_k_path = repo_root / "src" / "core" / "fusion" / "kernel.sdr"
         fusion_k_base = fusion_k_path.read_text(encoding="utf-8")
@@ -3644,30 +3980,6 @@ def _submit_d1_rc_w1_w3(
                 "fusLenIsO1",
             ),
         ]
-        for mname, old_s, new_s, fn_nm in fusion_k_mutants:
-            pool.submit(_run_track_a_kernel_mutant, fusion_k_base, mname, old_s, new_s, fn_nm, name=f"d1_track_a:fusion:{mname}", weight=8)
-
-        def _run_p1_mt_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in mt_k_base, f"Wave P1 mt_kernel mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_p1mt_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(mt_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"Wave P1 mt_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
-                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
-                assert len(failed_obs) == 1, (mname, dm)
-                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
-                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
-                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
-
-        for mname, old_s, new_s, fn_nm in p1_mt_mutants:
-            pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p1_mt:{mname}", weight=8)
 
         # Wave 2A explicit immortalization & parallel codegen kernel mutants
         wave2a_mt_mutants = [
@@ -3690,8 +4002,12 @@ def _submit_d1_rc_w1_w3(
                 "rcClassifyExplicitImmortal",
             ),
         ]
-        for mname, old_s, new_s, fn_nm in wave2a_mt_mutants:
-            pool.submit(_run_p1_mt_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w2a:mt:{mname}", weight=8)
+        all_mt_mutants = list(p1_mt_mutants) + list(wave2a_mt_mutants)
+        for idx, chunk in enumerate(_chunk_list(all_mt_mutants, 13), start=1):
+            pool.submit(
+                _run_strict_single_ob_mutant_batch, rc_mt_kernel_path, mt_k_base, "Wave P1/2A mt_kernel", chunk,
+                name=f"d1_rc_w1_w3:p1_mt_{idx}", weight=(12 if idx == 3 else 3),
+            )
 
         par_k_path = repo_root / "src" / "codegen" / "par_kernel.sdr"
         par_k_base = par_k_path.read_text(encoding="utf-8")
@@ -3733,9 +4049,14 @@ def _submit_d1_rc_w1_w3(
                 "parCodegenPlan",
             ),
         ]
-        for mname, old_s, new_s, fn_nm in par_k_mutants:
+        for mname, old_s, _new_s, _fn_nm in par_k_mutants:
             assert par_k_base.count(old_s) == 1, f"Wave 2A par_kernel mutant anchor not unique ({par_k_base.count(old_s)}): {mname}"
-            pool.submit(_run_track_a_kernel_mutant, par_k_base, mname, old_s, new_s, fn_nm, name=f"d1_rc_w2a:par:{mname}", weight=8)
+        track_a_all = (
+            [(purity_k_path, purity_k_base, m, o, n, f) for m, o, n, f in purity_k_mutants]
+            + [(fusion_k_path, fusion_k_base, m, o, n, f) for m, o, n, f in fusion_k_mutants]
+            + [(par_k_path, par_k_base, m, o, n, f) for m, o, n, f in par_k_mutants]
+        )
+        pool.submit(_run_track_a_kernel_mutant_batch, track_a_all, name="d1_track_a:purity_fusion_par", weight=2)
 
         # Wave P3 precision borrow, ABI boundary, ValueOrigin cyclic-edge, drop factoring,
         # static storage elision, joinrec coupled fixed-point & derived-alias cell window mutants
@@ -4188,27 +4509,11 @@ def _submit_d1_rc_w1_w3(
             ),
         ]
 
-        def _run_p3_k_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in rc_k_base, f"Wave P3 kernel mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_p3k_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(rc_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"Wave P3 kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
-                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
-                assert len(failed_obs) == 1, (mname, dm)
-                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
-                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
-                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
-
-        for mname, old_s, new_s, fn_nm in p3_k_mutants:
-            pool.submit(_run_p3_k_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p3_k:{mname}", weight=8)
+        for idx, chunk in enumerate(_chunk_list(p3_k_mutants, 15), start=1):
+            pool.submit(
+                _run_strict_single_ob_mutant_batch, rc_kernel_path, rc_k_base, "Wave P3 kernel", chunk,
+                name=f"d1_rc_w1_w3:p3_k_{idx}", weight=(31 if idx == 4 else 3),
+            )
 
         rc_layout_path = repo_root / "src" / "codegen" / "rc_layout.sdr"
         rc_layout_base = rc_layout_path.read_text(encoding="utf-8")
@@ -4417,31 +4722,19 @@ def _submit_d1_rc_w1_w3(
                 "tySubstGroundSlotStep",
             ),
         ]
-        for mname, old_s, new_s, fn_nm in w2b_ground_mutants:
+        for mname, old_s, _new_s, _fn_nm in w2b_ground_mutants:
             assert unify_base.count(old_s) == 1, f"Wave 2B unify mutant anchor not unique ({unify_base.count(old_s)}): {mname}"
-            pool.submit(_run_track_a_kernel_mutant, unify_base, mname, old_s, new_s, fn_nm, name=f"d1_w2b:ground:{mname}", weight=8)
+        pool.submit(
+            _run_track_a_kernel_mutant_batch,
+            [(unify_path, unify_base, m, o, n, f) for m, o, n, f in w2b_ground_mutants],
+            name="d1_w2b:ground", weight=4,
+        )
 
-        def _run_p4_layout_mutant(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in rc_layout_base, f"Wave P4 rc_layout mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_p4lay_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(rc_layout_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"Wave P4 rc_layout mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] == 1 and dm["unknown"] == 0, (mname, dm)
-                failed_obs = [ob for ob in dm.get("obligations", []) if ob.get("status") != "proved"]
-                assert len(failed_obs) == 1, (mname, dm)
-                assert failed_obs[0].get("fn") == fn_nm, (mname, failed_obs[0])
-                assert failed_obs[0].get("status") == "failed", (mname, failed_obs[0])
-                assert failed_obs[0].get("reason") == "counterexample_found", (mname, failed_obs[0])
-
-        for mname, old_s, new_s, fn_nm in p4_layout_mutants:
-            pool.submit(_run_p4_layout_mutant, mname, old_s, new_s, fn_nm, name=f"d1_rc_w1_w3:p4_layout:{mname}", weight=8)
+        for idx, chunk in enumerate(_chunk_list(p4_layout_mutants, 14), start=1):
+            pool.submit(
+                _run_strict_single_ob_mutant_batch, rc_layout_path, rc_layout_base, "Wave P4 rc_layout", chunk,
+                name=f"d1_rc_w1_w3:p4_layout_{idx}", weight=3,
+            )
 
 
 def _submit_d1_rc_w4_w5(
@@ -4465,83 +4758,78 @@ def _submit_d1_rc_w4_w5(
         "rcTrmcReuseSafe", "rcEscapeTrmcDecision", "rcParamMutatedByReuse", "rcParamMutatedByRcOp",
     ]
 
-    def _run_reuse_kernels() -> None:
-        reuse_fn_args: list[str] = []
-        for fn_nm in reuse_kernel_fns:
-            reuse_fn_args.extend(["--fn", fn_nm])
-        r_rk = run([
-            sidra, "verify", "--no-project", "--no-cache",
-            "--src-root", str(repo_root / "src"),
-            "--json", "--solver", z3_bin, *reuse_fn_args, str(reuse_kernel_path),
-        ])
-        assert r_rk.returncode == 0, f"D1 reuse_kernel.sdr verify failed:\n{r_rk.stdout}\n{r_rk.stderr}"
-        rk_json = json.loads(r_rk.stdout)
+    def _run_reuse_all() -> None:
+        jobs: list[dict] = [
+            {
+                "id": "reuse_kernel",
+                "file": str(reuse_kernel_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root / "src"),
+                "fn": reuse_kernel_fns,
+            },
+            {
+                "id": "reuse_equiv",
+                "file": str(reuse_kernel_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root / "src"),
+                "equiv": ["rcCheckReuseFast=rcCheckReuseSpec"],
+            },
+        ]
+        if run_mutants:
+            rk_base = reuse_kernel_path.read_text(encoding="utf-8")
+            rk_equiv_mutants = [
+                (
+                    "reuse_kernel_equiv_mut_buffered",
+                    "    if (rc == 1) {\n        if ((meta & 256) == 0) ReuseHitSt else ReuseMissBuffered",
+                    "    if (rc == 1) {\n        ReuseHitSt",
+                ),
+                (
+                    "reuse_kernel_equiv_mut_may_cycle_bit9",
+                    "pub verified def rcReuseMtMetaRejectMask(): Int\n    ensures r -> r == 768 && (r & 256) != 0 && (r & 512) != 0 && (r & (-769)) == 0\n= 256 | 512",
+                    "pub def rcReuseMtMetaRejectMask(): Int = 256",
+                ),
+            ]
+            for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
+                jobs.append({
+                    "id": f"rk_eq_mut:{mname}",
+                    "file": str(reuse_kernel_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "equiv": ["rcCheckReuseFast=rcCheckReuseSpec"],
+                    **_make_batch_mutation(reuse_kernel_path, rk_base, rk_mut_old, rk_mut_new, f"rk_eq:{mname}"),
+                })
+            mut_old = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            mut_new = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (hasStackAlloc && isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
+            jobs.append({
+                "id": "esc_trmc_mut",
+                "file": str(reuse_kernel_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root / "src"),
+                "fn": ["rcEscapeTrmcDecision"],
+                **_make_batch_mutation(reuse_kernel_path, rk_base, mut_old, mut_new, "esc_trmc_mut"),
+            })
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        ec_rk, rk_json = res["reuse_kernel"]
+        assert ec_rk == 0, f"D1 reuse_kernel.sdr verify failed:\n{rk_json}"
         assert rk_json["ok"] is True and rk_json["failed"] == 0 and rk_json["unknown"] == 0, rk_json
         assert rk_json["proved"] >= len(reuse_kernel_fns), rk_json
         _safe_print(f"PASS [d1_rc_w4_w5:reuse_kernel]: {rk_json['proved']} obligations proved")
-
-    def _run_reuse_equiv() -> None:
-        r_rkeq = run([
-            sidra, "verify", "--no-project", "--no-cache",
-            "--src-root", str(repo_root / "src"),
-            "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
-            "--json", "--solver", z3_bin, str(reuse_kernel_path),
-        ])
-        assert r_rkeq.returncode == 0, f"D1 reuse_kernel --equiv failed:\n{r_rkeq.stdout}\n{r_rkeq.stderr}"
-        rkeq_json = json.loads(r_rkeq.stdout)
+        ec_eq, rkeq_json = res["reuse_equiv"]
+        assert ec_eq == 0, f"D1 reuse_kernel --equiv failed:\n{rkeq_json}"
         assert rkeq_json["ok"] is True and rkeq_json["failed"] == 0 and rkeq_json["unknown"] == 0, rkeq_json
+        if run_mutants:
+            for mname in ("reuse_kernel_equiv_mut_buffered", "reuse_kernel_equiv_mut_may_cycle_bit9"):
+                ec_m, mj = res[f"rk_eq_mut:{mname}"]
+                assert ec_m == 1, f"reuse_kernel --equiv mutant {mname} unexpectedly passed:\n{mj}"
+            ec_esc, j_esc = res["esc_trmc_mut"]
+            assert ec_esc == 1, f"rcEscapeTrmcDecision mutant unexpectedly passed:\n{j_esc}"
+            assert j_esc["ok"] is False and j_esc["failed"] >= 1, j_esc
 
-    def _run_reuse_equiv_mut(rk_base: str, mname: str, rk_mut_old: str, rk_mut_new: str) -> None:
-        assert rk_mut_old in rk_base, f"reuse_kernel equiv mutant anchor not found for {mname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_rkeq_{mname}_") as td:
-            rk_mut = Path(td) / f"{mname}.sdr"
-            rk_mut.write_text(rk_base.replace(rk_mut_old, rk_mut_new, 1), encoding="utf-8", newline="\n")
-            rm_rkeq = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--equiv", "rcCheckReuseFast=rcCheckReuseSpec",
-                "--json", "--solver", z3_bin, str(rk_mut),
-            ])
-            assert rm_rkeq.returncode == 1, f"reuse_kernel --equiv mutant {mname} unexpectedly passed:\n{rm_rkeq.stdout}\n{rm_rkeq.stderr}"
-
-    pool.submit(_run_reuse_kernels, name="d1_rc_w4_w5:reuse_kernel", weight=20)
-    pool.submit(_run_reuse_equiv, name="d1_rc_w4_w5:reuse_equiv", weight=16)
-
-    if run_mutants:
-        rk_base = reuse_kernel_path.read_text(encoding="utf-8")
-        rk_equiv_mutants = [
-            (
-                "reuse_kernel_equiv_mut_buffered",
-                "    if (rc == 1) {\n        if ((meta & 256) == 0) ReuseHitSt else ReuseMissBuffered",
-                "    if (rc == 1) {\n        ReuseHitSt",
-            ),
-            (
-                "reuse_kernel_equiv_mut_may_cycle_bit9",
-                "pub verified def rcReuseMtMetaRejectMask(): Int\n    ensures r -> r == 768 && (r & 256) != 0 && (r & 512) != 0 && (r & (-769)) == 0\n= 256 | 512",
-                "pub def rcReuseMtMetaRejectMask(): Int = 256",
-            ),
-        ]
-        for mname, rk_mut_old, rk_mut_new in rk_equiv_mutants:
-            pool.submit(_run_reuse_equiv_mut, rk_base, mname, rk_mut_old, rk_mut_new, name=f"d1_rc_w4_w5:rk_eq_mut:{mname}", weight=12)
-
-        def _run_esc_trmc_mut() -> None:
-            mut_old = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
-            mut_new = "= if (!hasStackAlloc && !hasScopedAllocs) EtaKeep\n    else if (hasStackAlloc && isNativeTrmcCandidate) EtaSuppressLocalForTrmc"
-            assert mut_old in rk_base, "rcEscapeTrmcDecision mutant anchor not found"
-            with tempfile.TemporaryDirectory(prefix="sidra_esc_trmc_mut_") as td:
-                mp = Path(td) / "esc_trmc_mut.sdr"
-                mp.write_text(rk_base.replace(mut_old, mut_new, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", "rcEscapeTrmcDecision",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"rcEscapeTrmcDecision mutant unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                j = json.loads(rm.stdout)
-                assert j["ok"] is False and j["failed"] >= 1, j
-
-        pool.submit(_run_esc_trmc_mut, name="d1_rc_w4_w5:esc_trmc_mut", weight=10)
+    pool.submit(_run_reuse_all, name="d1_rc_w4_w5:reuse_all", weight=2)
 
     # Wave R5: freestanding `runtime/src/rc_cycle_kernel.sdr` + ST/MT cycle & deferred-drop protocols
     def _run_rck_fs() -> None:
@@ -4556,7 +4844,7 @@ def _submit_d1_rc_w4_w5(
         assert rck_fs_json["proved"] >= 67, rck_fs_json
         _safe_print(f"PASS [d1_rc_w4_w5:rc_cycle_kernel]: {rck_fs_json['proved']} obligations proved")
 
-    pool.submit(_run_rck_fs, name="d1_rc_w4_w5:rc_cycle_kernel", weight=25)
+    pool.submit(_run_rck_fs, name="d1_rc_w4_w5:rc_cycle_kernel", weight=2)
 
     # Production kernel negative mutants directly on `rc_cycle_kernel.sdr` (unchanged specs!)
     rck_kern_mutants = [
@@ -4744,19 +5032,24 @@ def _submit_d1_rc_w4_w5(
             "rck_idle_step_ignores_excess_live_wait": "rcCycleShouldIdleStep",
         }
 
-        def _run_rck_mutant(mname: str, old_s: str, new_s: str) -> None:
-            assert old_s in rck_base, f"rc_cycle_kernel mutant anchor not found for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_rck_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(rck_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "runtime" / "src"),
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"rc_cycle_kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
+        def _run_rck_mutant_batch(items: list[tuple[str, str, str]]) -> None:
+            jobs = [
+                {
+                    "id": mname,
+                    "file": str(rc_cyc_kern_path),
+                    "freestanding": True,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "runtime" / "src"),
+                    **_make_batch_mutation(rc_cyc_kern_path, rck_base, old_s, new_s, f"rck:{mname}"),
+                }
+                for mname, old_s, new_s in items
+            ]
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s in items:
+                ec, dm = res[mname]
+                assert ec == 1, f"rc_cycle_kernel mutant {mname} unexpectedly passed:\n{dm}"
                 if mname in rck_expected_fn:
-                    dm = json.loads(rm.stdout)
                     exp_fn = rck_expected_fn[mname]
                     assert dm["ok"] is False and any(
                         o.get("fn") == exp_fn
@@ -4765,41 +5058,70 @@ def _submit_d1_rc_w4_w5(
                         for o in dm.get("obligations", [])
                     ), (mname, dm)
 
-        for mname, old_s, new_s in rck_kern_mutants:
-            pool.submit(_run_rck_mutant, mname, old_s, new_s, name=f"d1_rc_w4_w5:rck_mut:{mname}", weight=10)
+        for idx, chunk in enumerate(_chunk_list(rck_kern_mutants, 11), start=1):
+            pool.submit(_run_rck_mutant_batch, chunk, name=f"d1_rc_w4_w5:rck_mut_{idx}", weight=4)
 
-    def _run_proto_check(label: str, proto_path: Path, extra_flags: list[str], expect_vac: bool) -> None:
-        r_p = run([
-            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
-            "--protocol", "--induction", *extra_flags,
-            "--json", "--solver", z3_bin, str(proto_path),
-        ])
-        assert r_p.returncode == 0, f"D1 {label} verify failed ({extra_flags}):\n{r_p.stdout}\n{r_p.stderr}"
-        pj = json.loads(r_p.stdout)
-        assert pj["ok"] is True and pj["failed"] == 0 and pj["unknown"] == 0, pj
-        assert pj["obligations"][0]["reason"] == "protocol_proved_inductive", pj
-        assert pj["vacuity_checked"] is expect_vac and pj["vacuous_actions"] == [], pj
+    def _run_proto_check_both(label: str, proto_path: Path) -> None:
+        res = _run_verify_batch(
+            sidra,
+            z3_bin,
+            [
+                {
+                    "id": "no_vac",
+                    "file": str(proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                },
+                {
+                    "id": "vac",
+                    "file": str(proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                },
+            ],
+        )
+        for jid, expect_vac in (("no_vac", False), ("vac", True)):
+            ec, pj = res[jid]
+            assert ec == 0, f"D1 {label} verify failed ({jid}):\n{pj}"
+            assert pj["ok"] is True and pj["failed"] == 0 and pj["unknown"] == 0, pj
+            assert pj["obligations"][0]["reason"] == "protocol_proved_inductive", pj
+            assert pj["vacuity_checked"] is expect_vac and pj["vacuous_actions"] == [], pj
 
-    def _run_proto_mut(base: str, mname: str, old_s: str, new_s: str) -> None:
-        assert old_s in base, f"protocol mutant anchor not found for {mname}"
-        with tempfile.TemporaryDirectory(prefix=f"sidra_rcpm_{mname}_") as td:
-            mp = Path(td) / f"{mname}.sdr"
-            mp.write_text(base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-            rm = run([
-                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+    def _run_proto_mut_batch(proto_path: Path, base: str, items: list[tuple[str, str, str]]) -> None:
+        jobs = [
+            {
+                "id": mname,
+                "file": str(proto_path),
+                "timeout": 30000,
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+                **_proto_priority_fn_field(base, old_s),
+                **_make_batch_mutation(proto_path, base, old_s, new_s, f"{proto_path.stem}:{mname}"),
+            }
+            for mname, old_s, new_s in items
+        ]
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for mname, _old_s, _new_s in items:
+            ec, dm = res[mname]
+            assert ec == 1, f"protocol mutant {mname} unexpectedly passed:\n{dm}"
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
 
-    pool.submit(_run_proto_check, "rc_cycle_pacing_protocol", rc_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:cp_proto_no_vac", weight=55)
-    pool.submit(_run_proto_check, "rc_cycle_pacing_protocol", rc_cp_proto_path, [], True, name="d1_rc_w4_w5:cp_proto_vac", weight=65)
+    pool.submit(_run_proto_check_both, "rc_cycle_pacing_protocol", rc_cp_proto_path, name="d1_rc_w4_w5:cp_proto", weight=12)
     rc_cp_mutants = [
         (
             "rc_cp_push_normal_misses_trigger",
@@ -4904,12 +5226,11 @@ def _submit_d1_rc_w4_w5(
     ]
     if run_mutants:
         rc_cp_base = rc_cp_proto_path.read_text(encoding="utf-8")
-        for mname, old_s, new_s in rc_cp_mutants:
-            pool.submit(_run_proto_mut, rc_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:cp_mut:{mname}", weight=15)
+        for idx, chunk in enumerate(_chunk_list(rc_cp_mutants, 7), start=1):
+            pool.submit(_run_proto_mut_batch, rc_cp_proto_path, rc_cp_base, chunk, name=f"d1_rc_w4_w5:cp_mut_{idx}", weight=13)
 
     rc_rs_proto_path = repo_root / "verify" / "rc_remote_sweep_protocol.sdr"
-    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:rs_proto_no_vac", weight=35)
-    pool.submit(_run_proto_check, "rc_remote_sweep_protocol", rc_rs_proto_path, [], True, name="d1_rc_w4_w5:rs_proto_vac", weight=60)
+    pool.submit(_run_proto_check_both, "rc_remote_sweep_protocol", rc_rs_proto_path, name="d1_rc_w4_w5:rs_proto", weight=39)
     rc_rs_mutants = [
         (
             "rc_rs_midpass_confirms_global_seq",
@@ -4969,12 +5290,11 @@ def _submit_d1_rc_w4_w5(
     ]
     if run_mutants:
         rc_rs_base = rc_rs_proto_path.read_text(encoding="utf-8")
-        for mname, old_s, new_s in rc_rs_mutants:
-            pool.submit(_run_proto_mut, rc_rs_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:rs_mut:{mname}", weight=15)
+        for idx, chunk in enumerate(_chunk_list(rc_rs_mutants, 6), start=1):
+            pool.submit(_run_proto_mut_batch, rc_rs_proto_path, rc_rs_base, chunk, name=f"d1_rc_w4_w5:rs_mut_{idx}", weight=15)
 
     rc_mt_cp_proto_path = repo_root / "verify" / "rc_mt_cycle_pacing_protocol.sdr"
-    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:mt_cp_proto_no_vac", weight=65)
-    pool.submit(_run_proto_check, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, [], True, name="d1_rc_w4_w5:mt_cp_proto_vac", weight=110)
+    pool.submit(_run_proto_check_both, "rc_mt_cycle_pacing_protocol", rc_mt_cp_proto_path, name="d1_rc_w4_w5:mt_cp_proto", weight=34)
     rc_mt_cp_mutants = [
         (
             "rc_mt_cp_register_misses_trigger",
@@ -5039,11 +5359,10 @@ def _submit_d1_rc_w4_w5(
     ]
     if run_mutants:
         rc_mt_cp_base = rc_mt_cp_proto_path.read_text(encoding="utf-8")
-        for mname, old_s, new_s in rc_mt_cp_mutants:
-            pool.submit(_run_proto_mut, rc_mt_cp_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:mt_cp_mut:{mname}", weight=15)
+        for idx, chunk in enumerate(_chunk_list(rc_mt_cp_mutants, 6), start=1):
+            pool.submit(_run_proto_mut_batch, rc_mt_cp_proto_path, rc_mt_cp_base, chunk, name=f"d1_rc_w4_w5:mt_cp_mut_{idx}", weight=8)
 
-    pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, ["--no-vacuity"], False, name="d1_rc_w4_w5:dd_proto_no_vac", weight=20)
-    pool.submit(_run_proto_check, "rc_deferred_drop_protocol", rc_dd_proto_path, [], True, name="d1_rc_w4_w5:dd_proto_vac", weight=30)
+    pool.submit(_run_proto_check_both, "rc_deferred_drop_protocol", rc_dd_proto_path, name="d1_rc_w4_w5:dd_proto", weight=12)
     rc_dd_mutants = [
         (
             "rc_dd_inline_ignores_budget",
@@ -5088,26 +5407,7 @@ def _submit_d1_rc_w4_w5(
     ]
     if run_mutants:
         rc_cycle_k_base = rc_cyc_kern_path.read_text(encoding="utf-8")
-
-        def _run_dd_inline_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in rc_cycle_k_base, f"rc_cycle_kernel mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_ddin_{mname}_") as td:
-                mp = Path(td) / f"{mname}.sdr"
-                mp.write_text(rc_cycle_k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
-                ])
-                assert rm.returncode != 0, f"rc_cycle_kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and any(
-                    o.get("fn") == fn_nm
-                    and o.get("status") == "failed"
-                    and o.get("reason") == "counterexample_found"
-                    for o in dm.get("obligations", [])
-                ), (mname, dm)
-
-        for mname, old_s, new_s, fn_nm in [
+        dd_inline_specs = [
             (
                 "rc_drop_inline_step_stalls_depth",
                 "    (true, depth + 1, rcDropConsumeBudget(remBudget, forceAll))",
@@ -5120,12 +5420,54 @@ def _submit_d1_rc_w4_w5(
                 "    (true, depth + 1, remBudget)",
                 "rcDropStepInlineRecurse",
             ),
-        ]:
-            pool.submit(_run_dd_inline_mut, mname, old_s, new_s, fn_nm, name=f"d1_rc_w4_w5:dd_inline:{mname}", weight=10)
+        ]
 
-        rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
-        for mname, old_s, new_s in rc_dd_mutants:
-            pool.submit(_run_proto_mut, rc_dd_base, mname, old_s, new_s, name=f"d1_rc_w4_w5:dd_mut:{mname}", weight=15)
+        def _run_dd_inline_and_proto_muts() -> None:
+            rc_dd_base = rc_dd_proto_path.read_text(encoding="utf-8")
+            jobs: list[dict] = [
+                {
+                    "id": f"dd_inline:{mname}",
+                    "file": str(rc_cyc_kern_path),
+                    "freestanding": True,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_nm],
+                    **_make_batch_mutation(rc_cyc_kern_path, rc_cycle_k_base, old_s, new_s, f"dd_inline:{mname}"),
+                }
+                for mname, old_s, new_s, fn_nm in dd_inline_specs
+            ]
+            for mname, old_s, new_s in rc_dd_mutants:
+                jobs.append({
+                    "id": f"dd_mut:{mname}",
+                    "file": str(rc_dd_proto_path),
+                    "timeout": 30000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                    **_proto_priority_fn_field(rc_dd_base, old_s),
+                    **_make_batch_mutation(rc_dd_proto_path, rc_dd_base, old_s, new_s, f"dd_mut:{mname}"),
+                })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s, fn_nm in dd_inline_specs:
+                ec, dm = res[f"dd_inline:{mname}"]
+                assert ec != 0, f"rc_cycle_kernel mutant {mname} unexpectedly proved:\n{dm}"
+                assert dm["ok"] is False and any(
+                    o.get("fn") == fn_nm
+                    and o.get("status") == "failed"
+                    and o.get("reason") == "counterexample_found"
+                    for o in dm.get("obligations", [])
+                ), (mname, dm)
+            for mname, _old_s, _new_s in rc_dd_mutants:
+                ec, dm = res[f"dd_mut:{mname}"]
+                assert ec == 1, f"protocol mutant {mname} unexpectedly passed:\n{dm}"
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
+
+        pool.submit(_run_dd_inline_and_proto_muts, name="d1_rc_w4_w5:dd_muts", weight=9)
 
 
 def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
@@ -5133,129 +5475,100 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     # tryRetain, and quiescent bypass kernels directly in `runtime/src/rc_types/kernel.sdr`.
     rt_kernel_path = repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr"
     assert rt_kernel_path.exists(), f"Missing {rt_kernel_path}"
-    r_rtk = run([
-        sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-        "--json", "--solver", z3_bin, str(rt_kernel_path),
-    ])
-    assert r_rtk.returncode == 0, f"D1 runtime rc_types/kernel.sdr verify failed:\n{r_rtk.stdout}\n{r_rtk.stderr}"
-    rtk_json = json.loads(r_rtk.stdout)
-    assert rtk_json["ok"] is True and rtk_json["failed"] == 0 and rtk_json["unknown"] == 0, rtk_json
-    # Negative mutants: pre-publish and mode-aware immortalization must preserve MT isolation
-    # when concurrent and transition MT when strictly quiescent.
     rt_src = rt_kernel_path.read_text(encoding="utf-8")
     old_line = "= if (rc > 0) (0, true) else (rc, false)"
     assert old_line in rt_src, "missing rcStepMarkImmortalPrePublish body in runtime/src/rc_types/kernel.sdr"
     old_mode_line = "= if (isQuiescent) rcStepMarkImmortal(rc) else rcStepMarkImmortalPrePublish(rc)"
     assert old_mode_line in rt_src, "missing rcStepMarkImmortalForMode body in runtime/src/rc_types/kernel.sdr"
-    with tempfile.TemporaryDirectory(prefix="sidra_w2a_prepub_mut_") as td:
-        mp = Path(td) / "kernel.sdr"
-        mp.write_text(rt_src.replace(old_line, "= if (rc != 0) (0, true) else (0, false)", 1), encoding="utf-8")
-        rm = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcStepMarkImmortalPrePublish", "--json", "--solver", z3_bin, str(mp),
-        ])
-        assert rm.returncode != 0, f"rcStepMarkImmortalPrePublish MT-overwrite mutant unexpectedly passed:\n{rm.stdout}"
-        mp2 = Path(td) / "kernel_mode_conc.sdr"
-        mp2.write_text(rt_src.replace(old_mode_line, "= rcStepMarkImmortal(rc)", 1), encoding="utf-8")
-        rm2 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcStepMarkImmortalForMode", "--json", "--solver", z3_bin, str(mp2),
-        ])
-        assert rm2.returncode != 0, f"rcStepMarkImmortalForMode concurrent-MT-overwrite mutant unexpectedly passed:\n{rm2.stdout}"
-        mp3 = Path(td) / "kernel_mode_quiesc.sdr"
-        mp3.write_text(rt_src.replace(old_mode_line, "= rcStepMarkImmortalPrePublish(rc)", 1), encoding="utf-8")
-        rm3 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcStepMarkImmortalForMode", "--json", "--solver", z3_bin, str(mp3),
-        ])
-        assert rm3.returncode != 0, f"rcStepMarkImmortalForMode quiescent-MT-skip mutant unexpectedly passed:\n{rm3.stdout}"
-        old_quiesce_line = "= if (dropDraining) WqsDeferReentry"
-        assert old_quiesce_line in rt_src, "missing rcWorkerQuiesceStep body in runtime/src/rc_types/kernel.sdr"
-        mp4 = Path(td) / "kernel_quiesce_ignore_draining.sdr"
-        mp4.write_text(rt_src.replace(old_quiesce_line, "= if (false) WqsDeferReentry", 1), encoding="utf-8")
-        rm4 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp4),
-        ])
-        assert rm4.returncode != 0, f"rcWorkerQuiesceStep ignore-draining mutant unexpectedly passed:\n{rm4.stdout}"
-        mp5 = Path(td) / "kernel_quiesce_skip_drops.sdr"
-        mp5.write_text(rt_src.replace("  else if (dropQLen > 0) WqsDrainDrops", "  else if (dropQLen < 0) WqsDrainDrops", 1), encoding="utf-8")
-        rm5 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp5),
-        ])
-        assert rm5.returncode != 0, f"rcWorkerQuiesceStep skip-drops mutant unexpectedly passed:\n{rm5.stdout}"
-        mp6 = Path(td) / "kernel_quiesce_skip_purple.sdr"
-        mp6.write_text(
-            rt_src.replace("      if (cycleCollecting) WqsDeferReentry else WqsCollectCycles", "      WqsReadyForRelease", 1),
-            encoding="utf-8",
-        )
-        rm6 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcWorkerQuiesceStep", "--json", "--solver", z3_bin, str(mp6),
-        ])
-        assert rm6.returncode != 0, f"rcWorkerQuiesceStep skip-purple mutant unexpectedly passed:\n{rm6.stdout}"
-        mp7 = Path(td) / "kernel_quiesce_mt_budget_exhausted_ready.sdr"
-        mp7.write_text(
-            rt_src.replace("          else WfqHandoffBudgetExceeded,", "          else WfqReadyForRelease,", 1),
-            encoding="utf-8",
-        )
-        rm7 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcWorkerQuiesceWithMtStep", "--json", "--solver", z3_bin, str(mp7),
-        ])
-        assert rm7.returncode != 0 and json.loads(rm7.stdout).get("failed", 0) > 0, (
-            f"rcWorkerQuiesceWithMtStep budget-exhausted-ready mutant unexpectedly passed:\n{rm7.stdout}\n{rm7.stderr}"
-        )
-        mp8 = Path(td) / "kernel_quiesce_mt_skips_pending.sdr"
-        mp8.write_text(
-            rt_src.replace(
-                "          else if (otherCollectorActive) WfqHandedOffToCollector\n"
-                "          else if (mtBudgetRem > 0) WfqCollectMtCycles\n"
-                "          else WfqHandoffBudgetExceeded,",
-                "          else WfqReadyForRelease,",
-                1,
-            ),
-            encoding="utf-8",
-        )
-        rm8 = run([
-            sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-            "--fn", "rcWorkerQuiesceWithMtStep", "--json", "--solver", z3_bin, str(mp8),
-        ])
-        assert rm8.returncode != 0 and json.loads(rm8.stdout).get("failed", 0) > 0, (
-            f"rcWorkerQuiesceWithMtStep skips-pending mutant unexpectedly passed:\n{rm8.stdout}\n{rm8.stderr}"
-        )
-        old_nonheap_line = "= cls >= rcClassImmortal()"
-        assert rt_src.count(old_nonheap_line) == 1, "missing unique rcClassIsNonHeap body in runtime/src/rc_types/kernel.sdr"
-        for mname, mut_line, cls_pred in [
-            ("large_skipped", "= cls >= rcClassLarge()", lambda c: c == 31),
-            ("immortal_missed", "= cls > rcClassImmortal()", lambda c: c == 32),
-            ("region_missed", "= cls >= rcClassImmortal() && cls != rcClassRegion()", lambda c: c == 33),
-            ("reserved_missed", "= cls >= rcClassImmortal() && !(cls > rcClassRegion() && cls <= 63)", lambda c: 34 <= c <= 63),
-        ]:
-            mp_nh = Path(td) / f"kernel_nonheap_{mname}.sdr"
-            mp_nh.write_text(rt_src.replace(old_nonheap_line, mut_line, 1), encoding="utf-8")
-            rm_nh = run([
-                sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                "--fn", "rcClassIsNonHeap", "--json", "--solver", z3_bin, str(mp_nh),
-            ])
-            assert rm_nh.returncode == 1, f"rcClassIsNonHeap {mname} mutant expected rc=1, got {rm_nh.returncode}:\n{rm_nh.stdout}\n{rm_nh.stderr}"
-            mj = json.loads(rm_nh.stdout)
-            assert mj["ok"] is False and mj["failed"] >= 1 and mj["unknown"] == 0, (mname, mj)
-            refuted = [
-                o for o in mj.get("obligations", [])
-                if (o.get("fn") == "rcClassIsNonHeap" or str(o.get("fn", "")).endswith(".rcClassIsNonHeap"))
-                and o.get("verdict") == "refuted"
-                and o.get("reason") == "counterexample_found"
-            ]
-            assert refuted, f"rcClassIsNonHeap {mname} mutant missing counterexample_found: {mj}"
-            ce = refuted[0].get("counterexample")
-            assert isinstance(ce, str) and "cls" in ce or isinstance(ce, dict), (mname, refuted[0])
-            if isinstance(ce, dict) and "cls" in ce:
-                assert cls_pred(int(ce["cls"])), f"rcClassIsNonHeap {mname} counterexample cls={ce['cls']} outside target domain"
-            elif isinstance(ce, str):
-                m_cls = re.search(r'\bcls\s*=\s*(-?\d+)\b', ce)
-                assert m_cls and cls_pred(int(m_cls.group(1))), f"rcClassIsNonHeap {mname} counterexample {ce!r} outside target domain"
+    old_quiesce_line = "= if (dropDraining) WqsDeferReentry"
+    assert old_quiesce_line in rt_src, "missing rcWorkerQuiesceStep body in runtime/src/rc_types/kernel.sdr"
+    old_nonheap_line = "= cls >= rcClassImmortal()"
+    assert rt_src.count(old_nonheap_line) == 1, "missing unique rcClassIsNonHeap body in runtime/src/rc_types/kernel.sdr"
+
+    simple_muts = [
+        ("prepub_mt", "rcStepMarkImmortalPrePublish", old_line, "= if (rc != 0) (0, true) else (0, false)", False),
+        ("mode_conc", "rcStepMarkImmortalForMode", old_mode_line, "= rcStepMarkImmortal(rc)", False),
+        ("mode_quiesc", "rcStepMarkImmortalForMode", old_mode_line, "= rcStepMarkImmortalPrePublish(rc)", False),
+        ("quiesce_ignore_draining", "rcWorkerQuiesceStep", old_quiesce_line, "= if (false) WqsDeferReentry", False),
+        ("quiesce_skip_drops", "rcWorkerQuiesceStep", "  else if (dropQLen > 0) WqsDrainDrops", "  else if (dropQLen < 0) WqsDrainDrops", False),
+        ("quiesce_skip_purple", "rcWorkerQuiesceStep", "      if (cycleCollecting) WqsDeferReentry else WqsCollectCycles", "      WqsReadyForRelease", False),
+        ("quiesce_mt_budget_exhausted_ready", "rcWorkerQuiesceWithMtStep", "          else WfqHandoffBudgetExceeded,", "          else WfqReadyForRelease,", True),
+        (
+            "quiesce_mt_skips_pending",
+            "rcWorkerQuiesceWithMtStep",
+            "          else if (otherCollectorActive) WfqHandedOffToCollector\n"
+            "          else if (mtBudgetRem > 0) WfqCollectMtCycles\n"
+            "          else WfqHandoffBudgetExceeded,",
+            "          else WfqReadyForRelease,",
+            True,
+        ),
+    ]
+    nonheap_muts = [
+        ("large_skipped", "= cls >= rcClassLarge()", lambda c: c == 31),
+        ("immortal_missed", "= cls > rcClassImmortal()", lambda c: c == 32),
+        ("region_missed", "= cls >= rcClassImmortal() && cls != rcClassRegion()", lambda c: c == 33),
+        ("reserved_missed", "= cls >= rcClassImmortal() && !(cls > rcClassRegion() && cls <= 63)", lambda c: 34 <= c <= 63),
+    ]
+
+    jobs: list[dict] = [
+        {
+            "id": "pos",
+            "file": str(rt_kernel_path),
+            "freestanding": True,
+            "no_project": True,
+            "no_cache": True,
+        }
+    ]
+    for mname, fn_nm, old_s, new_s, _need_failed in simple_muts:
+        jobs.append({
+            "id": f"m:{mname}",
+            "file": str(rt_kernel_path),
+            "freestanding": True,
+            "no_project": True,
+            "no_cache": True,
+            "fn": [fn_nm],
+            **_make_batch_mutation(rt_kernel_path, rt_src, old_s, new_s, f"d1_rc_w6:{mname}"),
+        })
+    for mname, mut_line, _cls_pred in nonheap_muts:
+        jobs.append({
+            "id": f"nh:{mname}",
+            "file": str(rt_kernel_path),
+            "freestanding": True,
+            "no_project": True,
+            "no_cache": True,
+            "fn": ["rcClassIsNonHeap"],
+            **_make_batch_mutation(rt_kernel_path, rt_src, old_nonheap_line, mut_line, f"d1_rc_w6:nh:{mname}"),
+        })
+
+    res = _run_verify_batch(sidra, z3_bin, jobs)
+    ec_pos, rtk_json = res["pos"]
+    assert ec_pos == 0, f"D1 runtime rc_types/kernel.sdr verify failed:\n{rtk_json}"
+    assert rtk_json["ok"] is True and rtk_json["failed"] == 0 and rtk_json["unknown"] == 0, rtk_json
+
+    for mname, fn_nm, _old_s, _new_s, need_failed in simple_muts:
+        ec, dj = res[f"m:{mname}"]
+        assert ec != 0, f"{fn_nm} mutant {mname} unexpectedly passed:\n{dj}"
+        if need_failed:
+            assert dj.get("failed", 0) > 0, f"{fn_nm} mutant {mname} expected failed>0:\n{dj}"
+
+    for mname, _mut_line, cls_pred in nonheap_muts:
+        ec, mj = res[f"nh:{mname}"]
+        assert ec == 1, f"rcClassIsNonHeap {mname} mutant expected rc=1, got {ec}:\n{mj}"
+        assert mj["ok"] is False and mj["failed"] >= 1 and mj["unknown"] == 0, (mname, mj)
+        refuted = [
+            o for o in mj.get("obligations", [])
+            if (o.get("fn") == "rcClassIsNonHeap" or str(o.get("fn", "")).endswith(".rcClassIsNonHeap"))
+            and o.get("verdict") == "refuted"
+            and o.get("reason") == "counterexample_found"
+        ]
+        assert refuted, f"rcClassIsNonHeap {mname} mutant missing counterexample_found: {mj}"
+        ce = refuted[0].get("counterexample")
+        assert isinstance(ce, str) and "cls" in ce or isinstance(ce, dict), (mname, refuted[0])
+        if isinstance(ce, dict) and "cls" in ce:
+            assert cls_pred(int(ce["cls"])), f"rcClassIsNonHeap {mname} counterexample cls={ce['cls']} outside target domain"
+        elif isinstance(ce, str):
+            m_cls = re.search(r'\bcls\s*=\s*(-?\d+)\b', ce)
+            assert m_cls and cls_pred(int(m_cls.group(1))), f"rcClassIsNonHeap {mname} counterexample {ce!r} outside target domain"
     print(f"PASS [d1_rc_w6]: runtime/src/rc_types/kernel.sdr freestanding ({rtk_json['functions']} kernels, {rtk_json['proved']} obligations proved)")
 
 
@@ -5337,8 +5650,8 @@ def _submit_d1_rc_region_v2(
         assert not extra_orphans, f"Unexpected new orphan kernels in runtime.sdr: {extra_orphans}"
         print(f"PASS [d1_rc_region_v2]: all {len(region_kernels)} RcRegionV2 kernels proved & wired in runtime.sdr")
 
-    pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=56)
-    pool.submit(_run_region_wiring, name="d1_rc_region_v2:wiring", weight=15)
+    pool.submit(_run_region_proto, [], True, name="d1_rc_region_v2:proto_vac", weight=29)
+    pool.submit(_run_region_wiring, name="d1_rc_region_v2:wiring", weight=2)
 
     if run_mutants:
         rt_src = rt_kernel_path.read_text(encoding="utf-8")
@@ -5399,17 +5712,23 @@ def _submit_d1_rc_region_v2(
             ),
         ]
 
-        def _run_region_kernel_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert rt_src.count(old_s) == 1, f"RcRegionV2 kernel mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_regv2_kmut_{mname}_") as td:
-                mp = Path(td) / "kernel.sdr"
-                mp.write_text(rt_src.replace(old_s, new_s, 1), encoding="utf-8")
-                rm = run([
-                    sidra, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--fn", fn_nm, "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"RcRegionV2 kernel mutant {mname} expected rc=1, got {rm.returncode}:\n{rm.stdout}\n{rm.stderr}"
-                mj = json.loads(rm.stdout)
+        def _run_region_kernel_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
+            jobs = []
+            for mname, old_s, new_s, fn_nm in items:
+                assert rt_src.count(old_s) == 1, f"RcRegionV2 kernel mutant anchor count!=1 for {mname}"
+                jobs.append({
+                    "id": mname,
+                    "file": str(rt_kernel_path),
+                    "freestanding": True,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_nm],
+                    "replacements": [{"path": str(rt_kernel_path), "old": old_s, "new": new_s}],
+                })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s, fn_nm in items:
+                ec, mj = res[mname]
+                assert ec == 1, f"RcRegionV2 kernel mutant {mname} expected rc=1, got {ec}:\n{mj}"
                 assert mj["ok"] is False and mj["failed"] >= 1 and mj["unknown"] == 0, (mname, mj)
                 refuted = [
                     o for o in mj.get("obligations", [])
@@ -5419,8 +5738,7 @@ def _submit_d1_rc_region_v2(
                 ]
                 assert refuted, f"RcRegionV2 kernel mutant {mname} missing refuted counterexample for {fn_nm}: {mj}"
 
-        for mname, old_s, new_s, fn_nm in kernel_mutants:
-            pool.submit(_run_region_kernel_mut, mname, old_s, new_s, fn_nm, name=f"d1_rc_region_v2:kmut:{mname}", weight=10)
+        pool.submit(_run_region_kernel_mut_batch, kernel_mutants, name="d1_rc_region_v2:kmuts", weight=2)
 
         proto_base = proto_path.read_text(encoding="utf-8")
         proto_mutants = [
@@ -5486,26 +5804,33 @@ def _submit_d1_rc_region_v2(
             ),
         ]
 
-        def _run_region_proto_mut(mname: str, old_s: str, new_s: str, expected_action: str) -> None:
-            assert proto_base.count(old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_regv2_pmut_{mname}_") as td:
-                mp = Path(td) / "rc_region_v2_protocol.sdr"
-                mp.write_text(proto_base.replace(old_s, new_s, 1), encoding="utf-8")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"RcRegionV2 protocol mutant {mname} expected rc=1, got {rm.returncode}:\n{rm.stdout}\n{rm.stderr}"
-                pj = json.loads(rm.stdout)
+        def _run_region_proto_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
+            jobs = []
+            for mname, old_s, new_s, expected_action in items:
+                assert proto_base.count(old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
+                jobs.append({
+                    "id": mname,
+                    "file": str(proto_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                    "fn": [expected_action],
+                    "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+                })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s, expected_action in items:
+                ec, pj = res[mname]
+                assert ec == 1, f"RcRegionV2 protocol mutant {mname} expected rc=1, got {ec}:\n{pj}"
                 assert pj["ok"] is False and pj["failed"] >= 1 and pj["unknown"] == 0, (mname, pj)
                 ob0 = pj["obligations"][0]
                 assert ob0.get("verdict") == "refuted" and ob0.get("reason") == "inductive_step_failed", (mname, pj)
                 assert pj.get("failed_action") == expected_action, (mname, expected_action, pj)
 
-        for mname, old_s, new_s, expected_action in proto_mutants:
-            pool.submit(_run_region_proto_mut, mname, old_s, new_s, expected_action, name=f"d1_rc_region_v2:pmut:{mname}", weight=15)
+        for idx, chunk in enumerate(_chunk_list(proto_mutants, 5), start=1):
+            pool.submit(_run_region_proto_mut_batch, chunk, name=f"d1_rc_region_v2:pmut_{idx}", weight=9)
 
 
 def _submit_d1_rc_scope_demote(
@@ -5574,37 +5899,111 @@ def _submit_d1_rc_scope_demote(
         assert sd_json["functions"] == len(sd_fns) and sd_json["proved"] >= len(sd_fns), sd_json
         _safe_print(f"PASS [d1_rc_scope_demote]: {len(sd_fns)} kernels proved")
 
-    def _run_sd_proto(extra_flags: list[str], expect_vac: bool) -> None:
-        r_sdp = run([
-            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
-            "--protocol", "--induction", *extra_flags,
-            "--json", "--solver", z3_bin, str(sd_proto_path),
-        ])
-        assert r_sdp.returncode == 0, f"D1 rc_scope_demote_protocol verify failed ({extra_flags}):\n{r_sdp.stdout}\n{r_sdp.stderr}"
-        sdp_json = json.loads(r_sdp.stdout)
-        assert sdp_json["ok"] is True and sdp_json["failed"] == 0 and sdp_json["unknown"] == 0, sdp_json
-        assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
-        assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
+    def _run_sd_proto_both() -> None:
+        res = _run_verify_batch(
+            sidra,
+            z3_bin,
+            [
+                {
+                    "id": "no_vac",
+                    "file": str(sd_proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                },
+                {
+                    "id": "vac",
+                    "file": str(sd_proto_path),
+                    "timeout": 60000,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                },
+            ],
+        )
+        for jid, expect_vac in (("no_vac", False), ("vac", True)):
+            ec, sdp_json = res[jid]
+            assert ec == 0, f"D1 rc_scope_demote_protocol verify failed ({jid}):\n{sdp_json}"
+            assert sdp_json["ok"] is True and sdp_json["failed"] == 0 and sdp_json["unknown"] == 0, sdp_json
+            assert sdp_json["obligations"][0]["reason"] == "protocol_proved_inductive", sdp_json
+            assert sdp_json["vacuity_checked"] is expect_vac and sdp_json["vacuous_actions"] == [], sdp_json
 
-    def _run_pf_proto(extra_flags: list[str], expect_vac: bool) -> None:
-        r_pfp = run([
-            sidra, "verify", "--timeout", "60000", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
-            "--protocol", "--induction", *extra_flags,
-            "--json", "--solver", z3_bin, str(pf_proto_path),
-        ])
-        assert r_pfp.returncode == 0, f"D1 rc_prog_flags_protocol verify failed ({extra_flags}):\n{r_pfp.stdout}\n{r_pfp.stderr}"
-        pfp_json = json.loads(r_pfp.stdout)
-        assert pfp_json["ok"] is True and pfp_json["failed"] == 0 and pfp_json["unknown"] == 0, pfp_json
-        assert pfp_json["obligations"][0]["reason"] == "protocol_proved_inductive", pfp_json
-        assert pfp_json["vacuity_checked"] is expect_vac and pfp_json["vacuous_actions"] == [], pfp_json
+    def _run_pf_proto_both() -> None:
+        jobs: list[dict] = [
+            {
+                "id": "no_vac",
+                "file": str(pf_proto_path),
+                "timeout": 60000,
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+            },
+            {
+                "id": "vac",
+                "file": str(pf_proto_path),
+                "timeout": 60000,
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+            },
+        ]
+        pf_proto_mutants = [
+            (
+                "proto_stop_drops_l3",
+                "        stopped: rcProgFlagsCanStop(nextSt),",
+                "        stopped: nextSt.rpfHasExportsOrCbs && nextSt.rpfHasConc && nextSt.rpfHasGcPin,",
+            ),
+            (
+                "proto_init_stop_drops_l3",
+                "        stopped: rcProgFlagsCanStop(st0),",
+                "        stopped: st0.rpfHasExportsOrCbs && st0.rpfHasConc && st0.rpfHasGcPin,",
+            ),
+        ]
+        if run_mutants:
+            pf_base = pf_proto_path.read_text(encoding="utf-8")
+            for mname, old_s, new_s in pf_proto_mutants:
+                assert pf_base.count(old_s) == 1, f"rc_prog_flags proto mutant anchor count!=1 for {mname}"
+                jobs.append({
+                    "id": f"pm:{mname}",
+                    "file": str(pf_proto_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                    **_proto_priority_fn_field(pf_base, old_s),
+                    "replacements": [{"path": str(pf_proto_path), "old": old_s, "new": new_s}],
+                })
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+        for jid, expect_vac in (("no_vac", False), ("vac", True)):
+            ec, pfp_json = res[jid]
+            assert ec == 0, f"D1 rc_prog_flags_protocol verify failed ({jid}):\n{pfp_json}"
+            assert pfp_json["ok"] is True and pfp_json["failed"] == 0 and pfp_json["unknown"] == 0, pfp_json
+            assert pfp_json["obligations"][0]["reason"] == "protocol_proved_inductive", pfp_json
+            assert pfp_json["vacuity_checked"] is expect_vac and pfp_json["vacuous_actions"] == [], pfp_json
+        if run_mutants:
+            for mname, _old_s, _new_s in pf_proto_mutants:
+                ec, dm = res[f"pm:{mname}"]
+                assert ec == 1, f"rc_prog_flags proto mutant {mname} unexpectedly passed:\n{dm}"
+                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
+                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
+                ), (mname, dm)
 
-    pool.submit(_run_sd_kernels, name="d1_rc_scope_demote:kernels", weight=15)
-    pool.submit(_run_sd_proto, ["--no-vacuity"], False, name="d1_rc_scope_demote:proto_no_vac", weight=20)
-    pool.submit(_run_sd_proto, [], True, name="d1_rc_scope_demote:proto_vac", weight=30)
-    pool.submit(_run_pf_proto, ["--no-vacuity"], False, name="d1_rc_prog_flags:proto_no_vac", weight=15)
-    pool.submit(_run_pf_proto, [], True, name="d1_rc_prog_flags:proto_vac", weight=20)
+    pool.submit(_run_sd_kernels, name="d1_rc_scope_demote:kernels", weight=10)
+    pool.submit(_run_sd_proto_both, name="d1_rc_scope_demote:proto", weight=10)
+    pool.submit(_run_pf_proto_both, name="d1_rc_prog_flags:proto_and_muts", weight=8)
 
     # Negative kernel mutants covering depth allocation (incl. P2-1 branch depth),
     # transitive origin demotion, shared-user reclassification (R2 P1-1), metadata sync,
@@ -6056,76 +6455,52 @@ def _submit_d1_rc_scope_demote(
         k_base = rc_kernel_path.read_text(encoding="utf-8")
         p_base = sd_proto_path.read_text(encoding="utf-8")
 
-        def _run_sd_k_mut(mname: str, old_s: str, new_s: str, target_fn: str) -> None:
-            assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_sdkm_{mname}_") as td:
-                mp = Path(td) / f"km_{mname}.sdr"
-                mp.write_text(k_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", target_fn,
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"rc_scope_demote kernel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
+        def _run_sd_k_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
+            jobs = []
+            for mname, old_s, new_s, target_fn in items:
+                assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
+                jobs.append({
+                    "id": mname,
+                    "file": str(rc_kernel_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "fn": [target_fn],
+                    "replacements": [{"path": str(rc_kernel_path), "old": old_s, "new": new_s}],
+                })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s, _target_fn in items:
+                ec, dm = res[mname]
+                assert ec == 1, f"rc_scope_demote kernel mutant {mname} unexpectedly passed:\n{dm}"
                 assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-        def _run_sd_p_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert old_s in p_base, f"rc_scope_demote proto mutant anchor not found for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_sdpm_{mname}_") as td:
-                mp = Path(td) / f"pm_{mname}.sdr"
-                mp.write_text(p_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"rc_scope_demote proto mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
+        def _run_sd_p_mut_batch(items: list[tuple[str, str, str]]) -> None:
+            jobs = [
+                {
+                    "id": mname,
+                    "file": str(sd_proto_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root),
+                    "protocol": True,
+                    "induction": True,
+                    "no_vacuity": True,
+                    **_proto_priority_fn_field(p_base, old_s),
+                    **_make_batch_mutation(sd_proto_path, p_base, old_s, new_s, f"sd_pm:{mname}"),
+                }
+                for mname, old_s, new_s in items
+            ]
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            for mname, _old_s, _new_s in items:
+                ec, dm = res[mname]
+                assert ec == 1, f"rc_scope_demote proto mutant {mname} unexpectedly passed:\n{dm}"
                 assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                     "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
                 ), (mname, dm)
 
-        for mname, old_s, new_s, target_fn in sd_kernel_mutants:
-            pool.submit(_run_sd_k_mut, mname, old_s, new_s, target_fn, name=f"d1_rc_scope_demote:km:{mname}", weight=8)
-        for mname, old_s, new_s in sd_proto_mutants:
-            pool.submit(_run_sd_p_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pm:{mname}", weight=15)
-
-        pf_base = pf_proto_path.read_text(encoding="utf-8")
-        pf_proto_mutants = [
-            (
-                "proto_stop_drops_l3",
-                "        stopped: rcProgFlagsCanStop(nextSt),",
-                "        stopped: nextSt.rpfHasExportsOrCbs && nextSt.rpfHasConc && nextSt.rpfHasGcPin,",
-            ),
-            (
-                "proto_init_stop_drops_l3",
-                "        stopped: rcProgFlagsCanStop(st0),",
-                "        stopped: st0.rpfHasExportsOrCbs && st0.rpfHasConc && st0.rpfHasGcPin,",
-            ),
-        ]
-
-        def _run_pf_p_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert pf_base.count(old_s) == 1, f"rc_prog_flags proto mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_pfpm_{mname}_") as td:
-                mp = Path(td) / f"pm_{mname}.sdr"
-                mp.write_text(pf_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root),
-                    "--protocol", "--induction", "--no-vacuity",
-                    "--json", "--solver", z3_bin, str(mp),
-                ])
-                assert rm.returncode == 1, f"rc_prog_flags proto mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
-                    "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
-                ), (mname, dm)
-
-        for mname, old_s, new_s in pf_proto_mutants:
-            pool.submit(_run_pf_p_mut, mname, old_s, new_s, name=f"d1_rc_prog_flags:pm:{mname}", weight=10)
+        for idx, chunk in enumerate(_chunk_list(sd_kernel_mutants, 14), start=1):
+            pool.submit(_run_sd_k_mut_batch, chunk, name=f"d1_rc_scope_demote:km_{idx}", weight=(28 if idx == 4 else 3))
+        pool.submit(_run_sd_p_mut_batch, sd_proto_mutants, name="d1_rc_scope_demote:pm_all", weight=5)
 
     # Unbounded structural induction proof over the real post-Perceus production kernels
     # (covering unit literals, TmRcDrop, $rc_free_tok, nested blocks, conditionals, tail truncation,
@@ -6199,57 +6574,6 @@ def _submit_d1_rc_scope_demote(
         "}\n"
     )
 
-    def _run_post_perceus_adt() -> None:
-        with tempfile.TemporaryDirectory(prefix="sidra_pp_adt_") as td:
-            p = Path(td) / "pp_adt.sdr"
-            p.write_text(post_perceus_adt_src, encoding="utf-8", newline="\n")
-            r = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
-                "--json", "--solver", z3_bin, str(p),
-            ])
-            assert r.returncode == 0, f"post_perceus_adt failed:\n{r.stdout}\n{r.stderr}"
-            dj = json.loads(r.stdout)
-            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] == 2, dj
-            _safe_print("PASS [d1_rc_scope_demote:post_perceus_adt]: unbounded induction over production kernels proved")
-
-    pool.submit(_run_post_perceus_adt, name="d1_rc_scope_demote:post_perceus_adt", weight=12)
-
-    if run_mutants:
-        def _run_pp_adt_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert post_perceus_adt_src.count(old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_pp_adtm_{mname}_") as td:
-                p = Path(td) / "pp_adt.sdr"
-                p.write_text(post_perceus_adt_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", "evalAndSpec", "--fn", "checkPostPerceusSound",
-                    "--json", "--solver", z3_bin, str(p),
-                ])
-                assert rm.returncode == 1, f"pp_adt mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
-
-        for mname, old_s, new_s in [
-            (
-                "adt_mistag_rc_drop_as_unit",
-                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n",
-                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, true),\n",
-            ),
-            (
-                "adt_seq_ignore_cleanup_suffix",
-                "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n",
-                "        let seqSelf = selfSum;\n",
-            ),
-        ]:
-            pool.submit(_run_pp_adt_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:pp_adt:{mname}", weight=10)
-
-    # Relational proof over `rcTailRecParamNeedsLoopPhi` + `rcTailRecParamSlotPlan`:
-    # For any two duplicate-named parameter slots `i < j` with arbitrary types `(tyI, tyJ)`,
-    # proves per-slot positional entry-type identity and first-visible body binding preservation,
-    # plus 2 negative relational mutants (both entries from first slot; body reading last slot).
     dup_param_rel_src = (
         "use core.rc.kernel.{rcTailRecParamNeedsLoopPhi, rcTailRecParamSlotPlan}\n"
         "def checkDupParamPair(i: Int, j: Int, tyI: Int, tyJ: Int, varI: Bool, varJ: Bool): Bool\n"
@@ -6270,40 +6594,20 @@ def _submit_d1_rc_scope_demote(
         "}\n"
     )
 
-    def _run_dup_param_rel() -> None:
-        with tempfile.TemporaryDirectory(prefix="sidra_dup_rel_") as td:
-            p = Path(td) / "dup_rel.sdr"
-            p.write_text(dup_param_rel_src, encoding="utf-8", newline="\n")
-            r = run([
-                sidra, "verify", "--no-project", "--no-cache",
-                "--src-root", str(repo_root / "src"),
-                "--fn", "checkDupParamPair",
-                "--json", "--solver", z3_bin, str(p),
-            ])
-            assert r.returncode == 0, f"dup_param_rel failed:\n{r.stdout}\n{r.stderr}"
-            dj = json.loads(r.stdout)
-            assert dj["ok"] is True and dj["failed"] == 0 and dj["unknown"] == 0 and dj["proved"] >= 1, dj
-            _safe_print("PASS [d1_rc_scope_demote:dup_param_rel]: two-slot positional & first-binding invariant proved")
-
-    pool.submit(_run_dup_param_rel, name="d1_rc_scope_demote:dup_param_rel", weight=8)
-
-    if run_mutants:
-        def _run_dup_rel_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert dup_param_rel_src.count(old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_dup_relm_{mname}_") as td:
-                p = Path(td) / "dup_rel.sdr"
-                p.write_text(dup_param_rel_src.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--fn", "checkDupParamPair",
-                    "--json", "--solver", z3_bin, str(p),
-                ])
-                assert rm.returncode == 1, f"dup_rel mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
-
-        for mname, old_s, new_s in [
+    def _run_pp_adt_and_dup_rel_all() -> None:
+        pp_muts = [
+            (
+                "adt_mistag_rc_drop_as_unit",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplRcDrop), true, true),\n",
+                "    MtDrop -> ErVal(rcPostPerceusClassifyLeaf(PplUnitLit), true, true),\n",
+            ),
+            (
+                "adt_seq_ignore_cleanup_suffix",
+                "        let seqSelf = rcPostPerceusSeqStep(selfSum, sc);\n",
+                "        let seqSelf = selfSum;\n",
+            ),
+        ]
+        dup_muts = [
             (
                 "rel_both_entries_use_first_slot",
                 "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
@@ -6314,8 +6618,76 @@ def _submit_d1_rc_scope_demote(
                 "    let (renJ, entJ, subJ) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n",
                 "    let (renJ, entJ, _) = rcTailRecParamSlotPlan(j, false, true, phiJ);\n    let subJ = phiJ;\n",
             ),
-        ]:
-            pool.submit(_run_dup_rel_mut, mname, old_s, new_s, name=f"d1_rc_scope_demote:dup_rel:{mname}", weight=8)
+        ]
+        with tempfile.TemporaryDirectory(prefix="sidra_pp_dup_batch_") as td:
+            td_p = Path(td)
+            pp_path = str(td_p / "pp_adt.sdr")
+            dup_path = str(td_p / "dup_rel.sdr")
+            jobs: list[dict] = [
+                {
+                    "id": "pp_pos",
+                    "file": pp_path,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "fn": ["evalAndSpec", "checkPostPerceusSound"],
+                    "overlays": [{"path": pp_path, "content": post_perceus_adt_src}],
+                },
+                {
+                    "id": "dup_pos",
+                    "file": dup_path,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": str(repo_root / "src"),
+                    "fn": ["checkDupParamPair"],
+                    "overlays": [{"path": dup_path, "content": dup_param_rel_src}],
+                },
+            ]
+            if run_mutants:
+                for mname, old_s, new_s in pp_muts:
+                    assert post_perceus_adt_src.count(old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
+                    mp = str(td_p / f"pp_{mname}.sdr")
+                    jobs.append({
+                        "id": f"pp:{mname}",
+                        "file": mp,
+                        "no_project": True,
+                        "no_cache": True,
+                        "src_root": str(repo_root / "src"),
+                        "fn": ["evalAndSpec", "checkPostPerceusSound"],
+                        "overlays": [{"path": mp, "content": post_perceus_adt_src.replace(old_s, new_s, 1)}],
+                    })
+                for mname, old_s, new_s in dup_muts:
+                    assert dup_param_rel_src.count(old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
+                    mp = str(td_p / f"dup_{mname}.sdr")
+                    jobs.append({
+                        "id": f"dup:{mname}",
+                        "file": mp,
+                        "no_project": True,
+                        "no_cache": True,
+                        "src_root": str(repo_root / "src"),
+                        "fn": ["checkDupParamPair"],
+                        "overlays": [{"path": mp, "content": dup_param_rel_src.replace(old_s, new_s, 1)}],
+                    })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            ec_pp, dj_pp = res["pp_pos"]
+            assert ec_pp == 0, f"post_perceus_adt failed:\n{dj_pp}"
+            assert dj_pp["ok"] is True and dj_pp["failed"] == 0 and dj_pp["unknown"] == 0 and dj_pp["proved"] == 2, dj_pp
+            _safe_print("PASS [d1_rc_scope_demote:post_perceus_adt]: unbounded induction over production kernels proved")
+            ec_dup, dj_dup = res["dup_pos"]
+            assert ec_dup == 0, f"dup_param_rel failed:\n{dj_dup}"
+            assert dj_dup["ok"] is True and dj_dup["failed"] == 0 and dj_dup["unknown"] == 0 and dj_dup["proved"] >= 1, dj_dup
+            _safe_print("PASS [d1_rc_scope_demote:dup_param_rel]: two-slot positional & first-binding invariant proved")
+            if run_mutants:
+                for mname, _old_s, _new_s in pp_muts:
+                    ec, dm = res[f"pp:{mname}"]
+                    assert ec == 1, f"pp_adt mutant {mname} unexpectedly passed:\n{dm}"
+                    assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+                for mname, _old_s, _new_s in dup_muts:
+                    ec, dm = res[f"dup:{mname}"]
+                    assert ec == 1, f"dup_rel mutant {mname} unexpectedly passed:\n{dm}"
+                    assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+    pool.submit(_run_pp_adt_and_dup_rel_all, name="d1_rc_scope_demote:pp_adt_and_dup_rel", weight=2)
 
 
 def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
@@ -7760,21 +8132,27 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
             encoding="utf-8",
             newline="\n",
         )
-        r_e8 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e8_intr)])
-        assert r_e8.returncode == 0, f"E8 intrinsics & stdlib contracts verify failed:\n{r_e8.stdout}\n{r_e8.stderr}"
-        assert json.loads(r_e8.stdout)["ok"] is True
-
         # Unguarded `strByteAt(s, 0)` without `strLen(s) > 0` MUST fail bounds check
         e8_oob = tmp / "e8_str_oob.sdr"
         e8_oob.write_text("def badFirst(s: String): Int = strByteAt(s, 0)\ndef main() = ()\n", encoding="utf-8")
-        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e8_oob)]).returncode == 1
 
-        # Verify `stdlib/std/char.sdr`, `stdlib/std/bits.sdr`, and `stdlib/std/show.sdr` directly!
-        for std_rel in ["stdlib/std/char.sdr", "stdlib/std/bits.sdr", "stdlib/std/show.sdr"]:
-            r_std = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, str(repo_root / std_rel)])
-            assert r_std.returncode == 0 and json.loads(r_std.stdout)["ok"] is True, (
-                f"E8 stdlib `{std_rel}` verify failed:\n{r_std.stdout}\n{r_std.stderr}"
-            )
+        # Batch E8 intrinsics, OOB check, and direct `stdlib/std/{char,bits,show}.sdr` verification
+        e8_jobs = [
+            {"id": "e8_intr", "file": str(e8_intr)},
+            {"id": "e8_oob", "file": str(e8_oob)},
+            *[
+                {"id": f"std:{std_rel}", "file": str(repo_root / std_rel), "no_cache": True}
+                for std_rel in ("stdlib/std/char.sdr", "stdlib/std/bits.sdr", "stdlib/std/show.sdr")
+            ],
+        ]
+        e8_res = _run_verify_batch(sidra, z3_bin, e8_jobs)
+        ec_e8, d_e8 = e8_res["e8_intr"]
+        assert ec_e8 == 0 and d_e8["ok"] is True, f"E8 intrinsics & stdlib contracts verify failed:\n{d_e8}"
+        ec_oob, d_oob = e8_res["e8_oob"]
+        assert ec_oob == 1, f"E8 strByteAt OOB unexpectedly passed:\n{d_oob}"
+        for std_rel in ("stdlib/std/char.sdr", "stdlib/std/bits.sdr", "stdlib/std/show.sdr"):
+            ec_s, d_s = e8_res[f"std:{std_rel}"]
+            assert ec_s == 0 and d_s["ok"] is True, f"E8 stdlib `{std_rel}` verify failed:\n{d_s}"
         print("PASS [e8_string_char_bits_intrinsics_and_stdlib]")
 
 
@@ -8756,8 +9134,15 @@ def _run_e9_e18(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo
 def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
-        # E19: Verifier aliasing precision + HKT/SIMD seeding + multi-module pkg + stdlib verified
-        # ------------------------------------------------------------------
+        # Batch all single-file E19 aliasing/seeding checks in one process
+        e19_jobs: list[dict] = []
+
+        def _add_e19(jid: str, fpath: Path, fn: str | None = None) -> None:
+            job: dict = {"id": jid, "file": str(fpath)}
+            if fn is not None:
+                job["fn"] = [fn]
+            e19_jobs.append(job)
+
         e19_alias_pos = tmp / "e19_alias_pos.sdr"
         e19_alias_pos.write_text(
             "use std.control.map\n"
@@ -8782,13 +9167,8 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_ap = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_pos)])
-        assert r_e19_ap.returncode == 0, f"E19 positive aliasing check failed:\n{r_e19_ap.stdout}\n{r_e19_ap.stderr}"
-        j_e19_ap = json.loads(r_e19_ap.stdout)
-        assert j_e19_ap["ok"] is True and j_e19_ap["failed"] == 0 and j_e19_ap["unknown"] == 0, f"E19 unexpected summary: {j_e19_ap}"
+        _add_e19("alias_pos", e19_alias_pos)
 
-        # Soundness: homologous two-Cell container passed to callee whose ensures reads heap MUST reject with aliasing,
-        # AND two distinct unknown Cell parameters passed to callee with ensures MUST reject with aliasing.
         e19_alias_neg1 = tmp / "e19_alias_neg1.sdr"
         e19_alias_neg1.write_text(
             "data PairCell { MkPairCell(Cell Int, Cell Int) }\n"
@@ -8799,10 +9179,7 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_an1 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg1)])
-        assert r_e19_an1.returncode == 1 and "aliasing" in r_e19_an1.stdout, (
-            f"E19 intra-param homologous Cell aliasing soundness check must fail:\n{r_e19_an1.stdout}\n{r_e19_an1.stderr}"
-        )
+        _add_e19("alias_neg1", e19_alias_neg1)
 
         e19_alias_neg2 = tmp / "e19_alias_neg2.sdr"
         e19_alias_neg2.write_text(
@@ -8814,12 +9191,8 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_an2 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg2)])
-        assert r_e19_an2.returncode == 1 and "aliasing" in r_e19_an2.stdout, (
-            f"E19 cross-param unknown Cell container aliasing soundness check must fail:\n{r_e19_an2.stdout}\n{r_e19_an2.stderr}"
-        )
+        _add_e19("alias_neg2", e19_alias_neg2)
 
-        # P1-1a: Scalar-only `ensures` on unknown multi-Cell container MUST still emit `aliasing`!
         e19_p11a = tmp / "e19_p11a_scalar_ens.sdr"
         e19_p11a.write_text(
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
@@ -8833,12 +9206,8 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p11a = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_p11a)])
-        assert r_e19_p11a.returncode == 1 and "aliasing" in r_e19_p11a.stdout, (
-            f"E19 P1-1a scalar ensures aliasing soundness check must fail:\n{r_e19_p11a.stdout}\n{r_e19_p11a.stderr}"
-        )
+        _add_e19("p11a", e19_p11a)
 
-        # P1-2: MutArray vs unknown ImmArray (cross-param & intra-param) MUST reject `aliasing`, while two ImmArray pass!
         e19_p12 = tmp / "e19_p12_imm_mut.sdr"
         e19_p12.write_text(
             "use std.option.{Option, Some, None}\n"
@@ -8869,24 +9238,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p12_c = run([sidra, "verify", "--fn", "badCross", "--json", "--solver", z3_bin, str(e19_p12)])
-        assert r_e19_p12_c.returncode == 1 and "aliasing" in r_e19_p12_c.stdout, (
-            f"E19 P1-2 cross MutArray+arrayFreeze(m) must fail aliasing:\n{r_e19_p12_c.stdout}\n{r_e19_p12_c.stderr}"
-        )
-        r_e19_p12_co = run([sidra, "verify", "--fn", "badCrossOpt", "--json", "--solver", z3_bin, str(e19_p12)])
-        assert r_e19_p12_co.returncode == 1 and "aliasing" in r_e19_p12_co.stdout, (
-            f"E19 P1-2 cross MutArray+unknown ImmArray must fail aliasing:\n{r_e19_p12_co.stdout}\n{r_e19_p12_co.stderr}"
-        )
-        r_e19_p12_i = run([sidra, "verify", "--fn", "badIntra", "--json", "--solver", z3_bin, str(e19_p12)])
-        assert r_e19_p12_i.returncode == 1 and "aliasing" in r_e19_p12_i.stdout, (
-            f"E19 P1-2 intra PairMutImm must fail aliasing:\n{r_e19_p12_i.stdout}\n{r_e19_p12_i.stderr}"
-        )
-        r_e19_p12_ok = run([sidra, "verify", "--fn", "okImmOnly", "--json", "--solver", z3_bin, str(e19_p12)])
-        assert r_e19_p12_ok.returncode == 0 and json.loads(r_e19_p12_ok.stdout)["failed"] == 0, (
-            f"E19 P1-2 two ImmArrays must pass cleanly:\n{r_e19_p12_ok.stdout}\n{r_e19_p12_ok.stderr}"
-        )
+        for fn in ("badCross", "badCrossOpt", "badIntra", "okImmOnly"):
+            _add_e19(f"p12:{fn}", e19_p12, fn)
 
-        # P1-A: Array of Cell (MutArray (Cell Int) / ImmArray (Cell Int)) MUST detect repeatable Cell slots!
         e19_p1a = tmp / "e19_p1a_arr_of_cells.sdr"
         e19_p1a.write_text(
             "def touchMutCells(xs: MutArray (Cell Int)): Int\n"
@@ -8900,17 +9254,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p1a_m = run([sidra, "verify", "--fn", "callMutCells", "--json", "--solver", z3_bin, str(e19_p1a)])
-        assert r_e19_p1a_m.returncode == 1 and "aliasing" in r_e19_p1a_m.stdout, (
-            f"E19 P1-A MutArray(Cell Int) must fail aliasing:\n{r_e19_p1a_m.stdout}\n{r_e19_p1a_m.stderr}"
-        )
-        r_e19_p1a_i = run([sidra, "verify", "--fn", "callImmCells", "--json", "--solver", z3_bin, str(e19_p1a)])
-        assert r_e19_p1a_i.returncode == 1 and "aliasing" in r_e19_p1a_i.stdout, (
-            f"E19 P1-A ImmArray(Cell Int) must fail aliasing:\n{r_e19_p1a_i.stdout}\n{r_e19_p1a_i.stderr}"
-        )
+        for fn in ("callMutCells", "callImmCells"):
+            _add_e19(f"p1a:{fn}", e19_p1a, fn)
 
-        # P1-B: Known duplicate Cell inside single ADT / nested Cell((MkBox(c), MkBox(c))) MUST fail aliasing,
-        # AND `--verified-opt` preserves div-by-zero trap, while known read-only MkPairImm(ro, ro) passes!
         e19_p1b = tmp / "e19_p1b_known_dup_cell.sdr"
         e19_p1b.write_text(
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
@@ -8931,31 +9277,9 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p1b_dp = run([sidra, "verify", "--fn", "badDirectPair", "--json", "--solver", z3_bin, str(e19_p1b)])
-        assert r_e19_p1b_dp.returncode == 1 and "aliasing" in r_e19_p1b_dp.stdout, (
-            f"E19 P1-B MkPair(c, c) must fail aliasing:\n{r_e19_p1b_dp.stdout}\n{r_e19_p1b_dp.stderr}"
-        )
-        r_e19_p1b_nc = run([sidra, "verify", "--fn", "badNestedCell", "--json", "--solver", z3_bin, str(e19_p1b)])
-        assert r_e19_p1b_nc.returncode == 1 and "aliasing" in r_e19_p1b_nc.stdout, (
-            f"E19 P1-B cellNew((MkBox(c), MkBox(c))) must fail aliasing:\n{r_e19_p1b_nc.stdout}\n{r_e19_p1b_nc.stderr}"
-        )
-        r_e19_p1b_imm = run([sidra, "verify", "--fn", "okDupImm", "--json", "--solver", z3_bin, str(e19_p1b)])
-        assert r_e19_p1b_imm.returncode == 0 and json.loads(r_e19_p1b_imm.stdout)["failed"] == 0, (
-            f"E19 P1-B MkPairImm(ro, ro) must pass cleanly:\n{r_e19_p1b_imm.stdout}\n{r_e19_p1b_imm.stderr}"
-        )
-        e19_p1b_vopt = tmp / "e19_p1b_vopt_dup.sdr"
-        e19_p1b_vopt.write_text(
-            "use std.str.intToStr\n"
-            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
-            "def inner(p: PairCell): Int = match p {\n"
-            "    MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); 10 / (2 - cellGet(a)) }\n"
-            "}\n"
-            "def main(): Void = { let c = cellNew(0); printLn(intToStr(inner(MkPair(c, c)))) }\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        for fn in ("badDirectPair", "badNestedCell", "okDupImm"):
+            _add_e19(f"p1b:{fn}", e19_p1b, fn)
 
-        # P2-E: Constraint solver recursive binding of nested unbound seed vars (e.g. `instance Mark (Box a)`)
         e19_p2e = tmp / "e19_p2e_nested_seed.sdr"
         e19_p2e.write_text(
             "data Box a { MkBox(a) }\n"
@@ -8965,12 +9289,8 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p2e = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_p2e)])
-        assert r_e19_p2e.returncode == 0, f"E19 P2-E nested seed failed:\n{r_e19_p2e.stdout}\n{r_e19_p2e.stderr}"
-        j_e19_p2e = json.loads(r_e19_p2e.stdout)
-        assert j_e19_p2e["ok"] is True and j_e19_p2e["unknown"] == 0, f"E19 P2-E expected ok=true, unknown=0: {j_e19_p2e}"
+        _add_e19("p2e", e19_p2e)
 
-        # Task A.2: HKT (* -> *, e.g. Mappable) & SIMD concept generic seeding
         e19_seed = tmp / "e19_poly_seed.sdr"
         e19_seed.write_text(
             "use std.control.{Mappable, map}\n"
@@ -8981,12 +9301,70 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_seed = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_seed)])
-        assert r_e19_seed.returncode == 0, f"E19 HKT/SIMD generic seeding failed:\n{r_e19_seed.stdout}\n{r_e19_seed.stderr}"
-        j_e19_seed = json.loads(r_e19_seed.stdout)
-        assert j_e19_seed["ok"] is True and j_e19_seed["failed"] == 0 and j_e19_seed["unknown"] == 0, (
-            f"E19 expected ok with 0 unknown on HKT/SIMD seeding: {j_e19_seed}"
+        _add_e19("seed", e19_seed)
+
+        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.sdr"
+        e19_r2_p11.write_text(
+            "data Tree { End, Node(Cell Int, MutArray Tree) }\n"
+            "data TreeA { EndA, NodeA(Cell Int, MutArray TreeB) }\n"
+            "data TreeB { EndB, NodeB(MutArray TreeA) }\n"
+            "def observeTree(t: Tree): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def observeMutTree(t: TreeA): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def visitTree(t: Tree): Int = observeTree(t)\n"
+            "verified def visitMutTree(t: TreeA): Int = observeMutTree(t)\n",
+            encoding="utf-8",
+            newline="\n",
         )
+        for fn in ("visitTree", "visitMutTree"):
+            _add_e19(f"r2_p11:{fn}", e19_r2_p11, fn)
+
+        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.sdr"
+        e19_r2_p12.write_text(
+            "data Bag { Wrap(ImmArray (Cell Int)) }\n"
+            "data Simple { SimpleBag(ImmArray Int) }\n"
+            "def boxed(b: Bag): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def both(b: Bag, x: Cell Int): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def scalar(b: Simple): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def constructed(a: ImmArray (Cell Int)): Int = boxed(Wrap(a))\n"
+            "verified def cross(a: ImmArray (Cell Int), x: Cell Int): Int = both(Wrap(a), x)\n"
+            "verified def scalarOnly(a: ImmArray Int): Int = scalar(SimpleBag(a))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for fn in ("constructed", "cross", "scalarOnly"):
+            _add_e19(f"r2_p12:{fn}", e19_r2_p12, fn)
+
+        e19_res = _run_verify_batch(sidra, z3_bin, e19_jobs, timeout=90)
+
+        ec, j_e19_ap = e19_res["alias_pos"]
+        assert ec == 0 and j_e19_ap["ok"] is True and j_e19_ap["failed"] == 0 and j_e19_ap["unknown"] == 0, j_e19_ap
+        for akey in (
+            "alias_neg1", "alias_neg2", "p11a",
+            "p12:badCross", "p12:badCrossOpt", "p12:badIntra",
+            "p1a:callMutCells", "p1a:callImmCells",
+            "p1b:badDirectPair", "p1b:badNestedCell",
+            "r2_p11:visitTree", "r2_p11:visitMutTree",
+            "r2_p12:constructed", "r2_p12:cross",
+        ):
+            ec, dj = e19_res[akey]
+            assert ec == 1 and "aliasing" in json.dumps(dj), (akey, ec, dj)
+        for ok_key in ("p12:okImmOnly", "p1b:okDupImm", "r2_p12:scalarOnly"):
+            ec, dj = e19_res[ok_key]
+            assert ec == 0 and dj["failed"] == 0, (ok_key, ec, dj)
+        ec, j_p2e = e19_res["p2e"]
+        assert ec == 0 and j_p2e["ok"] is True and j_p2e["unknown"] == 0, j_p2e
+        ec, j_seed = e19_res["seed"]
+        assert ec == 0 and j_seed["ok"] is True and j_seed["failed"] == 0 and j_seed["unknown"] == 0, j_seed
 
         # Task A.3: Multi-module pure library package auto-discovery under `sidra verify`
         e19_pkg = tmp / "e19_lib_pkg"
@@ -9081,65 +9459,6 @@ def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, re
         assert r_p2d_chk.returncode != 0, f"E19 P2-D `sidra check` must fail on missing explicit entry:\n{r_p2d_chk.stdout}\n{r_p2d_chk.stderr}"
         r_p2d_ver = run([sidra_abs, "verify", "--solver", z3_bin], cwd=e19_p2d)
         assert r_p2d_ver.returncode != 0, f"E19 P2-D `sidra verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
-
-        # R2-P1-1: Direct/indirect recursive ADT through MutArray AND mutually recursive ADT TreeA <-> TreeB MUST flag aliasing!
-        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.sdr"
-        e19_r2_p11.write_text(
-            "data Tree { End, Node(Cell Int, MutArray Tree) }\n"
-            "data TreeA { EndA, NodeA(Cell Int, MutArray TreeB) }\n"
-            "data TreeB { EndB, NodeB(MutArray TreeA) }\n"
-            "def observeTree(t: Tree): Int\n"
-            "    ensures r -> r == 3\n"
-            "= 3\n"
-            "def observeMutTree(t: TreeA): Int\n"
-            "    ensures r -> r == 3\n"
-            "= 3\n"
-            "verified def visitTree(t: Tree): Int = observeTree(t)\n"
-            "verified def visitMutTree(t: TreeA): Int = observeMutTree(t)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_r2_p11_t = run([sidra, "verify", "--fn", "visitTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
-        assert r_r2_p11_t.returncode == 1 and "aliasing" in r_r2_p11_t.stdout, (
-            f"E19 R2-P1-1 Tree via MutArray Tree must fail aliasing:\n{r_r2_p11_t.stdout}\n{r_r2_p11_t.stderr}"
-        )
-        r_r2_p11_m = run([sidra, "verify", "--fn", "visitMutTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
-        assert r_r2_p11_m.returncode == 1 and "aliasing" in r_r2_p11_m.stdout, (
-            f"E19 R2-P1-1 mutual recursive TreeA/TreeB must fail aliasing:\n{r_r2_p11_m.stdout}\n{r_r2_p11_m.stderr}"
-        )
-
-        # R2-P1-2: Known constructor wrapping ImmArray (Cell Int) MUST trigger unknownOut -> aliasing, while SimpleBag(ImmArray Int) passes!
-        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.sdr"
-        e19_r2_p12.write_text(
-            "data Bag { Wrap(ImmArray (Cell Int)) }\n"
-            "data Simple { SimpleBag(ImmArray Int) }\n"
-            "def boxed(b: Bag): Int\n"
-            "    ensures r -> r == 3\n"
-            "= 3\n"
-            "def both(b: Bag, x: Cell Int): Int\n"
-            "    ensures r -> r == 3\n"
-            "= 3\n"
-            "def scalar(b: Simple): Int\n"
-            "    ensures r -> r == 3\n"
-            "= 3\n"
-            "verified def constructed(a: ImmArray (Cell Int)): Int = boxed(Wrap(a))\n"
-            "verified def cross(a: ImmArray (Cell Int), x: Cell Int): Int = both(Wrap(a), x)\n"
-            "verified def scalarOnly(a: ImmArray Int): Int = scalar(SimpleBag(a))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_r2_p12_b = run([sidra, "verify", "--fn", "constructed", "--json", "--solver", z3_bin, str(e19_r2_p12)])
-        assert r_r2_p12_b.returncode == 1 and "aliasing" in r_r2_p12_b.stdout, (
-            f"E19 R2-P1-2 boxed(Wrap(ImmArray (Cell Int))) must fail aliasing:\n{r_r2_p12_b.stdout}\n{r_r2_p12_b.stderr}"
-        )
-        r_r2_p12_x = run([sidra, "verify", "--fn", "cross", "--json", "--solver", z3_bin, str(e19_r2_p12)])
-        assert r_r2_p12_x.returncode == 1 and "aliasing" in r_r2_p12_x.stdout, (
-            f"E19 R2-P1-2 cross(Wrap(ImmArray (Cell Int)), Cell Int) must fail aliasing:\n{r_r2_p12_x.stdout}\n{r_r2_p12_x.stderr}"
-        )
-        r_r2_p12_s = run([sidra, "verify", "--fn", "scalarOnly", "--json", "--solver", z3_bin, str(e19_r2_p12)])
-        assert r_r2_p12_s.returncode == 0 and json.loads(r_r2_p12_s.stdout)["failed"] == 0, (
-            f"E19 R2-P1-2 scalarOnly(SimpleBag(ImmArray Int)) must pass cleanly:\n{r_r2_p12_s.stdout}\n{r_r2_p12_s.stderr}"
-        )
 
         # R2-P2-3 & R3-P2: host-aware canonical scope filtering across `"source"` and POSIX `"q:r"`
         # (relative/absolute `--src-root` x entry combinations, `.`, `./`, `/`), plus `--pkg` outside scope
@@ -9255,11 +9574,13 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
             d2_jobs = 1 if cpus <= 2 else min(4, max(2, cpus // 2))
             d2_env["SIDRA_JOBS"] = str(d2_jobs)
         checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
-        # `-O1` preserves LLVM TCO (no stack overflow on self-check) while skipping
-        # heavy `-O2` IPO/inlining passes (~2-3x faster compiler build).
+        # `--dev` (`-O0` + B1 tail-rec loop lowering) compiles the full compiler with live
+        # runtime contracts ~3-4x faster than `-O1` on POSIX while keeping O(1) stack on
+        # self-check; keep `-O1` on Windows where the default thread stack is 1 MiB.
+        opt_flag = "-O1" if sys.platform == "win32" else "--dev"
         r_chk_build = run([
             sidra, "--contracts=check", "--src-root", str(repo_root),
-            "--runtime", runtime, "-O1", "-o", str(checked_bin),
+            "--runtime", runtime, opt_flag, "-o", str(checked_bin),
             str(repo_root / "src" / "sidra.sdr"),
         ], env=d2_env)
         assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
@@ -9341,163 +9662,229 @@ def _run_d2_fast(sidra: str, runtime: str, repo_root: Path) -> None:
         print("PASS [d2_fast_contracts_check]: multi-module --contracts=check smoke passed (full _run_d2 deferred via SIDRA_VERIFY_D2=0)")
 
 
-def _verify_one_stdlib(sidra: str, z3_bin: str, sf: Path) -> None:
-    mod_key = f"{sf.parent.name}.{sf.stem}"
-    r_sf = run([sidra, "verify", "--json", "--solver", z3_bin, mod_key])
-    assert r_sf.returncode == 0, f"stdlib verify failed for {mod_key}:\n{r_sf.stdout}\n{r_sf.stderr}"
-    j_sf = json.loads(r_sf.stdout)
-    assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
-        f"stdlib module {mod_key} not clean under sidra verify: {j_sf}"
-    )
+def _verify_stdlib_batch(sidra: str, z3_bin: str, mod_keys: list[str]) -> None:
+    jobs = [{"id": mk, "file": mk} for mk in mod_keys]
+    res = _run_verify_batch(sidra, z3_bin, jobs)
+    for mod_key in mod_keys:
+        ec, j_sf = res[mod_key]
+        assert ec == 0, f"stdlib verify failed for {mod_key}:\n{j_sf}"
+        assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
+            f"stdlib module {mod_key} not clean under sidra verify: {j_sf}"
+        )
 
 
 def _run_shared_calls(sidra: str, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_shared_calls_") as td:
-        f = Path(td) / "probe.sdr"
-        defs = ["def f0(x: Int): Int = x + 1"]
-        for i in range(1, 21):
-            defs.append(f"def f{i}(x: Int): Int = f{i-1}(x) + f{i-1}(x)")
+        td_p = Path(td)
+        f = td_p / "probe.sdr"
+        absent_solver = str(td_p / "absent")
 
-        def verify(body: str, solver: str = z3_bin) -> dict:
-            f.write_text("\n".join(defs + [body]) + "\n", encoding="utf-8")
+        def verify_single(defs_list: list[str], body: str, solver: str = z3_bin) -> dict:
+            f.write_text("\n".join(defs_list + [body]) + "\n", encoding="utf-8")
             r = run([sidra, "verify", "--no-project", str(f), "--json", "--solver", solver], timeout=45)
             assert r.stdout.strip(), r.stderr
             return json.loads(r.stdout)
 
-        empty = verify("verified def probe(x: Int): Int = f20(x)", str(f.parent / "absent"))
-        assert empty["ok"] and empty["functions"] == 1 and empty["obligations"] == [], empty
+        batch_jobs: list[dict] = []
+
+        def add_batch(jid: str, defs_list: list[str], body: str, solver: str | None = None) -> None:
+            fp = str(td_p / f"{jid}.sdr")
+            job: dict = {
+                "id": jid,
+                "file": fp,
+                "no_project": True,
+                "overlays": [{"path": fp, "content": "\n".join(defs_list + [body]) + "\n"}],
+            }
+            if solver is not None:
+                job["solver"] = solver
+            batch_jobs.append(job)
+
+        f20_defs = ["def f0(x: Int): Int = x + 1"] + [
+            f"def f{i}(x: Int): Int = f{i-1}(x) + f{i-1}(x)" for i in range(1, 21)
+        ]
+        add_batch("empty", f20_defs, "verified def probe(x: Int): Int = f20(x)", absent_solver)
         for offset in (0, 1):
-            result = verify(f"verified def probe(x: Int): Int\n"
-                            f"    ensures r -> r == (x + 1) * 1048576 + {offset}\n= f20(x)")
-            assert result["proved" if offset == 0 else "failed"] == 1, result
-
-        # Each arm must have its own defining equations. A hit on a discarded
-        # branch or a different argument can lose precision or prove a false VC.
-        branch = verify("verified def probe(x: Int, b: Bool): Int\n"
-                        "    ensures r -> r == (if (b) x + 1 else x + 2)\n"
-                        "= if (b) f0(x) else f0(x + 1)")
-        assert branch["proved"] == 1, branch
-        req = verify("def partial(x: Int): Int\n    requires x > 0\n= x\n"
-                     "verified def probe(x: Int): Int = partial(x) + partial(x)")
-        assert req["failed"] == 2, req
-        sibling = verify("verified def probe(x: Int, b: Bool): Int\n"
-                         "    ensures r -> r == x + 1\n= if (b) f0(x) else f0(x)")
-        assert sibling["proved"] == 1, sibling
-        # Distinct actuals exhaust the optional unfolding budget. Neither
-        # depth nor breadth exhaustion can discharge caller obligations.
-        defs = ["def u0(x: Int): Int = x"]
-        for i in range(1, 16):
-            defs.append(f"def u{i}(x: Int): Int = u{i-1}(x + 1) + u{i-1}(x - 1)")
-        wide = verify("verified def probe(x: Int): Int = u15(x)", str(f.parent / "absent"))
-        assert wide["ok"] and wide["obligations"] == [], wide
-        defs = ["def d0(x: Int): Int = x"]
-        defs.extend(f"def d{i}(x: Int): Int = d{i-1}(x)" for i in range(1, 81))
-        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
-                         "verified def probe(x: Int, b: Bool): Int = { let y = d80(x); assert(b); positive(0) + y }")
-        assert limited["failed"] == 2 and not limited["ok"], limited
-
-        # Postconditions alone can form a binary tree even for trivial
-        # bodies. Check both the zero-VC path and mandatory checks after it.
-        defs = ["def p0(x: Int): Int = x + 1"]
-        for i in range(1, 21):
-            defs.append(f"def p{i}(x: Int): Int\n    ensures r -> p{i-1}(x) == p{i-1}(x)\n= x")
-        post = verify("verified def probe(x: Int): Int = p20(x)", str(f.parent / "absent"))
-        assert post["ok"] and post["obligations"] == [], post
-        limited = verify("def positive(x: Int): Int\n    requires x > 0\n= x\n"
-                         "verified def probe(x: Int): Int\n    ensures r -> false\n"
-                         "= { let y = p20(x); let z = positive(0); y / z }")
-        assert {o["kind"] for o in limited["obligations"] if o["status"] == "failed"} == {
-            "requires", "div_by_zero", "ensures"}, limited
-
-        # Check actual solver input (including a negative VC, so the test
-        # cannot pass by skipping the formula). Use real Z3 on all platforms.
-        solver = z3_bin
-        capture = f.parent / "vc.smt2"
-        if os.name == "posix":
-            wrapper = f.parent / "capture"
-            wrapper.write_text(f'#!/bin/sh\ncp "$2" {shlex.quote(str(capture))}\n'
-                               f'exec {shlex.quote(z3_bin)} "$@"\n', encoding="utf-8")
-            wrapper.chmod(0o700)
-            solver = str(wrapper)
+            add_batch(
+                f"f20_off_{offset}",
+                f20_defs,
+                f"verified def probe(x: Int): Int\n    ensures r -> r == (x + 1) * 1048576 + {offset}\n= f20(x)",
+            )
+        add_batch(
+            "branch",
+            f20_defs,
+            "verified def probe(x: Int, b: Bool): Int\n"
+            "    ensures r -> r == (if (b) x + 1 else x + 2)\n"
+            "= if (b) f0(x) else f0(x + 1)",
+        )
+        add_batch(
+            "req",
+            f20_defs,
+            "def partial(x: Int): Int\n    requires x > 0\n= x\n"
+            "verified def probe(x: Int): Int = partial(x) + partial(x)",
+        )
+        add_batch(
+            "sibling",
+            f20_defs,
+            "verified def probe(x: Int, b: Bool): Int\n"
+            "    ensures r -> r == x + 1\n= if (b) f0(x) else f0(x)",
+        )
+        u15_defs = ["def u0(x: Int): Int = x"] + [
+            f"def u{i}(x: Int): Int = u{i-1}(x + 1) + u{i-1}(x - 1)" for i in range(1, 16)
+        ]
+        add_batch("wide", u15_defs, "verified def probe(x: Int): Int = u15(x)", absent_solver)
+        d80_defs = ["def d0(x: Int): Int = x"] + [f"def d{i}(x: Int): Int = d{i-1}(x)" for i in range(1, 81)]
+        add_batch(
+            "limited_d80",
+            d80_defs,
+            "def positive(x: Int): Int\n    requires x > 0\n= x\n"
+            "verified def probe(x: Int, b: Bool): Int = { let y = d80(x); assert(b); positive(0) + y }",
+        )
+        p20_defs = ["def p0(x: Int): Int = x + 1"] + [
+            f"def p{i}(x: Int): Int\n    ensures r -> p{i-1}(x) == p{i-1}(x)\n= x" for i in range(1, 21)
+        ]
+        add_batch("post_empty", p20_defs, "verified def probe(x: Int): Int = p20(x)", absent_solver)
+        add_batch(
+            "limited_p20",
+            p20_defs,
+            "def positive(x: Int): Int\n    requires x > 0\n= x\n"
+            "verified def probe(x: Int): Int\n    ensures r -> false\n"
+            "= { let y = p20(x); let z = positive(0); y / z }",
+        )
         for quantified in (False, True):
-            defs = ["def f0(x: Int): Int = x + 1"]
+            q_defs = ["def f0(x: Int): Int = x + 1"]
             for i in range(1, 11):
                 call = f"f{i-1}(x+x+x+x)"
-                defs.append(f"def f{i}(x: Int): Int = " + (call if quantified else f"{call} + {call}"))
-            spec = "forall (j: Int) -> f10(j) == 0" if quantified else "r == 0"
+                q_defs.append(f"def f{i}(x: Int): Int = " + (call if quantified else f"{call} + {call}"))
             body = "x" if quantified else "f10(x)"
-            bad = verify(f"verified def probe(x: Int): Int\n    ensures r -> {spec}\n= {body}", solver)
-            assert bad["failed"] == 1 and bad["unknown"] == 0, bad
-            if os.name == "posix":
-                assert capture.stat().st_size < 32768, capture.stat().st_size
-                if quantified:
-                    assert "(let " in capture.read_text(encoding="utf-8")
             good = ("forall (j: Int) -> f10(j) == j * 1048576 + 1" if quantified
                     else "r == (x * 1048576 + 1) * 1024")
-            result = verify(f"verified def probe(x: Int): Int\n    ensures r -> {good}\n= {body}")
-            assert result["proved"] == 1 and result["ok"], result
+            add_batch(f"q_good_{int(quantified)}", q_defs, f"verified def probe(x: Int): Int\n    ensures r -> {good}\n= {body}")
 
-        defs = ["def inc(x: Int): Int = x + 1"]
+        inc_defs = ["def inc(x: Int): Int = x + 1"]
         for delta in (1, 2):
-            scoped = verify("verified def probe(x: Int): Int\n"
-                            "    ensures r -> forall (i: Int) -> forall (j: Int) -> "
-                            f"inc(i+j) == i+j+{delta}\n= x")
-            assert scoped["proved" if delta == 1 else "failed"] == 1, scoped
-        # Quantified local lets also duplicate expressions without any
-        # function calls. Exercise the inline size bound independently.
-        defs = []
-        lets = "".join(f"let t{i+1} = t{i}+t{i}+t{i}+t{i}; " for i in range(9))
-        local = verify("verified def probe(x: Int): Int\n"
-                       f"    ensures r -> forall (t0: Int) -> {{ {lets}t9 == t0 * 262144 }}\n= x", solver)
-        assert local["proved"] == 1 and local["ok"], local
-        if os.name == "posix":
-            assert capture.stat().st_size < 32768, capture.stat().st_size
-
-        # Below and above the 4096-byte scalar sharing threshold, both
-        # decreases checks must retain their own definitions and heap reads.
+            add_batch(
+                f"scoped_{delta}",
+                inc_defs,
+                "verified def probe(x: Int): Int\n"
+                "    ensures r -> forall (i: Int) -> forall (j: Int) -> "
+                f"inc(i+j) == i+j+{delta}\n= x",
+            )
         for terms in (2, 240):
             padding = " + 0" * terms
             for step in (1, 0):
-                loop = verify("verified def down(): Int = {\n"
-                              "    let i = cell 4;\n"
-                              "    while (@i > 0) invariant @i >= 0\n"
-                              f"        decreases @i{padding}\n"
-                              f"    {{ i <- @i - {step} }}; @i\n}}")
+                add_batch(
+                    f"loop_{terms}_{step}",
+                    [],
+                    "verified def down(): Int = {\n"
+                    "    let i = cell 4;\n"
+                    "    while (@i > 0) invariant @i >= 0\n"
+                    f"        decreases @i{padding}\n"
+                    f"    {{ i <- @i - {step} }}; @i\n}}",
+                )
+        add_batch(
+            "helper",
+            [],
+            "def measure(x: Int, c: Cell Int): Int\n"
+            "    ensures r -> r == x\n= x\n"
+            "verified def down(): Int = {\n"
+            "    let i = cell 4;\n"
+            "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
+            "    { assert(@i > 0); i <- @i - 1 }; @i\n}",
+        )
+        padding = " + 0" * 240
+        for fallback in (0, 2):
+            add_batch(
+                f"guarded_{fallback}",
+                [],
+                "verified def select(x: Int): Int\n"
+                "    ensures r -> r == (if (x > 0) 1 else 0)\n"
+                f"= match x {{ _ if (x{padding} > 0) -> 1, "
+                f"_ -> {{ assert(x <= 0); {fallback} }} }}",
+            )
+        skip_arms = [
+            "_ -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+            "0 -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
+            "0 if ({ assume(false); true }) -> 0, _ -> 1",
+        ]
+        for s_idx, arms in enumerate(skip_arms):
+            add_batch(
+                f"skipped_{s_idx}",
+                [],
+                f"verified def select(x: Int): Int\n    ensures r -> r != 1\n= match x {{ {arms} }}",
+            )
+
+        res = _run_verify_batch(sidra, z3_bin, batch_jobs, timeout=90)
+        empty = res["empty"][1]
+        assert empty["ok"] and empty["functions"] == 1 and empty["obligations"] == [], empty
+        for offset in (0, 1):
+            result = res[f"f20_off_{offset}"][1]
+            assert result["proved" if offset == 0 else "failed"] == 1, result
+        assert res["branch"][1]["proved"] == 1, res["branch"][1]
+        assert res["req"][1]["failed"] == 2, res["req"][1]
+        assert res["sibling"][1]["proved"] == 1, res["sibling"][1]
+        wide = res["wide"][1]
+        assert wide["ok"] and wide["obligations"] == [], wide
+        limited_d80 = res["limited_d80"][1]
+        assert limited_d80["failed"] == 2 and not limited_d80["ok"], limited_d80
+        post = res["post_empty"][1]
+        assert post["ok"] and post["obligations"] == [], post
+        limited_p20 = res["limited_p20"][1]
+        assert {o["kind"] for o in limited_p20["obligations"] if o["status"] == "failed"} == {
+            "requires", "div_by_zero", "ensures"}, limited_p20
+        for quantified in (False, True):
+            result = res[f"q_good_{int(quantified)}"][1]
+            assert result["proved"] == 1 and result["ok"], result
+        for delta in (1, 2):
+            scoped = res[f"scoped_{delta}"][1]
+            assert scoped["proved" if delta == 1 else "failed"] == 1, scoped
+        for terms in (2, 240):
+            for step in (1, 0):
+                loop = res[f"loop_{terms}_{step}"][1]
                 assert [(o["kind"], o["status"]) for o in loop["obligations"]] == [
                     ("invariant_init", "proved"),
                     ("decreases", "proved" if step else "failed"),
                     ("invariant_preserve", "proved"),
                 ], loop
-
-        # A measure helper can allocate a return symbol even for a small
-        # term. Passing a cell to it must not havoc that cell in the body.
-        helper = verify("def measure(x: Int, c: Cell Int): Int\n"
-                        "    ensures r -> r == x\n= x\n"
-                        "verified def down(): Int = {\n"
-                        "    let i = cell 4;\n"
-                        "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
-                        "    { assert(@i > 0); i <- @i - 1 }; @i\n}")
+        helper = res["helper"][1]
         assert helper["ok"] and helper["proved"] == 4, helper
-
-        # A guard may name a large subexpression too. Its definition is
-        # needed both when the guard fails and when the match result merges.
-        padding = " + 0" * 240
         for fallback in (0, 2):
-            guarded = verify("verified def select(x: Int): Int\n"
-                             "    ensures r -> r == (if (x > 0) 1 else 0)\n"
-                             f"= match x {{ _ if (x{padding} > 0) -> 1, "
-                             f"_ -> {{ assert(x <= 0); {fallback} }} }}")
+            guarded = res[f"guarded_{fallback}"][1]
             assert [(o["kind"], o["status"]) for o in guarded["obligations"]] == [
                 ("assert", "proved"), ("ensures", "proved" if fallback == 0 else "failed"),
             ], guarded
-        # An unevaluated guard must not discharge an unrelated VC, even
-        # after an unconditional arm or when its own pattern does not match.
-        for arms in ("_ -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
-                     "0 -> 1, _ if ({ assume(false); true }) -> 0, _ -> 0",
-                     "0 if ({ assume(false); true }) -> 0, _ -> 1"):
-            skipped = verify("verified def select(x: Int): Int\n    ensures r -> r != 1\n"
-                             f"= match x {{ {arms} }}")
+        for s_idx in range(len(skip_arms)):
+            skipped = res[f"skipped_{s_idx}"][1]
             assert skipped["failed"] == 1 and skipped["unknown"] == 0, skipped
+
+        # Check actual solver input (including a negative VC, so the test
+        # cannot pass by skipping the formula). Use real Z3 on all platforms.
+        solver = z3_bin
+        capture = td_p / "vc.smt2"
+        if os.name == "posix":
+            wrapper = td_p / "capture"
+            wrapper.write_text(f'#!/bin/sh\ncp "$2" {shlex.quote(str(capture))}\n'
+                               f'exec {shlex.quote(z3_bin)} "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o700)
+            solver = str(wrapper)
+        for quantified in (False, True):
+            q_defs = ["def f0(x: Int): Int = x + 1"]
+            for i in range(1, 11):
+                call = f"f{i-1}(x+x+x+x)"
+                q_defs.append(f"def f{i}(x: Int): Int = " + (call if quantified else f"{call} + {call}"))
+            spec = "forall (j: Int) -> f10(j) == 0" if quantified else "r == 0"
+            body = "x" if quantified else "f10(x)"
+            bad = verify_single(q_defs, f"verified def probe(x: Int): Int\n    ensures r -> {spec}\n= {body}", solver)
+            assert bad["failed"] == 1 and bad["unknown"] == 0, bad
+            if os.name == "posix":
+                assert capture.stat().st_size < 32768, capture.stat().st_size
+                if quantified:
+                    assert "(let " in capture.read_text(encoding="utf-8")
+        lets = "".join(f"let t{i+1} = t{i}+t{i}+t{i}+t{i}; " for i in range(9))
+        local = verify_single([], "verified def probe(x: Int): Int\n"
+                              f"    ensures r -> forall (t0: Int) -> {{ {lets}t9 == t0 * 262144 }}\n= x", solver)
+        assert local["proved"] == 1 and local["ok"], local
+        if os.name == "posix":
+            assert capture.stat().st_size < 32768, capture.stat().st_size
         print("PASS [shared_calls]: bounded expansion, scoped sharing, loop measures and match guards")
 
 
@@ -9570,6 +9957,7 @@ if mode == "error":
                        SIDRA_JOBSERVER_DIR=str(root / "jobserver"),
                        SIDRA_MAX_GLOBAL_JOBS=str(jobs), TRACE=str(trace),
                        REAL_Z3=z3, MODE=mode, VERSION=version, PATH=td + os.pathsep + os.environ["PATH"])
+            env.pop("SIDRA_CACHE_DIR", None)
             r = run([sidra, "verify", "--no-project", "--json", "--timeout", "5000",
                      *args, str(src)], env=env, timeout=40)
             assert r.returncode == (0 if ok else 1), (r.stdout, r.stderr)
@@ -9767,94 +10155,89 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
         "    (len(xs), isEmpty(xs), lookup(xs, i))\n"
         "def main(): Void = { let _ = seedListControl([1], -1); () }\n"
     )
+    mutants = [
+        (
+            "len_neg_return",
+            "    def len(xs)\n        ensures r -> r >= 0\n    = listLenLoop(xs, 0)",
+            "    def len(xs)\n        ensures r -> r >= 0\n    = -1",
+            lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn,
+            {"ensures"},
+        ),
+        (
+            "isempty_nil_false",
+            "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> true,",
+            "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> false,",
+            lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn,
+            {"ensures"},
+        ),
+        (
+            "lookup_bad_neg_guard",
+            "        if (idx < 0) None\n        else match listDropPrefix(xs, idx) {",
+            "        if (idx == 0) None\n        else match listDropPrefix(xs, idx) {",
+            lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
+            {"ensures", "requires"},
+        ),
+        (
+            "lookup_neg_drop_arg",
+            "        else match listDropPrefix(xs, idx) {",
+            "        else match listDropPrefix(xs, idx - 1) {",
+            lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
+            {"requires"},
+        ),
+        (
+            "len_loop_nil_neg",
+            "= match xs {\n    Nil -> acc,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
+            "= match xs {\n    Nil -> -1,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
+            lambda fn: fn == "listLenLoop_Int",
+            {"ensures"},
+        ),
+        (
+            "drop_prefix_no_dec",
+            "        Cons(_, tail) -> listDropPrefix(tail, count - 1),",
+            "        Cons(_, tail) -> listDropPrefix(tail, count),",
+            lambda fn: fn == "listDropPrefix_Int",
+            {"decreases"},
+        ),
+    ]
+    list_src = (repo_root / "stdlib/std/list.sdr").read_text(encoding="utf-8")
+    equiv_harness = (
+        "\n\ndef app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
+        "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
+        "    Nil -> ys,\n"
+        "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
+        "}\n"
+    )
+    append_mutants = [
+        (
+            "right_nil_reverses_lhs",
+            "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+            "        Nil -> revLoop(xs, Nil),\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+        ),
+        (
+            "nonempty_drops_double_rev",
+            "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
+            "        Nil -> xs,\n        _ -> revLoop(xs, ys),",
+        ),
+    ]
     with tempfile.TemporaryDirectory(prefix="sidra_stdlib_ctrl_ver_") as td:
-        seeded = Path(td) / "control_seeded.sdr"
-        seeded.write_text(control_src + seed_tail, encoding="utf-8")
-        res = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache",
-                   "--all", "--check-wired", str(seeded)])
-        assert res.returncode == 0, (res.stdout, res.stderr)
-        data = json.loads(res.stdout)
-        assert data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, res.stdout
-        assert data["orphans"] == 0 and data["proved"] == 13, res.stdout
-        obs_by_fn: dict[str, set[str]] = {}
-        for o in data["obligations"]:
-            assert o["status"] == "proved", res.stdout
-            obs_by_fn.setdefault(o["fn"], set()).add(o["kind"])
+        tmp = Path(td)
+        jobs: list[dict] = []
 
-        def _find_kinds(pred) -> set[str]:
-            matched = [ks for fn, ks in obs_by_fn.items() if pred(fn)]
-            assert len(matched) == 1, f"expected 1 matching fn in {obs_by_fn}"
-            return matched[0]
+        def _add_ov(jid: str, fname: str, src: str, extra: dict | None = None) -> None:
+            fp = str(tmp / fname)
+            job: dict = {"id": jid, "file": fp, "no_project": True, "no_cache": True, "overlays": [{"path": fp, "content": src}]}
+            if extra:
+                job.update(extra)
+            jobs.append(job)
 
-        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn), obs_by_fn
-        assert {"ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn), obs_by_fn
-        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn), obs_by_fn
-        assert {"requires", "ensures"} <= _find_kinds(lambda fn: fn == "listLenLoop_Int"), obs_by_fn
-        assert {"decreases", "requires"} <= _find_kinds(lambda fn: fn == "listDropPrefix_Int"), obs_by_fn
-        assert {"invariant_init", "invariant_preserve", "bounds"} <= _find_kinds(lambda fn: "Filterable_String_Char_filter" in fn), obs_by_fn
-
-        # Six behavioral negative mutants against real `stdlib/std/control.sdr` instances & helpers:
-        # every mutant must be refuted by Z3 on the expected function and obligation kind(s).
-        mutants = [
-            (
-                "len_neg_return",
-                "    def len(xs)\n        ensures r -> r >= 0\n    = listLenLoop(xs, 0)",
-                "    def len(xs)\n        ensures r -> r >= 0\n    = -1",
-                lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn,
-                {"ensures"},
-            ),
-            (
-                "isempty_nil_false",
-                "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> true,",
-                "    def isEmpty(xs)\n        ensures r -> r <==> match xs { Nil -> true, Cons(_, _) -> false }\n    = match xs {\n        Nil -> false,",
-                lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn,
-                {"ensures"},
-            ),
-            (
-                "lookup_bad_neg_guard",
-                "        if (idx < 0) None\n        else match listDropPrefix(xs, idx) {",
-                "        if (idx == 0) None\n        else match listDropPrefix(xs, idx) {",
-                lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
-                {"ensures", "requires"},
-            ),
-            (
-                "lookup_neg_drop_arg",
-                "        else match listDropPrefix(xs, idx) {",
-                "        else match listDropPrefix(xs, idx - 1) {",
-                lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn,
-                {"requires"},
-            ),
-            (
-                "len_loop_nil_neg",
-                "= match xs {\n    Nil -> acc,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
-                "= match xs {\n    Nil -> -1,\n    Cons(_, tail) -> if (acc < 9223372036854775807) listLenLoop(tail, acc + 1) else acc,",
-                lambda fn: fn == "listLenLoop_Int",
-                {"ensures"},
-            ),
-            (
-                "drop_prefix_no_dec",
-                "        Cons(_, tail) -> listDropPrefix(tail, count - 1),",
-                "        Cons(_, tail) -> listDropPrefix(tail, count),",
-                lambda fn: fn == "listDropPrefix_Int",
-                {"decreases"},
-            ),
-        ]
-        for label, old_snip, new_snip, fn_pred, want_kinds in mutants:
+        _add_ov("control_seeded", "control_seeded.sdr", control_src + seed_tail, {"all": True, "check_wired": True})
+        for label, old_snip, new_snip, _fn_pred, _want_kinds in mutants:
             assert old_snip in control_src, f"mutant {label} target snippet missing from control.sdr"
-            mut_path = Path(td) / f"control_{label}.sdr"
-            mut_path.write_text(control_src.replace(old_snip, new_snip, 1) + seed_tail, encoding="utf-8")
-            mr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", "--all", str(mut_path)])
-            assert mr.returncode != 0, f"mutant {label} unexpectedly succeeded:\n{mr.stdout}\n{mr.stderr}"
-            mdata = json.loads(mr.stdout)
-            failed_kinds = {
-                o["kind"] for o in mdata["obligations"]
-                if o["status"] == "failed" and fn_pred(o["fn"])
-            }
-            assert want_kinds <= failed_kinds, f"mutant {label}: expected failed kinds {want_kinds}, got {failed_kinds}\n{mr.stdout}"
-    # Also verify a while-loop fixture retains `invariant_init` and `invariant_preserve`.
-    with tempfile.TemporaryDirectory(prefix="sidra_while_inv_") as td:
-        wf = Path(td) / "while_inv.sdr"
-        wf.write_text(
+            _add_ov(f"cm:{label}", f"control_{label}.sdr", control_src.replace(old_snip, new_snip, 1) + seed_tail, {"all": True})
+
+        _add_ov(
+            "while_inv",
+            "while_inv.sdr",
             "pub verified def countDown(n: Int): Int\n"
             "    requires n >= 0\n"
             "    ensures r -> r == 0\n"
@@ -9868,17 +10251,10 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "    };\n"
             "    @i\n"
             "}\n",
-            encoding="utf-8",
         )
-        wr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(wf)])
-        assert wr.returncode == 0, (wr.stdout, wr.stderr)
-        wkinds = {o["kind"] for o in json.loads(wr.stdout)["obligations"] if o["status"] == "proved"}
-        assert {"invariant_init", "invariant_preserve", "decreases", "ensures"} <= wkinds, wr.stdout
-    # Verify recursive helpers referenced ONLY in requires/ensures clauses are still pre-verified
-    # without needing `--all`, while zero-obligation files still never spawn Z3.
-    with tempfile.TemporaryDirectory(prefix="sidra_clause_dep_") as td:
-        cf = Path(td) / "clause_only.sdr"
-        cf.write_text(
+
+        cf_path = tmp / "clause_only.sdr"
+        cf_path.write_text(
             "def down(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -9896,13 +10272,12 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "= x\n",
             encoding="utf-8",
         )
-        for extra in ([], ["--fn", "answer"], ["--fn", "answerViaHelper"], ["--fn", "reqAnswer"], ["--all"]):
-            cr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(cf)])
-            assert cr.returncode == 0, f"clause_only {extra} failed:\n{cr.stdout}\n{cr.stderr}"
-            cdata = json.loads(cr.stdout)
-            assert cdata["failed"] == 0 and cdata["unknown"] == 0, cdata
-        bad = Path(td) / "clause_bad.sdr"
-        bad.write_text(
+        for c_idx, extra in enumerate(([], ["--fn", "answer"], ["--fn", "answerViaHelper"], ["--fn", "reqAnswer"], ["--all"])):
+            jobs.append(_apply_cli_flags_to_batch_job({"id": f"clause:{c_idx}", "file": str(cf_path), "no_project": True, "no_cache": True}, extra))
+
+        _add_ov(
+            "clause_bad",
+            "clause_bad.sdr",
             "def down(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -9910,19 +10285,10 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "verified def answer(): Int\n"
             "    ensures r -> r == down(0)\n"
             "= 43\n",
-            encoding="utf-8",
         )
-        br = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(bad)])
-        assert br.returncode != 0, f"expected bad contract-only case to fail:\n{br.stdout}"
-        z3less = Path(td) / "no_z3.sdr"
-        z3less.write_text('use std.str.intToStr\ndef main(): Void = printLn(intToStr(1))\n', encoding="utf-8")
-        env_no_z3 = dict(os.environ, PATH="/usr/bin:/bin", SIDRA_SKIP_VERIFY="1")
-        zr = subprocess.run([sidra, "verify", "--all", "--no-project", "--no-cache", str(z3less)],
-                            env=env_no_z3, text=True, capture_output=True)
-        assert zr.returncode == 0, f"zero-obligation verify spawned z3:\n{zr.stdout}\n{zr.stderr}"
-        # Opaque type invariant referencing a recursive helper must be included in pre-verification closure.
-        op = Path(td) / "opaque_inv.sdr"
-        op.write_text(
+
+        op_path = tmp / "opaque_inv.sdr"
+        op_path.write_text(
             "def down(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -9932,13 +10298,11 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "pub verified def makeAnswer(): Answer = Answer { value: 42 }\n",
             encoding="utf-8",
         )
-        for extra in ([], ["--fn", "makeAnswer"], ["--all"]):
-            opr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op)])
-            assert opr.returncode == 0, f"opaque_inv {extra} failed:\n{opr.stdout}\n{opr.stderr}"
-            odata = json.loads(opr.stdout)
-            assert odata["failed"] == 0 and odata["unknown"] == 0 and odata["proved"] >= 2, odata
-        op_bad = Path(td) / "opaque_inv_bad.sdr"
-        op_bad.write_text(
+        for o_idx, extra in enumerate(([], ["--fn", "makeAnswer"], ["--all"])):
+            jobs.append(_apply_cli_flags_to_batch_job({"id": f"op:{o_idx}", "file": str(op_path), "no_project": True, "no_cache": True}, extra))
+
+        op_bad_path = tmp / "opaque_inv_bad.sdr"
+        op_bad_path.write_text(
             "def down(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -9948,39 +10312,11 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "pub verified def makeAnswer(): Answer = Answer { value: 43 }\n",
             encoding="utf-8",
         )
-        for extra in ([], ["--fn", "makeAnswer"]):
-            opbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(op_bad)])
-            assert opbr.returncode != 0, f"expected bad opaque_inv {extra} to fail:\n{opbr.stdout}"
-        # Zero-obligation programs calling std.str recursive helpers (strTrim / strContains) must not spawn Z3.
-        log_file = Path(td) / "z3_calls.log"
-        wrapper = Path(td) / "z3_wrap.sh"
-        wrapper.write_text(
-            f'#!/bin/sh\necho "$@" >> "{log_file}"\nexec "{z3_bin}" "$@"\n',
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
-        for fname, src in [
-            ("zero_trim.sdr", 'use std.str.strTrim\ndef main(): Void = printLn(strTrim("a"))\n'),
-            ("zero_contains.sdr", 'use std.str.strContains\ndef main(): Void = if (strContains("a", "x")) printLn("yes") else ()\n'),
-        ]:
-            zf = Path(td) / fname
-            zf.write_text(src, encoding="utf-8")
-            if log_file.exists():
-                log_file.unlink()
-            env_plain = dict(os.environ, PATH="/usr/bin:/bin")
-            env_plain.pop("SIDRA_SKIP_VERIFY", None)
-            for env_cfg, extra in [(env_plain, []), (env_no_z3, ["--all"])]:
-                zr2 = subprocess.run([sidra, "verify", *extra, "--no-project", "--no-cache", str(zf)],
-                                     env=env_cfg, text=True, capture_output=True)
-                assert zr2.returncode == 0, f"{fname} {extra} without z3 failed:\n{zr2.stdout}\n{zr2.stderr}"
-            zwr = run([sidra, "verify", "--all", "--solver", str(wrapper), "--no-project", "--no-cache", str(zf)])
-            assert zwr.returncode == 0, f"{fname} with wrapper failed:\n{zwr.stdout}\n{zwr.stderr}"
-            calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
-            assert len(calls) == 0, f"{fname} spawned z3 {len(calls)} times:\n{calls}"
-        # Quantifier calling a terminating recursive helper initially emits `ObUnknown` (not PendingOb)
-        # during the optimistic probe pass; it must still enter `obRoots` for full pre-verification.
-        qf = Path(td) / "quant.sdr"
-        qf.write_text(
+        for ob_idx, extra in enumerate(([], ["--fn", "makeAnswer"])):
+            jobs.append(_apply_cli_flags_to_batch_job({"id": f"op_bad:{ob_idx}", "file": str(op_bad_path), "no_project": True, "no_cache": True}, extra))
+
+        qf_path = tmp / "quant.sdr"
+        qf_path.write_text(
             "def down(n: Int): Int\n"
             "    decreases if (n > 0) n else 0\n"
             "= if (n <= 0) 42 else down(n - 1)\n"
@@ -9989,27 +10325,22 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "= ()\n",
             encoding="utf-8",
         )
-        for extra in ([], ["--fn", "checkDown"], ["--all"]):
-            qr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", *extra, str(qf)])
-            assert qr.returncode == 0, f"quant {extra} failed:\n{qr.stdout}\n{qr.stderr}"
-            qdata = json.loads(qr.stdout)
-            assert qdata["failed"] == 0 and qdata["unknown"] == 0 and qdata["proved"] >= 1, qdata
-        qf_bad = Path(td) / "quant_bad.sdr"
-        qf_bad.write_text(
+        for q_idx, extra in enumerate(([], ["--fn", "checkDown"], ["--all"])):
+            jobs.append(_apply_cli_flags_to_batch_job({"id": f"quant:{q_idx}", "file": str(qf_path), "no_project": True, "no_cache": True}, extra))
+
+        _add_ov(
+            "quant_bad",
+            "quant_bad.sdr",
             "def down(n: Int): Int\n"
             "    decreases if (n > 0) n else 0\n"
             "= if (n <= 0) 42 else down(n - 1)\n"
             "verified def checkDown(): Void\n"
             "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 43\n"
             "= ()\n",
-            encoding="utf-8",
         )
-        qbr = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_bad)])
-        assert qbr.returncode != 0, f"expected quant_bad to fail:\n{qbr.stdout}"
-        qbdata = json.loads(qbr.stdout)
-        assert qbdata["failed"] >= 1 and qbdata["unknown"] == 0, qbdata
-        qf_other = Path(td) / "quant_other.sdr"
-        qf_other.write_text(
+        _add_ov(
+            "quant_other",
+            "quant_other.sdr",
             "verified def other(): Int\n"
             "    ensures r -> r == 1\n"
             "= 1\n"
@@ -10019,14 +10350,7 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "verified def checkDown(): Void\n"
             "    ensures forall (i: Int) -> (0 <= i && i < 1) ==> down(i) == 42\n"
             "= ()\n",
-            encoding="utf-8",
         )
-        qor = run([sidra, "verify", "--json", "--solver", z3_bin, "--no-project", "--no-cache", str(qf_other)])
-        assert qor.returncode == 0, f"quant_other failed:\n{qor.stdout}\n{qor.stderr}"
-        qodata = json.loads(qor.stdout)
-        assert qodata["failed"] == 0 and qodata["unknown"] == 0 and qodata["proved"] == 2, qodata
-        # Verify `obRoots` preserves declaration/selection order for `inferPrivateAutoSummaries`'s
-        # 64-helper budget (regression for double `listRev` in `probeCtx`).
         pdefs = "\n".join(f"def p{i}(x: Int): Int = x ^ {i}" for i in range(64))
         psum = " + ".join(f"p{i}(x)" for i in range(64))
         diamond_src = (
@@ -10041,18 +10365,9 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "    ensures r -> r == r\n"
             f"= {psum}\n"
         )
-        oz = Path(td) / "orderz64.sdr"
-        oz.write_text(diamond_src, encoding="utf-8")
-        ozr = run([sidra, "verify", "--json", "--solver", z3_bin, "--timeout", "20000", "--no-project", "--no-cache", str(oz)])
-        assert ozr.returncode == 0, f"orderz64 failed:\n{ozr.stdout}\n{ozr.stderr}"
-        ozdata = json.loads(ozr.stdout)
-        assert ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
+        _add_ov("orderz64", "orderz64.sdr", diamond_src, {"timeout": 20000})
 
-    # Bounded equivalence proof (`--bound-adt 3 --equiv`) for production `std.list.listAppend`
-    # covering both the left/right `Nil` fast paths and the double-reversal non-empty path,
-    # paired with negative source mutants that break order preservation.
-    with tempfile.TemporaryDirectory(prefix="sidra_list_append_equiv_") as eq_td:
-        eq_file = Path(eq_td) / "list_append_equiv.sdr"
+        eq_file = tmp / "list_append_equiv.sdr"
         eq_file.write_text(
             "use std.list.{listAppend}\n\n"
             "def app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
@@ -10066,62 +10381,133 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             encoding="utf-8",
         )
         for pair in ("app=spec", "leftNil=ident", "rightNil=ident"):
-            eq_res = run([
-                sidra, "verify", "--json", "--solver", z3_bin,
-                "--no-project", "--no-cache",
-                "--bound-adt", "3", "--equiv", pair,
-                str(eq_file),
-            ])
-            assert eq_res.returncode == 0, f"listAppend --equiv {pair} failed:\n{eq_res.stdout}\n{eq_res.stderr}"
-            eq_data = json.loads(eq_res.stdout)
+            jobs.append({
+                "id": f"eq:{pair}",
+                "file": str(eq_file),
+                "no_project": True,
+                "no_cache": True,
+                "bound_adt": 3,
+                "equiv": [pair],
+            })
+        for mname, old_snip, new_snip in append_mutants:
+            assert list_src.count(old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
+            _add_ov(
+                f"eq_mut:{mname}",
+                f"list_append_{mname}.sdr",
+                list_src.replace(old_snip, new_snip, 1) + equiv_harness,
+                {"bound_adt": 3, "equiv": ["app=spec"]},
+            )
+
+        res = _run_verify_batch(sidra, z3_bin, jobs, timeout=90)
+
+        ec, data = res["control_seeded"]
+        assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, data
+        assert data["orphans"] == 0 and data["proved"] == 13, data
+        obs_by_fn: dict[str, set[str]] = {}
+        for o in data["obligations"]:
+            assert o["status"] == "proved", data
+            obs_by_fn.setdefault(o["fn"], set()).add(o["kind"])
+
+        def _find_kinds(pred) -> set[str]:
+            matched = [ks for fn, ks in obs_by_fn.items() if pred(fn)]
+            assert len(matched) == 1, f"expected 1 matching fn in {obs_by_fn}"
+            return matched[0]
+
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_len_" in fn), obs_by_fn
+        assert {"ensures"} <= _find_kinds(lambda fn: "Len_" in fn and "List" in fn and "_isEmpty_" in fn), obs_by_fn
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: "Lookup_" in fn and "List" in fn and "_lookup_" in fn), obs_by_fn
+        assert {"requires", "ensures"} <= _find_kinds(lambda fn: fn == "listLenLoop_Int"), obs_by_fn
+        assert {"decreases", "requires"} <= _find_kinds(lambda fn: fn == "listDropPrefix_Int"), obs_by_fn
+        assert {"invariant_init", "invariant_preserve", "bounds"} <= _find_kinds(lambda fn: "Filterable_String_Char_filter" in fn), obs_by_fn
+
+        for label, _old_snip, _new_snip, fn_pred, want_kinds in mutants:
+            ec_m, mdata = res[f"cm:{label}"]
+            assert ec_m != 0, f"mutant {label} unexpectedly succeeded:\n{mdata}"
+            failed_kinds = {
+                o["kind"] for o in mdata["obligations"]
+                if o["status"] == "failed" and fn_pred(o["fn"])
+            }
+            assert want_kinds <= failed_kinds, f"mutant {label}: expected failed kinds {want_kinds}, got {failed_kinds}\n{mdata}"
+
+        ec_w, wdata = res["while_inv"]
+        assert ec_w == 0, wdata
+        wkinds = {o["kind"] for o in wdata["obligations"] if o["status"] == "proved"}
+        assert {"invariant_init", "invariant_preserve", "decreases", "ensures"} <= wkinds, wdata
+
+        for c_idx in range(5):
+            ec_c, cdata = res[f"clause:{c_idx}"]
+            assert ec_c == 0 and cdata["failed"] == 0 and cdata["unknown"] == 0, (c_idx, cdata)
+        ec_cb, cbdata = res["clause_bad"]
+        assert ec_cb != 0, f"expected bad contract-only case to fail:\n{cbdata}"
+
+        for o_idx in range(3):
+            ec_o, odata = res[f"op:{o_idx}"]
+            assert ec_o == 0 and odata["failed"] == 0 and odata["unknown"] == 0 and odata["proved"] >= 2, (o_idx, odata)
+        for ob_idx in range(2):
+            ec_ob, obdata = res[f"op_bad:{ob_idx}"]
+            assert ec_ob != 0, f"expected bad opaque_inv {ob_idx} to fail:\n{obdata}"
+
+        for q_idx in range(3):
+            ec_q, qdata = res[f"quant:{q_idx}"]
+            assert ec_q == 0 and qdata["failed"] == 0 and qdata["unknown"] == 0 and qdata["proved"] >= 1, (q_idx, qdata)
+        ec_qb, qbdata = res["quant_bad"]
+        assert ec_qb != 0 and qbdata["failed"] >= 1 and qbdata["unknown"] == 0, qbdata
+        ec_qo, qodata = res["quant_other"]
+        assert ec_qo == 0 and qodata["failed"] == 0 and qodata["unknown"] == 0 and qodata["proved"] == 2, qodata
+        ec_oz, ozdata = res["orderz64"]
+        assert ec_oz == 0 and ozdata["failed"] == 0 and ozdata["unknown"] == 0 and ozdata["proved"] == 2, ozdata
+
+        for pair in ("app=spec", "leftNil=ident", "rightNil=ident"):
+            ec_eq, eq_data = res[f"eq:{pair}"]
             assert (
-                eq_data["ok"] is True
+                ec_eq == 0
+                and eq_data["ok"] is True
                 and eq_data["failed"] == 0
                 and eq_data["unknown"] == 0
                 and eq_data["proved_bounded"] == 1
-            ), eq_data
-
-        # Negative mutants against actual `stdlib/std/list.sdr` source:
-        # 1) Right-`Nil` fast path returns reversed `xs` instead of preserving element order.
-        # 2) Non-empty branch omits the first reversal (`revLoop(xs, ys)` instead of `revLoop(revLoop(xs, Nil), ys)`).
-        list_src = (repo_root / "stdlib/std/list.sdr").read_text(encoding="utf-8")
-        equiv_harness = (
-            "\n\ndef app(xs: List Int, ys: List Int): List Int = listAppend(xs, ys)\n"
-            "def spec(xs: List Int, ys: List Int): List Int = match xs {\n"
-            "    Nil -> ys,\n"
-            "    Cons(h, t) -> Cons(h, spec(t, ys)),\n"
-            "}\n"
-        )
-        append_mutants = [
-            (
-                "right_nil_reverses_lhs",
-                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
-                "        Nil -> revLoop(xs, Nil),\n        _ -> revLoop(revLoop(xs, Nil), ys),",
-            ),
-            (
-                "nonempty_drops_double_rev",
-                "        Nil -> xs,\n        _ -> revLoop(revLoop(xs, Nil), ys),",
-                "        Nil -> xs,\n        _ -> revLoop(xs, ys),",
-            ),
-        ]
-        for mname, old_snip, new_snip in append_mutants:
-            assert list_src.count(old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
-            mut_file = Path(eq_td) / f"list_append_{mname}.sdr"
-            mut_file.write_text(list_src.replace(old_snip, new_snip, 1) + equiv_harness, encoding="utf-8")
-            mres = run([
-                sidra, "verify", "--json", "--solver", z3_bin,
-                "--no-project", "--no-cache",
-                "--bound-adt", "3", "--equiv", "app=spec",
-                str(mut_file),
-            ])
-            assert mres.returncode == 1, f"listAppend mutant {mname} unexpectedly passed:\n{mres.stdout}\n{mres.stderr}"
-            mdata = json.loads(mres.stdout)
+            ), (pair, eq_data)
+        for mname, _old_snip, _new_snip in append_mutants:
+            ec_em, mdata = res[f"eq_mut:{mname}"]
             assert (
-                mdata["ok"] is False
+                ec_em == 1
+                and mdata["ok"] is False
                 and mdata["failed"] == 1
                 and mdata["unknown"] == 0
                 and any(o["status"] == "failed" for o in mdata["obligations"])
-            ), mdata
+            ), (mname, mdata)
+
+        # Zero-obligation programs must never spawn Z3 (checked via PATH/wrapper isolation).
+        z3less = tmp / "no_z3.sdr"
+        z3less.write_text('use std.str.intToStr\ndef main(): Void = printLn(intToStr(1))\n', encoding="utf-8")
+        env_no_z3 = dict(os.environ, PATH="/usr/bin:/bin", SIDRA_SKIP_VERIFY="1")
+        zr = subprocess.run([sidra, "verify", "--all", "--no-project", "--no-cache", str(z3less)],
+                            env=env_no_z3, text=True, capture_output=True)
+        assert zr.returncode == 0, f"zero-obligation verify spawned z3:\n{zr.stdout}\n{zr.stderr}"
+        log_file = tmp / "z3_calls.log"
+        wrapper = tmp / "z3_wrap.sh"
+        wrapper.write_text(
+            f'#!/bin/sh\necho "$@" >> "{log_file}"\nexec "{z3_bin}" "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper.chmod(0o755)
+        for fname, src in [
+            ("zero_trim.sdr", 'use std.str.strTrim\ndef main(): Void = printLn(strTrim("a"))\n'),
+            ("zero_contains.sdr", 'use std.str.strContains\ndef main(): Void = if (strContains("a", "x")) printLn("yes") else ()\n'),
+        ]:
+            zf = tmp / fname
+            zf.write_text(src, encoding="utf-8")
+            if log_file.exists():
+                log_file.unlink()
+            env_plain = dict(os.environ, PATH="/usr/bin:/bin")
+            env_plain.pop("SIDRA_SKIP_VERIFY", None)
+            for env_cfg, extra in [(env_plain, []), (env_no_z3, ["--all"])]:
+                zr2 = subprocess.run([sidra, "verify", *extra, "--no-project", "--no-cache", str(zf)],
+                                     env=env_cfg, text=True, capture_output=True)
+                assert zr2.returncode == 0, f"{fname} {extra} without z3 failed:\n{zr2.stdout}\n{zr2.stderr}"
+            zwr = run([sidra, "verify", "--all", "--solver", str(wrapper), "--no-project", "--no-cache", str(zf)])
+            assert zwr.returncode == 0, f"{fname} with wrapper failed:\n{zwr.stdout}\n{zwr.stderr}"
+            calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
+            assert len(calls) == 0, f"{fname} spawned z3 {len(calls)} times:\n{calls}"
         _safe_print("PASS [stdlib_list_fn_verify]: listAppend --bound-adt 3 --equiv positive + 2 mutants verified")
 
 
@@ -10186,52 +10572,64 @@ def main() -> int:
 
     sched = _TaskScheduler()
     # Register heaviest independent verification suites first with explicit weights
-    # so both single-runner execution and LPT multi-runner sharding overlap cleanly.
+    # (calibrated to Wave 1+2+3 100% cold-run timings) so both single-runner execution
+    # and 4-shard LPT CI sharding stay tightly balanced.
     if run_d2:
-        sched.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1, name="d2_sidra_checked", weight=250)
+        sched.submit(_run_d2, sidra_abs, runtime_abs, repo_root, jobs > 1, name="d2_sidra_checked", weight=147)
     else:
-        sched.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root, name="d2_fast_contracts_check", weight=25)
-    sched.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin, name="verify_bound_adt", weight=90)
-    sched.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase2_type_invariants", weight=75)
-    sched.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin, name="verify_v4b_protocol_power", weight=75)
-    sched.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin, name="verify_v3_auto_infer", weight=65)
-    sched.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin, name="verify_check_wired", weight=65)
+        sched.submit(_run_d2_fast, sidra_abs, runtime_abs, repo_root, name="d2_fast_contracts_check", weight=12)
+    sched.submit(test_verify_bound_adt, sidra_abs, runtime_abs, z3_bin, name="verify_bound_adt", weight=4)
+    sched.submit(test_verify_v2_phase2_type_invariants, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase2_type_invariants", weight=13)
+    sched.submit(test_verify_v4b_protocol_power, sidra_abs, runtime_abs, z3_bin, name="verify_v4b_protocol_power", weight=7)
+    sched.submit(test_verify_v3_auto_infer, sidra_abs, runtime_abs, z3_bin, name="verify_v3_auto_infer", weight=9)
+    sched.submit(test_verify_check_wired, sidra_abs, runtime_abs, z3_bin, name="verify_check_wired", weight=4)
     _submit_pdd_hardening(sched, sidra_abs, runtime_abs, repo_root, z3_bin, run_mutants)
     _submit_d1_rc_w1_w3(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_rc_w4_w5(sched, sidra, repo_root, z3_bin, run_mutants)
-    sched.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin, name="d1_rc_w6", weight=25)
+    sched.submit(_run_d1_rc_w6, sidra, repo_root, z3_bin, name="d1_rc_w6", weight=4)
     _submit_d1_rc_region_v2(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_rc_scope_demote(sched, sidra, repo_root, z3_bin, run_mutants)
     _submit_d1_tasks(sched, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, run_mutants=run_mutants)
-    sched.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e9_e18", weight=65)
-    sched.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e19_main", weight=60)
-    sched.submit(test_b1_tailrec_contract_loop, sidra, runtime, name="b1_tailrec_contract_loop", weight=45)
-    sched.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e1_e8", weight=55)
+    sched.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e9_e18", weight=16)
+    sched.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e19_main", weight=8)
+    sched.submit(test_b1_tailrec_contract_loop, sidra, runtime, name="b1_tailrec_contract_loop", weight=9)
+    sched.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="e1_e8", weight=9)
     _submit_freestanding_runtime_verify(sched, sidra, z3_bin, repo_root, run_mutants)
-    sched.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root, name="m1", weight=45)
-    sched.submit(_run_shared_calls, sidra, z3_bin, name="shared_calls", weight=52)
-    sched.submit(_run_solver_dispatch, sidra_abs, z3_bin, name="solver_dispatch", weight=25)
-    sched.submit(_run_solver_invariants, sidra_abs, z3_bin, name="solver_invariants", weight=15)
-    sched.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="m2", weight=60)
-    sched.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin, name="ergonomics_break_invariant_soundness", weight=35)
-    sched.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root, name="stdlib_list_fn_verify", weight=20)
-    sched.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin, name="stage1b_builtin_verify_collision", weight=15)
-    sched.submit(test_d1_param_pat_verify, sidra, z3_bin, name="d1_param_pat_verify", weight=15)
-    sched.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin, name="verify_v2_phase1_qffp_and_json", weight=50)
-    sched.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase3_vec_map_modifies", weight=55)
-    sched.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase4_protocol_lean", weight=55)
-    sched.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin, name="verify_v4a_soundness_and_ux", weight=55)
-    sched.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin, name="verify_v4c_real_equiv", weight=60)
-    sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=35)
-    sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=40)
-    sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=35)
-    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=170)
-    sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=260)
-    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=140)
+    sched.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root, name="m1", weight=5)
+    sched.submit(_run_shared_calls, sidra, z3_bin, name="shared_calls", weight=35)
+    sched.submit(_run_solver_dispatch, sidra_abs, z3_bin, name="solver_dispatch", weight=23)
+    sched.submit(_run_solver_invariants, sidra_abs, z3_bin, name="solver_invariants", weight=2)
+    sched.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin, name="m2", weight=10)
+    sched.submit(test_ergonomics_break_invariant_soundness, sidra, z3_bin, name="ergonomics_break_invariant_soundness", weight=2)
+    sched.submit(_run_stdlib_list_fn_verify, sidra, z3_bin, repo_root, name="stdlib_list_fn_verify", weight=4)
+    sched.submit(test_stage1b_builtin_verify_collision, sidra, z3_bin, name="stage1b_builtin_verify_collision", weight=2)
+    sched.submit(test_d1_param_pat_verify, sidra, z3_bin, name="d1_param_pat_verify", weight=2)
+    sched.submit(test_verify_v2_phase1_qffp_and_json, sidra, runtime, z3_bin, name="verify_v2_phase1_qffp_and_json", weight=14)
+    sched.submit(test_verify_v2_phase3_vec_map_modifies, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase3_vec_map_modifies", weight=23)
+    sched.submit(test_verify_v2_phase4_protocol_lean, sidra_abs, runtime_abs, z3_bin, name="verify_v2_phase4_protocol_lean", weight=6)
+    sched.submit(test_verify_v4a_soundness_and_ux, sidra_abs, runtime_abs, z3_bin, name="verify_v4a_soundness_and_ux", weight=4)
+    sched.submit(test_verify_v4c_real_equiv, sidra_abs, runtime_abs, z3_bin, name="verify_v4c_real_equiv", weight=3)
+    sched.submit(test_verify_string_adt_and_eq, sidra_abs, z3_bin, name="verify_string_adt_and_eq", weight=2)
+    sched.submit(test_verify_map_newtype_and_string_keys, sidra_abs, runtime_abs, z3_bin, name="verify_map_newtype_and_string_keys", weight=49)
+    sched.submit(test_verify_wave1_tcb_hardening, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave1_tcb_hardening", weight=2)
+    sched.submit(test_verify_simd_and_oz_kernels, sidra_abs, z3_bin, repo_root, name="verify_simd_and_oz_kernels", weight=13)
+    sched.submit(test_verify_filewriter_and_sys_mem, sidra_abs, z3_bin, repo_root, name="verify_filewriter_and_sys_mem", weight=40)
+    sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=58)
     from test_verify_wave1_engine import test_verify_wave1_smt_engine
-    sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=35)
-    for sf in stdlib_files:
-        sched.submit(_verify_one_stdlib, sidra, z3_bin, sf, name=f"stdlib:{sf.parent.name}.{sf.stem}", weight=8)
+    sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=15)
+    stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
+    # Pack stdlib modules into 4 balanced batches (1 per CI shard) so stdlib `.sdri`
+    # and persistent `z3 -in` workers are amortized across ~10 modules per process.
+    # Place heavier modules first so round-robin balances load across the 4 batches.
+    _heavy_stdlib = {"std.simd": 0, "std.str": 1, "std.bits": 2, "std.bytes": 3, "std.vec": 4, "std.map": 5, "sys.fs": 6}
+    ordered_stdlib = sorted(stdlib_mod_keys, key=lambda mk: (_heavy_stdlib.get(mk, 100), mk))
+    stdlib_buckets: list[list[str]] = [[] for _ in range(4)]
+    for idx, mk in enumerate(ordered_stdlib):
+        stdlib_buckets[idx % 4].append(mk)
+    _stdlib_batch_weights = {1: 6, 2: 13, 3: 23, 4: 2}
+    for b_idx, b_mods in enumerate(stdlib_buckets, start=1):
+        if b_mods:
+            sched.submit(_verify_stdlib_batch, sidra, z3_bin, b_mods, name=f"stdlib:batch_{b_idx}", weight=_stdlib_batch_weights.get(b_idx, 10))
 
     total_tasks = len(sched.tasks)
     if shard_spec is not None:
@@ -10635,59 +11033,38 @@ def _submit_freestanding_runtime_verify(
     rc_mt_path = repo_root / "runtime" / "src" / "rc_mt.sdr"
 
     # 1. Live freestanding runtime modules (`runtime.sdr`, `sys_fs.sdr`, `rc_types.sdr`, `rc_mt.sdr`)
-    def _verify_runtime_sdr() -> None:
-        r_rt = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-             "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "runtime.sdr")],
-        )
-        assert r_rt.returncode == 0, f"freestanding runtime.sdr verify failed:\n{r_rt.stdout}\n{r_rt.stderr}"
-        p_rt = json.loads(r_rt.stdout)
-        assert p_rt["functions"] >= 17 and p_rt["proved"] >= 29 and p_rt["failed"] == 0 and p_rt["unknown"] == 0, (
-            f"unexpected freestanding runtime.sdr verify summary: {p_rt}"
-        )
-        _safe_print(f"PASS [freestanding_runtime_verify:runtime.sdr]: {p_rt['functions']} fns, {p_rt['proved']} VCs proved")
+    def _verify_freestanding_mods() -> None:
+        mod_specs = [
+            ("runtime.sdr", repo_root / "runtime" / "src" / "runtime.sdr", 17, 29),
+            ("sys_fs.sdr", repo_root / "runtime" / "src" / "sys_fs.sdr", 1, 2),
+            ("rc_types.sdr", rc_types_path, 33, 44),
+            ("rc_mt.sdr", rc_mt_path, 3, 3),
+        ]
+        jobs = [
+            {
+                "id": nm,
+                "file": str(fp),
+                "freestanding": True,
+                "no_project": True,
+                "src_root": rt_src,
+            }
+            for nm, fp, _min_fn, _min_pr in mod_specs
+        ]
+        res = _run_verify_batch(sidra_abs, z3_bin, jobs)
+        for nm, _fp, min_fn, min_pr in mod_specs:
+            ec, p = res[nm]
+            assert ec == 0, f"freestanding {nm} verify failed:\n{p}"
+            assert p["functions"] >= min_fn and p["proved"] >= min_pr and p["failed"] == 0 and p["unknown"] == 0, (
+                f"unexpected freestanding {nm} verify summary: {p}"
+            )
+            if nm in ("runtime.sdr", "sys_fs.sdr"):
+                _safe_print(f"PASS [freestanding_runtime_verify:{nm}]: {p['functions']} fns, {p['proved']} VCs proved")
 
-    def _verify_sys_fs_sdr() -> None:
-        r_fs = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-             "--json", "--solver", z3_bin, str(repo_root / "runtime" / "src" / "sys_fs.sdr")],
-        )
-        assert r_fs.returncode == 0, f"freestanding sys_fs.sdr verify failed:\n{r_fs.stdout}\n{r_fs.stderr}"
-        p_fs = json.loads(r_fs.stdout)
-        assert p_fs["functions"] >= 1 and p_fs["proved"] >= 2 and p_fs["failed"] == 0 and p_fs["unknown"] == 0, (
-            f"unexpected freestanding sys_fs.sdr verify summary: {p_fs}"
-        )
-        _safe_print(f"PASS [freestanding_runtime_verify:sys_fs.sdr]: {p_fs['functions']} fns, {p_fs['proved']} VCs proved")
-
-    def _verify_rc_types_sdr() -> None:
-        r_rc = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-             "--json", "--solver", z3_bin, str(rc_types_path)],
-        )
-        assert r_rc.returncode == 0, f"freestanding rc_types.sdr verify failed:\n{r_rc.stdout}\n{r_rc.stderr}"
-        p_rc = json.loads(r_rc.stdout)
-        assert p_rc["functions"] >= 33 and p_rc["proved"] >= 44 and p_rc["failed"] == 0 and p_rc["unknown"] == 0, (
-            f"unexpected freestanding rc_types.sdr verify summary: {p_rc}"
-        )
-
-    def _verify_rc_mt_sdr() -> None:
-        r_rcmt = run(
-            [sidra_abs, "verify", "--freestanding", "--no-project", "--src-root", rt_src,
-             "--json", "--solver", z3_bin, str(rc_mt_path)],
-        )
-        assert r_rcmt.returncode == 0, f"freestanding rc_mt.sdr verify failed:\n{r_rcmt.stdout}\n{r_rcmt.stderr}"
-        p_rcmt = json.loads(r_rcmt.stdout)
-        assert p_rcmt["functions"] >= 3 and p_rcmt["proved"] >= 3 and p_rcmt["failed"] == 0 and p_rcmt["unknown"] == 0, (
-            f"unexpected freestanding rc_mt.sdr verify summary: {p_rcmt}"
-        )
-
-    pool.submit(_verify_runtime_sdr, name="freestanding:runtime.sdr", weight=25)
-    pool.submit(_verify_sys_fs_sdr, name="freestanding:sys_fs.sdr", weight=10)
-    pool.submit(_verify_rc_types_sdr, name="freestanding:rc_types.sdr", weight=25)
-    pool.submit(_verify_rc_mt_sdr, name="freestanding:rc_mt.sdr", weight=15)
+    pool.submit(_verify_freestanding_mods, name="freestanding:runtime_mods", weight=7)
 
     if run_mutants:
-        rc_kernel_base = (repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr").read_text(encoding="utf-8")
+        rc_kernel_path = repo_root / "runtime" / "src" / "rc_types" / "kernel.sdr"
+        rc_kernel_base = rc_kernel_path.read_text(encoding="utf-8")
         rc_types_base = rc_types_path.read_text(encoding="utf-8")
         rc_k_mutants = [
             ("rc_st_inc_off_by_one", "= ((rc - 1) & 4294967295) < 2147483646", "= ((rc - 1) & 4294967295) < 2147483647", "rcIsStFastInc"),
@@ -10702,14 +11079,23 @@ def _submit_freestanding_runtime_verify(
             ("rc_free_local_step_misses_empty_page", "        if (rem == 0) RlpaReturnIfEmpty", "        if (false) RlpaReturnIfEmpty", "rcFreeSmallLocalStep"),
             ("rc_free_local_step_misses_full_flag", "        else if (pageFlags == 8) RlpaMoveFullToPartial", "        else if (false) RlpaMoveFullToPartial", "rcFreeSmallLocalStep"),
         ]
-        def _run_rc_k_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in rc_kernel_base, f"RC kernel mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_rckm_{mname}_") as mtd:
-                mp = Path(mtd) / f"{mname}.sdr"
-                mp.write_text(rc_kernel_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([sidra_abs, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp)])
-                assert rm.returncode != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
+
+        def _run_rc_k_mut_batch() -> None:
+            jobs = [
+                {
+                    "id": mname,
+                    "file": str(rc_kernel_path),
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_nm],
+                    **_make_batch_mutation(rc_kernel_path, rc_kernel_base, old_s, new_s, f"fs_rc_k:{mname}"),
+                }
+                for mname, old_s, new_s, fn_nm in rc_k_mutants
+            ]
+            res = _run_verify_batch(sidra_abs, z3_bin, jobs)
+            for mname, _old_s, _new_s, fn_nm in rc_k_mutants:
+                ec, dm = res[mname]
+                assert ec != 0, f"RC kernel mutant {mname} unexpectedly proved:\n{dm}"
                 assert dm["ok"] is False and any(
                     o.get("fn") == fn_nm
                     and o.get("status") == "failed"
@@ -10717,23 +11103,7 @@ def _submit_freestanding_runtime_verify(
                     for o in dm.get("obligations", [])
                 ), (mname, dm)
 
-        for mname, old_s, new_s, fn_nm in rc_k_mutants:
-            pool.submit(_run_rc_k_mut, mname, old_s, new_s, fn_nm, name=f"freestanding:rc_k_mut:{mname}", weight=8)
-
-        def _run_rc_large_map_mut() -> None:
-            with tempfile.TemporaryDirectory(prefix="sidra_rc_lm_mut_") as mtd:
-                mut_t = Path(mtd) / "rc_types_mut.sdr"
-                old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
-                new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
-                assert old_lm in rc_types_base, "rcLargeMapSize mutant anchor missing"
-                mut_t.write_text(rc_types_base.replace(old_lm, new_lm, 1), encoding="utf-8", newline="\n")
-                rm_lm = run([
-                    sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", "rcLargeMapSize", str(mut_t),
-                ])
-                assert rm_lm.returncode != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{rm_lm.stdout}\n{rm_lm.stderr}"
-
-        pool.submit(_run_rc_large_map_mut, name="freestanding:rc_large_map_mut", weight=10)
+        pool.submit(_run_rc_k_mut_batch, name="freestanding:rc_k_muts", weight=2)
 
         rc_mt_base = rc_mt_path.read_text(encoding="utf-8")
         rc_mt_mutants = [
@@ -10810,17 +11180,39 @@ def _submit_freestanding_runtime_verify(
                 "rcDescStaticFastSlotAction",
             ),
         ]
-        def _run_rc_mt_mut(mname: str, old_s: str, new_s: str, fn_nm: str) -> None:
-            assert old_s in rc_mt_base, f"rc_mt mutant anchor missing: {mname}"
-            with tempfile.TemporaryDirectory(prefix=f"sidra_rcmtm_{mname}_") as mtd:
-                mp = Path(mtd) / f"{mname}.sdr"
-                mp.write_text(rc_mt_base.replace(old_s, new_s, 1), encoding="utf-8", newline="\n")
-                rm = run([
-                    sidra_abs, "verify", "--freestanding", "--no-project", "--no-cache",
-                    "--src-root", rt_src, "--json", "--solver", z3_bin, "--fn", fn_nm, str(mp),
-                ])
-                assert rm.returncode != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
+
+        def _run_rc_mt_and_large_map_mut_batch() -> None:
+            old_lm = "= if (__rtUGt(payloadBytes, (-1) - 32 - 16383)) 0\n    else (payloadBytes + 32 + 16383) & (-16384)"
+            new_lm = "= (payloadBytes + 32 + 16383) & (-16384)"
+            jobs: list[dict] = [
+                {
+                    "id": "rc_large_map_mut",
+                    "file": str(rc_types_path),
+                    "freestanding": True,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": rt_src,
+                    "fn": ["rcLargeMapSize"],
+                    **_make_batch_mutation(rc_types_path, rc_types_base, old_lm, new_lm, "rc_large_map_mut"),
+                }
+            ]
+            for mname, old_s, new_s, fn_nm in rc_mt_mutants:
+                jobs.append({
+                    "id": f"mt:{mname}",
+                    "file": str(rc_mt_path),
+                    "freestanding": True,
+                    "no_project": True,
+                    "no_cache": True,
+                    "src_root": rt_src,
+                    "fn": [fn_nm],
+                    **_make_batch_mutation(rc_mt_path, rc_mt_base, old_s, new_s, f"fs_rc_mt:{mname}"),
+                })
+            res = _run_verify_batch(sidra_abs, z3_bin, jobs)
+            ec_lm, d_lm = res["rc_large_map_mut"]
+            assert ec_lm != 0, f"rcLargeMapSize overflow mutant unexpectedly proved:\n{d_lm}"
+            for mname, _old_s, _new_s, fn_nm in rc_mt_mutants:
+                ec, dm = res[f"mt:{mname}"]
+                assert ec != 0, f"rc_mt mutant {mname} unexpectedly proved:\n{dm}"
                 assert dm["ok"] is False and any(
                     o.get("fn") == fn_nm
                     and o.get("status") == "failed"
@@ -10828,206 +11220,170 @@ def _submit_freestanding_runtime_verify(
                     for o in dm.get("obligations", [])
                 ), (mname, dm)
 
-        for mname, old_s, new_s, fn_nm in rc_mt_mutants:
-            pool.submit(_run_rc_mt_mut, mname, old_s, new_s, fn_nm, name=f"freestanding:rc_mt_mut:{mname}", weight=8)
+        pool.submit(_run_rc_mt_and_large_map_mut_batch, name="freestanding:rc_mt_and_large_muts", weight=5)
 
     # 2. Positive & negative soundness checks for __rtULt..__rtURem and UInt16
     def _run_fs_unsigned_u16() -> None:
         with tempfile.TemporaryDirectory(prefix="sidra_fs_verify_") as td:
-            ok_f = Path(td) / "fs_ok.sdr"
-            ok_f.write_text(
-                "pub verified def u16Mask(x: Int): Int\n"
-                "    ensures r -> r == (x & 65535) && r >= 0 && r <= 65535\n"
-                "= __rtU16ToInt(__rtIntToU16(x))\n"
-                "pub verified def uRemBound(u: Int, d: Int): Int\n"
-                "    requires d != 0\n"
-                "    ensures r -> __rtULt(r, d)\n"
-                "= __rtURem(u, d)\n"
-                "pub verified def uDivRem64(u: Int): Int\n"
-                "    ensures r -> __rtULt(r, 64) && __rtUDiv(u, 64) == (u >>> 6) && __rtUDiv(u, 64) * 64 + r == u\n"
-                "= __rtURem(u, 64)\n"
-                "pub verified def uCmpNegGtZero(): Bool\n"
-                "    ensures r -> r\n"
-                "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
-                "pub verified def uDivRemAssert(x: Int): Int = {\n"
-                "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
-                "    assert(__rtURem(x, 2) == (x & 1));\n"
-                "    x\n"
-                "}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_ok = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_f)],
-            )
-            assert r_ok.returncode == 0, f"fs_ok verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
-            p_ok = json.loads(r_ok.stdout)
+            td_p = Path(td)
+            verify_cases: list[tuple[str, bool, str]] = [
+                (
+                    "fs_ok",
+                    True,
+                    "pub verified def u16Mask(x: Int): Int\n"
+                    "    ensures r -> r == (x & 65535) && r >= 0 && r <= 65535\n"
+                    "= __rtU16ToInt(__rtIntToU16(x))\n"
+                    "pub verified def uRemBound(u: Int, d: Int): Int\n"
+                    "    requires d != 0\n"
+                    "    ensures r -> __rtULt(r, d)\n"
+                    "= __rtURem(u, d)\n"
+                    "pub verified def uDivRem64(u: Int): Int\n"
+                    "    ensures r -> __rtULt(r, 64) && __rtUDiv(u, 64) == (u >>> 6) && __rtUDiv(u, 64) * 64 + r == u\n"
+                    "= __rtURem(u, 64)\n"
+                    "pub verified def uCmpNegGtZero(): Bool\n"
+                    "    ensures r -> r\n"
+                    "= __rtUGt(-1, 0) && !__rtULt(-1, 0)\n"
+                    "pub verified def uDivRemAssert(x: Int): Int = {\n"
+                    "    assert(__rtUDiv(x, 2) == (x >>> 1));\n"
+                    "    assert(__rtURem(x, 2) == (x & 1));\n"
+                    "    x\n"
+                    "}\n",
+                ),
+                ("fs_bad_udiv", True, "pub verified def badDiv(a: Int, b: Int): Int = __rtUDiv(a, b)\n"),
+                ("fs_bad_urem", True, "pub verified def badRem(a: Int, b: Int): Int = __rtURem(a, b)\n"),
+                (
+                    "fs_bad_helper_udiv",
+                    True,
+                    "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
+                    "pub verified def caller(x: Int): Int\n"
+                    "    ensures r -> r == -1\n"
+                    "= quotient(x, 0)\n",
+                ),
+                (
+                    "fs_bad_helper_urem",
+                    True,
+                    "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
+                    "pub verified def caller(x: Int): Int\n"
+                    "    ensures r -> r == x\n"
+                    "= remHelper(x, 0)\n",
+                ),
+                (
+                    "fs_bad_req_udiv",
+                    True,
+                    "def callee(x: Int, d: Int): Int\n"
+                    "    requires __rtUDiv(x, d) == -1\n"
+                    "= x\n"
+                    "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                ),
+                (
+                    "fs_bad_req_urem",
+                    True,
+                    "def callee(x: Int, d: Int): Int\n"
+                    "    requires __rtURem(x, d) == x\n"
+                    "= x\n"
+                    "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                ),
+                (
+                    "fs_bad_req_udiv_refl",
+                    True,
+                    "def callee(x: Int, d: Int): Int\n"
+                    "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
+                    "= x\n"
+                    "pub verified def caller(x: Int): Int = callee(x, 0)\n",
+                ),
+                (
+                    "fs_bad_ens_udiv",
+                    True,
+                    "def callee(x: Int): Int\n"
+                    "    ensures r -> r == __rtUDiv(x, 0)\n"
+                    "= 0\n"
+                    "pub verified def caller(x: Int): Int\n"
+                    "    ensures r -> r == -1\n"
+                    "= callee(x)\n",
+                ),
+                (
+                    "fs_bad_assume_udiv",
+                    True,
+                    "pub verified def f(x: Int): Int\n"
+                    "    ensures r -> r == x\n"
+                    "= {\n"
+                    "    assume(__rtUDiv(x, 0) == 1);\n"
+                    "    x\n"
+                    "}\n",
+                ),
+                (
+                    "fs_ok_assume_udiv",
+                    True,
+                    "pub verified def f(x: Int, d: Int): Int\n"
+                    "    ensures r -> r == 1\n"
+                    "= {\n"
+                    "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
+                    "    __rtUDiv(x, d)\n"
+                    "}\n",
+                ),
+                (
+                    "fs_bad_ucmp",
+                    True,
+                    "pub verified def badCmp(): Bool\n"
+                    "    ensures r -> r\n"
+                    "= __rtULt(-1, 0)\n",
+                ),
+                (
+                    "fs_bad_u16",
+                    True,
+                    "pub verified def badU16(x: Int): Int\n"
+                    "    ensures r -> r == x\n"
+                    "= __rtU16ToInt(__rtIntToU16(x))\n",
+                ),
+                (
+                    "non_fs_u16_adt",
+                    False,
+                    "data UInt16 { U16Val(Int) }\n"
+                    "pub verified def unwrap(u: UInt16): Int\n"
+                    "    ensures r -> match u { U16Val(v) -> r == v }\n"
+                    "= match u { U16Val(v) -> v }\n"
+                    "def main(): Void = ()\n",
+                ),
+            ]
+            jobs = []
+            for cname, is_fs, src in verify_cases:
+                fp = str(td_p / f"{cname}.sdr")
+                jobs.append({
+                    "id": cname,
+                    "file": fp,
+                    "freestanding": is_fs,
+                    "no_project": True,
+                    "overlays": [{"path": fp, "content": src}],
+                })
+            res = _run_verify_batch(sidra_abs, z3_bin, jobs)
+
+            ec_ok, p_ok = res["fs_ok"]
+            assert ec_ok == 0, f"fs_ok verify failed:\n{p_ok}"
             assert p_ok["functions"] == 5 and p_ok["proved"] >= 11 and p_ok["failed"] == 0 and p_ok["unknown"] == 0, (
                 f"unexpected fs_ok summary: {p_ok}"
             )
-
-            # Negative: unguarded __rtUDiv must fail implicit div_by_zero
-            bad_div = Path(td) / "fs_bad_udiv.sdr"
-            bad_div.write_text(
-                "pub verified def badDiv(a: Int, b: Int): Int = __rtUDiv(a, b)\n",
-                encoding="utf-8",
-                newline="\n",
+            for neg_id in (
+                "fs_bad_udiv", "fs_bad_urem", "fs_bad_helper_udiv", "fs_bad_helper_urem",
+                "fs_bad_req_udiv_refl", "fs_bad_ens_udiv", "fs_bad_ucmp", "fs_bad_u16",
+            ):
+                ec_n, p_n = res[neg_id]
+                assert ec_n != 0, f"expected {neg_id} to fail:\n{p_n}"
+            for req_id in ("fs_bad_req_udiv", "fs_bad_req_urem"):
+                ec_r, p_r = res[req_id]
+                assert ec_r != 0, f"expected {req_id} to be rejected:\n{p_r}"
+                assert p_r["proved"] == 0 and p_r["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_r}"
+            ec_bass, p_bass = res["fs_bad_assume_udiv"]
+            assert ec_bass != 0 and p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
+            ec_oass, p_oass = res["fs_ok_assume_udiv"]
+            assert ec_oass == 0 and p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, (
+                f"unexpected ok_assume summary: {p_oass}"
             )
-            r_bdiv = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_div)],
-            )
-            assert r_bdiv.returncode != 0, f"expected unguarded __rtUDiv to fail div_by_zero:\n{r_bdiv.stdout}\n{r_bdiv.stderr}"
-
-            # Negative: unguarded __rtURem must fail implicit div_by_zero
-            bad_rem = Path(td) / "fs_bad_urem.sdr"
-            bad_rem.write_text(
-                "pub verified def badRem(a: Int, b: Int): Int = __rtURem(a, b)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_brem = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_rem)],
-            )
-            assert r_brem.returncode != 0, f"expected unguarded __rtURem to fail div_by_zero:\n{r_brem.stdout}\n{r_brem.stderr}"
-
-            # Negative (R1 P1 regression): unverified helper wrapping __rtUDiv/__rtURem must NOT unfold
-            # into SMT-LIB2 total `bvudiv(x, 0) = -1` / `bvurem(x, 0) = x` and falsely prove caller postconditions
-            bad_helper_div = Path(td) / "fs_bad_helper_udiv.sdr"
-            bad_helper_div.write_text(
-                "def quotient(x: Int, d: Int): Int = __rtUDiv(x, d)\n"
-                "pub verified def caller(x: Int): Int\n"
-                "    ensures r -> r == -1\n"
-                "= quotient(x, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bhdiv = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_div)],
-            )
-            assert r_bhdiv.returncode != 0, f"expected unverified __rtUDiv helper not to prove r == -1:\n{r_bhdiv.stdout}\n{r_bhdiv.stderr}"
-
-            bad_helper_rem = Path(td) / "fs_bad_helper_urem.sdr"
-            bad_helper_rem.write_text(
-                "def remHelper(x: Int, d: Int): Int = __rtURem(x, d)\n"
-                "pub verified def caller(x: Int): Int\n"
-                "    ensures r -> r == x\n"
-                "= remHelper(x, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bhrem = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_helper_rem)],
-            )
-            assert r_bhrem.returncode != 0, f"expected unverified __rtURem helper not to prove r == x:\n{r_bhrem.stdout}\n{r_bhrem.stderr}"
-
-            # Negative (R2 P1 regression): callee `requires __rtUDiv(x, d) == -1` / `requires __rtURem(x, d) == x`
-            # called with `d = 0` must fail BOTH `div_by_zero` AND `requires` (no SMT-LIB2 zero-divisor leak),
-            # even when callee is not `verified`
-            bad_req_div = Path(td) / "fs_bad_req_udiv.sdr"
-            bad_req_div.write_text(
-                "def callee(x: Int, d: Int): Int\n"
-                "    requires __rtUDiv(x, d) == -1\n"
-                "= x\n"
-                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_breq = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_div)],
-            )
-            assert r_breq.returncode != 0, f"expected callee requires __rtUDiv(x, 0) == -1 to be rejected:\n{r_breq.stdout}\n{r_breq.stderr}"
-            p_breq = json.loads(r_breq.stdout)
-            assert p_breq["proved"] == 0 and p_breq["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq}"
-
-            bad_req_rem = Path(td) / "fs_bad_req_urem.sdr"
-            bad_req_rem.write_text(
-                "def callee(x: Int, d: Int): Int\n"
-                "    requires __rtURem(x, d) == x\n"
-                "= x\n"
-                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_breq_rem = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_req_rem)],
-            )
-            assert r_breq_rem.returncode != 0, f"expected callee requires __rtURem(x, 0) == x to be rejected:\n{r_breq_rem.stdout}\n{r_breq_rem.stderr}"
-            p_breq_rem = json.loads(r_breq_rem.stdout)
-            assert p_breq_rem["proved"] == 0 and p_breq_rem["failed"] >= 2, f"expected both div_by_zero and requires to fail: {p_breq_rem}"
-
-            # Also check reflexive `requires __rtUDiv(x, d) == __rtUDiv(x, d)` with `d = 0`
-            bad_req_refl = Path(td) / "fs_bad_req_udiv_refl.sdr"
-            bad_req_refl.write_text(
-                "def callee(x: Int, d: Int): Int\n"
-                "    requires __rtUDiv(x, d) == __rtUDiv(x, d)\n"
-                "= x\n"
-                "pub verified def caller(x: Int): Int = callee(x, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_brefl = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_req_refl)],
-            )
-            assert r_brefl.returncode != 0, f"expected reflexive requires __rtUDiv(x, 0) to fail div_by_zero:\n{r_brefl.stdout}\n{r_brefl.stderr}"
-
-            # Also check unverified callee `ensures r -> r == __rtUDiv(x, 0)` does NOT let caller prove `r == -1`
-            bad_ens_div = Path(td) / "fs_bad_ens_udiv.sdr"
-            bad_ens_div.write_text(
-                "def callee(x: Int): Int\n"
-                "    ensures r -> r == __rtUDiv(x, 0)\n"
-                "= 0\n"
-                "pub verified def caller(x: Int): Int\n"
-                "    ensures r -> r == -1\n"
-                "= callee(x)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bens = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_ens_div)],
-            )
-            assert r_bens.returncode != 0, f"expected unverified callee ensures __rtUDiv(x, 0) not to prove r == -1:\n{r_bens.stdout}\n{r_bens.stderr}"
-
-            # Negative (R3 P2 regression): `assume(__rtUDiv(x, 0) == 1)` must check domain (`div_by_zero`)
-            bad_assume_div = Path(td) / "fs_bad_assume_udiv.sdr"
-            bad_assume_div.write_text(
-                "pub verified def f(x: Int): Int\n"
-                "    ensures r -> r == x\n"
-                "= {\n"
-                "    assume(__rtUDiv(x, 0) == 1);\n"
-                "    x\n"
-                "}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bass = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(bad_assume_div)],
-            )
-            assert r_bass.returncode != 0, f"expected assume(__rtUDiv(x, 0) == 1) to fail div_by_zero:\n{r_bass.stdout}\n{r_bass.stderr}"
-            p_bass = json.loads(r_bass.stdout)
-            assert p_bass["failed"] >= 1, f"expected div_by_zero failure for bad assume: {p_bass}"
-
-            # Positive (R3 P2 regression): guarded `assume(d != 0 && __rtUDiv(x, d) == 1)` checks domain and trusts predicate
-            ok_assume_div = Path(td) / "fs_ok_assume_udiv.sdr"
-            ok_assume_div.write_text(
-                "pub verified def f(x: Int, d: Int): Int\n"
-                "    ensures r -> r == 1\n"
-                "= {\n"
-                "    assume(d != 0 && __rtUDiv(x, d) == 1);\n"
-                "    __rtUDiv(x, d)\n"
-                "}\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_oass = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--json", "--solver", z3_bin, str(ok_assume_div)],
-            )
-            assert r_oass.returncode == 0, f"expected guarded assume(__rtUDiv) to succeed:\n{r_oass.stdout}\n{r_oass.stderr}"
-            p_oass = json.loads(r_oass.stdout)
-            assert p_oass["failed"] == 0 and p_oass["unknown"] == 0 and p_oass["proved"] >= 3, f"unexpected ok_assume summary: {p_oass}"
+            ec_nonfs, p_nonfs = res["non_fs_u16_adt"]
+            assert ec_nonfs == 0, f"non-freestanding UInt16 ADT verify failed:\n{p_nonfs}"
 
             # Parity with Lean `multivariant_bidirectional_1gib_parity` (R3 P1):
             # exact 1 GiB `OneBlock(Block)` accepted; `Package(Block, UInt16)` and `OptBlock = Empty | Full(Block)` rejected
-            one_block = Path(td) / "fs_one_block.sdr"
+            one_block = td_p / "fs_one_block.sdr"
             one_block.write_text(
                 "type Block = CArray N16384 (CArray N8192 Int)\n"
                 "data OneBlock { OneBlock(Block) }\n"
@@ -11051,7 +11407,7 @@ def _submit_freestanding_runtime_verify(
                  "data OptBlock { Empty, Full(Block) }\n"
                  "pub def touch(x: OptBlock): Int = 0\n"),
             ]:
-                p = Path(td) / nm
+                p = td_p / nm
                 p.write_text(body, encoding="utf-8", newline="\n")
                 r_ovf = subprocess.run(
                     [sidra_abs, "check", "--freestanding", "--no-project", str(p)],
@@ -11061,256 +11417,137 @@ def _submit_freestanding_runtime_verify(
                     f"expected {nm} to fail freestanding 1 GiB check:\n{r_ovf.stdout}\n{r_ovf.stderr}"
                 )
 
-            # Negative: signed confusion (__rtULt(-1, 0) must be false, NOT true)
-            bad_cmp = Path(td) / "fs_bad_ucmp.sdr"
-            bad_cmp.write_text(
-                "pub verified def badCmp(): Bool\n"
-                "    ensures r -> r\n"
-                "= __rtULt(-1, 0)\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bcmp = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_cmp)],
-            )
-            assert r_bcmp.returncode != 0, f"expected __rtULt(-1, 0) ensures r -> r to be refuted:\n{r_bcmp.stdout}\n{r_bcmp.stderr}"
-
-            # Negative: UInt16 truncation loses high bits (cannot equal arbitrary Int x)
-            bad_u16 = Path(td) / "fs_bad_u16.sdr"
-            bad_u16.write_text(
-                "pub verified def badU16(x: Int): Int\n"
-                "    ensures r -> r == x\n"
-                "= __rtU16ToInt(__rtIntToU16(x))\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_bu16 = run(
-                [sidra_abs, "verify", "--freestanding", "--no-project", "--solver", z3_bin, str(bad_u16)],
-            )
-            assert r_bu16.returncode != 0, f"expected UInt16 unguarded round-trip to be refuted:\n{r_bu16.stdout}\n{r_bu16.stderr}"
-
-            # Isolation: non-freestanding user ADT named `UInt16` still verifies cleanly as an ADT
-            non_fs = Path(td) / "non_fs_u16_adt.sdr"
-            non_fs.write_text(
-                "data UInt16 { U16Val(Int) }\n"
-                "pub verified def unwrap(u: UInt16): Int\n"
-                "    ensures r -> match u { U16Val(v) -> r == v }\n"
-                "= match u { U16Val(v) -> v }\n"
-                "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_nonfs = run(
-                [sidra_abs, "verify", "--no-project", "--json", "--solver", z3_bin, str(non_fs)],
-            )
-            assert r_nonfs.returncode == 0, f"non-freestanding UInt16 ADT verify failed:\n{r_nonfs.stdout}\n{r_nonfs.stderr}"
-
         _safe_print(
             "PASS [freestanding_runtime_verify]: unsigned/UInt16 positive, negative & isolation checks passed"
         )
 
-    pool.submit(_run_fs_unsigned_u16, name="freestanding:unsigned_u16_soundness", weight=35)
+    pool.submit(_run_fs_unsigned_u16, name="freestanding:unsigned_u16_soundness", weight=2)
 
 
 def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
     """PR #187 R1 regression: `break` reaches post-loop code so `invariant` MUST be preserved on `break`, while valid `break`/`?` verify."""
     with tempfile.TemporaryDirectory(prefix="sidra_r1_break_inv_") as td:
         tmp = Path(td)
-        # Repro proof.sdr: x <- 1; break breaks invariant (@x == 0) and must NOT prove ensures r -> r == 0.
-        bad_brk = tmp / "proof.sdr"
-        bad_brk.write_text(
-            "use std.str.intToStr\n"
-            "verified def observe(): Int\n"
-            "    ensures r -> r == 0\n"
-            "= {\n"
-            "    let x = cell 0;\n"
-            "    while (@x == 0) invariant (@x == 0) {\n"
-            "        x <- 1;\n"
-            "        break\n"
-            "    };\n"
-            "    @x\n"
-            "}\n"
-            "def main(): Void = printLn(intToStr(observe()))\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_bad = run(
-            [sidra, "verify", "--no-project", "--solver", z3_bin, str(bad_brk)],
-        )
-        assert r_bad.returncode != 0 and "invariant" in (r_bad.stdout + r_bad.stderr), (
-            f"expected break violating invariant to be rejected:\n{r_bad.stdout}\n{r_bad.stderr}"
-        )
-
-        # Valid break loop where invariant holds on break path & decreases holds on back-edge.
-        ok_brk = tmp / "valid_break_verify.sdr"
-        ok_brk.write_text(
-            "verified def validBreak(stop: Bool): Int\n"
-            "    ensures r -> r >= 0\n"
-            "= {\n"
-            "    let x = cell 0;\n"
-            "    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {\n"
-            "        if (stop) break;\n"
-            "        x <- @x + 1\n"
-            "    };\n"
-            "    @x\n"
-            "}\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ok = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ok_brk)],
-        )
-        assert r_ok.returncode == 0, f"validBreak verify failed:\n{r_ok.stdout}\n{r_ok.stderr}"
-
-        # PR #187 R2 regression: `while ({ if (b) break; @i >= 0 }) decreases (@i)` must evaluate
-        # the original condition BEFORE checking `decreases >= 0` (0 iterations when i = -1).
-        vc_cond = tmp / "verifiedcond.sdr"
-        vc_cond.write_text(
-            "verified def loop(b: Bool): Void = {\n"
-            "    let i = cell (-1);\n"
-            "    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
-            "}\n"
-            "verified def loopControl(b: Bool): Void = {\n"
-            "    let i = cell (-1);\n"
-            "    while ({ @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
-            "}\n"
-            "def main(): Void = { loop(false); loopControl(false) }\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_vc = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(vc_cond)],
-        )
-        assert r_vc.returncode == 0, f"verifiedcond verify failed:\n{r_vc.stdout}\n{r_vc.stderr}"
-
-        # PR #187 R3 regressions:
-        # 1. gate.sdr: under header-sampled `joinrec` decreases (CoreSidra.VCG `sampleLoopHeaderDec`),
-        # loop-header @i strictly decreases (4 -> 3 -> 2 -> 1) and verifies cleanly.
-        gate_ok = tmp / "r3_gate.sdr"
-        gate_ok.write_text(
-            "verified def run(): Void = {\n"
-            "    let i = cell 4;\n"
-            "    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })\n"
-            "        invariant (@i >= 0 && @i <= 4)\n"
-            "        decreases (@i) { i <- @i + 1 }\n"
-            "}\n"
-            "def main(): Void = run()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_gate = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_ok)],
-        )
-        assert r_gate.returncode == 0, (
-            f"r3_gate must verify under header-sampled decreases (4 -> 3), got:\n{r_gate.stdout}\n{r_gate.stderr}"
-        )
-
-        # 2. gatezero.sdr & contexit.sdr: 0-trip exits do not check decreases >= 0;
-        # cond-continue back-edges check header-sampled decreases (`2 - @i` passes, `0` fails).
-        gate_zero = tmp / "r3_gatezero.sdr"
-        gate_zero.write_text(
-            "verified def run(b: Bool): Void\n"
-            "    requires !b\n"
-            "= {\n"
-            "    let i = cell (-1);\n"
-            "    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
-            "}\n"
-            "def main(): Void = run(false)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_gz = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(gate_zero)],
-        )
-        assert r_gz.returncode == 0, f"r3_gatezero verify failed:\n{r_gz.stdout}\n{r_gz.stderr}"
-
-        cont_exit = tmp / "r3_contexit.sdr"
-        cont_exit.write_text(
-            "verified def run(): Int = {\n"
-            "    let i = cell 0;\n"
-            "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
-            "        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };\n"
-            "    @i\n"
-            "}\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ce = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit)],
-        )
-        assert r_ce.returncode == 0, f"r3_contexit verify failed:\n{r_ce.stdout}\n{r_ce.stderr}"
-
-        cont_exit_bad = tmp / "r3_contexit_nondec.sdr"
-        cont_exit_bad.write_text(
-            "verified def run(): Int = {\n"
-            "    let i = cell 0;\n"
-            "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
-            "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
-            "    @i\n"
-            "}\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ce_bad = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(cont_exit_bad)],
-        )
-        assert r_ce_bad.returncode != 0 and "decreases" in (r_ce_bad.stdout + r_ce_bad.stderr), (
-            f"r3_contexit_nondec must fail decreases check (0 -> 0), got:\n{r_ce_bad.stdout}\n{r_ce_bad.stderr}"
-        )
-
-        # 3. invhead.sdr & invheadcont.sdr: both must identically reject invariant after x <- 1; break in cond,
-        # and a valid cond-break keeping invariant must still verify with post-loop ensures.
-        for tag, cond_src in [
-            ("r3_invhead", "{ x <- 1; break; true }"),
-            ("r3_invheadcont", "{ if (b) continue; x <- 1; break; true }"),
-        ]:
-            ih_p = tmp / f"{tag}.sdr"
-            ih_p.write_text(
+        cases: list[tuple[str, str]] = [
+            (
+                "proof",
+                "use std.str.intToStr\n"
+                "verified def observe(): Int\n"
+                "    ensures r -> r == 0\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                "    while (@x == 0) invariant (@x == 0) {\n"
+                "        x <- 1;\n"
+                "        break\n"
+                "    };\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = printLn(intToStr(observe()))\n",
+            ),
+            (
+                "valid_break_verify",
+                "verified def validBreak(stop: Bool): Int\n"
+                "    ensures r -> r >= 0\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                "    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {\n"
+                "        if (stop) break;\n"
+                "        x <- @x + 1\n"
+                "    };\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "verifiedcond",
+                "verified def loop(b: Bool): Void = {\n"
+                "    let i = cell (-1);\n"
+                "    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "}\n"
+                "verified def loopControl(b: Bool): Void = {\n"
+                "    let i = cell (-1);\n"
+                "    while ({ @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "}\n"
+                "def main(): Void = { loop(false); loopControl(false) }\n",
+            ),
+            (
+                "r3_gate",
+                "verified def run(): Void = {\n"
+                "    let i = cell 4;\n"
+                "    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })\n"
+                "        invariant (@i >= 0 && @i <= 4)\n"
+                "        decreases (@i) { i <- @i + 1 }\n"
+                "}\n"
+                "def main(): Void = run()\n",
+            ),
+            (
+                "r3_gatezero",
+                "verified def run(b: Bool): Void\n"
+                "    requires !b\n"
+                "= {\n"
+                "    let i = cell (-1);\n"
+                "    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "}\n"
+                "def main(): Void = run(false)\n",
+            ),
+            (
+                "r3_contexit",
+                "verified def run(): Int = {\n"
+                "    let i = cell 0;\n"
+                "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
+                "        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };\n"
+                "    @i\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "r3_contexit_nondec",
+                "verified def run(): Int = {\n"
+                "    let i = cell 0;\n"
+                "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
+                "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
+                "    @i\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "r3_invhead",
                 "verified def run(b: Bool): Int\n"
                 "    requires !b\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                f"    while ({cond_src}) invariant (@x == 0) {{ () }};\n"
+                "    while ({ x <- 1; break; true }) invariant (@x == 0) { () };\n"
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_ih = run(
-                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_p)],
-            )
-            assert r_ih.returncode != 0 and "invariant" in (r_ih.stdout + r_ih.stderr), (
-                f"{tag} must fail invariant check, got:\n{r_ih.stdout}\n{r_ih.stderr}"
-            )
-
-        ih_ok = tmp / "r3_invhead_ok.sdr"
-        ih_ok.write_text(
-            "verified def run(b: Bool): Int\n"
-            "    requires !b\n"
-            "    ensures r -> r == 0\n"
-            "= {\n"
-            "    let x = cell 0;\n"
-            "    while ({ if (b) continue; break; true }) invariant (@x == 0) { x <- 1 };\n"
-            "    @x\n"
-            "}\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ih_ok = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(ih_ok)],
-        )
-        assert r_ih_ok.returncode == 0, f"r3_invhead_ok verify failed:\n{r_ih_ok.stdout}\n{r_ih_ok.stderr}"
-
-        # PR #187 R4 regressions:
-        # 1. measureproof vs measurecontrol: synthetic `.sdr_dec_*` must not shadow user `__sdr_dec_2`
+            ),
+            (
+                "r3_invheadcont",
+                "verified def run(b: Bool): Int\n"
+                "    requires !b\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                "    while ({ if (b) continue; x <- 1; break; true }) invariant (@x == 0) { () };\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+            (
+                "r3_invhead_ok",
+                "verified def run(b: Bool): Int\n"
+                "    requires !b\n"
+                "    ensures r -> r == 0\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                "    while ({ if (b) continue; break; true }) invariant (@x == 0) { x <- 1 };\n"
+                "    @x\n"
+                "}\n"
+                "def main(): Void = ()\n",
+            ),
+        ]
         for tag, vname in [("r4_measureproof", "__sdr_dec_2"), ("r4_measurecontrol", "ordinary")]:
-            mp = tmp / f"{tag}.sdr"
-            mp.write_text(
+            cases.append((
+                tag,
                 "verified def score(): Int\n"
                 "    ensures r -> r == 1\n"
                 "= {\n"
@@ -11326,23 +11563,13 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    @out\n"
                 "}\n"
                 "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_mp = run(
-                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(mp)],
-            )
-            assert r_mp.returncode != 0 and "invariant" in (r_mp.stdout + r_mp.stderr), (
-                f"{tag} must reject invariant violation (out <- 90), got:\n{r_mp.stdout}\n{r_mp.stderr}"
-            )
-
-        # 2. normalfalse vs falsecontrol: natural `cond == false` exit must NOT trigger invariant failure
+            ))
         for tag, cond_src in [
             ("r4_normalfalse", "{ if (b) break; x <- 1; false }"),
             ("r4_falsecontrol", "{ x <- 1; false }"),
         ]:
-            nf = tmp / f"{tag}.sdr"
-            nf.write_text(
+            cases.append((
+                tag,
                 "verified def run(b: Bool): Int\n"
                 "    requires !b\n"
                 "    ensures r -> r == 1\n"
@@ -11352,24 +11579,15 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_nf = run(
-                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(nf)],
-            )
-            assert r_nf.returncode == 0, f"{tag} verify failed:\n{r_nf.stdout}\n{r_nf.stderr}"
-
-        # PR #187 R5 regressions: `$gs$inv_brk`, `$gs$dec_nonneg`, `$gs$dec_step` must NOT trigger
-        # opaque havoc on unrelated outer `Cell` bindings (`frame.sdr`, `framemeasure.sdr`, & controls).
+            ))
         for tag, body_hdr, loop_hdr in [
             ("r5_frame", "", "while ({ if (b) break; false }) invariant (true) { () }"),
             ("r5_framecontrol", "", "while ({ if (b) break; false }) { () }"),
             ("r5_framemeasure", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) decreases (0) { () }"),
             ("r5_framemeasurenodec", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) { () }"),
         ]:
-            fp = tmp / f"{tag}.sdr"
-            fp.write_text(
+            cases.append((
+                tag,
                 "verified def savedFn(b: Bool): Int\n"
                 f"{body_hdr}"
                 "    ensures r -> r == 42\n"
@@ -11379,18 +11597,9 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    @saved\n"
                 "}\n"
                 "def main(): Void = ()\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-            r_fp = run(
-                [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fp)],
-            )
-            assert r_fp.returncode == 0, f"{tag} verify failed:\n{r_fp.stdout}\n{r_fp.stderr}"
-
-        # PR #187 R6 negative control: when a tracked Cell IS modified inside loop condition,
-        # stale postcondition must still be rejected (`framewrite.sdr`).
-        fw = tmp / "r6_framewrite.sdr"
-        fw.write_text(
+            ))
+        cases.append((
+            "r6_framewrite",
             "verified def savedWrite(b: Bool): Int\n"
             "    ensures r -> r == 42\n"
             "= {\n"
@@ -11399,13 +11608,31 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             "    @s\n"
             "}\n"
             "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_fw = run(
-            [sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(fw)],
-        )
-        assert r_fw.returncode != 0, f"r6_framewrite unexpectedly passed verify:\n{r_fw.stdout}\n{r_fw.stderr}"
+        ))
+
+        jobs = []
+        for tag, src in cases:
+            fp = str(tmp / f"{tag}.sdr")
+            jobs.append({"id": tag, "file": fp, "no_project": True, "overlays": [{"path": fp, "content": src}]})
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+
+        for ok_tag in (
+            "valid_break_verify", "verifiedcond", "r3_gate", "r3_gatezero", "r3_contexit",
+            "r3_invhead_ok", "r4_normalfalse", "r4_falsecontrol",
+            "r5_frame", "r5_framecontrol", "r5_framemeasure", "r5_framemeasurenodec",
+        ):
+            ec, dj = res[ok_tag]
+            assert ec == 0, f"{ok_tag} verify failed:\n{dj}"
+
+        for inv_tag in ("proof", "r3_invhead", "r3_invheadcont", "r4_measureproof", "r4_measurecontrol"):
+            ec, dj = res[inv_tag]
+            assert ec != 0 and "invariant" in json.dumps(dj), f"{inv_tag} must fail invariant check, got:\n{dj}"
+
+        ec_dec, dj_dec = res["r3_contexit_nondec"]
+        assert ec_dec != 0 and "decreases" in json.dumps(dj_dec), f"r3_contexit_nondec must fail decreases check:\n{dj_dec}"
+
+        ec_fw, dj_fw = res["r6_framewrite"]
+        assert ec_fw != 0, f"r6_framewrite unexpectedly passed verify:\n{dj_fw}"
     print("PASS [ergonomics_break_invariant_soundness]: break/cond-break/continue invariant & decreases soundness verified")
 
 
@@ -11416,7 +11643,7 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
 
         # 1. Positive IEEE-754 Float/Float32, RNE rounding, predicates, casts, arrays, and structs
         pos_f = tmp / "fp_positive.sdr"
-        pos_f.write_text(
+        pos_src = (
             "use std.math.{abs, sqrt, floor, ceil, fma, isNaN, isInfinite, isFinite, isNaNF32, isInfiniteF32, isFiniteF32}\n"
             "\n"
             "data Rect { x: Float, y: Float, w: Float, h: Float }\n"
@@ -11493,13 +11720,193 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             "    ensures r -> r.w >= 0.0 && r.h >= 0.0\n"
             "= Rect { x: x, y: y, w: maxFloat(0.0, w), h: maxFloat(0.0, h) }\n"
             "\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
+            "def main(): Void = ()\n"
         )
-        r_pos = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(pos_f)])
-        assert r_pos.returncode == 0, f"fp_positive failed:\n{r_pos.stdout}\n{r_pos.stderr}"
-        jp = json.loads(r_pos.stdout)
+        pos_f.write_text(pos_src, encoding="utf-8", newline="\n")
+
+        p1_sources: list[tuple[str, str, bool]] = [
+            ("fp_positive", pos_src, False),
+            (
+                "fp_neg_nan",
+                "verified def badAbs(x: Float): Float\n"
+                "    ensures r -> r >= 0.0\n"
+                "= if (x < 0.0) -x else x\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_neg_absorb",
+                "use std.math.isFinite\n"
+                "verified def badInc(x: Float): Float\n"
+                "    requires isFinite(x)\n"
+                "    ensures r -> r > x\n"
+                "= x + 1.0\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_neg_overflow",
+                "use std.math.isFinite\n"
+                "verified def badDouble(x: Float): Float\n"
+                "    requires isFinite(x)\n"
+                "    ensures r -> isFinite(r)\n"
+                "= x * 2.0\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_neg_ftoi",
+                "verified def badFtoi(x: Float): Int\n"
+                "    ensures r -> r == 0\n"
+                "= floatToInt(x)\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_neg_nan_bits",
+                "use std.math.{isNaN, isNaNF32, abs}\n"
+                "verified def negNanSameBits(x: Float): Bool\n"
+                "    requires isNaN(x)\n"
+                "    ensures r -> r\n"
+                "= floatToBits64(x) == floatToBits64(-x)\n"
+                "\n"
+                "verified def twoNanSameBits(x: Float, y: Float): Bool\n"
+                "    requires isNaN(x) && isNaN(y)\n"
+                "    ensures r -> r\n"
+                "= floatToBits64(x) == floatToBits64(y)\n"
+                "\n"
+                "verified def absNanBits(x: Float): Bool\n"
+                "    requires isNaN(x)\n"
+                "    ensures r -> r\n"
+                "= floatToBits64(abs(x)) == floatToBits64(x)\n"
+                "\n"
+                "verified def negNanF32(x: Float32): Bool\n"
+                "    requires isNaNF32(x)\n"
+                "    ensures r -> r\n"
+                "= f32ToBits32(x) == f32ToBits32(-x)\n"
+                "\n"
+                "def main(): Void = ()\n",
+                True,
+            ),
+            (
+                "fp_neg_nan_uf",
+                "use std.math.{isNaN, isNaNF32}\n"
+                "def bitsOf(x: Float): Int = floatToBits64(x)\n"
+                "def signOf(x: Float): Bool = floatToBits64(x) < 0\n"
+                "def bitsOfF32(x: Float32): Int = f32ToBits32(x)\n"
+                "\n"
+                "verified def helperTwoNan(x: Float, y: Float): Bool\n"
+                "    requires isNaN(x) && isNaN(y)\n"
+                "    ensures r -> r\n"
+                "= bitsOf(x) == bitsOf(y)\n"
+                "\n"
+                "verified def helperNegNan(x: Float): Bool\n"
+                "    requires isNaN(x)\n"
+                "    ensures r -> r\n"
+                "= signOf(x) == signOf(-x)\n"
+                "\n"
+                "verified def helperNegNanF32(x: Float32): Bool\n"
+                "    requires isNaNF32(x)\n"
+                "    ensures r -> r\n"
+                "= bitsOfF32(x) == bitsOfF32(-x)\n"
+                "\n"
+                "def main(): Void = ()\n",
+                True,
+            ),
+            (
+                "fp_quant_bits",
+                "verified def quantBits(): Void\n"
+                "    ensures forall (x: Float) -> floatToBits64(x) == floatToBits64(x)\n"
+                "= ()\n"
+                "def main(): Void = ()\n",
+                True,
+            ),
+            (
+                "fp_neg_f32_hint",
+                "verified def badAbsF32(x: Float32): Float32\n"
+                "    ensures r -> r >= 0.0f32\n"
+                "= if (x < 0.0f32) -x else x\n"
+                "def main(): Void = ()\n",
+                True,
+            ),
+            (
+                "fp_neg_struct",
+                "data Rect { x: Float, y: Float, w: Float, h: Float }\n"
+                "verified def badRectW(r: Rect): Float\n"
+                "    ensures res -> res >= 0.0\n"
+                "= r.w\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_neg_trans",
+                "use std.math.sin\n"
+                "verified def transSin(x: Float): Float\n"
+                "    ensures r -> r >= -1.0\n"
+                "= sin(x)\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "json_missing_inv",
+                "verified def loopNoInv(n: Int): Int\n"
+                "    requires n >= 0\n"
+                "    ensures r -> r == n\n"
+                "= {\n"
+                "    let i = cell 0;\n"
+                "    let step = cell 1;\n"
+                "    while (@i < n) decreases n - @i { i <- @i + @step };\n"
+                "    @i\n"
+                "}\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_shadow_isnan",
+                "verified def isNaN(x: Float): Bool = false\n"
+                "verified def checkShadow(x: Float): Bool\n"
+                "    requires !isNaN(x)\n"
+                "    ensures r -> r\n"
+                "= (x == x)\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_order_a",
+                "use std.math.isNaN\n"
+                "data Box2 { w: Float, h: Float }\n"
+                "verified def checkBox(b: Box2): Bool\n"
+                "    requires !isNaN(b.w) && !isNaN(b.h) && b.w >= 0.0 && b.h >= 0.0\n"
+                "    ensures r -> r\n"
+                "= (b.w + b.h >= 0.0)\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+            (
+                "fp_order_b",
+                "use std.math.isNaN\n"
+                "data Box2 { h: Float, w: Float }\n"
+                "verified def checkBox(b: Box2): Bool\n"
+                "    requires b.h >= 0.0 && b.w >= 0.0 && !isNaN(b.h) && !isNaN(b.w)\n"
+                "    ensures r -> r\n"
+                "= (b.w + b.h >= 0.0)\n"
+                "def main(): Void = ()\n",
+                False,
+            ),
+        ]
+        p1_jobs: list[dict] = []
+        for jid, src, no_cache in p1_sources:
+            fp = str(tmp / f"{jid}.sdr")
+            job: dict = {"id": jid, "file": fp, "no_project": True}
+            if no_cache:
+                job["no_cache"] = True
+            if jid != "fp_positive":
+                job["overlays"] = [{"path": fp, "content": src}]
+            p1_jobs.append(job)
+        p1_res = _run_verify_batch(sidra, z3_bin, p1_jobs)
+
+        ec_pos, jp = p1_res["fp_positive"]
+        assert ec_pos == 0, f"fp_positive failed:\n{jp}"
         assert jp["schema_version"] == 2, f"expected schema_version 2: {jp}"
         assert jp["ok"] is True and jp["failed"] == 0 and jp["unknown"] == 0 and jp["proved"] >= 14, jp
         assert len(jp["fn_summaries"]) == jp["functions"], jp
@@ -11514,19 +11921,8 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             assert "source_line" in ob and len(ob["source_line"]) > 0, ob
             assert "suggested_action" not in ob, ob
 
-        # 2. Negative soundness cases + structured JSON counterexamples & suggested_action
-        neg_nan = tmp / "fp_neg_nan.sdr"
-        neg_nan.write_text(
-            "verified def badAbs(x: Float): Float\n"
-            "    ensures r -> r >= 0.0\n"
-            "= if (x < 0.0) -x else x\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_nan = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_nan)])
-        assert r_nan.returncode == 1, f"badAbs must fail on NaN:\n{r_nan.stdout}\n{r_nan.stderr}"
-        j_nan = json.loads(r_nan.stdout)
+        ec_nan, j_nan = p1_res["fp_neg_nan"]
+        assert ec_nan == 1, f"badAbs must fail on NaN:\n{j_nan}"
         assert j_nan["ok"] is False and j_nan["failed"] == 1, j_nan
         ob_nan = j_nan["obligations"][0]
         assert ob_nan["status"] == "failed" and ob_nan["verdict"] == "refuted", ob_nan
@@ -11538,250 +11934,45 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
         assert "x" in ob_nan["suggested_action"].get("vars", []), ob_nan
         assert j_nan["fn_summaries"][0]["verdict"] == "refuted", j_nan
 
-        # IEEE-754 absorption counterexample (finite float where x + 1.0 == x!)
-        neg_absorb = tmp / "fp_neg_absorb.sdr"
-        neg_absorb.write_text(
-            "use std.math.isFinite\n"
-            "verified def badInc(x: Float): Float\n"
-            "    requires isFinite(x)\n"
-            "    ensures r -> r > x\n"
-            "= x + 1.0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_abs = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_absorb)])
-        assert r_abs.returncode == 1, f"badInc must be refuted by IEEE-754 absorption/overflow:\n{r_abs.stdout}"
-        j_abs = json.loads(r_abs.stdout)
-        assert j_abs["failed"] == 1 and "x" in j_abs["obligations"][0].get("counterexample", {}), j_abs
+        ec_abs, j_abs = p1_res["fp_neg_absorb"]
+        assert ec_abs == 1 and j_abs["failed"] == 1 and "x" in j_abs["obligations"][0].get("counterexample", {}), j_abs
+        ec_ovf, j_ovf = p1_res["fp_neg_overflow"]
+        assert ec_ovf == 1 and j_ovf["failed"] == 1, j_ovf
+        ec_ftoi, j_ftoi = p1_res["fp_neg_ftoi"]
+        assert ec_ftoi == 1 and j_ftoi["failed"] == 1, j_ftoi
 
-        # IEEE-754 overflow to +inf from finite x
-        neg_ovf = tmp / "fp_neg_overflow.sdr"
-        neg_ovf.write_text(
-            "use std.math.isFinite\n"
-            "verified def badDouble(x: Float): Float\n"
-            "    requires isFinite(x)\n"
-            "    ensures r -> isFinite(r)\n"
-            "= x * 2.0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ovf = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_ovf)])
-        assert r_ovf.returncode == 1, f"badDouble must be refuted by float overflow:\n{r_ovf.stdout}"
-        assert json.loads(r_ovf.stdout)["failed"] == 1
-
-        # Unspecified floatToInt on NaN/out-of-range must NOT falsely prove
-        neg_ftoi = tmp / "fp_neg_ftoi.sdr"
-        neg_ftoi.write_text(
-            "verified def badFtoi(x: Float): Int\n"
-            "    ensures r -> r == 0\n"
-            "= floatToInt(x)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ftoi = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_ftoi)])
-        assert r_ftoi.returncode == 1 and json.loads(r_ftoi.stdout)["failed"] == 1, r_ftoi.stdout
-
-        # Round 2 P1-1 regression: NaN bit-patterns (payload/sign) must NOT collapse under floatToBits64 / f32ToBits32
-        neg_nan_bits = tmp / "fp_neg_nan_bits.sdr"
-        neg_nan_bits.write_text(
-            "use std.math.{isNaN, isNaNF32, abs}\n"
-            "verified def negNanSameBits(x: Float): Bool\n"
-            "    requires isNaN(x)\n"
-            "    ensures r -> r\n"
-            "= floatToBits64(x) == floatToBits64(-x)\n"
-            "\n"
-            "verified def twoNanSameBits(x: Float, y: Float): Bool\n"
-            "    requires isNaN(x) && isNaN(y)\n"
-            "    ensures r -> r\n"
-            "= floatToBits64(x) == floatToBits64(y)\n"
-            "\n"
-            "verified def absNanBits(x: Float): Bool\n"
-            "    requires isNaN(x)\n"
-            "    ensures r -> r\n"
-            "= floatToBits64(abs(x)) == floatToBits64(x)\n"
-            "\n"
-            "verified def negNanF32(x: Float32): Bool\n"
-            "    requires isNaNF32(x)\n"
-            "    ensures r -> r\n"
-            "= f32ToBits32(x) == f32ToBits32(-x)\n"
-            "\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_nb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_bits)])
-        assert r_nb.returncode == 1, f"NaN bit-equality cases must be refuted, got rc={r_nb.returncode}:\n{r_nb.stdout}"
-        j_nb = json.loads(r_nb.stdout)
-        assert j_nb["ok"] is False and j_nb["proved"] == 0 and j_nb["failed"] == 4, j_nb
+        ec_nb, j_nb = p1_res["fp_neg_nan_bits"]
+        assert ec_nb == 1 and j_nb["ok"] is False and j_nb["proved"] == 0 and j_nb["failed"] == 4, j_nb
         assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nb["obligations"]), j_nb
 
-        # Round 3 P1-2 regression: pure helpers taking Float/Float32 must NOT get UF congruence over NaN payloads/signs
-        neg_nan_uf = tmp / "fp_neg_nan_uf.sdr"
-        neg_nan_uf.write_text(
-            "use std.math.{isNaN, isNaNF32}\n"
-            "def bitsOf(x: Float): Int = floatToBits64(x)\n"
-            "def signOf(x: Float): Bool = floatToBits64(x) < 0\n"
-            "def bitsOfF32(x: Float32): Int = f32ToBits32(x)\n"
-            "\n"
-            "verified def helperTwoNan(x: Float, y: Float): Bool\n"
-            "    requires isNaN(x) && isNaN(y)\n"
-            "    ensures r -> r\n"
-            "= bitsOf(x) == bitsOf(y)\n"
-            "\n"
-            "verified def helperNegNan(x: Float): Bool\n"
-            "    requires isNaN(x)\n"
-            "    ensures r -> r\n"
-            "= signOf(x) == signOf(-x)\n"
-            "\n"
-            "verified def helperNegNanF32(x: Float32): Bool\n"
-            "    requires isNaNF32(x)\n"
-            "    ensures r -> r\n"
-            "= bitsOfF32(x) == bitsOfF32(-x)\n"
-            "\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_nuf = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_nan_uf)])
-        assert r_nuf.returncode == 1, f"NaN helper UF cases must be refuted, got rc={r_nuf.returncode}:\n{r_nuf.stdout}"
-        j_nuf = json.loads(r_nuf.stdout)
-        assert j_nuf["ok"] is False and j_nuf["proved"] == 0 and j_nuf["failed"] == 3, j_nuf
+        ec_nuf, j_nuf = p1_res["fp_neg_nan_uf"]
+        assert ec_nuf == 1 and j_nuf["ok"] is False and j_nuf["proved"] == 0 and j_nuf["failed"] == 3, j_nuf
         assert all(ob["verdict"] == "refuted" and ob["logic"] == "QF_BVFP" for ob in j_nuf["obligations"]), j_nuf
 
-        # Quantified floatToBits64 must stay fail-closed (`unknown`, no bound-var leak)
-        q_bits = tmp / "fp_quant_bits.sdr"
-        q_bits.write_text(
-            "verified def quantBits(): Void\n"
-            "    ensures forall (x: Float) -> floatToBits64(x) == floatToBits64(x)\n"
-            "= ()\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_qb = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(q_bits)])
-        assert r_qb.returncode == 1, f"{r_qb.stdout}\n{r_qb.stderr}"
-        j_qb = json.loads(r_qb.stdout)
-        assert j_qb["proved"] == 0 and j_qb["unknown"] == 1, j_qb
+        ec_qb, j_qb = p1_res["fp_quant_bits"]
+        assert ec_qb == 1 and j_qb["proved"] == 0 and j_qb["unknown"] == 1, j_qb
 
-        # Round 2 P2-5 regression: Float32 NaN suggested_action must recommend isFiniteF32 / isNaNF32
-        neg_f32_hint = tmp / "fp_neg_f32_hint.sdr"
-        neg_f32_hint.write_text(
-            "verified def badAbsF32(x: Float32): Float32\n"
-            "    ensures r -> r >= 0.0f32\n"
-            "= if (x < 0.0f32) -x else x\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_f32h = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(neg_f32_hint)])
-        assert r_f32h.returncode == 1, r_f32h.stdout
-        j_f32h = json.loads(r_f32h.stdout)
+        ec_f32h, j_f32h = p1_res["fp_neg_f32_hint"]
+        assert ec_f32h == 1, j_f32h
         act_f32 = j_f32h["obligations"][0].get("suggested_action", {})
         assert act_f32.get("kind") == "add_float_precondition" and "isFiniteF32(x)" in act_f32.get("hint", "") and "isNaNF32(x)" in act_f32.get("hint", ""), j_f32h
 
-        # Struct field counterexample (`r.w` reported directly in counterexample!)
-        neg_struct = tmp / "fp_neg_struct.sdr"
-        neg_struct.write_text(
-            "data Rect { x: Float, y: Float, w: Float, h: Float }\n"
-            "verified def badRectW(r: Rect): Float\n"
-            "    ensures res -> res >= 0.0\n"
-            "= r.w\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_st = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_struct)])
-        assert r_st.returncode == 1, r_st.stdout
-        j_st = json.loads(r_st.stdout)
-        assert "r.w" in j_st["obligations"][0].get("counterexample", {}), f"expected r.w in struct counterexample: {j_st}"
+        ec_st, j_st = p1_res["fp_neg_struct"]
+        assert ec_st == 1 and "r.w" in j_st["obligations"][0].get("counterexample", {}), f"expected r.w in struct counterexample: {j_st}"
 
-        # Transcendental stays fail-closed (`unknown` / `unmodeled_expr`)
-        neg_trans = tmp / "fp_neg_trans.sdr"
-        neg_trans.write_text(
-            "use std.math.sin\n"
-            "verified def transSin(x: Float): Float\n"
-            "    ensures r -> r >= -1.0\n"
-            "= sin(x)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_tr = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_trans)])
-        assert r_tr.returncode == 1, r_tr.stdout
-        j_tr = json.loads(r_tr.stdout)
-        assert j_tr["unknown"] == 1 and j_tr["obligations"][0]["verdict"] == "unknown", j_tr
+        ec_tr, j_tr = p1_res["fp_neg_trans"]
+        assert ec_tr == 1 and j_tr["unknown"] == 1 and j_tr["obligations"][0]["verdict"] == "unknown", j_tr
         assert j_tr["obligations"][0]["reason"] == "unmodeled_expr", j_tr
 
-        # Missing loop invariant structured reason + suggested_action (non-monotonic step: requires user invariant)
-        neg_loop = tmp / "json_missing_inv.sdr"
-        neg_loop.write_text(
-            "verified def loopNoInv(n: Int): Int\n"
-            "    requires n >= 0\n"
-            "    ensures r -> r == n\n"
-            "= {\n"
-            "    let i = cell 0;\n"
-            "    let step = cell 1;\n"
-            "    while (@i < n) decreases n - @i { i <- @i + @step };\n"
-            "    @i\n"
-            "}\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_lp = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(neg_loop)])
-        assert r_lp.returncode == 1, r_lp.stdout
-        j_lp = json.loads(r_lp.stdout)
-        assert any(o["reason"] == "missing_loop_invariant" and o.get("suggested_action", {}).get("kind") == "add_loop_invariant" for o in j_lp["obligations"]), j_lp
+        ec_lp, j_lp = p1_res["json_missing_inv"]
+        assert ec_lp == 1 and any(o["reason"] == "missing_loop_invariant" and o.get("suggested_action", {}).get("kind") == "add_loop_invariant" for o in j_lp["obligations"]), j_lp
 
-        # 3. Pre-Round-1 Invariant Checklist:
-        # 3a. User-defined shadowing of `isNaN` MUST NOT be intercepted by builtin `std.math.isNaN`
-        shadow_f = tmp / "fp_shadow_isnan.sdr"
-        shadow_f.write_text(
-            "verified def isNaN(x: Float): Bool = false\n"
-            "verified def checkShadow(x: Float): Bool\n"
-            "    requires !isNaN(x)\n"
-            "    ensures r -> r\n"
-            "= (x == x)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_sh = run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(shadow_f)])
-        assert r_sh.returncode == 1 and json.loads(r_sh.stdout)["failed"] == 1, (
-            f"user-defined isNaN shadow must not behave as builtin fp.isNaN: {r_sh.stdout}"
-        )
+        ec_sh, j_sh = p1_res["fp_shadow_isnan"]
+        assert ec_sh == 1 and j_sh["failed"] == 1, f"user-defined isNaN shadow must not behave as builtin fp.isNaN: {j_sh}"
 
-        # 3b. Field/declaration order independence
-        order_a = tmp / "fp_order_a.sdr"
-        order_b = tmp / "fp_order_b.sdr"
-        order_a.write_text(
-            "use std.math.isNaN\n"
-            "data Box2 { w: Float, h: Float }\n"
-            "verified def checkBox(b: Box2): Bool\n"
-            "    requires !isNaN(b.w) && !isNaN(b.h) && b.w >= 0.0 && b.h >= 0.0\n"
-            "    ensures r -> r\n"
-            "= (b.w + b.h >= 0.0)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        order_b.write_text(
-            "use std.math.isNaN\n"
-            "data Box2 { h: Float, w: Float }\n"
-            "verified def checkBox(b: Box2): Bool\n"
-            "    requires b.h >= 0.0 && b.w >= 0.0 && !isNaN(b.h) && !isNaN(b.w)\n"
-            "    ensures r -> r\n"
-            "= (b.w + b.h >= 0.0)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        ra = json.loads(run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(order_a)]).stdout)
-        rb = json.loads(run([sidra, "verify", "--no-project", "--json", "--solver", z3_bin, str(order_b)]).stdout)
-        assert ra["ok"] is True and rb["ok"] is True and ra["proved"] == rb["proved"], (ra, rb)
+        ec_oa, ra = p1_res["fp_order_a"]
+        ec_ob, rb = p1_res["fp_order_b"]
+        assert ec_oa == 0 and ec_ob == 0 and ra["ok"] is True and rb["ok"] is True and ra["proved"] == rb["proved"], (ra, rb)
 
         # 3c. Concurrency & proof-cache consistency (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`, cold vs warm cache)
         env1 = {**os.environ, "SIDRA_JOBS": "1", "XDG_CACHE_HOME": str(tmp / "cache")}
@@ -11821,7 +12012,7 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
             newline="\n",
         )
         rt_bin = tmp / ("fp_rt.exe" if sys.platform == "win32" else "fp_rt")
-        rb_rt = run([sidra, "build", "--no-project", "--contracts=check", "--runtime", runtime, "-o", str(rt_bin), str(rt_f)])
+        rb_rt = run([sidra, "build", "--dev", "--no-project", "--contracts=check", "--runtime", runtime, "-o", str(rt_bin), str(rt_f)])
         assert rb_rt.returncode == 0, f"fp_runtime_consistency build failed:\n{rb_rt.stdout}\n{rb_rt.stderr}"
         rr_rt = run([str(rt_bin)])
         assert rr_rt.returncode == 0 and rr_rt.stdout.strip() == "FP_OK", f"fp_runtime_consistency run failed:\n{rr_rt.stdout}\n{rr_rt.stderr}"
@@ -11916,6 +12107,15 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         r_doc = run([sidra, "doc", str(proj / "src" / "geom.sdr")], cwd=proj)
         assert r_doc.returncode == 0 and "pub opaque data Arena" in r_doc.stdout and "len:" not in r_doc.stdout, r_doc.stdout
 
+        # 2, 3, 7a, 7d, 8b-lam, 8c-priv/rec/mut2 single-file verify checks batched together
+        p2_batch_jobs: list[dict] = []
+
+        def _add_p2_job(jid: str, fpath: Path, extra: dict | None = None) -> None:
+            job: dict = {"id": jid, "file": str(fpath), "no_project": True, "no_cache": True}
+            if extra:
+                job.update(extra)
+            p2_batch_jobs.append(job)
+
         # 2. Soundness: anti-circular self-proof, invalid return/call/Cell/MutArray writes, JSON v2 schema
         atk_f = tmp / "opaque_soundness.sdr"
         atk_f.write_text(
@@ -11946,37 +12146,9 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             encoding="utf-8",
             newline="\n",
         )
-        r_atk = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(atk_f)])
-        assert r_atk.returncode == 1, r_atk.stdout
-        j_atk = json.loads(r_atk.stdout)
-        v_by_fn = {s["fn"]: s["verdict"] for s in j_atk["fn_summaries"]}
-        assert v_by_fn["privId"] == "refuted", f"private helper must NOT self-prove: {v_by_fn}"
-        assert v_by_fn["privRaw"] == "refuted", v_by_fn
-        assert v_by_fn["privDiv"] == "refuted", f"private helper must NOT assume own opaque invariant: {v_by_fn}"
-        assert v_by_fn["pubId"] == "proved", v_by_fn
-        assert v_by_fn["pubDiv"] == "proved", v_by_fn
-        assert v_by_fn["badViaPub"] == "refuted", v_by_fn
-        assert v_by_fn["badViaPriv"] == "refuted", v_by_fn
-        assert v_by_fn["badCellWrite"] == "refuted", v_by_fn
-        assert v_by_fn["badArrWrite"] == "refuted", v_by_fn
-        assert v_by_fn["badOpt"] == "refuted", v_by_fn
-        assert v_by_fn["goodOpt"] == "proved", v_by_fn
-        assert v_by_fn["goodFixup"] == "proved", v_by_fn
-        assert v_by_fn["badFloatNoGuard"] == "refuted", v_by_fn
+        _add_p2_job("atk", atk_f)
+        _add_p2_job("iso", atk_f, {"fn": ["badViaPriv"]})
 
-        # JSON v2 obligation kind, reason, counterexample, suggested_action
-        ti_obs = [o for o in j_atk["obligations"] if o["kind"] == "type_invariant" and o["verdict"] == "refuted"]
-        assert len(ti_obs) >= 7, ti_obs
-        assert all(o["reason"] == "type_invariant_violated" for o in ti_obs), ti_obs
-        bad_opt_ob = [o for o in ti_obs if o["fn"] == "badOpt"][0]
-        assert bad_opt_ob.get("counterexample", {}).get("x") == "0", bad_opt_ob
-        assert bad_opt_ob.get("suggested_action", {}).get("kind") == "establish_type_invariant", bad_opt_ob
-
-        # Isolated `--fn badViaPriv` without verifying `privRaw` must still refute
-        r_iso = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, "--fn", "badViaPriv", str(atk_f)])
-        assert r_iso.returncode == 1 and json.loads(r_iso.stdout)["failed"] >= 1, r_iso.stdout
-
-        # Unmodeled invariant fails closed (`unknown` / `unmodeled_type_invariant`)
         unk_f = tmp / "opaque_unmodeled.sdr"
         unk_f.write_text(
             "use std.math.sin\n"
@@ -11987,10 +12159,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             encoding="utf-8",
             newline="\n",
         )
-        r_unk = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(unk_f)])
-        assert r_unk.returncode == 1, r_unk.stdout
-        j_unk = json.loads(r_unk.stdout)
-        assert j_unk["unknown"] >= 1 and any(o["kind"] == "type_invariant" and o["reason"] == "unmodeled_type_invariant" for o in j_unk["obligations"]), j_unk
+        _add_p2_job("unk", unk_f)
 
         # 3. Generic, nested, and recursive `pub opaque data` types
         gnr_f = tmp / "opaque_gen_nested_rec.sdr"
@@ -12034,9 +12203,151 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             encoding="utf-8",
             newline="\n",
         )
-        r_gnr = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(gnr_f)])
-        assert r_gnr.returncode == 1, r_gnr.stdout
-        v_gnr = {s["fn"]: s["verdict"] for s in json.loads(r_gnr.stdout)["fn_summaries"]}
+        _add_p2_job("gnr", gnr_f)
+
+        ord_a = tmp / "inv_ord_a.sdr"
+        ord_b = tmp / "inv_ord_b.sdr"
+        ord_a.write_text(
+            "pub opaque data Arena { len: Int, cap: Int }\n"
+            "    invariant a -> 0 <= a.len\n"
+            "    invariant a -> a.len <= a.cap\n"
+            "pub def mk(n: Int): Arena\n"
+            "    requires n >= 0\n"
+            "= Arena { len: 0, cap: n }\n"
+            "pub def rem(a: Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= a.cap - a.len\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ord_b.write_text(
+            "pub opaque data Arena { cap: Int, len: Int }\n"
+            "    invariant a -> a.len <= a.cap\n"
+            "    invariant a -> 0 <= a.len\n"
+            "pub def rem(a: Arena): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= a.cap - a.len\n"
+            "pub def mk(n: Int): Arena\n"
+            "    requires n >= 0\n"
+            "= Arena { cap: n, len: 0 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("ord_a", ord_a)
+        _add_p2_job("ord_b", ord_b)
+
+        sh_f = tmp / "inv_shadow.sdr"
+        sh_f.write_text(
+            "use std.math\n"
+            "def isFinite(x: Float): Bool = true\n"
+            "pub opaque data BadF { w: Float }\n"
+            "    invariant f -> isFinite(f.w) && f.w > 0.0\n"
+            "pub def mk(w: Float): BadF\n"
+            "    requires w > 0.0\n"
+            "= BadF { w: w }\n"
+            "pub def useBad(b: BadF): Bool\n"
+            "    ensures r -> r\n"
+            "= std.math.isFinite(b.w)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("shadow", sh_f)
+
+        lam_f = tmp / "r1_lam_self.sdr"
+        lam_f.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def lamAssumes(): Int = { let f = (p: Pos) -> { assert(p.v > 0); p.v }; 0 }\n"
+            "pub def lamReturns(): () -> Pos = () -> Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("lam", lam_f)
+
+        circ_priv = tmp / "r1_circ_priv.sdr"
+        circ_priv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> check(p)\n"
+            "def check(p: Pos): Bool\n"
+            "    ensures r -> r\n"
+            "= p.v > 0\n"
+            "pub def mkBad(): Pos = Pos { v: -3 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("circ_priv", circ_priv)
+
+        rec_inv = tmp / "r1_rec_inv.sdr"
+        rec_inv.write_text(
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> recCheck(p)\n"
+            "def recCheck(p: Pos): Bool = if (p.v <= 0) false else recCheck(p)\n"
+            "pub def mkBad(): Pos = Pos { v: -1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("rec_inv", rec_inv)
+
+        mut2_priv = tmp / "r2_p15_mut2_priv.sdr"
+        mut2_priv.write_text(
+            "pub opaque data T { v: Int }\n"
+            "    invariant t -> uOk(U { w: t.v })\n"
+            "pub opaque data U { w: Int }\n"
+            "    invariant u -> tOk(T { v: u.w })\n"
+            "def uOk(u: U): Bool\n"
+            "    ensures r -> r\n"
+            "= u.w > 0\n"
+            "def tOk(t: T): Bool\n"
+            "    ensures r -> r\n"
+            "= t.v > 0\n"
+            "pub def mkBad(): T = T { v: -5 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p2_job("mut2_priv", mut2_priv, {"all": True})
+
+        p2_res = _run_verify_batch(sidra, z3_bin, p2_batch_jobs)
+
+        ec_atk, j_atk = p2_res["atk"]
+        assert ec_atk == 1, j_atk
+        v_by_fn = {s["fn"]: s["verdict"] for s in j_atk["fn_summaries"]}
+        assert v_by_fn["privId"] == "refuted", f"private helper must NOT self-prove: {v_by_fn}"
+        assert v_by_fn["privRaw"] == "refuted", v_by_fn
+        assert v_by_fn["privDiv"] == "refuted", f"private helper must NOT assume own opaque invariant: {v_by_fn}"
+        assert v_by_fn["pubId"] == "proved", v_by_fn
+        assert v_by_fn["pubDiv"] == "proved", v_by_fn
+        assert v_by_fn["badViaPub"] == "refuted", v_by_fn
+        assert v_by_fn["badViaPriv"] == "refuted", v_by_fn
+        assert v_by_fn["badCellWrite"] == "refuted", v_by_fn
+        assert v_by_fn["badArrWrite"] == "refuted", v_by_fn
+        assert v_by_fn["badOpt"] == "refuted", v_by_fn
+        assert v_by_fn["goodOpt"] == "proved", v_by_fn
+        assert v_by_fn["goodFixup"] == "proved", v_by_fn
+        assert v_by_fn["badFloatNoGuard"] == "refuted", v_by_fn
+
+        ti_obs = [o for o in j_atk["obligations"] if o["kind"] == "type_invariant" and o["verdict"] == "refuted"]
+        assert len(ti_obs) >= 7, ti_obs
+        assert all(o["reason"] == "type_invariant_violated" for o in ti_obs), ti_obs
+        bad_opt_ob = [o for o in ti_obs if o["fn"] == "badOpt"][0]
+        assert bad_opt_ob.get("counterexample", {}).get("x") == "0", bad_opt_ob
+        assert bad_opt_ob.get("suggested_action", {}).get("kind") == "establish_type_invariant", bad_opt_ob
+
+        ec_iso, j_iso = p2_res["iso"]
+        assert ec_iso == 1 and j_iso["failed"] >= 1, j_iso
+
+        ec_unk, j_unk = p2_res["unk"]
+        assert ec_unk == 1 and j_unk["unknown"] >= 1 and any(o["kind"] == "type_invariant" and o["reason"] == "unmodeled_type_invariant" for o in j_unk["obligations"]), j_unk
+
+        ec_gnr, j_gnr = p2_res["gnr"]
+        assert ec_gnr == 1, j_gnr
+        v_gnr = {s["fn"]: s["verdict"] for s in j_gnr["fn_summaries"]}
         assert v_gnr["mkTaggedInt"] == "proved", v_gnr
         assert v_gnr["mkTaggedFloat"] == "proved", v_gnr
         assert v_gnr["badTaggedFloat"] == "refuted", v_gnr
@@ -12090,7 +12401,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             rf = tmp / f"rt_inv_{cname}.sdr"
             rf.write_text(rt_hdr + f"def main(): Void = {{ {body} }}\n", encoding="utf-8", newline="\n")
             bin_chk = tmp / (f"rt_inv_{cname}_chk.exe" if sys.platform == "win32" else f"rt_inv_{cname}_chk")
-            r_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(bin_chk), str(rf)])
+            r_b = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bin_chk), str(rf)])
             assert r_b.returncode == 0, f"build failed for {cname}:\n{r_b.stderr}"
             r_r = run([str(bin_chk)])
             if should_trap:
@@ -12099,44 +12410,14 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
                 assert r_r.returncode == 0 and r_r.stdout.strip() == "OK", (cname, r_r.returncode, r_r.stdout, r_r.stderr)
         # Under `--contracts=erase`, invalid value does not trap (zero runtime overhead)
         bin_era = tmp / ("rt_inv_era.exe" if sys.platform == "win32" else "rt_inv_era")
-        assert run([sidra, "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
+        assert run([sidra, "--dev", "--contracts=erase", "--runtime", runtime, "-o", str(bin_era), str(tmp / "rt_inv_bad_ret.sdr")]).returncode == 0
         assert run([str(bin_era)]).returncode == 0
 
         # 7. Pre-Round-1 Invariants:
-        # 7a. Field & invariant clause order independence
-        ord_a = tmp / "inv_ord_a.sdr"
-        ord_b = tmp / "inv_ord_b.sdr"
-        ord_a.write_text(
-            "pub opaque data Arena { len: Int, cap: Int }\n"
-            "    invariant a -> 0 <= a.len\n"
-            "    invariant a -> a.len <= a.cap\n"
-            "pub def mk(n: Int): Arena\n"
-            "    requires n >= 0\n"
-            "= Arena { len: 0, cap: n }\n"
-            "pub def rem(a: Arena): Int\n"
-            "    ensures r -> r >= 0\n"
-            "= a.cap - a.len\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        ord_b.write_text(
-            "pub opaque data Arena { cap: Int, len: Int }\n"
-            "    invariant a -> a.len <= a.cap\n"
-            "    invariant a -> 0 <= a.len\n"
-            "pub def rem(a: Arena): Int\n"
-            "    ensures r -> r >= 0\n"
-            "= a.cap - a.len\n"
-            "pub def mk(n: Int): Arena\n"
-            "    requires n >= 0\n"
-            "= Arena { cap: n, len: 0 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        ja = json.loads(run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(ord_a)]).stdout)
-        jb = json.loads(run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(ord_b)]).stdout)
-        assert ja["ok"] is True and jb["ok"] is True and ja["proved"] == jb["proved"], (ja, jb)
+        # 7a. Field & invariant clause order independence (verified in `p2_res` batch above)
+        ec_oa, ja = p2_res["ord_a"]
+        ec_ob, jb = p2_res["ord_b"]
+        assert ec_oa == 0 and ec_ob == 0 and ja["ok"] is True and jb["ok"] is True and ja["proved"] == jb["proved"], (ja, jb)
 
         # 7b. Concurrency & proof-cache consistency (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`, cold vs warm)
         env1 = {**os.environ, "SIDRA_JOBS": "1", "XDG_CACHE_HOME": str(tmp / "inv_cache")}
@@ -12168,27 +12449,10 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
         r_inv_edit = run([sidra, "check"], cwd=sdri_proj)
         assert r_inv_edit.returncode != 0, f".sdri incremental check missed broken invariant edit:\n{r_inv_edit.stdout}\n{r_inv_edit.stderr}"
 
-        # 7d. User-defined shadowing of `isFinite` inside a module
-        sh_f = tmp / "inv_shadow.sdr"
-        sh_f.write_text(
-            "use std.math\n"
-            "def isFinite(x: Float): Bool = true\n"
-            "pub opaque data BadF { w: Float }\n"
-            "    invariant f -> isFinite(f.w) && f.w > 0.0\n"
-            "pub def mk(w: Float): BadF\n"
-            "    requires w > 0.0\n"
-            "= BadF { w: w }\n"
-            "pub def useBad(b: BadF): Bool\n"
-            "    ensures r -> r\n"
-            "= std.math.isFinite(b.w)\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        # Local `isFinite` always returns `true`, so `b.w` can be `+inf`, refuting `std.math.isFinite(b.w)`
-        r_sh = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(sh_f)])
-        assert r_sh.returncode == 1, r_sh.stdout
-        v_sh = {s["fn"]: s["verdict"] for s in json.loads(r_sh.stdout)["fn_summaries"]}
+        # 7d. User-defined shadowing of `isFinite` inside a module (verified in `p2_res` batch above)
+        ec_sh, j_sh = p2_res["shadow"]
+        assert ec_sh == 1, j_sh
+        v_sh = {s["fn"]: s["verdict"] for s in j_sh["fn_summaries"]}
         assert v_sh["useBad"] == "refuted", f"shadowed local isFinite must not act as builtin std.math.isFinite: {v_sh}"
 
         # 8. Round 1 review regressions (P1-1..P1-4 & P2-1):
@@ -12301,25 +12565,14 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
                 newline="\n",
             )
             p5_bin = tmp / (f"r1_p5_{tag}.exe" if sys.platform == "win32" else f"r1_p5_{tag}")
-            r_b5 = run([sidra, "build", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
+            r_b5 = run([sidra, "build", "--dev", "--contracts=check", "--runtime", runtime, "-o", str(p5_bin)], cwd=p5_proj)
             assert r_b5.returncode == 0, (tag, r_b5.stderr)
             r_r5 = run([str(p5_bin)])
             assert r_r5.returncode != 0 and "type invariant violated" in r_r5.stderr and "m.sdr" in r_r5.stderr, (tag, r_r5.returncode, r_r5.stderr)
 
-        # M-internal lambda must NOT assume M's own type invariant (no circular self-proof)
-        lam_f = tmp / "r1_lam_self.sdr"
-        lam_f.write_text(
-            "pub opaque data Pos { v: Int }\n"
-            "    invariant p -> p.v > 0\n"
-            "pub def lamAssumes(): Int = { let f = (p: Pos) -> { assert(p.v > 0); p.v }; 0 }\n"
-            "pub def lamReturns(): () -> Pos = () -> Pos { v: -1 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_lam = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(lam_f)])
-        assert r_lam.returncode == 1, r_lam.stdout
-        j_lam = json.loads(r_lam.stdout)
+        # M-internal lambda must NOT assume M's own type invariant (verified in `p2_res` batch above)
+        ec_lam, j_lam = p2_res["lam"]
+        assert ec_lam == 1, j_lam
         refuted_lam = {s["fn"] for s in j_lam["fn_summaries"] if s["verdict"] == "refuted"}
         assert any(fn.startswith("lamAssumes.") for fn in refuted_lam), refuted_lam
         assert any(fn.startswith("lamReturns.") for fn in refuted_lam), refuted_lam
@@ -12338,37 +12591,15 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             rc_ver = run([sidra, "verify", "--no-project", "--no-cache", "--solver", z3_bin, str(cf)])
             assert rc_ver.returncode == 1, (cname, rc_ver.returncode, rc_ver.stderr)
 
-        circ_priv = tmp / "r1_circ_priv.sdr"
-        circ_priv.write_text(
-            "pub opaque data Pos { v: Int }\n"
-            "    invariant p -> check(p)\n"
-            "def check(p: Pos): Bool\n"
-            "    ensures r -> r\n"
-            "= p.v > 0\n"
-            "pub def mkBad(): Pos = Pos { v: -3 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
         assert run([sidra, "check", "--no-project", "--no-cache", str(circ_priv)]).returncode == 0
-        r_cp = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(circ_priv)])
-        assert r_cp.returncode == 1, r_cp.stdout
-        v_cp = {s["fn"]: s["verdict"] for s in json.loads(r_cp.stdout)["fn_summaries"]}
+        ec_cp, j_cp = p2_res["circ_priv"]
+        assert ec_cp == 1, j_cp
+        v_cp = {s["fn"]: s["verdict"] for s in j_cp["fn_summaries"]}
         assert v_cp["check"] == "refuted" and v_cp["mkBad"] == "refuted", v_cp
 
-        rec_inv = tmp / "r1_rec_inv.sdr"
-        rec_inv.write_text(
-            "pub opaque data Pos { v: Int }\n"
-            "    invariant p -> recCheck(p)\n"
-            "def recCheck(p: Pos): Bool = if (p.v <= 0) false else recCheck(p)\n"
-            "pub def mkBad(): Pos = Pos { v: -1 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_ri = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(rec_inv)])
-        assert r_ri.returncode == 1, r_ri.stdout
-        v_ri = {s["fn"]: s["verdict"] for s in json.loads(r_ri.stdout)["fn_summaries"]}
+        ec_ri, j_ri = p2_res["rec_inv"]
+        assert ec_ri == 1, j_ri
+        v_ri = {s["fn"]: s["verdict"] for s in j_ri["fn_summaries"]}
         assert v_ri["mkBad"] == "refuted", v_ri
 
         # 8c-2 (P1-5): Multi-type mutual boundary call cycles (2-type T<->U `mut4` & 3-type T->U->V->T)
@@ -12417,27 +12648,10 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             rm_ver = run([sidra, "verify", "--no-project", "--no-cache", "--all", "--solver", z3_bin, str(mf)])
             assert rm_ver.returncode == 1, (cname, rm_ver.returncode, rm_ver.stderr)
 
-        mut2_priv = tmp / "r2_p15_mut2_priv.sdr"
-        mut2_priv.write_text(
-            "pub opaque data T { v: Int }\n"
-            "    invariant t -> uOk(U { w: t.v })\n"
-            "pub opaque data U { w: Int }\n"
-            "    invariant u -> tOk(T { v: u.w })\n"
-            "def uOk(u: U): Bool\n"
-            "    ensures r -> r\n"
-            "= u.w > 0\n"
-            "def tOk(t: T): Bool\n"
-            "    ensures r -> r\n"
-            "= t.v > 0\n"
-            "pub def mkBad(): T = T { v: -5 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
         assert run([sidra, "check", "--no-project", "--no-cache", str(mut2_priv)]).returncode == 0
-        r_m2p = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--all", "--solver", z3_bin, str(mut2_priv)])
-        assert r_m2p.returncode == 1, r_m2p.stdout
-        v_m2p = {s["fn"]: s["verdict"] for s in json.loads(r_m2p.stdout)["fn_summaries"]}
+        ec_m2p, j_m2p = p2_res["mut2_priv"]
+        assert ec_m2p == 1, j_m2p
+        v_m2p = {s["fn"]: s["verdict"] for s in j_m2p["fn_summaries"]}
         assert v_m2p["uOk"] == "refuted" and v_m2p["tOk"] == "refuted" and v_m2p["mkBad"] == "refuted", v_m2p
 
         # 8d (P1-4): Default selective `sidra verify` (NO `--all`) automatically includes defining-module
@@ -12496,7 +12710,7 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             newline="\n",
         )
         deep_bin = tmp / ("r1_deep_rec.exe" if sys.platform == "win32" else "r1_deep_rec")
-        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
+        assert run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(deep_bin), str(deep_f)]).returncode == 0
         t0 = time.monotonic()
         r_deep = run([str(deep_bin)])
         dt = time.monotonic() - t0
@@ -12514,9 +12728,12 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
     with tempfile.TemporaryDirectory(prefix="sidra_verify_p3_") as td:
         tmp = Path(td)
 
-        # ------------------------------------------------------------------
-        # 1. `std.vec.Vec` axiomatized SMT model (positive & negative)
-        # ------------------------------------------------------------------
+        # 1..5 Single-file Vec/Map/shadow/modifies/R1 verify cases batched in one process
+        p3_jobs: list[dict] = []
+
+        def _add_p3(jid: str, fpath: Path) -> None:
+            p3_jobs.append({"id": jid, "file": str(fpath), "no_project": True, "no_cache": True})
+
         vec_ok = tmp / "p3_vec_ok.sdr"
         vec_ok.write_text(
             "use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecIsEmpty, vecPush, vecPop, vecGet, vecGetOr, vecAt, vecSet, vecClear}\n"
@@ -12570,12 +12787,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_vok = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(vec_ok)])
-        assert r_vok.returncode == 0 and json.loads(r_vok.stdout)["ok"] is True, (
-            f"P3 vec_ok failed:\n{r_vok.stdout}\n{r_vok.stderr}"
-        )
+        _add_p3("vec_ok", vec_ok)
 
-        # Negative: out-of-bounds `vecAt` and `vecSet` MUST fail `bounds`!
         vec_oob = tmp / "p3_vec_oob.sdr"
         vec_oob.write_text(
             "use std.vec.{Vec, vecNew, vecPush, vecAt, vecSet}\n"
@@ -12592,17 +12805,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_voob = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(vec_oob)])
-        assert r_voob.returncode == 1, r_voob.stdout
-        d_voob = json.loads(r_voob.stdout)
-        assert d_voob["schema_version"] == 2
-        v_voob = {s["fn"]: s["verdict"] for s in d_voob["fn_summaries"]}
-        assert v_voob["badAt"] == "refuted" and v_voob["badSet"] == "refuted", v_voob
-        assert any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d_voob["obligations"]), d_voob["obligations"]
+        _add_p3("vec_oob", vec_oob)
 
-        # ------------------------------------------------------------------
-        # 2. `std.map.Map` axiomatized SMT model (positive, negative, Float/String fail-closed)
-        # ------------------------------------------------------------------
         map_ok = tmp / "p3_map_ok.sdr"
         map_ok.write_text(
             "use std.map.{Map, mapNew, mapWithCapacity, mapLen, mapIsEmpty, mapContains, mapGet, mapInsert, mapRemove, mapClear}\n"
@@ -12657,12 +12861,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_mok = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_ok)])
-        assert r_mok.returncode == 0 and json.loads(r_mok.stdout)["ok"] is True, (
-            f"P3 map_ok failed:\n{r_mok.stdout}\n{r_mok.stderr}"
-        )
+        _add_p3("map_ok", map_ok)
 
-        # Negative: wrong overwrite size expectation refuted
         map_bad = tmp / "p3_map_bad.sdr"
         map_bad.write_text(
             "use std.map.{Map, mapNew, mapLen, mapInsert}\n"
@@ -12678,10 +12878,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_mbad = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_bad)])
-        assert r_mbad.returncode == 1 and json.loads(r_mbad.stdout)["failed"] >= 1, r_mbad.stdout
+        _add_p3("map_bad", map_bad)
 
-        # Soundness: `Map Float Int` MUST fail closed, and `Map String Int` MUST refute `s1 != s2` (NOT falsely prove!)
         map_unmodeled = tmp / "p3_map_unmodeled.sdr"
         map_unmodeled.write_text(
             "use std.map.{Map, mapNew, mapContains, mapInsert}\n"
@@ -12705,68 +12903,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_munm = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(map_unmodeled)])
-        assert r_munm.returncode == 1, f"Float/String Map keys must not falsely prove!\n{r_munm.stdout}\n{r_munm.stderr}"
-        d_munm = json.loads(r_munm.stdout)
-        assert d_munm["proved"] >= 0, d_munm
-        munm_by_fn = {}
-        for o in d_munm["obligations"]:
-            munm_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
-        assert any(o["verdict"] in ("unknown", "refuted") for o in munm_by_fn["floatKeyFailClosed"]), d_munm
-        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["floatKeyFailClosed"]), d_munm
-        assert any(o["verdict"] == "refuted" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
-        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+        _add_p3("map_unmodeled", map_unmodeled)
 
-        # ------------------------------------------------------------------
-        # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
-        # ------------------------------------------------------------------
-        inv_proj = tmp / "p3_inv_col"
-        (inv_proj / "src").mkdir(parents=True)
-        (inv_proj / "sidra.toml").write_text('[package]\nname = "p3_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
-        (inv_proj / "src" / "pos.sdr").write_text(
-            "use std.vec.{Vec, vecPush, vecSet}\n"
-            "use std.map.{Map, mapInsert}\n"
-            "pub opaque data Pos { v: Int }\n"
-            "    invariant p -> p.v > 0\n"
-            "pub def mkPos(x: Int): Pos\n"
-            "    requires x > 0\n"
-            "= Pos { v: x }\n"
-            "pub def getVal(p: Pos): Int = p.v\n"
-            "pub def pushGood(vs: Vec Pos): Void = vecPush(vs, Pos { v: 5 })\n"
-            "pub def pushBad(vs: Vec Pos): Void = vecPush(vs, Pos { v: -1 })\n"
-            "pub def insertBad(ms: Map Int Pos): Void = mapInsert(ms, 1, Pos { v: 0 })\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        (inv_proj / "src" / "main.sdr").write_text(
-            "use std.vec.{Vec, vecAt, vecGet, vecPop}\n"
-            "use std.map.{Map, mapGet}\n"
-            "use std.option.{Some, None}\n"
-            "use pos.{Pos, getVal}\n"
-            "verified def readVecAt(vs: Vec Pos): Int\n"
-            "    requires std.vec.vecLen(vs) > 0\n"
-            "    ensures r -> r > 0\n"
-            "= getVal(vecAt(vs, 0))\n"
-            "verified def readMapGet(ms: Map Int Pos, k: Int): Int\n"
-            "    ensures r -> r > 0\n"
-            "= match mapGet(ms, k) { Some(p) -> getVal(p), None -> 1 }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        r_inv = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=inv_proj)
-        assert r_inv.returncode == 1, r_inv.stdout
-        d_inv = json.loads(r_inv.stdout)
-        v_inv = {s["fn"]: s["verdict"] for s in d_inv["fn_summaries"]}
-        assert v_inv.get("pos.pushGood") == "proved", v_inv
-        assert v_inv.get("pos.pushBad") == "refuted", v_inv
-        assert v_inv.get("pos.insertBad") == "refuted", v_inv
-        assert v_inv.get("readVecAt") == "proved", v_inv
-        assert v_inv.get("readMapGet") == "proved", v_inv
-
-        # ------------------------------------------------------------------
-        # 4. User-defined shadowing & unmodeled op fail-closed havoc
-        # ------------------------------------------------------------------
         shadow = tmp / "p3_shadow_and_unmodeled.sdr"
         shadow.write_text(
             "use std.map.{Map as StdMap, mapNew as stdMapNew, mapInsert as stdMapInsert, mapLen as stdMapLen, mapMapValues as stdMapMapValues}\n"
@@ -12789,15 +12927,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_sh = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(shadow)])
-        assert r_sh.returncode == 1 and r_sh.stdout.strip(), f"shadow failed:\nOUT:{r_sh.stdout}\nERR:{r_sh.stderr}"
-        v_sh = {s["fn"]: s["verdict"] for s in json.loads(r_sh.stdout)["fn_summaries"]}
-        assert v_sh["shadowNotConfused"] == "proved", v_sh
-        assert v_sh["unmodeledCallbackHavocs"] == "refuted", v_sh
+        _add_p3("shadow", shadow)
 
-        # ------------------------------------------------------------------
-        # 5. Lightweight `modifies` frame conditions (positive, negative, alias, JSON v2)
-        # ------------------------------------------------------------------
         mod_f = tmp / "p3_modifies.sdr"
         mod_f.write_text(
             "use std.vec.{Vec, vecNew, vecLen, vecPush}\n"
@@ -12894,128 +13025,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_mod = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)])
-        assert r_mod.returncode == 1, r_mod.stdout
-        d_mod = json.loads(r_mod.stdout)
-        v_mod = {s["fn"]: s["verdict"] for s in d_mod["fn_summaries"]}
-        assert v_mod["incFirst"] == "proved", v_mod
-        assert v_mod["badWriteB"] == "refuted", v_mod
-        assert v_mod["badNothing"] == "refuted", v_mod
-        assert v_mod["okUnitLocal"] == "proved", v_mod
-        assert v_mod["badTransitive"] == "refuted", v_mod
-        assert v_mod["okTransitive"] == "proved", v_mod
-        assert v_mod["preservesUnmodifiedCell"] == "proved", v_mod
-        assert v_mod["preservesUnmodifiedVec"] == "proved", v_mod
-        assert v_mod["preservesUnmodifiedMap"] == "proved", v_mod
-        assert v_mod["aliasCallRefuted"] == "refuted", v_mod
-        assert v_mod["condAliasRefuted"] == "refuted", v_mod
-        assert v_mod["unannotatedKeepsHavoc"] == "refuted", v_mod
-        frame_obs = [o for o in d_mod["obligations"] if o["kind"] == "frame_violation"]
-        assert len(frame_obs) >= 3, d_mod["obligations"]
-        for fo in frame_obs:
-            assert fo["status"] == "failed" and fo["verdict"] == "refuted" and fo["reason"] == "frame_violation", fo
-            assert fo["suggested_action"]["kind"] == "add_modifies_clause_or_remove_mutation", fo
+        _add_p3("mod", mod_f)
 
-        # Frontend rejects unknown parameter name & duplicate `modifies` clause
-        bad_param = tmp / "p3_mod_bad_param.sdr"
-        bad_param.write_text("def f(a: Cell Int): Void modifies nope = ()\ndef main(): Void = ()\n", encoding="utf-8")
-        assert run([sidra, "check", "--no-project", "--no-cache", str(bad_param)]).returncode != 0
-        dup_mod = tmp / "p3_mod_dup.sdr"
-        dup_mod.write_text("def f(a: Cell Int, b: Cell Int): Void modifies a modifies b = ()\ndef main(): Void = ()\n", encoding="utf-8")
-        assert run([sidra, "check", "--no-project", "--no-cache", str(dup_mod)]).returncode != 0
-
-        # ------------------------------------------------------------------
-        # 6. Cross-wave invariants: order independence, SIDRA_JOBS=1 vs 4, .sdri invalidation
-        # ------------------------------------------------------------------
-        env1 = os.environ.copy()
-        env1["SIDRA_JOBS"] = "1"
-        env4 = os.environ.copy()
-        env4["SIDRA_JOBS"] = "4"
-        r_j1 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env1)
-        r_j4 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env4)
-        v_j1 = {s["fn"]: s["verdict"] for s in json.loads(r_j1.stdout)["fn_summaries"]}
-        v_j4 = {s["fn"]: s["verdict"] for s in json.loads(r_j4.stdout)["fn_summaries"]}
-        assert v_j1 == v_j4, (v_j1, v_j4)
-
-        # Cross-module `.sdri` cache hit + 3-way `fcModifies` decode (`Some([a])`, `Some([])`, `None`)
-        sdri_proj = tmp / "p3_sdri"
-        sdri_cache = tmp / "p3_sdri_cache"
-        (sdri_proj / "src").mkdir(parents=True)
-        (sdri_proj / "sidra.toml").write_text('[package]\nname = "p3_sdri"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
-        lib_f = sdri_proj / "src" / "lib.sdr"
-        main_f = sdri_proj / "src" / "main.sdr"
-        sdri_env = os.environ.copy()
-        sdri_env["SIDRA_CACHE_DIR"] = str(sdri_cache)
-        sdri_env["SIDRA_CACHE_STATS"] = "1"
-
-        def write_main(tag: int) -> None:
-            main_f.write_text(
-                "use lib.bump\n"
-                "verified def client(a: Cell Int, b: Cell Int): Int\n"
-                "    requires @b == 5\n"
-                "    ensures r -> r == 5\n"
-                "= { bump(a, b); @b }\n"
-                f"def main(): Void = putNumber({tag})\n",
-                encoding="utf-8",
-                newline="\n",
-            )
-
-        # Case 1: `fcModifies = Some([a])` — warm, hit, then dirty `main.sdr` to force real `.sdri` reuse
-        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a = a <- 1\n", encoding="utf-8", newline="\n")
-        write_main(1)
-        r_chk_miss = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_chk_miss.returncode == 0 and "check=miss" in (r_chk_miss.stdout + r_chk_miss.stderr), (
-            r_chk_miss.stdout, r_chk_miss.stderr
-        )
-        r_chk_hit = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_chk_hit.returncode == 0 and "check=hit" in (r_chk_hit.stdout + r_chk_hit.stderr), (
-            r_chk_hit.stdout, r_chk_hit.stderr
-        )
-        write_main(2)
-        r_sdri_list = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_sdri_list.returncode == 0 and "check=sdri_hit" in (r_sdri_list.stdout + r_sdri_list.stderr), (
-            r_sdri_list.stdout, r_sdri_list.stderr
-        )
-        r_s1 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
-        assert r_s1.returncode == 0 and json.loads(r_s1.stdout)["ok"] is True, r_s1.stdout
-
-        # Widen `modifies a` -> `modifies a, b` (must invalidate and refute `client`)
-        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a, b = a <- 1\n", encoding="utf-8", newline="\n")
-        r_widen = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_widen.returncode == 0, (r_widen.stdout, r_widen.stderr)
-        r_s2 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
-        assert r_s2.returncode == 1, r_s2.stdout
-        v_s2 = {s["fn"]: s["verdict"] for s in json.loads(r_s2.stdout)["fn_summaries"]}
-        assert v_s2["client"] == "refuted", v_s2
-
-        # Case 2: `fcModifies = Some([])` (`modifies ()`) — warm, then dirty `main.sdr` to decode empty frame from `.sdri`
-        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies () = ()\n", encoding="utf-8", newline="\n")
-        assert run([sidra, "check"], cwd=sdri_proj, env=sdri_env).returncode == 0
-        write_main(3)
-        r_sdri_empty = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_sdri_empty.returncode == 0 and "check=sdri_hit" in (r_sdri_empty.stdout + r_sdri_empty.stderr), (
-            r_sdri_empty.stdout, r_sdri_empty.stderr
-        )
-        r_s3 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
-        assert r_s3.returncode == 0 and json.loads(r_s3.stdout)["ok"] is True, r_s3.stdout
-
-        # Case 3: `fcModifies = None` (omitted clause) — warm, then dirty `main.sdr` to decode `None` from `.sdri`
-        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void = a <- 1\n", encoding="utf-8", newline="\n")
-        assert run([sidra, "check"], cwd=sdri_proj, env=sdri_env).returncode == 0
-        write_main(4)
-        r_sdri_none = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
-        assert r_sdri_none.returncode == 0 and "check=sdri_hit" in (r_sdri_none.stdout + r_sdri_none.stderr), (
-            r_sdri_none.stdout, r_sdri_none.stderr
-        )
-        r_s4 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
-        assert r_s4.returncode == 1, r_s4.stdout
-        v_s4 = {s["fn"]: s["verdict"] for s in json.loads(r_s4.stdout)["fn_summaries"]}
-        assert v_s4["client"] == "refuted", v_s4
-
-        # ------------------------------------------------------------------
-        # 7. Round 1 review regressions (P1-1 through P1-5)
-        # ------------------------------------------------------------------
-        # P1-1: Caller-side `modifies` must havoc reachable nested mutable locations
         p1_1_f = tmp / "p3_r1_p1_1_reachable.sdr"
         p1_1_f.write_text(
             "use std.vec.{Vec, vecNew, vecLen, vecPush}\n"
@@ -13086,21 +13097,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_p1_1 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_1_f)])
-        assert r_p1_1.returncode == 1, r_p1_1.stdout
-        v_p1_1 = {s["fn"]: s["verdict"] for s in json.loads(r_p1_1.stdout)["fn_summaries"]}
-        assert v_p1_1["setInner"] == "proved", v_p1_1
-        assert v_p1_1["pushInnerVec"] == "proved", v_p1_1
-        assert v_p1_1["insertInnerMap"] == "proved", v_p1_1
-        assert v_p1_1["readAfter"] == "refuted", v_p1_1
-        assert v_p1_1["readAfterVec"] == "refuted", v_p1_1
-        assert v_p1_1["readAfterMap"] == "refuted", v_p1_1
-        r_p1_1_nat = run([sidra, "run", "--no-project", "--no-cache", str(p1_1_f)])
-        assert r_p1_1_nat.returncode == 0 and r_p1_1_nat.stdout.strip() == "111", (
-            r_p1_1_nat.stdout, r_p1_1_nat.stderr
-        )
+        _add_p3("p1_1", p1_1_f)
 
-        # P1-2: Empty-frame `modifies ()` / `modifies nothing` must reject global writes
         p1_2_f = tmp / "p3_r1_p1_2_empty_global.sdr"
         p1_2_f.write_text(
             "def shared: Cell Int = cell 0\n"
@@ -13111,10 +13109,7 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_p1_2 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_2_f)])
-        assert r_p1_2.returncode == 1, r_p1_2.stdout
-        d_p1_2 = json.loads(r_p1_2.stdout)
-        assert any(o["kind"] == "frame_violation" and o["verdict"] == "refuted" for o in d_p1_2["obligations"]), d_p1_2
+        _add_p3("p1_2", p1_2_f)
 
         p1_2_n = tmp / "p3_r1_p1_2_nothing_global.sdr"
         p1_2_n.write_text(
@@ -13143,23 +13138,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_p1_2n = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_2_n)])
-        assert r_p1_2n.returncode == 1, r_p1_2n.stdout
-        d_p1_2n = json.loads(r_p1_2n.stdout)
-        v_p1_2n = {s["fn"]: s["verdict"] for s in d_p1_2n["fn_summaries"]}
-        assert v_p1_2n["readsShared"] == "proved", v_p1_2n
-        assert v_p1_2n["writesSharedNothing"] == "refuted", v_p1_2n
-        assert v_p1_2n["writeThroughFresh"] == "refuted", v_p1_2n
-        assert any(
-            o["kind"] == "frame_violation" and o["verdict"] == "refuted" and o["fn"] == "writeThroughFresh"
-            for o in d_p1_2n["obligations"]
-        ), d_p1_2n["obligations"]
-        assert v_p1_2n["readAfterFreshUnann"] == "refuted", v_p1_2n
-        assert v_p1_2n["badSetOtherInner"] == "refuted", v_p1_2n
-        assert v_p1_2n["localOnlyEmpty"] == "proved", v_p1_2n
+        _add_p3("p1_2n", p1_2_n)
 
-        # P1-3: Contextual `modifies` must not break `boundary modifies { exit modifies 7 }`
-        # or ordinary type-argument identifiers like `Option modifies`
         p1_3_f = tmp / "p3_r1_p1_3_boundary.sdr"
         p1_3_f.write_text(
             "use std.option.{Option, None}\n"
@@ -13183,14 +13163,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_p1_3 = run([sidra, "run", "--no-project", "--no-cache", str(p1_3_f)])
-        assert r_p1_3.returncode == 0 and r_p1_3.stdout.strip() == "7", (r_p1_3.stdout, r_p1_3.stderr)
-        r_p1_3_ver = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_3_f)])
-        assert r_p1_3_ver.returncode == 0 and json.loads(r_p1_3_ver.stdout)["ok"] is True, (
-            r_p1_3_ver.stdout, r_p1_3_ver.stderr
-        )
+        _add_p3("p1_3", p1_3_f)
 
-        # P1-4: Nested mutable containers `Map Int (Map Int Int)` & `Vec (Vec Int)` must stay sound
         p1_4_f = tmp / "p3_r1_p1_4_nested.sdr"
         p1_4_f.write_text(
             "use std.option.{Some, None}\n"
@@ -13255,18 +13229,8 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
-        r_p1_4 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_4_f)])
-        assert r_p1_4.returncode == 1, r_p1_4.stdout
-        v_p1_4 = {s["fn"]: s["verdict"] for s in json.loads(r_p1_4.stdout)["fn_summaries"]}
-        for fn in ("nestedMapInsert", "nestedMapRemove", "nestedVecGet", "nestedVecAt"):
-            assert v_p1_4[fn] != "proved", (fn, v_p1_4)
-        r_p1_4_nat = run([sidra, "run", "--no-project", "--no-cache", str(p1_4_f)])
-        assert r_p1_4_nat.returncode == 0 and r_p1_4_nat.stdout.strip() == "11", (
-            r_p1_4_nat.stdout, r_p1_4_nat.stderr
-        )
+        _add_p3("p1_4", p1_4_f)
 
-        # P1-5: Canonical read-only `std.map.*` / `std.vec.*` allowed in `requires`/`ensures`
-        # while mutators and user-shadowed impure `mapContains` stay rejected
         p1_5_f = tmp / "p3_r1_p1_5_contracts.sdr"
         p1_5_f.write_text(
             "use std.option.{Some, None}\n"
@@ -13300,16 +13264,206 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
             encoding="utf-8",
             newline="\n",
         )
+        _add_p3("p1_5", p1_5_f)
+
+        p3_res = _run_verify_batch(sidra, z3_bin, p3_jobs, timeout=90)
+
+        ec, d_vok = p3_res["vec_ok"]
+        assert ec == 0 and d_vok["ok"] is True, f"P3 vec_ok failed:\n{d_vok}"
+
+        ec, d_voob = p3_res["vec_oob"]
+        assert ec == 1 and d_voob["schema_version"] == 2, d_voob
+        v_voob = {s["fn"]: s["verdict"] for s in d_voob["fn_summaries"]}
+        assert v_voob["badAt"] == "refuted" and v_voob["badSet"] == "refuted", v_voob
+        assert any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d_voob["obligations"]), d_voob["obligations"]
+
+        ec, d_mok = p3_res["map_ok"]
+        assert ec == 0 and d_mok["ok"] is True, f"P3 map_ok failed:\n{d_mok}"
+
+        ec, d_mbad = p3_res["map_bad"]
+        assert ec == 1 and d_mbad["failed"] >= 1, d_mbad
+
+        ec, d_munm = p3_res["map_unmodeled"]
+        assert ec == 1 and d_munm["proved"] >= 0, d_munm
+        munm_by_fn = {}
+        for o in d_munm["obligations"]:
+            munm_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        assert any(o["verdict"] in ("unknown", "refuted") for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["floatKeyFailClosed"]), d_munm
+        assert any(o["verdict"] == "refuted" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+        assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in munm_by_fn["stringKeyFailClosed"]), d_munm
+
+        # 3. `Vec`/`Map` + PR-V2 `pub opaque data` `invariant` synergy
+        inv_proj = tmp / "p3_inv_col"
+        (inv_proj / "src").mkdir(parents=True)
+        (inv_proj / "sidra.toml").write_text('[package]\nname = "p3_inv"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        (inv_proj / "src" / "pos.sdr").write_text(
+            "use std.vec.{Vec, vecPush, vecSet}\n"
+            "use std.map.{Map, mapInsert}\n"
+            "pub opaque data Pos { v: Int }\n"
+            "    invariant p -> p.v > 0\n"
+            "pub def mkPos(x: Int): Pos\n"
+            "    requires x > 0\n"
+            "= Pos { v: x }\n"
+            "pub def getVal(p: Pos): Int = p.v\n"
+            "pub def pushGood(vs: Vec Pos): Void = vecPush(vs, Pos { v: 5 })\n"
+            "pub def pushBad(vs: Vec Pos): Void = vecPush(vs, Pos { v: -1 })\n"
+            "pub def insertBad(ms: Map Int Pos): Void = mapInsert(ms, 1, Pos { v: 0 })\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (inv_proj / "src" / "main.sdr").write_text(
+            "use std.vec.{Vec, vecAt, vecGet, vecPop}\n"
+            "use std.map.{Map, mapGet}\n"
+            "use std.option.{Some, None}\n"
+            "use pos.{Pos, getVal}\n"
+            "verified def readVecAt(vs: Vec Pos): Int\n"
+            "    requires std.vec.vecLen(vs) > 0\n"
+            "    ensures r -> r > 0\n"
+            "= getVal(vecAt(vs, 0))\n"
+            "verified def readMapGet(ms: Map Int Pos, k: Int): Int\n"
+            "    ensures r -> r > 0\n"
+            "= match mapGet(ms, k) { Some(p) -> getVal(p), None -> 1 }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_inv = run([sidra, "verify", "--json", "--no-cache", "--solver", z3_bin], cwd=inv_proj)
+        assert r_inv.returncode == 1, r_inv.stdout
+        d_inv = json.loads(r_inv.stdout)
+        v_inv = {s["fn"]: s["verdict"] for s in d_inv["fn_summaries"]}
+        assert v_inv.get("pos.pushGood") == "proved" and v_inv.get("pos.pushBad") == "refuted" and v_inv.get("pos.insertBad") == "refuted", v_inv
+        assert v_inv.get("readVecAt") == "proved" and v_inv.get("readMapGet") == "proved", v_inv
+
+        ec, d_sh = p3_res["shadow"]
+        assert ec == 1, d_sh
+        v_sh = {s["fn"]: s["verdict"] for s in d_sh["fn_summaries"]}
+        assert v_sh["shadowNotConfused"] == "proved" and v_sh["unmodeledCallbackHavocs"] == "refuted", v_sh
+
+        ec, d_mod = p3_res["mod"]
+        assert ec == 1, d_mod
+        v_mod = {s["fn"]: s["verdict"] for s in d_mod["fn_summaries"]}
+        assert v_mod["incFirst"] == "proved" and v_mod["badWriteB"] == "refuted" and v_mod["badNothing"] == "refuted", v_mod
+        assert v_mod["okUnitLocal"] == "proved" and v_mod["badTransitive"] == "refuted" and v_mod["okTransitive"] == "proved", v_mod
+        assert v_mod["preservesUnmodifiedCell"] == "proved" and v_mod["preservesUnmodifiedVec"] == "proved" and v_mod["preservesUnmodifiedMap"] == "proved", v_mod
+        assert v_mod["aliasCallRefuted"] == "refuted" and v_mod["condAliasRefuted"] == "refuted" and v_mod["unannotatedKeepsHavoc"] == "refuted", v_mod
+        frame_obs = [o for o in d_mod["obligations"] if o["kind"] == "frame_violation"]
+        assert len(frame_obs) >= 3, d_mod["obligations"]
+        for fo in frame_obs:
+            assert fo["status"] == "failed" and fo["verdict"] == "refuted" and fo["reason"] == "frame_violation", fo
+            assert fo["suggested_action"]["kind"] == "add_modifies_clause_or_remove_mutation", fo
+
+        bad_param = tmp / "p3_mod_bad_param.sdr"
+        bad_param.write_text("def f(a: Cell Int): Void modifies nope = ()\ndef main(): Void = ()\n", encoding="utf-8")
+        assert run([sidra, "check", "--no-project", "--no-cache", str(bad_param)]).returncode != 0
+        dup_mod = tmp / "p3_mod_dup.sdr"
+        dup_mod.write_text("def f(a: Cell Int, b: Cell Int): Void modifies a modifies b = ()\ndef main(): Void = ()\n", encoding="utf-8")
+        assert run([sidra, "check", "--no-project", "--no-cache", str(dup_mod)]).returncode != 0
+
+        # 6. Cross-wave invariants: order independence, SIDRA_JOBS=1 vs 4, .sdri invalidation
+        env1 = os.environ.copy()
+        env1["SIDRA_JOBS"] = "1"
+        env4 = os.environ.copy()
+        env4["SIDRA_JOBS"] = "4"
+        r_j1 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env1)
+        r_j4 = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(mod_f)], env=env4)
+        v_j1 = {s["fn"]: s["verdict"] for s in json.loads(r_j1.stdout)["fn_summaries"]}
+        v_j4 = {s["fn"]: s["verdict"] for s in json.loads(r_j4.stdout)["fn_summaries"]}
+        assert v_j1 == v_j4, (v_j1, v_j4)
+
+        sdri_proj = tmp / "p3_sdri"
+        sdri_cache = tmp / "p3_sdri_cache"
+        (sdri_proj / "src").mkdir(parents=True)
+        (sdri_proj / "sidra.toml").write_text('[package]\nname = "p3_sdri"\nversion = "0.1.0"\n', encoding="utf-8", newline="\n")
+        lib_f = sdri_proj / "src" / "lib.sdr"
+        main_f = sdri_proj / "src" / "main.sdr"
+        sdri_env = os.environ.copy()
+        sdri_env["SIDRA_CACHE_DIR"] = str(sdri_cache)
+        sdri_env["SIDRA_CACHE_STATS"] = "1"
+
+        def write_main(tag: int) -> None:
+            main_f.write_text(
+                "use lib.bump\n"
+                "verified def client(a: Cell Int, b: Cell Int): Int\n"
+                "    requires @b == 5\n"
+                "    ensures r -> r == 5\n"
+                "= { bump(a, b); @b }\n"
+                f"def main(): Void = putNumber({tag})\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a = a <- 1\n", encoding="utf-8", newline="\n")
+        write_main(1)
+        r_chk_miss = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
+        assert r_chk_miss.returncode == 0 and "check=miss" in (r_chk_miss.stdout + r_chk_miss.stderr), (r_chk_miss.stdout, r_chk_miss.stderr)
+        r_chk_hit = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
+        assert r_chk_hit.returncode == 0 and "check=hit" in (r_chk_hit.stdout + r_chk_hit.stderr), (r_chk_hit.stdout, r_chk_hit.stderr)
+        write_main(2)
+        r_sdri_list = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
+        assert r_sdri_list.returncode == 0 and "check=sdri_hit" in (r_sdri_list.stdout + r_sdri_list.stderr), (r_sdri_list.stdout, r_sdri_list.stderr)
+        r_s1 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
+        assert r_s1.returncode == 0 and json.loads(r_s1.stdout)["ok"] is True, r_s1.stdout
+
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies a, b = a <- 1\n", encoding="utf-8", newline="\n")
+        assert run([sidra, "check"], cwd=sdri_proj, env=sdri_env).returncode == 0
+        r_s2 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
+        assert r_s2.returncode == 1 and {s["fn"]: s["verdict"] for s in json.loads(r_s2.stdout)["fn_summaries"]}["client"] == "refuted", r_s2.stdout
+
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void modifies () = ()\n", encoding="utf-8", newline="\n")
+        assert run([sidra, "check"], cwd=sdri_proj, env=sdri_env).returncode == 0
+        write_main(3)
+        r_sdri_empty = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
+        assert r_sdri_empty.returncode == 0 and "check=sdri_hit" in (r_sdri_empty.stdout + r_sdri_empty.stderr), (r_sdri_empty.stdout, r_sdri_empty.stderr)
+        r_s3 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
+        assert r_s3.returncode == 0 and json.loads(r_s3.stdout)["ok"] is True, r_s3.stdout
+
+        lib_f.write_text("pub verified def bump(a: Cell Int, b: Cell Int): Void = a <- 1\n", encoding="utf-8", newline="\n")
+        assert run([sidra, "check"], cwd=sdri_proj, env=sdri_env).returncode == 0
+        write_main(4)
+        r_sdri_none = run([sidra, "check"], cwd=sdri_proj, env=sdri_env)
+        assert r_sdri_none.returncode == 0 and "check=sdri_hit" in (r_sdri_none.stdout + r_sdri_none.stderr), (r_sdri_none.stdout, r_sdri_none.stderr)
+        r_s4 = run([sidra, "verify", "--json", "--solver", z3_bin], cwd=sdri_proj, env=sdri_env)
+        assert r_s4.returncode == 1 and {s["fn"]: s["verdict"] for s in json.loads(r_s4.stdout)["fn_summaries"]}["client"] == "refuted", r_s4.stdout
+
+        # 7. Round 1 review regressions (P1-1 through P1-5)
+        ec, d_p1_1 = p3_res["p1_1"]
+        assert ec == 1, d_p1_1
+        v_p1_1 = {s["fn"]: s["verdict"] for s in d_p1_1["fn_summaries"]}
+        assert v_p1_1["setInner"] == "proved" and v_p1_1["pushInnerVec"] == "proved" and v_p1_1["insertInnerMap"] == "proved", v_p1_1
+        assert v_p1_1["readAfter"] == "refuted" and v_p1_1["readAfterVec"] == "refuted" and v_p1_1["readAfterMap"] == "refuted", v_p1_1
+        r_p1_1_nat = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(p1_1_f)])
+        assert r_p1_1_nat.returncode == 0 and r_p1_1_nat.stdout.strip() == "111", (r_p1_1_nat.stdout, r_p1_1_nat.stderr)
+
+        ec, d_p1_2 = p3_res["p1_2"]
+        assert ec == 1 and any(o["kind"] == "frame_violation" and o["verdict"] == "refuted" for o in d_p1_2["obligations"]), d_p1_2
+
+        ec, d_p1_2n = p3_res["p1_2n"]
+        assert ec == 1, d_p1_2n
+        v_p1_2n = {s["fn"]: s["verdict"] for s in d_p1_2n["fn_summaries"]}
+        assert v_p1_2n["readsShared"] == "proved" and v_p1_2n["writesSharedNothing"] == "refuted" and v_p1_2n["writeThroughFresh"] == "refuted", v_p1_2n
+        assert any(o["kind"] == "frame_violation" and o["verdict"] == "refuted" and o["fn"] == "writeThroughFresh" for o in d_p1_2n["obligations"]), d_p1_2n["obligations"]
+        assert v_p1_2n["readAfterFreshUnann"] == "refuted" and v_p1_2n["badSetOtherInner"] == "refuted" and v_p1_2n["localOnlyEmpty"] == "proved", v_p1_2n
+
+        r_p1_3 = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(p1_3_f)])
+        assert r_p1_3.returncode == 0 and r_p1_3.stdout.strip() == "7", (r_p1_3.stdout, r_p1_3.stderr)
+        ec, d_p1_3 = p3_res["p1_3"]
+        assert ec == 0 and d_p1_3["ok"] is True, d_p1_3
+
+        ec, d_p1_4 = p3_res["p1_4"]
+        assert ec == 1, d_p1_4
+        v_p1_4 = {s["fn"]: s["verdict"] for s in d_p1_4["fn_summaries"]}
+        for fn in ("nestedMapInsert", "nestedMapRemove", "nestedVecGet", "nestedVecAt"):
+            assert v_p1_4[fn] != "proved", (fn, v_p1_4)
+        r_p1_4_nat = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(p1_4_f)])
+        assert r_p1_4_nat.returncode == 0 and r_p1_4_nat.stdout.strip() == "11", (r_p1_4_nat.stdout, r_p1_4_nat.stderr)
+
         r_p1_5_chk = run([sidra, "check", "--no-project", "--no-cache", str(p1_5_f)])
         assert r_p1_5_chk.returncode == 0, (r_p1_5_chk.stdout, r_p1_5_chk.stderr)
-        r_p1_5_ver = run([sidra, "verify", "--no-project", "--json", "--no-cache", "--solver", z3_bin, str(p1_5_f)])
-        assert r_p1_5_ver.returncode == 0 and json.loads(r_p1_5_ver.stdout)["ok"] is True, (
-            r_p1_5_ver.stdout, r_p1_5_ver.stderr
-        )
-        r_p1_5_rt = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p1_5_f)])
-        assert r_p1_5_rt.returncode == 0 and r_p1_5_rt.stdout.strip() == "142", (
-            r_p1_5_rt.stdout, r_p1_5_rt.stderr
-        )
+        ec, d_p1_5 = p3_res["p1_5"]
+        assert ec == 0 and d_p1_5["ok"] is True, d_p1_5
+        r_p1_5_rt = run([sidra, "run", "--dev", "--no-project", "--no-cache", "--contracts=check", str(p1_5_f)])
+        assert r_p1_5_rt.returncode == 0 and r_p1_5_rt.stdout.strip() == "142", (r_p1_5_rt.stdout, r_p1_5_rt.stderr)
 
         # Mutators, non-scalar `Hash`/`Eq` map lookups, and user-defined impure `mapContains` MUST remain rejected in contracts
         for bad_idx, bad_src in enumerate([
@@ -13333,14 +13487,24 @@ def test_verify_v2_phase3_vec_map_modifies(sidra: str, runtime: str, z3_bin: str
 
 
 def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -> None:
-    import hashlib
-
     with tempfile.TemporaryDirectory(prefix="sidra_verify_v2_p4_") as td:
         tmp = Path(td)
+        p4_jobs: list[dict] = []
 
-        # ------------------------------------------------------------------
+        def _add_p4(jid: str, fpath: Path, steps: int, no_vac: bool = False) -> None:
+            job: dict = {
+                "id": jid,
+                "file": str(fpath),
+                "no_project": True,
+                "no_cache": True,
+                "protocol": True,
+                "steps": steps,
+            }
+            if no_vac:
+                job["no_vacuity"] = True
+            p4_jobs.append(job)
+
         # 4A-1: Positive bounded protocol (safe dual-slot toggle, 6 steps)
-        # ------------------------------------------------------------------
         safe_proto = tmp / "proto_safe.sdr"
         safe_proto.write_text(
             "data DualSlot { a: Int, b: Int }\n"
@@ -13362,28 +13526,16 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        r_safe = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(safe_proto)])
-        assert r_safe.returncode == 0, (r_safe.stdout, r_safe.stderr)
-        d_safe = json.loads(r_safe.stdout)
-        assert d_safe["schema_version"] == 2 and d_safe["ok"] is True and d_safe["mode"] == "protocol", d_safe
-        assert d_safe["proved"] == 1 and d_safe["failed"] == 0 and d_safe["unknown"] == 0, d_safe
-        assert d_safe["obligations"][0]["reason"] == "protocol_proved_bounded", d_safe
+        _add_p4("safe", safe_proto, 6)
 
-        # ------------------------------------------------------------------
-        # 4A-2: Carafe-style 4-step layer bug:
-        #   openParent -> openChild -> closeParent -> reopenParent -> child stuck!
-        #   Verify Z3 finds EXACT 4-step shortest trace even with --steps 6,
-        #   AND repro_snippet compiles & runs to reproduce the violation.
-        # ------------------------------------------------------------------
+        # 4A-2: Carafe-style 4-step layer bug (both action orders)
         layer_hdr = (
             "data LayerState { parentOpen: Bool, childOpen: Bool, parentClosedOnce: Bool, childStuck: Bool }\n"
             "\n"
             "def protocolInit(): LayerState =\n"
             "    LayerState { parentOpen: false, childOpen: false, parentClosedOnce: false, childStuck: false }\n\n"
         )
-        layer_ftr = (
-            "\ndef protocolInvariant(s: LayerState): Bool = !s.childStuck\n"
-        )
+        layer_ftr = "\ndef protocolInvariant(s: LayerState): Bool = !s.childStuck\n"
         layer_actions_a = [
             "def protocolStep_openParent(s: LayerState): LayerState\n"
             "    requires !s.parentOpen && !s.parentClosedOnce\n"
@@ -13398,40 +13550,12 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             "    requires !s.parentOpen && s.parentClosedOnce\n"
             "= LayerState { parentOpen: true, childOpen: s.childOpen, parentClosedOnce: true, childStuck: s.childOpen }\n",
         ]
-        traces = []
         for idx_ord, acts in enumerate((layer_actions_a, list(reversed(layer_actions_a)))):
             lf = tmp / f"proto_layer_{idx_ord}.sdr"
             lf.write_text(layer_hdr + "\n".join(acts) + layer_ftr, encoding="utf-8", newline="\n")
-            rl = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(lf)])
-            assert rl.returncode == 1, (rl.stdout, rl.stderr)
-            dl = json.loads(rl.stdout)
-            assert dl["schema_version"] == 2 and dl["ok"] is False and dl["mode"] == "protocol", dl
-            assert dl["failed"] == 1 and dl["obligations"][0]["verdict"] == "refuted", dl
-            assert dl["obligations"][0]["reason"] == "protocol_invariant_violated", dl
-            ce = dl["protocol_counterexample"]
-            assert dl["obligations"][0]["protocol_counterexample"] == ce, dl
-            ops = [step["op"] for step in ce]
-            assert ops == ["init", "openParent", "openChild", "closeParent", "reopenParent"], ops
-            assert [step["step"] for step in ce] == [0, 1, 2, 3, 4], ce
-            assert ce[4]["state"]["childStuck"] == "true", ce[4]
-            repro = dl["repro_snippet"]
-            assert dl["obligations"][0]["repro_snippet"] == repro, dl
-            traces.append(ops)
-            if idx_ord == 0:
-                repro_file = tmp / "proto_layer_repro.sdr"
-                repro_file.write_text(lf.read_text(encoding="utf-8") + "\n" + repro + "\n", encoding="utf-8", newline="\n")
-                rr_chk = run([sidra, "check", "--no-project", "--no-cache", str(repro_file)])
-                assert rr_chk.returncode == 0, (rr_chk.stdout, rr_chk.stderr)
-                rr_run = run([sidra, "run", "--no-project", "--no-cache", str(repro_file)])
-                assert rr_run.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 4" in rr_run.stdout, (
-                    rr_run.stdout, rr_run.stderr
-                )
-        # Declaration-order independence!
-        assert traces[0] == traces[1], traces
+            _add_p4(f"layer_{idx_ord}", lf, 6)
 
-        # ------------------------------------------------------------------
-        # 4A-3: Symbolic action arguments + shortest trace + runnable repro
-        # ------------------------------------------------------------------
+        # 4A-3..4A-13 files
         arg_proto = tmp / "proto_args.sdr"
         arg_proto.write_text(
             "def protocolInit(): Int = 0\n"
@@ -13444,23 +13568,8 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        ra = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(arg_proto)])
-        assert ra.returncode == 1, (ra.stdout, ra.stderr)
-        da = json.loads(ra.stdout)
-        cea = da["protocol_counterexample"]
-        # With max delta 6 per step, shortest violating trace is EXACTLY 2 steps (e.g. 5+6=11 or 6+6=12)
-        assert [s["op"] for s in cea] == ["init", "add", "add"], cea
-        assert len(cea[1]["args"]) == 1 and len(cea[2]["args"]) == 1, cea
-        arg_repro = tmp / "proto_args_repro.sdr"
-        arg_repro.write_text(arg_proto.read_text(encoding="utf-8") + "\n" + da["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
-        rar = run([sidra, "run", "--no-project", "--no-cache", str(arg_repro)])
-        assert rar.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rar.stdout, (
-            rar.stdout, rar.stderr
-        )
+        _add_p4("args", arg_proto, 6)
 
-        # ------------------------------------------------------------------
-        # 4A-4: Deadlock soundness (violation at step 1 with no enabled step 2)
-        # ------------------------------------------------------------------
         dl_proto = tmp / "proto_deadlock.sdr"
         dl_proto.write_text(
             "def protocolInit(): Int = 0\n"
@@ -13472,15 +13581,8 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rdl = run([sidra, "verify", "--no-project", "--protocol", "--steps", "4", "--json", "--no-cache", "--solver", z3_bin, str(dl_proto)])
-        assert rdl.returncode == 1, (rdl.stdout, rdl.stderr)
-        ddl = json.loads(rdl.stdout)
-        assert ddl["obligations"][0]["verdict"] == "refuted", ddl
-        assert [s["op"] for s in ddl["protocol_counterexample"]] == ["init", "trip"], ddl
+        _add_p4("deadlock", dl_proto, 4)
 
-        # ------------------------------------------------------------------
-        # 4A-5: Guard isolation (requires on step_a does not leak to step_b)
-        # ------------------------------------------------------------------
         iso_proto = tmp / "proto_guard_iso.sdr"
         iso_proto.write_text(
             "def protocolInit(): Int = 0\n"
@@ -13493,14 +13595,8 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        ris = run([sidra, "verify", "--no-project", "--protocol", "--steps", "4", "--json", "--no-cache", "--solver", z3_bin, str(iso_proto)])
-        assert ris.returncode == 1, (ris.stdout, ris.stderr)
-        dis = json.loads(ris.stdout)
-        assert [s["op"] for s in dis["protocol_counterexample"]] == ["init", "b", "b"], dis
+        _add_p4("guard_iso", iso_proto, 4)
 
-        # ------------------------------------------------------------------
-        # 4A-6: Fail-closed on unmodeled protocol state + invalid --steps
-        # ------------------------------------------------------------------
         bad_st_proto = tmp / "proto_unmodeled.sdr"
         bad_st_proto.write_text(
             "def protocolInit(): Cell Int = cell 0\n"
@@ -13510,28 +13606,8 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rbs = run([sidra, "verify", "--no-project", "--protocol", "--json", "--no-cache", "--solver", z3_bin, str(bad_st_proto)])
-        assert rbs.returncode == 1, (rbs.stdout, rbs.stderr)
-        dbs = json.loads(rbs.stdout)
-        assert dbs["obligations"][0]["verdict"] == "unknown", dbs
-        assert dbs["obligations"][0]["reason"] == "unmodeled_protocol_state", dbs
+        p4_jobs.append({"id": "unmodeled", "file": str(bad_st_proto), "no_project": True, "no_cache": True, "protocol": True})
 
-        rneg = run([sidra, "verify", "--no-project", "--protocol", "--steps", "-1", str(safe_proto)])
-        assert rneg.returncode != 0, (rneg.stdout, rneg.stderr)
-
-        # SIDRA_JOBS=1 vs SIDRA_JOBS=4 consistency
-        jobs_outs = []
-        for jobs in ("1", "4"):
-            env = {**os.environ, "SIDRA_JOBS": jobs}
-            rj = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(tmp / "proto_layer_0.sdr")], env=env)
-            assert rj.returncode == 1, (jobs, rj.stdout, rj.stderr)
-            dj = json.loads(rj.stdout)
-            jobs_outs.append((dj["ok"], dj["protocol_counterexample"], dj["repro_snippet"]))
-        assert jobs_outs[0] == jobs_outs[1], jobs_outs
-
-        # ------------------------------------------------------------------
-        # 4A-7 (R1 P1-1): Later step assertion must NOT swallow initial violation!
-        # ------------------------------------------------------------------
         init_bad_assert = tmp / "proto_r1_p1_1.sdr"
         init_bad_assert.write_text(
             "def protocolInit(): Int = 0\n"
@@ -13544,18 +13620,9 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        for stp in ("0", "1", "6"):
-            r1 = run([sidra, "verify", "--no-project", "--protocol", "--steps", stp, "--json", "--no-cache", "--solver", z3_bin, str(init_bad_assert)])
-            assert r1.returncode == 1, (stp, r1.stdout, r1.stderr)
-            d1 = json.loads(r1.stdout)
-            assert d1["ok"] is False and d1["obligations"][0]["verdict"] == "refuted", (stp, d1)
-            assert d1["obligations"][0]["reason"] == "protocol_invariant_violated", (stp, d1)
-            assert d1["counterexample_is_minimal"] is True, (stp, d1)
-            assert [s["step"] for s in d1["protocol_counterexample"]] == [0], (stp, d1)
+        for stp in (0, 1, 6):
+            _add_p4(f"init_bad_{stp}", init_bad_assert, stp)
 
-        # ------------------------------------------------------------------
-        # 4A-8 (R1 P1-2): Incompatible protocol signatures rejected (incl. --steps=0)
-        # ------------------------------------------------------------------
         bad_sigs = [
             ("step_in", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Bool): Int = 0\ndef protocolInvariant(s: Int): Bool = true\ndef main(): Void = ()\n"),
             ("inv_in", "def protocolInit(): Int = 0\ndef protocolStep_keep(s: Int): Int = s\ndef protocolInvariant(s: Bool): Bool = true\ndef main(): Void = ()\n"),
@@ -13565,17 +13632,9 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         for tag, src in bad_sigs:
             sf = tmp / f"proto_r1_p1_2_{tag}.sdr"
             sf.write_text(src, encoding="utf-8", newline="\n")
-            for stp in ("0", "1"):
-                rs = run([sidra, "verify", "--no-project", "--protocol", "--steps", stp, "--json", "--no-cache", "--solver", z3_bin, str(sf)])
-                assert rs.returncode == 1, (tag, stp, rs.stdout, rs.stderr)
-                ds = json.loads(rs.stdout)
-                assert ds["obligations"][0]["verdict"] == "unknown", (tag, stp, ds)
-                assert ds["obligations"][0]["reason"] == "invalid_protocol_signature", (tag, stp, ds)
+            for stp in (0, 1):
+                _add_p4(f"badsig_{tag}_{stp}", sf, stp)
 
-        # ------------------------------------------------------------------
-        # 4A-9 (R1 P1-3): Composite action arguments (`Option Int` + nested record)
-        #                 decode full payloads & repro_snippet compiles/runs!
-        # ------------------------------------------------------------------
         opt_arg = tmp / "proto_r1_p1_3_opt.sdr"
         opt_arg.write_text(
             "use std.option.{Option, Some, None}\n"
@@ -13588,14 +13647,7 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        ro = run([sidra, "verify", "--no-project", "--protocol", "--steps", "2", "--json", "--no-cache", "--solver", z3_bin, str(opt_arg)])
-        assert ro.returncode == 1, (ro.stdout, ro.stderr)
-        do = json.loads(ro.stdout)
-        assert do["protocol_counterexample"][1]["args"] == ["Some(7)"], do
-        ro_rep = tmp / "proto_r1_p1_3_opt_repro.sdr"
-        ro_rep.write_text(opt_arg.read_text(encoding="utf-8") + "\n" + do["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
-        ror = run([sidra, "run", "--no-project", "--contracts=check", "--no-cache", str(ro_rep)])
-        assert ror.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in ror.stdout, (ror.stdout, ror.stderr)
+        _add_p4("opt_arg", opt_arg, 2)
 
         nested_arg = tmp / "proto_r1_p1_3_nested.sdr"
         nested_arg.write_text(
@@ -13608,18 +13660,8 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rn = run([sidra, "verify", "--no-project", "--protocol", "--steps", "2", "--json", "--no-cache", "--solver", z3_bin, str(nested_arg)])
-        assert rn.returncode == 1, (rn.stdout, rn.stderr)
-        dn = json.loads(rn.stdout)
-        assert dn["protocol_counterexample"][1]["args"] == ["Payload { inner: Inner { x: 7 } }"], dn
-        rn_rep = tmp / "proto_r1_p1_3_nested_repro.sdr"
-        rn_rep.write_text(nested_arg.read_text(encoding="utf-8") + "\n" + dn["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
-        rnr = run([sidra, "run", "--no-project", "--contracts=check", "--no-cache", str(rn_rep)])
-        assert rnr.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in rnr.stdout, (rnr.stdout, rnr.stderr)
+        _add_p4("nested_arg", nested_arg, 2)
 
-        # ------------------------------------------------------------------
-        # 4A-10 (R1 P1-4): Guard & body safety errors distinguished from inv violation
-        # ------------------------------------------------------------------
         guard_div = tmp / "proto_r1_p1_4_guard.sdr"
         guard_div.write_text(
             "def protocolInit(): Int = 0\n"
@@ -13631,11 +13673,7 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rg = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(guard_div)])
-        assert rg.returncode == 1, (rg.stdout, rg.stderr)
-        dg = json.loads(rg.stdout)
-        assert dg["obligations"][0]["reason"] == "protocol_guard_error", dg
-        assert dg["obligations"][0]["kind"] == "protocol_guard_safety", dg
+        _add_p4("guard_div", guard_div, 1)
 
         body_div = tmp / "proto_r1_p1_4_body.sdr"
         body_div.write_text(
@@ -13646,15 +13684,203 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
             encoding="utf-8",
             newline="\n",
         )
-        rb = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(body_div)])
-        assert rb.returncode == 1, (rb.stdout, rb.stderr)
-        db = json.loads(rb.stdout)
-        assert db["obligations"][0]["reason"] == "protocol_step_error", db
-        assert db["obligations"][0]["kind"] == "protocol_step_safety", db
+        _add_p4("body_div", body_div, 1)
 
-        # ------------------------------------------------------------------
+        seq_req = tmp / "proto_r2_p1_1_seq_req.sdr"
+        seq_req.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires s != 0\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("seq_req", seq_req, 1, no_vac=True)
+
+        seq_rec_split = tmp / "proto_r3_p1_record_split.sdr"
+        seq_rec_split.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("seq_rec_split", seq_rec_split, 1, no_vac=True)
+
+        seq_rec_joined = tmp / "proto_r3_p1_record_joined.sdr"
+        seq_rec_joined.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled && 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("seq_rec_joined", seq_rec_joined, 1, no_vac=True)
+
+        seq_rec_live_div = tmp / "proto_r3_p1_record_live_div.sdr"
+        seq_rec_live_div.write_text(
+            "data Gate { enabled: Bool }\n"
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_div(s: Int): Int\n"
+            "    requires (if (s == 0) Gate { enabled: true } else Gate { enabled: false }).enabled\n"
+            "    requires 1 / s != 0\n"
+            "= s\n"
+            "def protocolInvariant(s: Int): Bool = s == 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("seq_rec_live", seq_rec_live_div, 1)
+
+        err_det = tmp / "proto_r2_p2_1_detail.sdr"
+        err_det.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_bad(s: Int): Int = {\n"
+            "    assert(s == 0);\n"
+            "    1 / s\n"
+            "}\n"
+            "def protocolInvariant(s: Int): Bool = true\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("err_det", err_det, 1)
+
+        init_err = tmp / "proto_r2_p2_2_init_err.sdr"
+        init_err.write_text(
+            "def protocolInit(): Int = { assert(false); 0 }\n"
+            "def protocolStep_noop(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = true\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("init_err", init_err, 0)
+
+        inv_err = tmp / "proto_r2_p2_2_inv_err.sdr"
+        inv_err.write_text(
+            "def protocolInit(): Int = 0\n"
+            "def protocolStep_noop(s: Int): Int = s\n"
+            "def protocolInvariant(s: Int): Bool = { assert(false); true }\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _add_p4("inv_err", inv_err, 0)
+
+        p4_res = _run_verify_batch(sidra, z3_bin, p4_jobs, timeout=90)
+
+        ec, d_safe = p4_res["safe"]
+        assert ec == 0 and d_safe["schema_version"] == 2 and d_safe["ok"] is True and d_safe["mode"] == "protocol", d_safe
+        assert d_safe["proved"] == 1 and d_safe["failed"] == 0 and d_safe["unknown"] == 0, d_safe
+        assert d_safe["obligations"][0]["reason"] == "protocol_proved_bounded", d_safe
+
+        traces = []
+        for idx_ord in (0, 1):
+            ec, dl = p4_res[f"layer_{idx_ord}"]
+            assert ec == 1 and dl["schema_version"] == 2 and dl["ok"] is False and dl["mode"] == "protocol", dl
+            assert dl["failed"] == 1 and dl["obligations"][0]["verdict"] == "refuted", dl
+            assert dl["obligations"][0]["reason"] == "protocol_invariant_violated", dl
+            ce = dl["protocol_counterexample"]
+            assert dl["obligations"][0]["protocol_counterexample"] == ce, dl
+            ops = [step["op"] for step in ce]
+            assert ops == ["init", "openParent", "openChild", "closeParent", "reopenParent"], ops
+            assert [step["step"] for step in ce] == [0, 1, 2, 3, 4], ce
+            assert ce[4]["state"]["childStuck"] == "true", ce[4]
+            repro = dl["repro_snippet"]
+            assert dl["obligations"][0]["repro_snippet"] == repro, dl
+            traces.append(ops)
+            if idx_ord == 0:
+                lf0 = tmp / "proto_layer_0.sdr"
+                repro_file = tmp / "proto_layer_repro.sdr"
+                repro_file.write_text(lf0.read_text(encoding="utf-8") + "\n" + repro + "\n", encoding="utf-8", newline="\n")
+                rr_chk = run([sidra, "check", "--no-project", "--no-cache", str(repro_file)])
+                assert rr_chk.returncode == 0, (rr_chk.stdout, rr_chk.stderr)
+                rr_run = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(repro_file)])
+                assert rr_run.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 4" in rr_run.stdout, (
+                    rr_run.stdout, rr_run.stderr
+                )
+        assert traces[0] == traces[1], traces
+
+        ec, da = p4_res["args"]
+        assert ec == 1, da
+        cea = da["protocol_counterexample"]
+        assert [s["op"] for s in cea] == ["init", "add", "add"], cea
+        assert len(cea[1]["args"]) == 1 and len(cea[2]["args"]) == 1, cea
+        arg_repro = tmp / "proto_args_repro.sdr"
+        arg_repro.write_text(arg_proto.read_text(encoding="utf-8") + "\n" + da["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rar = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(arg_repro)])
+        assert rar.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rar.stdout, (
+            rar.stdout, rar.stderr
+        )
+
+        ec, ddl = p4_res["deadlock"]
+        assert ec == 1 and ddl["obligations"][0]["verdict"] == "refuted", ddl
+        assert [s["op"] for s in ddl["protocol_counterexample"]] == ["init", "trip"], ddl
+
+        ec, dis = p4_res["guard_iso"]
+        assert ec == 1 and [s["op"] for s in dis["protocol_counterexample"]] == ["init", "b", "b"], dis
+
+        ec, dbs = p4_res["unmodeled"]
+        assert ec == 1 and dbs["obligations"][0]["verdict"] == "unknown" and dbs["obligations"][0]["reason"] == "unmodeled_protocol_state", dbs
+
+        rneg = run([sidra, "verify", "--no-project", "--protocol", "--steps", "-1", str(safe_proto)])
+        assert rneg.returncode != 0, (rneg.stdout, rneg.stderr)
+
+        jobs_outs = []
+        for jobs in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs}
+            rj = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", z3_bin, str(tmp / "proto_layer_0.sdr")], env=env)
+            assert rj.returncode == 1, (jobs, rj.stdout, rj.stderr)
+            dj = json.loads(rj.stdout)
+            jobs_outs.append((dj["ok"], dj["protocol_counterexample"], dj["repro_snippet"]))
+        assert jobs_outs[0] == jobs_outs[1], jobs_outs
+
+        for stp in (0, 1, 6):
+            ec, d1 = p4_res[f"init_bad_{stp}"]
+            assert ec == 1 and d1["ok"] is False and d1["obligations"][0]["verdict"] == "refuted", (stp, d1)
+            assert d1["obligations"][0]["reason"] == "protocol_invariant_violated", (stp, d1)
+            assert d1["counterexample_is_minimal"] is True, (stp, d1)
+            assert [s["step"] for s in d1["protocol_counterexample"]] == [0], (stp, d1)
+
+        for tag, _src in bad_sigs:
+            for stp in (0, 1):
+                ec, ds = p4_res[f"badsig_{tag}_{stp}"]
+                assert ec == 1 and ds["obligations"][0]["verdict"] == "unknown" and ds["obligations"][0]["reason"] == "invalid_protocol_signature", (tag, stp, ds)
+
+        ec, do = p4_res["opt_arg"]
+        assert ec == 1 and do["protocol_counterexample"][1]["args"] == ["Some(7)"], do
+        ro_rep = tmp / "proto_r1_p1_3_opt_repro.sdr"
+        ro_rep.write_text(opt_arg.read_text(encoding="utf-8") + "\n" + do["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        ror = run([sidra, "run", "--dev", "--no-project", "--contracts=check", "--no-cache", str(ro_rep)])
+        assert ror.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in ror.stdout, (ror.stdout, ror.stderr)
+
+        ec, dn = p4_res["nested_arg"]
+        assert ec == 1 and dn["protocol_counterexample"][1]["args"] == ["Payload { inner: Inner { x: 7 } }"], dn
+        rn_rep = tmp / "proto_r1_p1_3_nested_repro.sdr"
+        rn_rep.write_text(nested_arg.read_text(encoding="utf-8") + "\n" + dn["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rnr = run([sidra, "run", "--dev", "--no-project", "--contracts=check", "--no-cache", str(rn_rep)])
+        assert rnr.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 1" in rnr.stdout, (rnr.stdout, rnr.stderr)
+
+        ec, dg = p4_res["guard_div"]
+        assert ec == 1 and dg["obligations"][0]["reason"] == "protocol_guard_error" and dg["obligations"][0]["kind"] == "protocol_guard_safety", dg
+
+        ec, db = p4_res["body_div"]
+        assert ec == 1 and db["obligations"][0]["reason"] == "protocol_step_error" and db["obligations"][0]["kind"] == "protocol_step_safety", db
+
         # 4A-11 (R1 P2-1): Minimization interrupted -> counterexample_is_minimal = False
-        # ------------------------------------------------------------------
         wrap_state = tmp / "z3_wrap_count.txt"
         wrap_state.write_text("0", encoding="utf-8")
         z3_wrap = tmp / "z3_min_unknown.sh"
@@ -13683,134 +13909,28 @@ def test_verify_v2_phase4_protocol_lean(sidra: str, runtime: str, z3_bin: str) -
         r_min = run([sidra, "verify", "--no-project", "--protocol", "--steps", "6", "--json", "--no-cache", "--solver", str(z3_wrap), str(min_proto)])
         assert r_min.returncode == 1, (r_min.stdout, r_min.stderr)
         d_min = json.loads(r_min.stdout)
-        assert d_min["obligations"][0]["verdict"] == "refuted", d_min
-        assert d_min["counterexample_is_minimal"] is False, d_min
+        assert d_min["obligations"][0]["verdict"] == "refuted" and d_min["counterexample_is_minimal"] is False, d_min
 
-        # ------------------------------------------------------------------
-        # 4A-11 (R2 P1-1): Sequential `requires` short-circuiting must match `&&`
-        # ------------------------------------------------------------------
-        seq_req = tmp / "proto_r2_p1_1_seq_req.sdr"
-        seq_req.write_text(
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_div(s: Int): Int\n"
-            "    requires s != 0\n"
-            "    requires 1 / s != 0\n"
-            "= s\n"
-            "def protocolInvariant(s: Int): Bool = s == 0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        rsr = run([sidra, "verify", "--no-project", "--protocol", "--no-vacuity", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_req)])
-        assert rsr.returncode == 0, (rsr.stdout, rsr.stderr)
-        dsr = json.loads(rsr.stdout)
-        assert dsr["ok"] is True and dsr["obligations"][0]["reason"] == "protocol_proved_bounded", dsr
+        ec, dsr = p4_res["seq_req"]
+        assert ec == 0 and dsr["ok"] is True and dsr["obligations"][0]["reason"] == "protocol_proved_bounded", dsr
 
-        # R3 P1 (Part 4A): Conditional record field in first `requires` + `1 / s != 0` in second `requires`
-        # must NOT let later guard's `gok = false` relax the first guard's field equality!
-        seq_rec_split = tmp / "proto_r3_p1_record_split.sdr"
-        seq_rec_split.write_text(
-            "data Gate { enabled: Bool }\n"
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_div(s: Int): Int\n"
-            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled\n"
-            "    requires 1 / s != 0\n"
-            "= s\n"
-            "def protocolInvariant(s: Int): Bool = s == 0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        seq_rec_joined = tmp / "proto_r3_p1_record_joined.sdr"
-        seq_rec_joined.write_text(
-            "data Gate { enabled: Bool }\n"
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_div(s: Int): Int\n"
-            "    requires (if (s == 0) Gate { enabled: false } else Gate { enabled: true }).enabled && 1 / s != 0\n"
-            "= s\n"
-            "def protocolInvariant(s: Int): Bool = s == 0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        for tag, pf in (("split", seq_rec_split), ("joined", seq_rec_joined)):
-            rrec = run([sidra, "verify", "--no-project", "--protocol", "--no-vacuity", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(pf)])
-            assert rrec.returncode == 0, (tag, rrec.stdout, rrec.stderr)
-            drec = json.loads(rrec.stdout)
-            assert drec["ok"] is True and drec["obligations"][0]["reason"] == "protocol_proved_bounded", (tag, drec)
+        for tag in ("seq_rec_split", "seq_rec_joined"):
+            ec, drec = p4_res[tag]
+            assert ec == 0 and drec["ok"] is True and drec["obligations"][0]["reason"] == "protocol_proved_bounded", (tag, drec)
 
-        # Reachable guard division-by-zero control must STILL be caught!
-        seq_rec_live_div = tmp / "proto_r3_p1_record_live_div.sdr"
-        seq_rec_live_div.write_text(
-            "data Gate { enabled: Bool }\n"
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_div(s: Int): Int\n"
-            "    requires (if (s == 0) Gate { enabled: true } else Gate { enabled: false }).enabled\n"
-            "    requires 1 / s != 0\n"
-            "= s\n"
-            "def protocolInvariant(s: Int): Bool = s == 0\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        rlive = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(seq_rec_live_div)])
-        assert rlive.returncode == 1, (rlive.stdout, rlive.stderr)
-        dlive = json.loads(rlive.stdout)
-        assert dlive["obligations"][0]["reason"] == "protocol_guard_error" and "div_by_zero" in dlive["obligations"][0]["message"], dlive
+        ec, dlive = p4_res["seq_rec_live"]
+        assert ec == 1 and dlive["obligations"][0]["reason"] == "protocol_guard_error" and "div_by_zero" in dlive["obligations"][0]["message"], dlive
 
-        # ------------------------------------------------------------------
-        # 4A-12 (R2 P2-1): Error detail must report ACTUAL failing obligation
-        # ------------------------------------------------------------------
-        err_det = tmp / "proto_r2_p2_1_detail.sdr"
-        err_det.write_text(
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_bad(s: Int): Int = {\n"
-            "    assert(s == 0);\n"
-            "    1 / s\n"
-            "}\n"
-            "def protocolInvariant(s: Int): Bool = true\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        red = run([sidra, "verify", "--no-project", "--protocol", "--steps", "1", "--json", "--no-cache", "--solver", z3_bin, str(err_det)])
-        assert red.returncode == 1, (red.stdout, red.stderr)
-        ded = json.loads(red.stdout)
-        assert ded["obligations"][0]["reason"] == "protocol_step_error", ded
-        assert "div_by_zero" in ded["obligations"][0]["message"], ded
+        ec, ded = p4_res["err_det"]
+        assert ec == 1 and ded["obligations"][0]["reason"] == "protocol_step_error" and "div_by_zero" in ded["obligations"][0]["message"], ded
 
-        # ------------------------------------------------------------------
-        # 4A-13 (R2 P2-2): Hint must NOT reference missing repro_snippet / trace
-        # ------------------------------------------------------------------
-        init_err = tmp / "proto_r2_p2_2_init_err.sdr"
-        init_err.write_text(
-            "def protocolInit(): Int = { assert(false); 0 }\n"
-            "def protocolStep_noop(s: Int): Int = s\n"
-            "def protocolInvariant(s: Int): Bool = true\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        rie = run([sidra, "verify", "--no-project", "--protocol", "--steps", "0", "--json", "--no-cache", "--solver", z3_bin, str(init_err)])
-        assert rie.returncode == 1, (rie.stdout, rie.stderr)
-        die = json.loads(rie.stdout)
-        assert die["obligations"][0]["reason"] == "protocol_init_error", die
+        ec, die = p4_res["init_err"]
+        assert ec == 1 and die["obligations"][0]["reason"] == "protocol_init_error", die
         assert "repro_snippet" not in die and "repro_snippet" not in die["obligations"][0]["hint"], die
         assert "protocol_counterexample" not in die and "protocol_counterexample" not in die["obligations"][0]["hint"], die
 
-        inv_err = tmp / "proto_r2_p2_2_inv_err.sdr"
-        inv_err.write_text(
-            "def protocolInit(): Int = 0\n"
-            "def protocolStep_noop(s: Int): Int = s\n"
-            "def protocolInvariant(s: Int): Bool = { assert(false); true }\n"
-            "def main(): Void = ()\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        rinve = run([sidra, "verify", "--no-project", "--protocol", "--steps", "0", "--json", "--no-cache", "--solver", z3_bin, str(inv_err)])
-        assert rinve.returncode == 1, (rinve.stdout, rinve.stderr)
-        dinve = json.loads(rinve.stdout)
-        assert dinve["obligations"][0]["reason"] == "protocol_invariant_error", dinve
+        ec, dinve = p4_res["inv_err"]
+        assert ec == 1 and dinve["obligations"][0]["reason"] == "protocol_invariant_error", dinve
         assert "repro_snippet" not in dinve and "repro_snippet" not in dinve["obligations"][0]["hint"], dinve
 
     print("PASS [verify_v2_phase4_protocol_lean]: --protocol BMC + shortest trace + repro_snippet verified")
@@ -13821,19 +13941,46 @@ def test_verify_v3_auto_infer(sidra: str, runtime: str, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_verify_v3_") as td:
         tmp = Path(td)
 
-        def verify_json(name: str, src: str, extra_args: list[str] | None = None) -> tuple[subprocess.CompletedProcess[str], dict]:
-            p = tmp / f"{name}.sdr"
-            p.write_text(src, encoding="utf-8", newline="\n")
-            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
-            if extra_args:
-                cmd.extend(extra_args)
-            cmd.append(str(p))
-            r = run(cmd)
-            assert r.stdout.strip().startswith("{"), (name, r.returncode, r.stdout, r.stderr)
-            return r, json.loads(r.stdout)
+        def diamond_src(pub_prefix: str) -> str:
+            return f"""
+{pub_prefix}def h0(x: Int): Int = if (x < 0) 0 else x
+{pub_prefix}def h1(x: Int): Int = {{ let v = h0(x); if (v > 100) 100 else v }}
+{pub_prefix}def h2(x: Int): Int = h1(x) + h1(x + 1)
+{pub_prefix}def h3(x: Int): Int = h2(x) + h2(x + 2)
+{pub_prefix}def h4(x: Int): Int = h3(x) + h3(x + 3)
+{pub_prefix}def h5(x: Int): Int = h4(x) + h4(x + 4)
+{pub_prefix}def h6(x: Int): Int = h5(x) + h5(x + 5)
+{pub_prefix}def h7(x: Int): Int = h6(x) + h6(x + 6)
+{pub_prefix}def h8(x: Int): Int = h7(x) + h7(x + 7)
+{pub_prefix}def h9(x: Int): Int = h8(x) + h8(x + 8)
+{pub_prefix}def h10(x: Int): Int = h9(x) + h9(x + 9)
+verified def useDiamond(arr: ImmArray Int, x: Int): Int
+    requires immArrayLen(arr) > 51200
+= immArrayGet(arr, h10(x))
+def main(): Void = ()
+"""
 
-        # 1. Increasing loop (k=1), omitting invariant/decreases, proves bounds + post-loop @i == n
-        r, d = verify_json("loop_inc", """
+        sum_up_to_src = """
+verified def sumUpTo(n: Int): Int
+    requires n >= 0 && n <= 1000
+    ensures res -> res == n * (n + 1) / 2
+= {
+    let i = cell 0;
+    let acc = cell 0;
+    while (@i <= n)
+        invariant @acc == @i * (@i - 1) / 2
+    {
+        acc <- @acc + @i;
+        i <- @i + 1
+    };
+    @acc
+}
+def main(): Void = ()
+"""
+        (tmp / "loop_sum_up_to.sdr").write_text(sum_up_to_src, encoding="utf-8", newline="\n")
+
+        v3_cases: list[tuple[str, str]] = [
+            ("loop_inc", """
 verified def sumArr(arr: ImmArray Int): Int = {
     let n = immArrayLen(arr);
     let i = cell 0;
@@ -13855,11 +14002,8 @@ verified def countToN(n: Int): Int
     @i
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, (r.stdout, r.stderr)
-
-        # 2. Decreasing loop (k=1), omitting invariant/decreases
-        r, d = verify_json("loop_dec", """
+"""),
+            ("loop_dec", """
 verified def sumArrRev(arr: ImmArray Int): Int = {
     let n = immArrayLen(arr);
     let i = cell (n - 1);
@@ -13871,11 +14015,8 @@ verified def sumArrRev(arr: ImmArray Int): Int = {
     @acc
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, (r.stdout, r.stderr)
-
-        # 3. Stride k > 1 loop (bounded to avoid BV64 wraparound)
-        r, d = verify_json("loop_stride2", """
+"""),
+            ("loop_stride2", """
 verified def sumEvenIdx(arr: ImmArray Int): Int
     requires immArrayLen(arr) <= 1000
 = {
@@ -13889,11 +14030,8 @@ verified def sumEvenIdx(arr: ImmArray Int): Int
     @acc
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, (r.stdout, r.stderr)
-
-        # 4. Zero-trip loop (start may exceed array length), conjunct condition, continue, nested loops
-        r, d = verify_json("loop_shapes", """
+"""),
+            ("loop_shapes", """
 verified def zeroTrip(arr: ImmArray Int, start: Int): Int
     requires start >= 0
 = {
@@ -13938,31 +14076,9 @@ verified def nestedSum(arr: ImmArray Int): Int = {
     @acc
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and d["proved"] >= 6, (r.stdout, r.stderr)
-
-        # 5. Mixed hand-written business invariant (omits @i range and decreases)
-        r, d = verify_json("loop_sum_up_to", """
-verified def sumUpTo(n: Int): Int
-    requires n >= 0 && n <= 1000
-    ensures res -> res == n * (n + 1) / 2
-= {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i <= n)
-        invariant @acc == @i * (@i - 1) / 2
-    {
-        acc <- @acc + @i;
-        i <- @i + 1
-    };
-    @acc
-}
-def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, (r.stdout, r.stderr)
-
-        # 6. Counterexamples: off-by-one `<= n`, reversed step with `decreases`, non-induction cell not over-assumed
-        r, d = verify_json("loop_oob", """
+"""),
+            ("loop_sum_up_to", sum_up_to_src),
+            ("loop_oob", """
 verified def sumOob(arr: ImmArray Int): Int
     requires immArrayLen(arr) <= 1000
 = {
@@ -13976,10 +14092,8 @@ verified def sumOob(arr: ImmArray Int): Int
     @acc
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        r, d = verify_json("loop_wrong_dir", """
+"""),
+            ("loop_wrong_dir", """
 verified def wrongDir(n: Int): Int
     requires n >= 0
 = {
@@ -13992,10 +14106,8 @@ verified def wrongDir(n: Int): Int
     @i
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "decreases" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        r, d = verify_json("loop_non_ind_not_overassumed", """
+"""),
+            ("loop_non_ind_not_overassumed", """
 verified def findFirst(arr: ImmArray Int, target: Int): Int
     ensures res -> res >= -1 && res < immArrayLen(arr)
 = {
@@ -14011,11 +14123,8 @@ verified def findFirst(arr: ImmArray Int, target: Int): Int
     @found
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        # 7. Non-regression: aliased / non-monotonic / unbounded stride loops safely discard unprovable candidates
-        r, d = verify_json("loop_non_regression", """
+"""),
+            ("loop_non_regression", """
 verified def aliasLoop(n: Int): Int
     requires n >= 0
 = {
@@ -14046,11 +14155,8 @@ verified def unboundedStride2(n: Int): Int
     @i
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, (r.stdout, r.stderr)
-
-        # 8. Private helper auto-summaries (multi-layer clamp chain, mod/mask helpers, buggy clamp refuted, out-of-domain guard)
-        r, d = verify_json("priv_clamp_chain", """
+"""),
+            ("priv_clamp_chain", """
 def myMin(a: Int, b: Int): Int = if (a <= b) a else b
 def myMax(a: Int, b: Int): Int = if (a >= b) a else b
 def myClamp(x: Int, lo: Int, hi: Int): Int
@@ -14072,10 +14178,8 @@ verified def safeGet(arr: ImmArray Int, x: Int): Int
     immArrayGet(arr, idx) + immArrayGet(arr, bucket(x)) + immArrayGet(arr, masked(x))
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and d["proved"] >= 4, (r.stdout, r.stderr)
-
-        r, d = verify_json("priv_clamp_bug", """
+"""),
+            ("priv_clamp_bug", """
 def clampBug(x: Int, lo: Int, hi: Int): Int
     requires lo <= hi
 = if (x < lo) x else if (x > hi) hi else x
@@ -14089,10 +14193,8 @@ verified def useClampBug(arr: ImmArray Int, x: Int): Int
     requires immArrayLen(arr) > 0
 = immArrayGet(arr, wrapBug2(x, immArrayLen(arr) - 1))
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        r, d = verify_json("priv_out_of_domain", """
+"""),
+            ("priv_out_of_domain", """
 def myClamp(x: Int, lo: Int, hi: Int): Int
     requires lo <= hi
 = if (x < lo) lo else if (x > hi) hi else x
@@ -14100,44 +14202,10 @@ verified def callerInEns(x: Int): Int
     ensures myClamp(x, 10, 0) >= 10 && myClamp(x, 10, 0) <= 0
 = 0
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        # 9. Deep diamond DAG: private helpers get Z3-proved summaries (proves), `pub` helpers do NOT!
-        def diamond_src(pub_prefix: str) -> str:
-            return f"""
-{pub_prefix}def h0(x: Int): Int = if (x < 0) 0 else x
-{pub_prefix}def h1(x: Int): Int = {{ let v = h0(x); if (v > 100) 100 else v }}
-{pub_prefix}def h2(x: Int): Int = h1(x) + h1(x + 1)
-{pub_prefix}def h3(x: Int): Int = h2(x) + h2(x + 2)
-{pub_prefix}def h4(x: Int): Int = h3(x) + h3(x + 3)
-{pub_prefix}def h5(x: Int): Int = h4(x) + h4(x + 4)
-{pub_prefix}def h6(x: Int): Int = h5(x) + h5(x + 5)
-{pub_prefix}def h7(x: Int): Int = h6(x) + h6(x + 6)
-{pub_prefix}def h8(x: Int): Int = h7(x) + h7(x + 7)
-{pub_prefix}def h9(x: Int): Int = h8(x) + h8(x + 8)
-{pub_prefix}def h10(x: Int): Int = h9(x) + h9(x + 9)
-verified def useDiamond(arr: ImmArray Int, x: Int): Int
-    requires immArrayLen(arr) > 51200
-= immArrayGet(arr, h10(x))
-def main(): Void = ()
-"""
-        r_priv, d_priv = verify_json("priv_diamond", diamond_src(""))
-        assert r_priv.returncode == 0 and d_priv["ok"], (r_priv.stdout, r_priv.stderr)
-
-        r_pub, d_pub = verify_json("pub_diamond", diamond_src("pub "))
-        assert r_pub.returncode == 1 and not d_pub["ok"], (r_pub.stdout, r_pub.stderr)
-
-        det_outs = []
-        for jobs in ("1", "4"):
-            env = {**os.environ, "SIDRA_JOBS": jobs}
-            rj = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(tmp / "loop_sum_up_to.sdr")], env=env)
-            dj = json.loads(rj.stdout)
-            det_outs.append((dj["ok"], dj["proved"], dj["failed"], dj["unknown"]))
-        assert det_outs[0] == det_outs[1], det_outs
-
-        # 11. Round 1 P1-1: `requires` with precondition-bearing call must NOT shift/zip into `auto_summary`
-        r, d = verify_json("r1_p1_1_req_zip", """
+"""),
+            ("priv_diamond", diamond_src("")),
+            ("pub_diamond", diamond_src("pub ")),
+            ("r1_p1_1_req_zip", """
 def idPos(y: Int): Int
     requires y >= 0
     ensures r -> r >= 0
@@ -14149,11 +14217,8 @@ verified def badOob3(arr: ImmArray Int, x: Int, y: Int): Int
     requires immArrayLen(arr) > 0 && y >= 0
 = immArrayGet(arr, h1(x, y))
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        # 12. Round 1 P1-2: unproved `assert` & out-of-domain callee `ensures` must NOT produce auto-summaries
-        r, d = verify_json("r1_p1_2_assert", """
+"""),
+            ("r1_p1_2_assert", """
 def trustAssert(x: Int): Int = {
     assert(x >= 0);
     x
@@ -14163,10 +14228,8 @@ verified def badOob(arr: ImmArray Int, x: Int): Int
     requires immArrayLen(arr) > 0
 = immArrayGet(arr, wrapAssert(x))
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        r, d = verify_json("r1_p1_2_dead_callee", """
+"""),
+            ("r1_p1_2_dead_callee", """
 verified def dead(): Int
     requires false
     ensures r -> false
@@ -14180,11 +14243,8 @@ verified def badOob2(arr: ImmArray Int, x: Int): Int
     requires immArrayLen(arr) > 0
 = immArrayGet(arr, wrapDead(x))
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
-
-        # 14. Round 1 P2-1: loop body with unproved `assert(@i >= 0)` at `n == Int64.max` must NOT misreport proved
-        r, d = verify_json("r1_p2_1_loop_assert", """
+"""),
+            ("r1_p2_1_loop_assert", """
 verified def wrapLoop(n: Int): Int
     requires n >= 0
     ensures r -> r >= 0
@@ -14197,12 +14257,8 @@ verified def wrapLoop(n: Int): Int
     @i
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 1 and not d["ok"], d
-        assert not any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]), d
-
-        # 15. Round 1 Nit-3 boundary tests: Int64.max/min `<=`/`>=`, Int32 loop, `continue` without step
-        r, d = verify_json("r1_boundaries", """
+"""),
+            ("r1_boundaries", """
 verified def leMaxSafe(): Int = {
     let i = cell 0;
     let maxI = 9223372036854775807;
@@ -14240,8 +14296,60 @@ verified def continueNoStep(n: Int, flag: Bool): Int
     @i
 }
 def main(): Void = ()
-""")
-        assert r.returncode == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
+"""),
+        ]
+        jobs = [
+            {"id": cname, "file": str(tmp / f"{cname}.sdr"), "no_project": True, "no_cache": True,
+             "overlays": [{"path": str(tmp / f"{cname}.sdr"), "content": csrc}]}
+            for cname, csrc in v3_cases
+        ]
+        res = _run_verify_batch(sidra, z3_bin, jobs)
+
+        ec, d = res["loop_inc"]
+        assert ec == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, d
+        ec, d = res["loop_dec"]
+        assert ec == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, d
+        ec, d = res["loop_stride2"]
+        assert ec == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 2, d
+        ec, d = res["loop_shapes"]
+        assert ec == 0 and d["ok"] and d["proved"] >= 6, d
+        ec, d = res["loop_sum_up_to"]
+        assert ec == 0 and d["ok"] and any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]) and d["proved"] >= 4, d
+        ec, d = res["loop_oob"]
+        assert ec == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+        ec, d = res["loop_wrong_dir"]
+        assert ec == 1 and any(o["kind"] == "decreases" and o["verdict"] == "refuted" for o in d["obligations"]), d
+        ec, d = res["loop_non_ind_not_overassumed"]
+        assert ec == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
+        ec, d = res["loop_non_regression"]
+        assert ec == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
+        ec, d = res["priv_clamp_chain"]
+        assert ec == 0 and d["ok"] and d["proved"] >= 4, d
+        ec, d = res["priv_clamp_bug"]
+        assert ec == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), d
+        ec, d = res["priv_out_of_domain"]
+        assert ec == 1 and any(o["kind"] == "ensures" and o["verdict"] == "refuted" for o in d["obligations"]), d
+        ec, d = res["priv_diamond"]
+        assert ec == 0 and d["ok"], d
+        ec, d = res["pub_diamond"]
+        assert ec == 1 and not d["ok"], d
+
+        det_outs = []
+        for jobs_env in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs_env}
+            rj = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(tmp / "loop_sum_up_to.sdr")], env=env)
+            dj = json.loads(rj.stdout)
+            det_outs.append((dj["ok"], dj["proved"], dj["failed"], dj["unknown"]))
+        assert det_outs[0] == det_outs[1], det_outs
+
+        for bname in ("r1_p1_1_req_zip", "r1_p1_2_assert", "r1_p1_2_dead_callee"):
+            ec, d = res[bname]
+            assert ec == 1 and any(o["kind"] == "bounds" and o["verdict"] == "refuted" for o in d["obligations"]), (bname, d)
+        ec, d = res["r1_p2_1_loop_assert"]
+        assert ec == 1 and not d["ok"], d
+        assert not any(o["kind"] == "decreases" and o["verdict"] == "proved" for o in d["obligations"]), d
+        ec, d = res["r1_boundaries"]
+        assert ec == 0 and d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
         assert not any(o["fn"] == "continueNoStep" and o["kind"] == "decreases" for o in d["obligations"]), d
 
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
@@ -14717,34 +14825,12 @@ def main(): Void = ()
 
 def test_verify_v4b_protocol_power(sidra: str, runtime: str, z3_bin: str) -> None:
     """Wave V4-B regression tests:
-    1. k-induction (`--protocol --induction [--steps K]`):
-       - 1-induction proved to infinity (DualSlot, counter with invariant)
-       - 2-induction proved to infinity (alternating phase invariant where 1-induction fails)
-       - inductive step failed (weak invariant -> refuted + inductive_step_failed + failed_action + no repro_snippet)
-       - base case failed (real init bug -> refuted + protocol_invariant_violated + repro_snippet)
-       - `--steps 0 --induction` rejected cleanly
-    2. `Vec` and `Map` protocol states (direct and nested in record):
-       - NavStack (`Vec Int` direct & record field): push/pop BMC & 1-induction proved, conditional `if` push/stay,
-         unsafe `vecAt` caught as `protocol_step_error` / `inductive_step_failed`, violated length invariant caught
-       - KvState (`Map Int Int` direct & record field): insert/remove/clear BMC & 1-induction proved,
-         non-scalar `Map String Int` key fails closed as `unmodeled_protocol_state`
-       - Logic promotion automatically uses `QF_ABV` / `QF_AUFBV` / `QF_ABVFP` / `QF_AUFBVFP`
-    3. Action vacuity / reachability checking:
-       - `requires false` dead action caught as `vacuous_action` (both BMC and `--induction`)
-       - unreachable state guard caught as `vacuous_action`
-       - `--no-vacuity` allows intentionally disabled action
-       - reachable multi-step protocol passes vacuity check (declaration-order independent)
+    1. k-induction (`--protocol --induction [--steps K]`)
+    2. `Vec` and `Map` protocol states (direct and nested in record)
+    3. Action vacuity / reachability checking & R1/R2 regressions
     """
     with tempfile.TemporaryDirectory(prefix="sidra_v4b_") as tmpdir:
         tmp = Path(tmpdir)
-
-        def verify_proto(name: str, src: str, extra: list[str] | None = None) -> tuple[subprocess.CompletedProcess, dict]:
-            p = tmp / f"{name}.sdr"
-            p.write_text(src, encoding="utf-8", newline="\n")
-            cmd = [sidra, "verify", "--no-project", "--no-cache", "--protocol", "--json", "--solver", z3_bin, *(extra or []), str(p)]
-            r = run(cmd)
-            assert r.stdout.strip().startswith("{"), (cmd, r.returncode, r.stdout, r.stderr)
-            return r, json.loads(r.stdout)
 
         # --- 0. Help output & CLI validation ---
         r_help = run([sidra, "verify", "--help"])
@@ -14762,7 +14848,24 @@ def test_verify_v4b_protocol_power(sidra: str, runtime: str, z3_bin: str) -> Non
         r_k0 = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--steps", "0", "--solver", z3_bin, str(p_dummy)])
         assert r_k0.returncode != 0 and "must be >= 1" in (r_k0.stdout + r_k0.stderr), (r_k0.returncode, r_k0.stdout, r_k0.stderr)
 
-        # --- 1a. 1-induction proved to infinity (DualSlot, default K=1) ---
+        # Build all standard protocol & single-file verify jobs in one batch
+        v4b_jobs: list[dict] = []
+
+        def add_proto(name: str, src: str, extra: list[str] | None = None, write_disk: bool = False) -> None:
+            fp = tmp / f"{name}.sdr"
+            if write_disk:
+                fp.write_text(src, encoding="utf-8", newline="\n")
+            job: dict = {
+                "id": name,
+                "file": str(fp),
+                "no_project": True,
+                "no_cache": True,
+                "protocol": True,
+            }
+            if not write_disk:
+                job["overlays"] = [{"path": str(fp), "content": src}]
+            v4b_jobs.append(_apply_cli_flags_to_batch_job(job, extra or []))
+
         dual_src = """
 data DualSlot { a: Int, b: Int }
 def protocolInit(): DualSlot = DualSlot { a: 0, b: 2 }
@@ -14776,21 +14879,8 @@ def protocolInvariant(s: DualSlot): Bool =
     s.a >= 0 && s.b >= 0 && s.a + s.b == 2
 def main(): Void = ()
 """
-        r, d = verify_proto("ind1_dualslot", dual_src, ["--induction"])
-        assert r.returncode == 0 and d["ok"] is True and d["induction"] is True and d["induction_k"] == 1, d
-        assert d["vacuity_checked"] is True and d["vacuous_actions"] == [], d
-        assert d["obligations"][0]["reason"] == "protocol_proved_inductive", d
-        assert d["obligations"][0]["verdict"] == "proved", d
+        add_proto("ind1_dualslot", dual_src, ["--induction"], write_disk=True)
 
-        # Human-readable ∞ output check
-        r_txt = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--solver", z3_bin, str(tmp / "ind1_dualslot.sdr")])
-        assert r_txt.returncode == 0 and "VERIFIED PROTOCOL (INF)" in r_txt.stdout and "1-induction" in r_txt.stdout, (
-            r_txt.returncode, r_txt.stdout, r_txt.stderr
-        )
-
-        # --- 1b. 1-induction fails on weak invariant; 2-induction PROVES it to infinity! ---
-        # `s_0 = (a=2, bad=false)` satisfies `!bad` yet `tick(s_0) = (1, true)` fails 1-induction.
-        # For 2-induction, `s_1 = tick(s_0)` always has `a = 1`, so `s_2 = tick(s_1) = (1, false)`!
         k2_src = """
 data TwoStep { a: Int, bad: Bool }
 def protocolInit(): TwoStep = TwoStep { a: 0, bad: false }
@@ -14799,30 +14889,17 @@ def protocolStep_tick(s: TwoStep): TwoStep =
 def protocolInvariant(s: TwoStep): Bool = !s.bad
 def main(): Void = ()
 """
-        r1, d1 = verify_proto("ind2_fail_at_1", k2_src, ["--induction", "--steps", "1"])
-        assert r1.returncode == 1 and d1["ok"] is False and d1["induction_k"] == 1, d1
-        assert d1["obligations"][0]["reason"] == "inductive_step_failed", d1
-        assert d1["failed_action"] == "tick", d1
-        assert "repro_snippet" not in d1, d1
-        assert len(d1["protocol_counterexample"]) == 2, d1
+        add_proto("ind2_fail_at_1", k2_src, ["--induction", "--steps", "1"])
+        add_proto("ind2_pass_at_2", k2_src, ["--induction", "--steps", "2"])
 
-        r2, d2 = verify_proto("ind2_pass_at_2", k2_src, ["--induction", "--steps", "2"])
-        assert r2.returncode == 0 and d2["ok"] is True and d2["induction_k"] == 2, d2
-        assert d2["obligations"][0]["reason"] == "protocol_proved_inductive", d2
-
-        # --- 1c. Base case violation under `--induction` reports real `protocol_invariant_violated` + repro ---
         base_fail_src = """
 def protocolInit(): Int = 0
 def protocolStep_inc(s: Int): Int = s + 1
 def protocolInvariant(s: Int): Bool = s < 2
 def main(): Void = ()
 """
-        rb, db = verify_proto("ind_base_fail", base_fail_src, ["--induction", "--steps", "2"])
-        assert rb.returncode == 1 and db["ok"] is False, db
-        assert db["obligations"][0]["reason"] == "protocol_invariant_violated", db
-        assert len(db["protocol_counterexample"]) == 3 and "repro_snippet" in db, db
+        add_proto("ind_base_fail", base_fail_src, ["--induction", "--steps", "2"])
 
-        # --- 1d. Weak invariant on DualSlot fails 1-induction with concrete action ---
         weak_dual = """
 data DualSlot { a: Int, b: Int }
 def protocolInit(): DualSlot = DualSlot { a: 0, b: 2 }
@@ -14835,12 +14912,8 @@ def protocolStep_moveBtoA(s: DualSlot): DualSlot
 def protocolInvariant(s: DualSlot): Bool = s.a <= 2
 def main(): Void = ()
 """
-        rw, dw = verify_proto("ind_weak_dual", weak_dual, ["--induction"])
-        assert rw.returncode == 1 and dw["obligations"][0]["reason"] == "inductive_step_failed", dw
-        assert dw["failed_action"] == "moveBtoA", dw
-        assert "repro_snippet" not in dw, dw
+        add_proto("ind_weak_dual", weak_dual, ["--induction"])
 
-        # --- 2a. Direct `Vec Int` stack protocol: BMC & 1-induction proved ---
         vec_direct_src = """
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop}
 def protocolInit(): Vec Int = vecNew()
@@ -14857,17 +14930,9 @@ def protocolStep_pop(s: Vec Int): Vec Int
 def protocolInvariant(s: Vec Int): Bool = vecLen(s) >= 0
 def main(): Void = ()
 """
-        rvb, dvb = verify_proto("vec_direct_bmc", vec_direct_src, ["--steps", "4"])
-        assert rvb.returncode == 0 and dvb["ok"] is True, dvb
-        assert dvb["obligations"][0]["reason"] == "protocol_proved_bounded", dvb
-        assert dvb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dvb
+        add_proto("vec_direct_bmc", vec_direct_src, ["--steps", "4"])
+        add_proto("vec_direct_ind", vec_direct_src, ["--induction"])
 
-        rvi, dvi = verify_proto("vec_direct_ind", vec_direct_src, ["--induction"])
-        assert rvi.returncode == 0 and dvi["ok"] is True, dvi
-        assert dvi["obligations"][0]["reason"] == "protocol_proved_inductive", dvi
-        assert dvi["obligations"][0]["logic"] in ("QF_LIA", "QF_ABV", "QF_AUFBV"), dvi
-
-        # --- 2b. Record containing `Vec Int` (NavStack) with conditional `if` branch ---
         nav_src = """
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecPop}
 data NavState { stack: Vec Int, depth: Int }
@@ -14887,15 +14952,9 @@ def protocolStep_pop(s: NavState): NavState
 def protocolInvariant(s: NavState): Bool = vecLen(s.stack) == s.depth && s.depth >= 0
 def main(): Void = ()
 """
-        rnb, dnb = verify_proto("vec_nav_bmc", nav_src, ["--steps", "4"])
-        assert rnb.returncode == 0 and dnb["ok"] is True, dnb
-        assert dnb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dnb
+        add_proto("vec_nav_bmc", nav_src, ["--steps", "4"])
+        add_proto("vec_nav_ind", nav_src, ["--induction"])
 
-        rni, dni = verify_proto("vec_nav_ind", nav_src, ["--induction"])
-        assert rni.returncode == 0 and dni["ok"] is True, dni
-        assert dni["obligations"][0]["reason"] == "protocol_proved_inductive", dni
-
-        # --- 2c. `Vec Int` safety / invariant violation caught ---
         nav_bug_src = """
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt}
 data NavState { stack: Vec Int, depth: Int }
@@ -14911,12 +14970,8 @@ def protocolStep_peekBad(s: NavState): NavState = {
 def protocolInvariant(s: NavState): Bool = vecLen(s.stack) == s.depth
 def main(): Void = ()
 """
-        rnbu, dnbu = verify_proto("vec_nav_oob", nav_bug_src, ["--steps", "3"])
-        assert rnbu.returncode == 1 and dnbu["ok"] is False, dnbu
-        assert dnbu["obligations"][0]["reason"] == "protocol_step_error", dnbu
-        assert "Vec(len=0)" in json.dumps(dnbu["protocol_counterexample"]) or '"len": "0"' in json.dumps(dnbu["protocol_counterexample"]), dnbu
+        add_proto("vec_nav_oob", nav_bug_src, ["--steps", "3"])
 
-        # --- 2d. `Vec Int` violated bounded invariant ---
         vec_inv_bug_src = """
 use std.vec.{Vec, vecNew, vecLen, vecPush}
 def protocolInit(): Vec Int = vecNew()
@@ -14927,20 +14982,8 @@ def protocolStep_push(s: Vec Int, x: Int): Vec Int = {
 def protocolInvariant(s: Vec Int): Bool = vecLen(s) < 2
 def main(): Void = ()
 """
-        rvib, dvib = verify_proto("vec_inv_bug", vec_inv_bug_src, ["--steps", "4"])
-        assert rvib.returncode == 1 and dvib["ok"] is False, dvib
-        assert dvib["obligations"][0]["reason"] == "protocol_invariant_violated", dvib
-        assert len(dvib["protocol_counterexample"]) == 3, dvib
-        assert dvib["protocol_counterexample"][2]["state"] == {"kind": "Vec", "len": "2"}, dvib
-        # Runnable repro_snippet works verbatim even for Vec states!
-        vec_repro_file = tmp / "vec_inv_bug_repro.sdr"
-        vec_repro_file.write_text(vec_inv_bug_src.replace("def main(): Void = ()", "") + "\n" + dvib["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
-        rv_repro = run([sidra, "run", "--no-project", "--no-cache", str(vec_repro_file)])
-        assert rv_repro.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rv_repro.stdout, (
-            rv_repro.returncode, rv_repro.stdout, rv_repro.stderr
-        )
+        add_proto("vec_inv_bug", vec_inv_bug_src, ["--steps", "4"])
 
-        # --- 2e. `Map Int Int` state protocol (record field): put/remove/len ---
         map_src = """
 use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
 data KvState { entries: Map Int Int, count: Int }
@@ -14961,15 +15004,9 @@ def protocolStep_del(s: KvState, k: Int): KvState
 def protocolInvariant(s: KvState): Bool = mapLen(s.entries) == s.count && s.count >= 0
 def main(): Void = ()
 """
-        rmb, dmb = verify_proto("map_kv_bmc", map_src, ["--steps", "4"])
-        assert rmb.returncode == 0 and dmb["ok"] is True, dmb
-        assert dmb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dmb
+        add_proto("map_kv_bmc", map_src, ["--steps", "4"])
+        add_proto("map_kv_ind", map_src, ["--induction"])
 
-        rmi, dmi = verify_proto("map_kv_ind", map_src, ["--induction"])
-        assert rmi.returncode == 0 and dmi["ok"] is True, dmi
-        assert dmi["obligations"][0]["reason"] == "protocol_proved_inductive", dmi
-
-        # --- 2f. `Map String Int` key is modeled; `Map Float Int` still fails closed ---
         map_str_src = """
 use std.map.{Map, mapNew, mapLen}
 def protocolInit(): Map String Int = mapNew()
@@ -14977,8 +15014,8 @@ def protocolStep_noop(s: Map String Int): Map String Int = s
 def protocolInvariant(s: Map String Int): Bool = mapLen(s) >= 0
 def main(): Void = ()
 """
-        rms, dms = verify_proto("map_str_key", map_str_src, ["--steps", "2"])
-        assert rms.returncode == 0 and dms["ok"] is True, dms
+        add_proto("map_str_key", map_str_src, ["--steps", "2"])
+
         map_flt_src = """
 use std.map.{Map, mapNew, mapLen}
 use std.hash.Hash
@@ -14988,11 +15025,8 @@ def protocolStep_noop(s: Map Float Int): Map Float Int = s
 def protocolInvariant(s: Map Float Int): Bool = mapLen(s) >= 0
 def main(): Void = ()
 """
-        rmf0, dmf0 = verify_proto("map_flt_key", map_flt_src, ["--steps", "2"])
-        assert rmf0.returncode == 1 and dmf0["ok"] is False, dmf0
-        assert dmf0["obligations"][0]["reason"] == "unmodeled_protocol_state", dmf0
+        add_proto("map_flt_key", map_flt_src, ["--steps", "2"])
 
-        # --- 2g. Direct `Map Int Int` with `mapClear` + `Vec` BMC runnable `repro_snippet` ---
         map_direct_src = """
 use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapClear}
 def protocolInit(): Map Int Int = mapNew()
@@ -15009,11 +15043,8 @@ def protocolStep_clear(s: Map Int Int): Map Int Int = {
 def protocolInvariant(s: Map Int Int): Bool = mapLen(s) >= 0
 def main(): Void = ()
 """
-        rmd, dmd = verify_proto("map_direct_ind", map_direct_src, ["--induction"])
-        assert rmd.returncode == 0 and dmd["ok"] is True, dmd
-        assert dmd["obligations"][0]["reason"] == "protocol_proved_inductive", dmd
+        add_proto("map_direct_ind", map_direct_src, ["--induction"])
 
-        # --- 3a. Vacuity catches `requires false` dead action in BOTH BMC and `--induction` ---
         dead_src = """
 def protocolInit(): Int = 0
 def protocolStep_inc(s: Int): Int
@@ -15025,101 +15056,10 @@ def protocolStep_dead(s: Int): Int
 def protocolInvariant(s: Int): Bool = s >= 0 && s <= 100
 def main(): Void = ()
 """
-        rd_bmc, dd_bmc = verify_proto("vac_dead_bmc", dead_src, ["--steps", "4"])
-        assert rd_bmc.returncode == 1 and dd_bmc["ok"] is False, dd_bmc
-        assert dd_bmc["vacuity_checked"] is True and dd_bmc["vacuous_actions"] == ["dead"], dd_bmc
-        assert dd_bmc["obligations"][0]["reason"] == "vacuous_action", dd_bmc
-        assert "within 4 step(s)" in dd_bmc["obligations"][0]["message"], dd_bmc
+        add_proto("vac_dead_bmc", dead_src, ["--steps", "4"])
+        add_proto("vac_dead_ind", dead_src, ["--induction"])
+        add_proto("vac_dead_novac", dead_src, ["--induction", "--no-vacuity"])
 
-        rd_ind, dd_ind = verify_proto("vac_dead_ind", dead_src, ["--induction"])
-        assert rd_ind.returncode == 1 and dd_ind["ok"] is False, dd_ind
-        assert dd_ind["vacuity_checked"] is True and dd_ind["vacuous_actions"] == ["dead"], dd_ind
-        assert dd_ind["obligations"][0]["reason"] == "vacuous_action", dd_ind
-        assert "within 6 step(s)" in dd_ind["obligations"][0]["message"], dd_ind
-
-        # Regression: an action returning `unknown` at depth 1 must NOT be dropped on escalation
-        # and the final report must reflect both the action name and the actual escalated bound (6).
-        if os.name == "posix":
-            unk_wrapper = tmp / "z3_unk_depth1"
-            unk_wrapper.write_text(
-                f"""#!/bin/sh
-out=$({json.dumps(z3_bin)} "$@")
-rc=$?
-smt_file=""
-for a in "$@"; do smt_file="$a"; done
-if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file" && ! grep -q "v_proto_act_1" "$smt_file"; then
-    printf '%s\\n' "$out" | awk '
-        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
-        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
-        {{ print }}
-    '
-else
-    printf '%s\\n' "$out"
-fi
-exit $rc
-""",
-                encoding="utf-8",
-                newline="\n",
-            )
-            unk_wrapper.chmod(0o755)
-            p_unk = tmp / "vac_dead_unk_retry.sdr"
-            p_unk.write_text(dead_src, encoding="utf-8", newline="\n")
-            ru_retry = run([
-                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
-                "--json", "--solver", str(unk_wrapper), str(p_unk),
-            ])
-            assert ru_retry.returncode == 1, (ru_retry.stdout, ru_retry.stderr)
-            du_retry = json.loads(ru_retry.stdout)
-            assert du_retry["ok"] is False and du_retry["vacuity_checked"] is True, du_retry
-            assert du_retry["vacuous_actions"] == ["dead"], du_retry
-            assert du_retry["obligations"][0]["reason"] == "vacuous_action", du_retry
-            assert "within 6 step(s)" in du_retry["obligations"][0]["message"], du_retry
-
-            # If a depth-1 `unknown` persists at the final bound while no action is `unsat`,
-            # the report must preserve `vacuity_check_unknown` (never falsely pass).
-            unk_all_wrapper = tmp / "z3_unk_all_vac"
-            unk_all_wrapper.write_text(
-                f"""#!/bin/sh
-out=$({json.dumps(z3_bin)} "$@")
-rc=$?
-smt_file=""
-for a in "$@"; do smt_file="$a"; done
-if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file"; then
-    printf '%s\\n' "$out" | awk '
-        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
-        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
-        {{ print }}
-    '
-elif [ -f "$smt_file" ] && grep -q "v_proto_init_err_0" "$smt_file" && grep -q "v_proto_act_1" "$smt_file"; then
-    printf 'unknown\\n'
-else
-    printf '%s\\n' "$out"
-fi
-exit $rc
-""",
-                encoding="utf-8",
-                newline="\n",
-            )
-            unk_all_wrapper.chmod(0o755)
-            p_unk_all = tmp / "vac_dead_unk_persist.sdr"
-            p_unk_all.write_text(dead_src, encoding="utf-8", newline="\n")
-            ru_persist = run([
-                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
-                "--json", "--solver", str(unk_all_wrapper), str(p_unk_all),
-            ])
-            assert ru_persist.returncode == 1, (ru_persist.stdout, ru_persist.stderr)
-            du_persist = json.loads(ru_persist.stdout)
-            assert du_persist["ok"] is False and du_persist["vacuity_checked"] is True, du_persist
-            assert du_persist["obligations"][0]["reason"] == "vacuity_check_unknown", du_persist
-            assert "dead" in du_persist["obligations"][0]["message"], du_persist
-
-        # `--no-vacuity` allows intentionally disabled action
-        rd_nv, dd_nv = verify_proto("vac_dead_novac", dead_src, ["--induction", "--no-vacuity"])
-        assert rd_nv.returncode == 0 and dd_nv["ok"] is True, dd_nv
-        assert dd_nv["vacuity_checked"] is False and dd_nv["vacuous_actions"] == [], dd_nv
-        assert dd_nv["obligations"][0]["reason"] == "protocol_proved_inductive", dd_nv
-
-        # --- 3b. Vacuity catches unreachable state guard ---
         unreach_src = """
 def protocolInit(): Int = 0
 def protocolStep_inc(s: Int): Int
@@ -15131,12 +15071,8 @@ def protocolStep_never(s: Int): Int
 def protocolInvariant(s: Int): Bool = s >= 0 && s <= 2
 def main(): Void = ()
 """
-        ru, du = verify_proto("vac_unreach", unreach_src, ["--steps", "4"])
-        assert ru.returncode == 1 and du["vacuous_actions"] == ["never"], du
-        assert du["obligations"][0]["reason"] == "vacuous_action", du
-        assert "within 4 step(s)" in du["obligations"][0]["message"], du
+        add_proto("vac_unreach", unreach_src, ["--steps", "4"])
 
-        # --- 3c. Round 1 Nit: declaration-order independence for vacuity ---
         dead_swapped = """
 def protocolInit(): Int = 0
 def protocolStep_dead(s: Int): Int
@@ -15148,12 +15084,9 @@ def protocolStep_inc(s: Int): Int
 def protocolInvariant(s: Int): Bool = s >= 0 && s <= 100
 def main(): Void = ()
 """
-        rd_sw, dd_sw = verify_proto("vac_dead_swapped", dead_swapped, ["--steps", "4"])
-        assert rd_sw.returncode == 1 and dd_sw["vacuous_actions"] == dd_bmc["vacuous_actions"], (dd_sw, dd_bmc)
-        assert dd_sw["obligations"][0]["reason"] == dd_bmc["obligations"][0]["reason"], dd_sw
+        add_proto("vac_dead_swapped", dead_swapped, ["--steps", "4"])
 
-        # --- 4a. Round 1 P1-1: aliased Vec/Map state fields MUST fail closed (BMC & induction) ---
-        for aname, asrc, asteps in [
+        alias_specs = [
             ("vec_alias", """
 use std.vec.{Vec, vecNew, vecLen, vecPush}
 data State { a: Vec Int, b: Vec Int }
@@ -15199,13 +15132,11 @@ def protocolStep_tick(s: State): State
 def protocolInvariant(s: State): Bool = vecLen(s.b) == 0
 def main(): Void = ()
 """, "2"),
-        ]:
+        ]
+        for aname, asrc, asteps in alias_specs:
             for mode_args in (["--steps", asteps], ["--induction", "--steps", asteps]):
-                ra, da = verify_proto(f"r1_p1_1_{aname}_{asteps}_{int('--induction' in mode_args)}", asrc, mode_args)
-                assert ra.returncode == 1 and da["ok"] is False, (aname, mode_args, da)
-                assert "aliased" in da["obligations"][0]["message"], (aname, mode_args, da)
+                add_proto(f"r1_p1_1_{aname}_{asteps}_{int('--induction' in mode_args)}", asrc, mode_args)
 
-        # --- 4b. Round 1 P1-2: `mapWithCapacity` upper bound (805306368) enforced in verify & protocol ---
         bad_cap_proto = """
 use std.map.{Map, mapNew, mapLen, mapWithCapacity}
 def protocolInit(): Map Int Int = mapNew()
@@ -15214,29 +15145,24 @@ def protocolInvariant(s: Map Int Int): Bool = mapLen(s) == 0
 def main(): Void = ()
 """
         for mode_args in (["--steps", "1"], ["--induction", "--steps", "1"]):
-            rc, dc = verify_proto(f"r1_p1_2_cap_{int('--induction' in mode_args)}", bad_cap_proto, mode_args)
-            assert rc.returncode == 1 and dc["ok"] is False, (mode_args, dc)
-            assert dc["obligations"][0]["reason"] in ("protocol_step_error", "inductive_step_failed"), (mode_args, dc)
-            assert "805306368" in dc["obligations"][0]["message"], (mode_args, dc)
+            add_proto(f"r1_p1_2_cap_{int('--induction' in mode_args)}", bad_cap_proto, mode_args)
 
-        ok_cap_single = tmp / "r1_p1_2_single.sdr"
-        ok_cap_single.write_text("""
+        ok_cap_fp = str(tmp / "r1_p1_2_single.sdr")
+        v4b_jobs.append({
+            "id": "r1_p1_2_single",
+            "file": ok_cap_fp,
+            "no_project": True,
+            "no_cache": True,
+            "overlays": [{"path": ok_cap_fp, "content": """
 use std.map.{Map, mapLen, mapWithCapacity}
 verified def badCap(): Int = mapLen(mapWithCapacity(805306369))
 verified def goodCap(): Int = mapLen(mapWithCapacity(16))
 verified def zeroCap(): Int = mapLen(mapWithCapacity(0))
 def main(): Void = ()
-""", encoding="utf-8", newline="\n")
-        rs_cap = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(ok_cap_single)])
-        assert rs_cap.returncode == 1, (rs_cap.stdout, rs_cap.stderr)
-        ds_cap = json.loads(rs_cap.stdout)
-        by_fn_cap = {o["fn"]: o for o in ds_cap["obligations"] if o["kind"] == "bounds"}
-        assert by_fn_cap["badCap"]["verdict"] == "refuted", ds_cap
-        assert by_fn_cap["goodCap"]["verdict"] == "proved", ds_cap
-        assert by_fn_cap["zeroCap"]["verdict"] == "proved", ds_cap
+"""}],
+        })
 
-        # --- 4c. Round 1 P2-1: Map cardinality consistency in inductive step ---
-        map_incons_src = """
+        add_proto("r1_p2_1_map_incons", """
 use std.map.{Map, mapNew, mapLen, mapContains}
 def protocolInit(): Map Int Int = mapNew()
 def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
@@ -15248,13 +15174,9 @@ def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
 }
 def protocolInvariant(s: Map Int Int): Bool = true
 def main(): Void = ()
-"""
-        rmi1, dmi1 = verify_proto("r1_p2_1_map_incons", map_incons_src, ["--induction"])
-        assert rmi1.returncode == 0 and dmi1["ok"] is True, dmi1
-        assert dmi1["obligations"][0]["reason"] == "protocol_proved_inductive", dmi1
+""", ["--induction"])
 
-        # Exact Bool key cardinality: Map Bool Int cannot have size > 2
-        map_bool_incons = """
+        add_proto("r1_p2_1_map_bool_incons", """
 use std.map.{Map, mapNew, mapLen}
 def protocolInit(): Map Bool Int = mapNew()
 def protocolStep_tick(s: Map Bool Int, divisor: Int): Map Bool Int = {
@@ -15266,12 +15188,9 @@ def protocolStep_tick(s: Map Bool Int, divisor: Int): Map Bool Int = {
 }
 def protocolInvariant(s: Map Bool Int): Bool = true
 def main(): Void = ()
-"""
-        rmbi, dmbi = verify_proto("r1_p2_1_map_bool_incons", map_bool_incons, ["--induction"])
-        assert rmbi.returncode == 0 and dmbi["ok"] is True, dmbi
+""", ["--induction"])
 
-        # Control: size == 2 with 2 distinct keys IS reachable in arbitrary state -> caught!
-        map_cons_bug = """
+        add_proto("r1_p2_1_map_cons_bug", """
 use std.map.{Map, mapNew, mapLen, mapContains}
 def protocolInit(): Map Int Int = mapNew()
 def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
@@ -15283,11 +15202,8 @@ def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
 }
 def protocolInvariant(s: Map Int Int): Bool = true
 def main(): Void = ()
-"""
-        rmcb, dmcb = verify_proto("r1_p2_1_map_cons_bug", map_cons_bug, ["--induction"])
-        assert rmcb.returncode == 1 and dmcb["obligations"][0]["reason"] == "inductive_step_failed", dmcb
+""", ["--induction"])
 
-        # --- 4d. Round 1 P2-2: Explicit `--steps K` in `--induction` is NOT widened ---
         exp_bound_src = """
 def protocolInit(): Int = 0
 def protocolStep_advance(s: Int): Int = 1
@@ -15297,14 +15213,290 @@ def protocolStep_finish(s: Int): Int
 def protocolInvariant(s: Int): Bool = s == 0 || s == 1
 def main(): Void = ()
 """
-        reb1, deb1 = verify_proto("r1_p2_2_explicit", exp_bound_src, ["--induction", "--steps", "1"])
-        assert reb1.returncode == 1 and deb1["vacuous_actions"] == ["finish"], deb1
-        assert deb1["obligations"][0]["reason"] == "vacuous_action", deb1
+        add_proto("r1_p2_2_explicit", exp_bound_src, ["--induction", "--steps", "1"])
+        add_proto("r1_p2_2_omitted", exp_bound_src, ["--induction"])
 
-        reb_def, deb_def = verify_proto("r1_p2_2_omitted", exp_bound_src, ["--induction"])
-        assert reb_def.returncode == 0 and deb_def["ok"] is True and deb_def["vacuous_actions"] == [], deb_def
+        add_proto("r2_p1_map_insert_full", """
+use std.map.{Map, mapNew, mapInsert}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_put(s: Map Int Int, k: Int): Map Int Int = {
+    mapInsert(s, k, 1);
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+""", ["--induction"])
 
-        # --- 4e. Round 1 P2-3 / Round 2 P2-2: Deep vacuity retry MUST actually inject shallow `unknown` and retry ---
+        add_proto("r2_p1_map_overwrite_full", """
+use std.map.{Map, mapNew, mapContains, mapInsert}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_overwrite(s: Map Int Int, k: Int): Map Int Int
+    requires mapContains(s, k)
+= {
+    mapInsert(s, k, 1);
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+""", ["--induction", "--no-vacuity"])
+
+        map_rem_card_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapRemove}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
+    let _ = mapRemove(s, 7);
+    if (mapLen(s) == 1 && mapContains(s, 0) && mapContains(s, 1)) {
+        let _ = 1 / divisor;
+        ()
+    } else ();
+    s
+}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+        for k_args in (["--induction", "--steps", "1"], ["--induction", "--steps", "2"]):
+            add_proto(f"r2_p2_1_map_rem_{k_args[-1]}", map_rem_card_src, k_args)
+
+        for cname, body_op in [
+            ("rem", "let _ = mapRemove(s, 7);"),
+            ("ins", "if (mapContains(s, 7) || mapLen(s) < 805306368) mapInsert(s, 7, 10) else ();"),
+            ("noop", "()"),
+        ]:
+            sym_card_src = f"""
+use std.map.{{Map, mapNew, mapLen, mapContains, mapRemove, mapInsert}}
+def protocolInit(): Map Int Int = mapNew()
+def protocolStep_tick(s: Map Int Int, x: Int, y: Int, divisor: Int): Map Int Int = {{
+    {body_op}
+    if (x != y && mapLen(s) == 1 && mapContains(s, x) && mapContains(s, y)) {{
+        let _ = 1 / divisor;
+        ()
+    }} else ();
+    s
+}}
+def protocolInvariant(s: Map Int Int): Bool = true
+def main(): Void = ()
+"""
+            for kv in ("2", "3"):
+                add_proto(f"final_p2_1_{cname}_k{kv}", sym_card_src, ["--induction", "--steps", kv])
+
+        for nm, isrc in [
+            ("imm_in_vec", """
+use std.vec.{Vec, vecNew, vecLen}
+def protocolInit(): Vec (ImmArray Int) = vecNew()
+def protocolStep_tick(s: Vec (ImmArray Int)): Vec (ImmArray Int) = s
+def protocolInvariant(s: Vec (ImmArray Int)): Bool = vecLen(s) == 0
+def main(): Void = ()
+"""),
+            ("imm_in_map", """
+use std.map.{Map, mapNew, mapLen}
+def protocolInit(): Map Int (ImmArray Int) = mapNew()
+def protocolStep_tick(s: Map Int (ImmArray Int)): Map Int (ImmArray Int) = s
+def protocolInvariant(s: Map Int (ImmArray Int)): Bool = mapLen(s) == 0
+def main(): Void = ()
+"""),
+        ]:
+            add_proto(f"r1_p2_4_{nm}", isrc, ["--induction"])
+
+        # Protocol `--fn` inductive-step action prioritization regression:
+        # Base case passes (`x == 0`, both broken actions require `x > 0`), so 1-induction reaches
+        # `runInductiveStep`:
+        # 1) `--fn badB` checks `badB` before alphabetically earlier `badA` -> `failed_action == "badB"`;
+        # 2) `--fn badA` checks `badA` first -> `failed_action == "badA"`;
+        # 3) `--fn good` checks healthy `good` first and STILL checks remaining actions -> catches `badA`!
+        prio_broken_src = """
+data PrioSt { x: Int }
+def protocolInit(): PrioSt = PrioSt { x: 0 }
+def protocolStep_badA(s: PrioSt): PrioSt
+    requires s.x > 0
+= PrioSt { x: -1 }
+def protocolStep_badB(s: PrioSt): PrioSt
+    requires s.x > 0
+= PrioSt { x: -2 }
+def protocolStep_good(s: PrioSt): PrioSt = PrioSt { x: s.x }
+def protocolInvariant(s: PrioSt): Bool = s.x >= 0
+def main(): Void = ()
+"""
+        add_proto("proto_fn_prio_badB", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "badB"])
+        add_proto("proto_fn_prio_badA", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "badA"])
+        add_proto("proto_fn_prio_sound_fallback", prio_broken_src, ["--induction", "--no-vacuity", "--fn", "good"])
+
+        v4b_res = _run_verify_batch(sidra, z3_bin, v4b_jobs, timeout=120)
+
+        ec, d = v4b_res["ind1_dualslot"]
+        assert ec == 0 and d["ok"] is True and d["induction"] is True and d["induction_k"] == 1, d
+        assert d["vacuity_checked"] is True and d["vacuous_actions"] == [], d
+        assert d["obligations"][0]["reason"] == "protocol_proved_inductive" and d["obligations"][0]["verdict"] == "proved", d
+
+        # Human-readable ∞ output check
+        r_txt = run([sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--solver", z3_bin, str(tmp / "ind1_dualslot.sdr")])
+        assert r_txt.returncode == 0 and "VERIFIED PROTOCOL (INF)" in r_txt.stdout and "1-induction" in r_txt.stdout, (
+            r_txt.returncode, r_txt.stdout, r_txt.stderr
+        )
+
+        ec, d1 = v4b_res["ind2_fail_at_1"]
+        assert ec == 1 and d1["ok"] is False and d1["induction_k"] == 1 and d1["obligations"][0]["reason"] == "inductive_step_failed", d1
+        assert d1["failed_action"] == "tick" and "repro_snippet" not in d1 and len(d1["protocol_counterexample"]) == 2, d1
+
+        ec, d2 = v4b_res["ind2_pass_at_2"]
+        assert ec == 0 and d2["ok"] is True and d2["induction_k"] == 2 and d2["obligations"][0]["reason"] == "protocol_proved_inductive", d2
+
+        ec, db = v4b_res["ind_base_fail"]
+        assert ec == 1 and db["ok"] is False and db["obligations"][0]["reason"] == "protocol_invariant_violated", db
+        assert len(db["protocol_counterexample"]) == 3 and "repro_snippet" in db, db
+
+        ec, dw = v4b_res["ind_weak_dual"]
+        assert ec == 1 and dw["obligations"][0]["reason"] == "inductive_step_failed" and dw["failed_action"] == "moveBtoA" and "repro_snippet" not in dw, dw
+
+        ec, dvb = v4b_res["vec_direct_bmc"]
+        assert ec == 0 and dvb["ok"] is True and dvb["obligations"][0]["reason"] == "protocol_proved_bounded" and dvb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dvb
+        ec, dvi = v4b_res["vec_direct_ind"]
+        assert ec == 0 and dvi["ok"] is True and dvi["obligations"][0]["reason"] == "protocol_proved_inductive" and dvi["obligations"][0]["logic"] in ("QF_LIA", "QF_ABV", "QF_AUFBV"), dvi
+
+        ec, dnb = v4b_res["vec_nav_bmc"]
+        assert ec == 0 and dnb["ok"] is True and dnb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dnb
+        ec, dni = v4b_res["vec_nav_ind"]
+        assert ec == 0 and dni["ok"] is True and dni["obligations"][0]["reason"] == "protocol_proved_inductive", dni
+
+        ec, dnbu = v4b_res["vec_nav_oob"]
+        assert ec == 1 and dnbu["ok"] is False and dnbu["obligations"][0]["reason"] == "protocol_step_error", dnbu
+        assert "Vec(len=0)" in json.dumps(dnbu["protocol_counterexample"]) or '"len": "0"' in json.dumps(dnbu["protocol_counterexample"]), dnbu
+
+        ec, dvib = v4b_res["vec_inv_bug"]
+        assert ec == 1 and dvib["ok"] is False and dvib["obligations"][0]["reason"] == "protocol_invariant_violated", dvib
+        assert len(dvib["protocol_counterexample"]) == 3 and dvib["protocol_counterexample"][2]["state"] == {"kind": "Vec", "len": "2"}, dvib
+        vec_repro_file = tmp / "vec_inv_bug_repro.sdr"
+        vec_repro_file.write_text(vec_inv_bug_src.replace("def main(): Void = ()", "") + "\n" + dvib["repro_snippet"] + "\n", encoding="utf-8", newline="\n")
+        rv_repro = run([sidra, "run", "--dev", "--no-project", "--no-cache", str(vec_repro_file)])
+        assert rv_repro.returncode == 0 and "REPRODUCED: protocolInvariant violated at step 2" in rv_repro.stdout, (
+            rv_repro.returncode, rv_repro.stdout, rv_repro.stderr
+        )
+
+        ec, dmb = v4b_res["map_kv_bmc"]
+        assert ec == 0 and dmb["ok"] is True and dmb["obligations"][0]["logic"] in ("QF_ABV", "QF_AUFBV"), dmb
+        ec, dmi = v4b_res["map_kv_ind"]
+        assert ec == 0 and dmi["ok"] is True and dmi["obligations"][0]["reason"] == "protocol_proved_inductive", dmi
+
+        ec, dms = v4b_res["map_str_key"]
+        assert ec == 0 and dms["ok"] is True, dms
+        ec, dmf0 = v4b_res["map_flt_key"]
+        assert ec == 1 and dmf0["ok"] is False and dmf0["obligations"][0]["reason"] == "unmodeled_protocol_state", dmf0
+        ec, dmd = v4b_res["map_direct_ind"]
+        assert ec == 0 and dmd["ok"] is True and dmd["obligations"][0]["reason"] == "protocol_proved_inductive", dmd
+
+        ec, dd_bmc = v4b_res["vac_dead_bmc"]
+        assert ec == 1 and dd_bmc["ok"] is False and dd_bmc["vacuity_checked"] is True and dd_bmc["vacuous_actions"] == ["dead"], dd_bmc
+        assert dd_bmc["obligations"][0]["reason"] == "vacuous_action" and "within 4 step(s)" in dd_bmc["obligations"][0]["message"], dd_bmc
+
+        ec, dd_ind = v4b_res["vac_dead_ind"]
+        assert ec == 1 and dd_ind["ok"] is False and dd_ind["vacuity_checked"] is True and dd_ind["vacuous_actions"] == ["dead"], dd_ind
+        assert dd_ind["obligations"][0]["reason"] == "vacuous_action" and "within 6 step(s)" in dd_ind["obligations"][0]["message"], dd_ind
+
+        if os.name == "posix":
+            unk_wrapper = tmp / "z3_unk_depth1"
+            unk_wrapper.write_text(
+                f"""#!/bin/sh
+out=$({json.dumps(z3_bin)} "$@")
+rc=$?
+smt_file=""
+for a in "$@"; do smt_file="$a"; done
+if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file" && ! grep -q "v_proto_act_1" "$smt_file"; then
+    printf '%s\\n' "$out" | awk '
+        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
+        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
+        {{ print }}
+    '
+else
+    printf '%s\\n' "$out"
+fi
+exit $rc
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            unk_wrapper.chmod(0o755)
+            p_unk = tmp / "vac_dead_unk_retry.sdr"
+            p_unk.write_text(dead_src, encoding="utf-8", newline="\n")
+            ru_retry = run([
+                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
+                "--json", "--solver", str(unk_wrapper), str(p_unk),
+            ])
+            assert ru_retry.returncode == 1, (ru_retry.stdout, ru_retry.stderr)
+            du_retry = json.loads(ru_retry.stdout)
+            assert du_retry["ok"] is False and du_retry["vacuity_checked"] is True and du_retry["vacuous_actions"] == ["dead"], du_retry
+            assert du_retry["obligations"][0]["reason"] == "vacuous_action" and "within 6 step(s)" in du_retry["obligations"][0]["message"], du_retry
+
+            unk_all_wrapper = tmp / "z3_unk_all_vac"
+            unk_all_wrapper.write_text(
+                f"""#!/bin/sh
+out=$({json.dumps(z3_bin)} "$@")
+rc=$?
+smt_file=""
+for a in "$@"; do smt_file="$a"; done
+if [ -f "$smt_file" ] && grep -q "@@SDR_BEGIN_0@@" "$smt_file"; then
+    printf '%s\\n' "$out" | awk '
+        /@@SDR_CHECK_0@@/ {{ print; in_chk=1; next }}
+        in_chk && ($0=="unsat" || $0=="sat") {{ print "unknown"; in_chk=0; next }}
+        {{ print }}
+    '
+elif [ -f "$smt_file" ] && grep -q "v_proto_init_err_0" "$smt_file" && grep -q "v_proto_act_1" "$smt_file"; then
+    printf 'unknown\\n'
+else
+    printf '%s\\n' "$out"
+fi
+exit $rc
+""",
+                encoding="utf-8",
+                newline="\n",
+            )
+            unk_all_wrapper.chmod(0o755)
+            p_unk_all = tmp / "vac_dead_unk_persist.sdr"
+            p_unk_all.write_text(dead_src, encoding="utf-8", newline="\n")
+            ru_persist = run([
+                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
+                "--json", "--solver", str(unk_all_wrapper), str(p_unk_all),
+            ])
+            assert ru_persist.returncode == 1, (ru_persist.stdout, ru_persist.stderr)
+            du_persist = json.loads(ru_persist.stdout)
+            assert du_persist["ok"] is False and du_persist["vacuity_checked"] is True, du_persist
+            assert du_persist["obligations"][0]["reason"] == "vacuity_check_unknown" and "dead" in du_persist["obligations"][0]["message"], du_persist
+
+        ec, dd_nv = v4b_res["vac_dead_novac"]
+        assert ec == 0 and dd_nv["ok"] is True and dd_nv["vacuity_checked"] is False and dd_nv["vacuous_actions"] == [], dd_nv
+        assert dd_nv["obligations"][0]["reason"] == "protocol_proved_inductive", dd_nv
+
+        ec, du = v4b_res["vac_unreach"]
+        assert ec == 1 and du["vacuous_actions"] == ["never"] and du["obligations"][0]["reason"] == "vacuous_action" and "within 4 step(s)" in du["obligations"][0]["message"], du
+
+        ec, dd_sw = v4b_res["vac_dead_swapped"]
+        assert ec == 1 and dd_sw["vacuous_actions"] == dd_bmc["vacuous_actions"] and dd_sw["obligations"][0]["reason"] == dd_bmc["obligations"][0]["reason"], (dd_sw, dd_bmc)
+
+        for aname, _asrc, asteps in alias_specs:
+            for mode_args in (["--steps", asteps], ["--induction", "--steps", asteps]):
+                ec, da = v4b_res[f"r1_p1_1_{aname}_{asteps}_{int('--induction' in mode_args)}"]
+                assert ec == 1 and da["ok"] is False and "aliased" in da["obligations"][0]["message"], (aname, mode_args, da)
+
+        for mode_args in (["--steps", "1"], ["--induction", "--steps", "1"]):
+            ec, dc = v4b_res[f"r1_p1_2_cap_{int('--induction' in mode_args)}"]
+            assert ec == 1 and dc["ok"] is False and dc["obligations"][0]["reason"] in ("protocol_step_error", "inductive_step_failed"), (mode_args, dc)
+            assert "805306368" in dc["obligations"][0]["message"], (mode_args, dc)
+
+        ec, ds_cap = v4b_res["r1_p1_2_single"]
+        assert ec == 1, ds_cap
+        by_fn_cap = {o["fn"]: o for o in ds_cap["obligations"] if o["kind"] == "bounds"}
+        assert by_fn_cap["badCap"]["verdict"] == "refuted" and by_fn_cap["goodCap"]["verdict"] == "proved" and by_fn_cap["zeroCap"]["verdict"] == "proved", ds_cap
+
+        ec, dmi1 = v4b_res["r1_p2_1_map_incons"]
+        assert ec == 0 and dmi1["ok"] is True and dmi1["obligations"][0]["reason"] == "protocol_proved_inductive", dmi1
+        ec, dmbi = v4b_res["r1_p2_1_map_bool_incons"]
+        assert ec == 0 and dmbi["ok"] is True, dmbi
+        ec, dmcb = v4b_res["r1_p2_1_map_cons_bug"]
+        assert ec == 1 and dmcb["obligations"][0]["reason"] == "inductive_step_failed", dmcb
+
+        ec, deb1 = v4b_res["r1_p2_2_explicit"]
+        assert ec == 1 and deb1["vacuous_actions"] == ["finish"] and deb1["obligations"][0]["reason"] == "vacuous_action", deb1
+        ec, deb_def = v4b_res["r1_p2_2_omitted"]
+        assert ec == 0 and deb_def["ok"] is True and deb_def["vacuous_actions"] == [], deb_def
+
         unk_log = tmp / "z3-shallow-unk.log"
         unk_wrap = tmp / "z3-shallow-unk"
         unk_wrap.write_text(
@@ -15318,8 +15510,6 @@ def main(): Void = ()
             "for a in args:\n"
             "    if not a.startswith('-') and os.path.isfile(a):\n"
             "        data += open(a, 'r', encoding='utf-8').read()\n"
-            "# Actual 1-step vacuity query for `finish` (act index 1) uses `(= v_proto_act_0 (_ bv1 32))`\n"
-            "# (or `#x00000001` or `1` in QF_LIA) and `(assert (and v_proto_steplive_0 ...))` without `v_proto_act_1`.\n"
             "is_act1 = ('v_proto_act_0 (_ bv1 32)' in data or 'v_proto_act_0 #x00000001' in data or '(= v_proto_act_0 1)' in data)\n"
             "is_shallow = is_act1 and 'v_proto_act_1' not in data and '(assert (and v_proto_steplive_0' in data\n"
             "is_deep = is_act1 and 'v_proto_act_1' in data and '(assert (or ' in data\n"
@@ -15342,107 +15532,31 @@ def main(): Void = ()
         d_unk = json.loads(r_unk.stdout)
         assert d_unk["ok"] is True and d_unk["vacuity_checked"] is True and d_unk["vacuous_actions"] == [], d_unk
         unk_events = unk_log.read_text(encoding="utf-8").splitlines() if unk_log.exists() else []
-        assert unk_events.count("SHALLOW_UNKNOWN") >= 1, unk_events
-        assert unk_events.count("DEEP_RETRY") >= 1, unk_events
+        assert unk_events.count("SHALLOW_UNKNOWN") >= 1 and unk_events.count("DEEP_RETRY") >= 1, unk_events
 
-        # --- 5a. Round 2 P1: unguarded `mapInsert` at full capacity MUST fail `--induction` ---
-        map_full_src = """
-use std.map.{Map, mapNew, mapInsert}
-def protocolInit(): Map Int Int = mapNew()
-def protocolStep_put(s: Map Int Int, k: Int): Map Int Int = {
-    mapInsert(s, k, 1);
-    s
-}
-def protocolInvariant(s: Map Int Int): Bool = true
-def main(): Void = ()
-"""
-        rmf, dmf = verify_proto("r2_p1_map_insert_full", map_full_src, ["--induction"])
-        assert rmf.returncode == 1 and dmf["ok"] is False, dmf
-        assert dmf["obligations"][0]["reason"] == "inductive_step_failed", dmf
-        assert "805306368" in dmf["obligations"][0]["message"], dmf
+        ec, dmf = v4b_res["r2_p1_map_insert_full"]
+        assert ec == 1 and dmf["ok"] is False and dmf["obligations"][0]["reason"] == "inductive_step_failed" and "805306368" in dmf["obligations"][0]["message"], dmf
+        ec, dmo = v4b_res["r2_p1_map_overwrite_full"]
+        assert ec == 0 and dmo["ok"] is True and dmo["obligations"][0]["reason"] == "protocol_proved_inductive", dmo
 
-        # Overwriting an existing key at full capacity remains allowed!
-        map_overwrite_src = """
-use std.map.{Map, mapNew, mapContains, mapInsert}
-def protocolInit(): Map Int Int = mapNew()
-def protocolStep_overwrite(s: Map Int Int, k: Int): Map Int Int
-    requires mapContains(s, k)
-= {
-    mapInsert(s, k, 1);
-    s
-}
-def protocolInvariant(s: Map Int Int): Bool = true
-def main(): Void = ()
-"""
-        rmo, dmo = verify_proto("r2_p1_map_overwrite_full", map_overwrite_src, ["--induction", "--no-vacuity"])
-        assert rmo.returncode == 0 and dmo["ok"] is True, dmo
-        assert dmo["obligations"][0]["reason"] == "protocol_proved_inductive", dmo
-
-        # --- 5b. Round 2 P2-1: `extractDomKeysFromStr` handles `mapRemove` `(select (store ...))` ---
-        map_rem_card_src = """
-use std.map.{Map, mapNew, mapLen, mapContains, mapRemove}
-def protocolInit(): Map Int Int = mapNew()
-def protocolStep_tick(s: Map Int Int, divisor: Int): Map Int Int = {
-    let _ = mapRemove(s, 7);
-    if (mapLen(s) == 1 && mapContains(s, 0) && mapContains(s, 1)) {
-        let _ = 1 / divisor;
-        ()
-    } else ();
-    s
-}
-def protocolInvariant(s: Map Int Int): Bool = true
-def main(): Void = ()
-"""
-        for k_args in (["--induction", "--steps", "1"], ["--induction", "--steps", "2"]):
-            rrm, drm = verify_proto(f"r2_p2_1_map_rem_{k_args[-1]}", map_rem_card_src, k_args)
-            assert rrm.returncode == 0 and drm["ok"] is True, (k_args, drm)
-            assert drm["obligations"][0]["reason"] == "protocol_proved_inductive", (k_args, drm)
-
-        # --- 5c. Final P2-1: per-step independent symbolic keys `x != y` across `K = 2, 3` ---
-        for cname, body_op in [
-            ("rem", "let _ = mapRemove(s, 7);"),
-            ("ins", "if (mapContains(s, 7) || mapLen(s) < 805306368) mapInsert(s, 7, 10) else ();"),
-            ("noop", "()"),
-        ]:
-            sym_card_src = f"""
-use std.map.{{Map, mapNew, mapLen, mapContains, mapRemove, mapInsert}}
-def protocolInit(): Map Int Int = mapNew()
-def protocolStep_tick(s: Map Int Int, x: Int, y: Int, divisor: Int): Map Int Int = {{
-    {body_op}
-    if (x != y && mapLen(s) == 1 && mapContains(s, x) && mapContains(s, y)) {{
-        let _ = 1 / divisor;
-        ()
-    }} else ();
-    s
-}}
-def protocolInvariant(s: Map Int Int): Bool = true
-def main(): Void = ()
-"""
+        for kv in ("1", "2"):
+            ec, drm = v4b_res[f"r2_p2_1_map_rem_{kv}"]
+            assert ec == 0 and drm["ok"] is True and drm["obligations"][0]["reason"] == "protocol_proved_inductive", (kv, drm)
+        for cname in ("rem", "ins", "noop"):
             for kv in ("2", "3"):
-                rsc, dsc = verify_proto(f"final_p2_1_{cname}_k{kv}", sym_card_src, ["--induction", "--steps", kv])
-                assert rsc.returncode == 0 and dsc["ok"] is True, (cname, kv, dsc)
-                assert dsc["obligations"][0]["reason"] == "protocol_proved_inductive", (cname, kv, dsc)
+                ec, dsc = v4b_res[f"final_p2_1_{cname}_k{kv}"]
+                assert ec == 0 and dsc["ok"] is True and dsc["obligations"][0]["reason"] == "protocol_proved_inductive", (cname, kv, dsc)
+        for nm in ("imm_in_vec", "imm_in_map"):
+            ec, di = v4b_res[f"r1_p2_4_{nm}"]
+            assert ec == 1 and di["ok"] is False and di["obligations"][0]["reason"] == "unmodeled_protocol_state", (nm, di)
 
-        # --- 4f. Round 1 P2-4: `ImmArray` nested inside `Vec`/`Map` fails closed ---
-        for nm, isrc in [
-            ("imm_in_vec", """
-use std.vec.{Vec, vecNew, vecLen}
-def protocolInit(): Vec (ImmArray Int) = vecNew()
-def protocolStep_tick(s: Vec (ImmArray Int)): Vec (ImmArray Int) = s
-def protocolInvariant(s: Vec (ImmArray Int)): Bool = vecLen(s) == 0
-def main(): Void = ()
-"""),
-            ("imm_in_map", """
-use std.map.{Map, mapNew, mapLen}
-def protocolInit(): Map Int (ImmArray Int) = mapNew()
-def protocolStep_tick(s: Map Int (ImmArray Int)): Map Int (ImmArray Int) = s
-def protocolInvariant(s: Map Int (ImmArray Int)): Bool = mapLen(s) == 0
-def main(): Void = ()
-"""),
-        ]:
-            ri, di = verify_proto(f"r1_p2_4_{nm}", isrc, ["--induction"])
-            assert ri.returncode == 1 and di["ok"] is False, (nm, di)
-            assert di["obligations"][0]["reason"] == "unmodeled_protocol_state", (nm, di)
+        for pname, want_act in (
+            ("proto_fn_prio_badB", "badB"),
+            ("proto_fn_prio_badA", "badA"),
+            ("proto_fn_prio_sound_fallback", "badA"),
+        ):
+            ec, dp = v4b_res[pname]
+            assert ec == 1 and dp["ok"] is False and dp["obligations"][0]["reason"] == "inductive_step_failed" and dp.get("failed_action") == want_act, (pname, want_act, dp)
 
     print("PASS [verify_v4b_protocol_power]: k-induction, Vec/Map protocol state, and action vacuity checks verified")
 
@@ -16727,16 +16841,21 @@ def main(): Void = ()
 def test_verify_map_newtype_and_string_keys(sidra: str, runtime: str, z3_bin: str) -> None:
     with tempfile.TemporaryDirectory(prefix="sidra_verify_map_keys_") as td:
         tmp = Path(td)
+        batch_jobs: list[dict] = []
+        written_files: dict[str, Path] = {}
 
-        def verify_json(name: str, src: str, extra: list[str] | None = None):
+        def add_verify_job(name: str, src: str, extra: list[str] | None = None, write_disk: bool = False) -> Path:
             p = tmp / f"{name}.sdr"
-            p.write_text(src, encoding="utf-8", newline="\n")
-            cmd = [sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin]
+            job: dict = {"id": name, "file": str(p), "no_project": True, "no_cache": True}
+            if write_disk:
+                p.write_text(src, encoding="utf-8", newline="\n")
+                written_files[name] = p
+            else:
+                job["overlays"] = [{"path": str(p), "content": src}]
             if extra:
-                cmd.extend(extra)
-            cmd.append(str(p))
-            r = run(cmd)
-            return r, json.loads(r.stdout), p
+                job = _apply_cli_flags_to_batch_job(job, extra)
+            batch_jobs.append(job)
+            return p
 
         # 1) Transparent Newtype keys (`SymId`, `FactId`, nested `OuterId`, `Name(String)`)
         #    plus order-independence (FactId declared before SymId in second variant).
@@ -16815,11 +16934,7 @@ def test_verify_map_newtype_and_string_keys(sidra: str, runtime: str, z3_bin: st
                 "    printLn(\"OK\")\n"
                 "}\n"
             )
-            r, d, p = verify_json(f"newtype_ok_{variant}", src)
-            assert r.returncode == 0 and d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0, (variant, d)
-            if variant == "order_ab":
-                r_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p)])
-                assert r_run.returncode == 0 and r_run.stdout.strip() == "OK", (r_run.stdout, r_run.stderr)
+            add_verify_job(f"newtype_ok_{variant}", src, write_disk=(variant == "order_ab"))
 
         # 2) `Map String Int` positive proofs (literals, >64B literals, concat/slice, conditional eq, branches, incomplete reflexivity)
         str_ok_src = """
@@ -16939,10 +17054,7 @@ def main(): Void = {
     printLn("OK")
 }
 """
-        r_sok, d_sok, p_sok = verify_json("str_map_ok", str_ok_src)
-        assert r_sok.returncode == 0 and d_sok["ok"] is True and d_sok["failed"] == 0 and d_sok["unknown"] == 0, d_sok
-        r_sok_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(p_sok)])
-        assert r_sok_run.returncode == 0 and r_sok_run.stdout.strip() == "OK", (r_sok_run.stdout, r_sok_run.stderr)
+        add_verify_job("str_map_ok", str_ok_src, write_disk=True)
 
         # 3) Negative tests: real shadowing/missing-key/distinct-literal/incomplete-key refutations
         neg_src = """
@@ -16998,14 +17110,7 @@ verified def badIncompleteCross(x: Int, s: String): Bool
 
 def main(): Void = ()
 """
-        r_neg, d_neg, _ = verify_json("map_neg", neg_src)
-        assert r_neg.returncode == 1 and d_neg["ok"] is False, d_neg
-        neg_by_fn = {}
-        for o in d_neg["obligations"]:
-            neg_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
-        for nm in ("badShadowedOverwrite", "badDistinctLen", "badLitAlias", "badSymIdMissing", "badIncompleteCross"):
-            assert any(o["verdict"] == "refuted" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
-            assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+        add_verify_job("map_neg", neg_src)
 
         # 4) Soundness: custom non-bijective Eq & impure Hash on Newtypes MUST fail closed!
         bad_eq_src = """
@@ -17023,8 +17128,7 @@ verified def badEqNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_beq, d_beq, _ = verify_json("bad_eq_newtype", bad_eq_src)
-        assert r_beq.returncode == 1 and d_beq["proved"] == 0, d_beq
+        add_verify_job("bad_eq_newtype", bad_eq_src)
 
         bad_hash_src = """
 use std.map.{Map, mapNew, mapContains, mapInsert}
@@ -17041,8 +17145,7 @@ verified def badHashNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_bh, d_bh, _ = verify_json("bad_hash_newtype", bad_hash_src)
-        assert r_bh.returncode == 1 and d_bh["proved"] == 0, d_bh
+        add_verify_job("bad_hash_newtype", bad_hash_src)
 
         # P1-1 regressions: impure Eq, multi-let impure Hash, and trapping Hash (div-zero / strByteAt) MUST fail closed
         impure_eq_src = """
@@ -17061,8 +17164,7 @@ verified def impureEqNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_ie, d_ie, _ = verify_json("impure_eq_newtype", impure_eq_src)
-        assert r_ie.returncode == 1 and d_ie["proved"] == 0, d_ie
+        add_verify_job("impure_eq_newtype", impure_eq_src)
 
         multilet_hash_src = """
 use std.map.{Map, mapNew, mapContains, mapInsert}
@@ -17085,8 +17187,7 @@ verified def multiLetHashNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_mlh, d_mlh, _ = verify_json("multilet_hash_newtype", multilet_hash_src)
-        assert r_mlh.returncode == 1 and d_mlh["proved"] == 0, d_mlh
+        add_verify_job("multilet_hash_newtype", multilet_hash_src)
 
         divzero_hash_src = """
 use std.map.{Map, mapNew, mapContains, mapInsert}
@@ -17102,8 +17203,7 @@ verified def divZeroHashNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_dzh, d_dzh, _ = verify_json("divzero_hash_newtype", divzero_hash_src)
-        assert r_dzh.returncode == 1 and d_dzh["proved"] == 0, d_dzh
+        add_verify_job("divzero_hash_newtype", divzero_hash_src)
 
         strbyte_hash_src = """
 use std.map.{Map, mapNew, mapContains, mapInsert}
@@ -17119,8 +17219,103 @@ verified def strByteHashNoFalseProof(): Bool
 }
 def main(): Void = ()
 """
-        r_sbh, d_sbh, _ = verify_json("strbyte_hash_newtype", strbyte_hash_src)
-        assert r_sbh.returncode == 1 and d_sbh["proved"] == 0, d_sbh
+        add_verify_job("strbyte_hash_newtype", strbyte_hash_src)
+
+        # 5) Symbol table `--protocol --induction` (both valid proof & buggy counterexample)
+        symtab_ok_src = """
+use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
+use std.hash.{Hash, hash}
+
+pub data SymId(Int) : Eq
+instance Hash SymId { def hash(SymId(v)) = hash(v) }
+
+data SymTab {
+    byName: Map String SymId,
+    count: Int,
+}
+
+def protocolInit(): SymTab = SymTab { byName: mapNew(), count: 0 }
+
+def protocolStep_define(s: SymTab, name: String, id: SymId): SymTab
+    requires mapContains(s.byName, name) || mapLen(s.byName) < 805306368
+= {
+    let existed = mapContains(s.byName, name);
+    mapInsert(s.byName, name, id);
+    SymTab { byName: s.byName, count: if (existed) s.count else s.count + 1 }
+}
+
+def protocolStep_undef(s: SymTab, name: String): SymTab
+    requires mapLen(s.byName) > 0
+= {
+    let removed = mapRemove(s.byName, name);
+    SymTab { byName: s.byName, count: if (removed) s.count - 1 else s.count }
+}
+
+def protocolInvariant(s: SymTab): Bool =
+    mapLen(s.byName) == s.count && s.count >= 0
+
+def main(): Void = ()
+"""
+        add_verify_job("symtab_proto_ind", symtab_ok_src, ["--protocol", "--induction"])
+
+        # Buggy symbol table (increments count even when shadowing existing name)
+        symtab_bug_src = symtab_ok_src.replace(
+            "count: if (existed) s.count else s.count + 1",
+            "count: s.count + 1",
+        ).replace("let existed = mapContains(s.byName, name);\n    ", "")
+        symtab_bug_p = tmp / "symtab_proto_bug.sdr"
+        symtab_bug_p.write_text(symtab_bug_src, encoding="utf-8", newline="\n")
+        batch_jobs.append({"id": "symtab_proto_bug", "file": str(symtab_bug_p), "no_project": True, "no_cache": True, "protocol": True, "induction": True})
+        batch_jobs.append({"id": "symtab_proto_bug_bmc", "file": str(symtab_bug_p), "no_project": True, "no_cache": True, "protocol": True, "steps": 2})
+
+        # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
+        equiv_src = """
+use std.map.{Map, mapNew, mapLen, mapInsert, mapContains}
+
+def fastPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "ab", 7)
+
+def specPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, strConcat("a", "b"), 7)
+
+def badPut(m: Map String Int): Void
+    requires mapContains(m, "ab") || mapLen(m) < 805306368
+= mapInsert(m, "cd", 7)
+
+def main(): Void = ()
+"""
+        equiv_p = tmp / "str_map_equiv.sdr"
+        equiv_p.write_text(equiv_src, encoding="utf-8", newline="\n")
+        batch_jobs.append({"id": "str_map_equiv_ok", "file": str(equiv_p), "no_project": True, "no_cache": True, "equiv": ["fastPut=specPut"]})
+        batch_jobs.append({"id": "str_map_equiv_bad", "file": str(equiv_p), "no_project": True, "no_cache": True, "equiv": ["fastPut=badPut"]})
+
+        res = _run_verify_batch(sidra, z3_bin, batch_jobs)
+
+        for variant in ("order_ab", "order_ba"):
+            ec, d = res[f"newtype_ok_{variant}"]
+            assert ec == 0 and d["ok"] is True and d["failed"] == 0 and d["unknown"] == 0, (variant, d)
+        r_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(written_files["newtype_ok_order_ab"])])
+        assert r_run.returncode == 0 and r_run.stdout.strip() == "OK", (r_run.stdout, r_run.stderr)
+
+        ec_sok, d_sok = res["str_map_ok"]
+        assert ec_sok == 0 and d_sok["ok"] is True and d_sok["failed"] == 0 and d_sok["unknown"] == 0, d_sok
+        r_sok_run = run([sidra, "run", "--no-project", "--no-cache", "--contracts=check", str(written_files["str_map_ok"])])
+        assert r_sok_run.returncode == 0 and r_sok_run.stdout.strip() == "OK", (r_sok_run.stdout, r_sok_run.stderr)
+
+        ec_neg, d_neg = res["map_neg"]
+        assert ec_neg == 1 and d_neg["ok"] is False, d_neg
+        neg_by_fn = {}
+        for o in d_neg["obligations"]:
+            neg_by_fn.setdefault(o["fn"].split(".")[-1], []).append(o)
+        for nm in ("badShadowedOverwrite", "badDistinctLen", "badLitAlias", "badSymIdMissing", "badIncompleteCross"):
+            assert any(o["verdict"] == "refuted" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+            assert not any(o["kind"] == "ensures" and o["verdict"] == "proved" for o in neg_by_fn[nm]), (nm, neg_by_fn[nm])
+
+        for jid in ("bad_eq_newtype", "bad_hash_newtype", "impure_eq_newtype", "multilet_hash_newtype", "divzero_hash_newtype", "strbyte_hash_newtype"):
+            ec_b, d_b = res[jid]
+            assert ec_b == 1 and d_b["proved"] == 0, (jid, d_b)
 
         # Also verify `sidra check` rejects impure Hash Newtype in `requires`!
         bad_hash_req = tmp / "bad_hash_req.sdr"
@@ -17204,59 +17399,19 @@ def main(): Void = ()
         r_hc2 = run([sidra_abs, "check"], cwd=cache_dir)
         assert r_hc2.returncode == 0, (r_hc2.stdout, r_hc2.stderr)
 
-        # 5) Symbol table `--protocol --induction` (both valid proof & buggy counterexample)
-        symtab_ok_src = """
-use std.map.{Map, mapNew, mapLen, mapContains, mapInsert, mapRemove}
-use std.hash.{Hash, hash}
-
-pub data SymId(Int) : Eq
-instance Hash SymId { def hash(SymId(v)) = hash(v) }
-
-data SymTab {
-    byName: Map String SymId,
-    count: Int,
-}
-
-def protocolInit(): SymTab = SymTab { byName: mapNew(), count: 0 }
-
-def protocolStep_define(s: SymTab, name: String, id: SymId): SymTab
-    requires mapContains(s.byName, name) || mapLen(s.byName) < 805306368
-= {
-    let existed = mapContains(s.byName, name);
-    mapInsert(s.byName, name, id);
-    SymTab { byName: s.byName, count: if (existed) s.count else s.count + 1 }
-}
-
-def protocolStep_undef(s: SymTab, name: String): SymTab
-    requires mapLen(s.byName) > 0
-= {
-    let removed = mapRemove(s.byName, name);
-    SymTab { byName: s.byName, count: if (removed) s.count - 1 else s.count }
-}
-
-def protocolInvariant(s: SymTab): Bool =
-    mapLen(s.byName) == s.count && s.count >= 0
-
-def main(): Void = ()
-"""
-        r_st, d_st, _ = verify_json("symtab_proto_ind", symtab_ok_src, ["--protocol", "--induction"])
-        assert r_st.returncode == 0 and d_st["ok"] is True, d_st
+        ec_st, d_st = res["symtab_proto_ind"]
+        assert ec_st == 0 and d_st["ok"] is True, d_st
         assert d_st["obligations"][0]["reason"] == "protocol_proved_inductive", d_st
 
-        # Buggy symbol table (increments count even when shadowing existing name)
-        symtab_bug_src = symtab_ok_src.replace(
-            "count: if (existed) s.count else s.count + 1",
-            "count: s.count + 1",
-        ).replace("let existed = mapContains(s.byName, name);\n    ", "")
-        r_stb, d_stb, _ = verify_json("symtab_proto_bug", symtab_bug_src, ["--protocol", "--induction"])
-        assert r_stb.returncode == 1 and d_stb["ok"] is False, d_stb
+        ec_stb, d_stb = res["symtab_proto_bug"]
+        assert ec_stb == 1 and d_stb["ok"] is False, d_stb
         assert d_stb["obligations"][0]["reason"] == "inductive_step_failed", d_stb
         assert d_stb.get("protocol_counterexample"), d_stb
         assert d_stb["obligations"][0].get("protocol_counterexample"), d_stb
 
         # P1-4 regression: BMC counterexample for `String`-keyed protocol decodes `protocol_counterexample` AND runnable `repro_snippet`
-        r_stb_bmc, d_stb_bmc, _ = verify_json("symtab_proto_bug_bmc", symtab_bug_src, ["--protocol", "--steps", "2"])
-        assert r_stb_bmc.returncode == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
+        ec_bmc, d_stb_bmc = res["symtab_proto_bug_bmc"]
+        assert ec_bmc == 1 and d_stb_bmc["ok"] is False, d_stb_bmc
         ce_steps = d_stb_bmc.get("protocol_counterexample") or []
         assert ce_steps, d_stb_bmc
         define_keys = [st["args"][0] for st in ce_steps if st.get("op") == "define" and st.get("args")]
@@ -17271,28 +17426,10 @@ def main(): Void = ()
             r_repro.stdout, r_repro.stderr
         )
 
-        # 6) Cross-function `--equiv` with `Map String Int` (cross-key congruence linking)
-        equiv_src = """
-use std.map.{Map, mapNew, mapLen, mapInsert, mapContains}
-
-def fastPut(m: Map String Int): Void
-    requires mapContains(m, "ab") || mapLen(m) < 805306368
-= mapInsert(m, "ab", 7)
-
-def specPut(m: Map String Int): Void
-    requires mapContains(m, "ab") || mapLen(m) < 805306368
-= mapInsert(m, strConcat("a", "b"), 7)
-
-def badPut(m: Map String Int): Void
-    requires mapContains(m, "ab") || mapLen(m) < 805306368
-= mapInsert(m, "cd", 7)
-
-def main(): Void = ()
-"""
-        r_eq_ok, d_eq_ok, _ = verify_json("str_map_equiv_ok", equiv_src, ["--equiv", "fastPut=specPut"])
-        assert r_eq_ok.returncode == 0 and d_eq_ok["ok"] is True, d_eq_ok
-        r_eq_bad, d_eq_bad, _ = verify_json("str_map_equiv_bad", equiv_src, ["--equiv", "fastPut=badPut"])
-        assert r_eq_bad.returncode == 1 and d_eq_bad["ok"] is False, d_eq_bad
+        ec_eq_ok, d_eq_ok = res["str_map_equiv_ok"]
+        assert ec_eq_ok == 0 and d_eq_ok["ok"] is True, d_eq_ok
+        ec_eq_bad, d_eq_bad = res["str_map_equiv_bad"]
+        assert ec_eq_bad == 1 and d_eq_bad["ok"] is False, d_eq_bad
         assert any(o["verdict"] == "refuted" for o in d_eq_bad["obligations"]), d_eq_bad
 
     print("PASS [verify_map_newtype_and_string_keys]: transparent Newtype keys, Map String congruence, soundness, and symbol table protocol verified")
@@ -18288,44 +18425,30 @@ def main(): Void = ()
         ),
     ]
     if run_mutants:
-        def _run_pat_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert old_s in base_pat_cls, mname
-            with tempfile.TemporaryDirectory(prefix=f"sidra_pdd_pat_{mname}_") as td:
-                mp = _write_src(Path(td), f"pat_mut_{mname}", base_pat_cls.replace(old_s, new_s, 1))
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--bound-adt", "4", "--json", "--solver", z3_bin,
-                    "--fn", "classifyPat", str(mp),
-                ])
-                assert rm.returncode == 1, f"Pattern mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+        def _run_pat_mut_batch() -> None:
+            with tempfile.TemporaryDirectory(prefix="sidra_pdd_pat_") as td:
+                td_p = Path(td)
+                jobs = []
+                for mname, old_s, new_s in pat_mutants:
+                    assert old_s in base_pat_cls, mname
+                    mp = str(td_p / f"pat_mut_{mname}.sdr")
+                    jobs.append({
+                        "id": mname,
+                        "file": mp,
+                        "no_project": True,
+                        "no_cache": True,
+                        "src_root": str(repo_root / "src"),
+                        "bound_adt": 4,
+                        "fn": ["classifyPat"],
+                        "overlays": [{"path": mp, "content": base_pat_cls.replace(old_s, new_s, 1)}],
+                    })
+                res = _run_verify_batch(sidra, z3_bin, jobs)
+                for mname, _old_s, _new_s in pat_mutants:
+                    ec, dm = res[mname]
+                    assert ec == 1, f"Pattern mutant {mname} unexpectedly passed:\n{dm}"
+                    assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-        for mname, old_s, new_s in pat_mutants:
-            pool.submit(_run_pat_mut, mname, old_s, new_s, name=f"pdd_hardening:pat_mut:{mname}", weight=20)
-
-    # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
-    def _run_ast_type_bound3() -> None:
-        r_ast_b = run([
-            sidra, "verify", "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
-            "--fn", "hasAnyTypeVar", "--fn", "hasAnyTypeVarList",
-            str(repo_root / "src" / "ast.sdr"),
-        ])
-        assert r_ast_b.returncode == 0, f"ast.Type --bound-adt 3 failed:\n{r_ast_b.stdout}\n{r_ast_b.stderr}"
-        d_ast_b = json.loads(r_ast_b.stdout)
-        assert (
-            d_ast_b["ok"] is True
-            and d_ast_b["bound_adt"] == 3
-            and d_ast_b["functions"] == 2
-            and d_ast_b["proved"] == 0
-            and d_ast_b["proved_bounded"] == 2
-            and d_ast_b["failed"] == 0
-            and d_ast_b["unknown"] == 0
-        ), d_ast_b
-        _safe_print("PASS [verify_pdd_hardening]: ast.Type --bound-adt 3 verified")
-
-    pool.submit(_run_ast_type_bound3, name="pdd_hardening:ast_type_bound3", weight=25)
+        pool.submit(_run_pat_mut_batch, name="pdd_hardening:pat_muts", weight=2)
 
     base_type_trav = """
 use ast.{Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp}
@@ -18379,23 +18502,55 @@ def main(): Void = ()
             "TyComp(b, _) -> hasVar(b),",
         ),
     ]
-    if run_mutants:
-        def _run_type_mut(mname: str, old_s: str, new_s: str) -> None:
-            assert old_s in base_type_trav
-            with tempfile.TemporaryDirectory(prefix=f"sidra_pdd_type_{mname}_") as td:
-                mp = _write_src(Path(td), f"type_mut_{mname}", base_type_trav.replace(old_s, new_s, 1))
-                rm = run([
-                    sidra, "verify", "--no-project", "--no-cache",
-                    "--src-root", str(repo_root / "src"),
-                    "--bound-adt", "3", "--timeout", "20000", "--json", "--solver", z3_bin,
-                    "--fn", "hasVar", str(mp),
-                ])
-                assert rm.returncode == 1, f"Type mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-                dm = json.loads(rm.stdout)
-                assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
 
-        for mname, old_s, new_s in type_mutants:
-            pool.submit(_run_type_mut, mname, old_s, new_s, name=f"pdd_hardening:type_mut:{mname}", weight=25)
+    # 3) `--bound-adt 3` on real compiler recursive `ast.Type` pure traversal (`hasAnyTypeVar`) + mutants
+    def _run_ast_type_bound3_and_muts() -> None:
+        with tempfile.TemporaryDirectory(prefix="sidra_pdd_type_") as td:
+            td_p = Path(td)
+            jobs: list[dict] = [
+                {
+                    "id": "ast_type_bound3",
+                    "file": str(repo_root / "src" / "ast.sdr"),
+                    "bound_adt": 3,
+                    "timeout": 20000,
+                    "fn": ["hasAnyTypeVar", "hasAnyTypeVarList"],
+                }
+            ]
+            if run_mutants:
+                for mname, old_s, new_s in type_mutants:
+                    assert old_s in base_type_trav
+                    mp = str(td_p / f"type_mut_{mname}.sdr")
+                    jobs.append({
+                        "id": f"tm:{mname}",
+                        "file": mp,
+                        "no_project": True,
+                        "no_cache": True,
+                        "src_root": str(repo_root / "src"),
+                        "bound_adt": 3,
+                        "timeout": 20000,
+                        "fn": ["hasVar"],
+                        "overlays": [{"path": mp, "content": base_type_trav.replace(old_s, new_s, 1)}],
+                    })
+            res = _run_verify_batch(sidra, z3_bin, jobs)
+            ec_b, d_ast_b = res["ast_type_bound3"]
+            assert ec_b == 0, f"ast.Type --bound-adt 3 failed:\n{d_ast_b}"
+            assert (
+                d_ast_b["ok"] is True
+                and d_ast_b["bound_adt"] == 3
+                and d_ast_b["functions"] == 2
+                and d_ast_b["proved"] == 0
+                and d_ast_b["proved_bounded"] == 2
+                and d_ast_b["failed"] == 0
+                and d_ast_b["unknown"] == 0
+            ), d_ast_b
+            _safe_print("PASS [verify_pdd_hardening]: ast.Type --bound-adt 3 verified")
+            if run_mutants:
+                for mname, _old_s, _new_s in type_mutants:
+                    ec, dm = res[f"tm:{mname}"]
+                    assert ec == 1, f"Type mutant {mname} unexpectedly passed:\n{dm}"
+                    assert dm["ok"] is False and dm["failed"] >= 1, (mname, dm)
+
+    pool.submit(_run_ast_type_bound3_and_muts, name="pdd_hardening:ast_type_and_muts", weight=17)
 
 
 def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
@@ -18422,36 +18577,43 @@ def test_verify_check_wired(sidra: str, runtime: str, z3_bin: str) -> None:
             d = json.loads(r.stdout) if r.stdout.strip().startswith("{") else {}
             return r, d
 
+        cw_jobs: list[dict] = []
+
+        def add_cw(name: str, src: str, extra: list[str] | None = None) -> None:
+            fp = str(tmp / f"{name}.sdr")
+            job: dict = {
+                "id": name,
+                "file": fp,
+                "no_project": True,
+                "no_cache": True,
+                "check_wired": True,
+                "overlays": [{"path": fp, "content": src}],
+            }
+            cw_jobs.append(_apply_cli_flags_to_batch_job(job, extra or []))
+
         # 1) Basic positive, orphan, dead plain helper, self-recursion, dead mutual recursion
-        r, d = verify_single("basic_wired", """
+        add_cw("basic_wired", """
 verified def k(x: Int): Int
     requires x >= 0 && x < 1000
     ensures r -> r >= 1
 = x + 1
 def main(): Void = { let _ = k(0); () }
 """)
-        assert r.returncode == 0 and d["ok"] is True and d["orphans"] == 0 and d["orphan_kernels"] == [], d
-
-        r, d = verify_single("basic_orphan", """
+        add_cw("basic_orphan", """
 verified def k(x: Int): Int
     requires x >= 0 && x < 1000
     ensures r -> r >= 1
 = x + 1
 def main(): Void = ()
 """)
-        assert r.returncode == 1 and d["ok"] is False and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
-        assert any(o["reason"] == "unwired_verified_kernel" and o["fn"] == "k" for o in d["obligations"]), d
-
-        r, d = verify_single("dead_plain_helper", """
+        add_cw("dead_plain_helper", """
 verified def k(x: Int): Int
     ensures r -> r == x
 = x
 def dead(x: Int): Int = k(x)
 def main(): Void = ()
 """)
-        assert r.returncode == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
-
-        r, d = verify_single("self_rec_orphan", """
+        add_cw("self_rec_orphan", """
 verified def s(n: Int): Int
     requires n >= 0
     decreases n
@@ -18459,9 +18621,7 @@ verified def s(n: Int): Int
 = if (n == 0) 0 else s(n - 1)
 def main(): Void = ()
 """)
-        assert r.returncode == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["s"], d
-
-        r, d = verify_single("dead_mutual_rec", """
+        add_cw("dead_mutual_rec", """
 verified def a(n: Int): Int
     requires n >= 0
     decreases n
@@ -18474,35 +18634,29 @@ verified def b(n: Int): Int
 = if (n == 0) 0 else a(n - 1)
 def main(): Void = ()
 """)
-        assert r.returncode == 1 and d["orphans"] == 2 and set(d["orphan_kernels"]) == {"a", "b"}, d
 
         # 2) Global initializer & C export roots
-        r, d = verify_single("global_init_root", """
+        add_cw("global_init_root", """
 verified def k(x: Int): Int
     ensures r -> r == x + 1
 = x + 1
 def gVal: Int = k(41)
 def main(): Void = { let _ = gVal; () }
 """)
-        assert r.returncode == 0 and d["orphans"] == 0, d
-
-        r, d = verify_single("c_export_root", """
+        add_cw("c_export_root", """
 verified def k(x: Int): Int
     ensures r -> r == x + 1
 = x + 1
 pub extern "my_c_entry" def cEntry(x: Int): Int = k(x)
 def main(): Void = ()
 """)
-        assert r.returncode == 0 and d["orphans"] == 0, d
-
-        r, d = verify_single("c_init_root", """
+        add_cw("c_init_root", """
 verified def k(x: Int): Int
     ensures r -> r == x + 1
 = x + 1
 extern init def setup(): Void = { let _ = k(1); () }
 def main(): Void = ()
 """)
-        assert r.returncode == 0 and d["orphans"] == 0, d
 
         # 3) Contract / assert / assume / invariant / closure-in-assert / type-invariant exclusion
         contract_cases = [
@@ -18582,10 +18736,9 @@ def main(): Void = {
 """),
         ]
         for cname, csrc in contract_cases:
-            rc, dc = verify_single(f"contract_{cname}", csrc)
-            assert rc.returncode == 1 and dc["orphans"] == 1 and dc["orphan_kernels"] == ["k"], (cname, dc)
+            add_cw(f"contract_{cname}", csrc)
 
-        # 4) Lexical shadowing, unused fn values, drop(k), unused closures, and field sensitivity (R1 P1-4 + R2 P1-3)
+        # 4) Lexical shadowing, unused fn values, drop(k), unused closures, and field sensitivity
         shadow_and_field_neg = [
             ("param_shadow", """
 verified def k(x: Int): Int
@@ -18652,10 +18805,8 @@ def main(): Void = {
 """),
         ]
         for sname, ssrc in shadow_and_field_neg:
-            rs, ds = verify_single(f"neg_{sname}", ssrc)
-            assert rs.returncode == 1 and ds["orphans"] == 1 and ds["orphan_kernels"] == ["k"], (sname, ds)
+            add_cw(f"neg_{sname}", ssrc)
 
-        # Positive higher-order, tuple/record selected field, return-value call, Cell-stored closure
         hof_pos = [
             ("hof_apply", """
 verified def k(x: Int): Int
@@ -18703,11 +18854,9 @@ def main(): Void = {
 """),
         ]
         for pname, psrc in hof_pos:
-            rp, dp = verify_single(f"pos_{pname}", psrc)
-            assert rp.returncode == 0 and dp["orphans"] == 0, (pname, dp)
+            add_cw(f"pos_{pname}", psrc)
 
-        # 5) `--allow-unwired` does NOT propagate to private callees
-        r_ex, d_ex = verify_single(
+        add_cw(
             "allow_unwired_no_prop",
             """
 verified def priv(x: Int): Int
@@ -18720,7 +18869,34 @@ def main(): Void = ()
 """,
             ["--allow-unwired=v"],
         )
-        assert r_ex.returncode == 1 and d_ex["orphans"] == 1 and d_ex["orphan_kernels"] == ["priv"], d_ex
+
+        cw_res = _run_verify_batch(sidra, z3_bin, cw_jobs, timeout=90)
+
+        ec, d = cw_res["basic_wired"]
+        assert ec == 0 and d["ok"] is True and d["orphans"] == 0 and d["orphan_kernels"] == [], d
+        ec, d = cw_res["basic_orphan"]
+        assert ec == 1 and d["ok"] is False and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
+        assert any(o["reason"] == "unwired_verified_kernel" and o["fn"] == "k" for o in d["obligations"]), d
+        ec, d = cw_res["dead_plain_helper"]
+        assert ec == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["k"], d
+        ec, d = cw_res["self_rec_orphan"]
+        assert ec == 1 and d["orphans"] == 1 and d["orphan_kernels"] == ["s"], d
+        ec, d = cw_res["dead_mutual_rec"]
+        assert ec == 1 and d["orphans"] == 2 and set(d["orphan_kernels"]) == {"a", "b"}, d
+        for root_nm in ("global_init_root", "c_export_root", "c_init_root"):
+            ec, d = cw_res[root_nm]
+            assert ec == 0 and d["orphans"] == 0, (root_nm, d)
+        for cname, _csrc in contract_cases:
+            ec, dc = cw_res[f"contract_{cname}"]
+            assert ec == 1 and dc["orphans"] == 1 and dc["orphan_kernels"] == ["k"], (cname, dc)
+        for sname, _ssrc in shadow_and_field_neg:
+            ec, ds = cw_res[f"neg_{sname}"]
+            assert ec == 1 and ds["orphans"] == 1 and ds["orphan_kernels"] == ["k"], (sname, ds)
+        for pname, _psrc in hof_pos:
+            ec, dp = cw_res[f"pos_{pname}"]
+            assert ec == 0 and dp["orphans"] == 0, (pname, dp)
+        ec_ex, d_ex = cw_res["allow_unwired_no_prop"]
+        assert ec_ex == 1 and d_ex["orphans"] == 1 and d_ex["orphan_kernels"] == ["priv"], d_ex
 
         # 6) Mode conflicts (`--equiv`, `--protocol`)
         p_conf = tmp / "conf.sdr"
@@ -19024,17 +19200,27 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
     with tempfile.TemporaryDirectory(prefix="sidra_verify_simd_oz_") as td:
         tmp = Path(td)
 
-        # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns/orphans
-        r_simd = run([sidra, "verify", "--no-cache", "--timeout", "60000", "--json", "--solver", z3_bin, "std.simd"])
-        assert r_simd.returncode == 0, f"std.simd verify failed:\n{r_simd.stdout}\n{r_simd.stderr}"
-        d_simd = json.loads(r_simd.stdout)
+        # 1. Production std.simd & Core -Oz decision kernels verify cleanly with zero unknowns.
+        #    (Whole-repo `--check-wired .` wiring & 0-orphan coverage for these 3 Core kernels is
+        #     explicitly asserted in `d1_whole_repo_wired`; here we verify `src/core.sdr` directly
+        #     so this test avoids reloading the full 40k-line repo twice while staying self-contained.)
+        core_fns = ["coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"]
+        pos_jobs: list[dict] = [
+            {"id": "std.simd", "file": "std.simd", "no_cache": True, "timeout": 60000},
+            {"id": "core_oz", "file": "src/core.sdr", "no_cache": True, "fn": core_fns},
+        ]
+        pos_res = _run_verify_batch(sidra, z3_bin, pos_jobs, cwd=repo_root)
+        ec_simd, d_simd = pos_res["std.simd"]
+        assert ec_simd == 0, f"std.simd verify failed:\n{d_simd}"
         assert d_simd["ok"] is True and d_simd["failed"] == 0 and d_simd["unknown"] == 0, d_simd
-
-        for core_fn in ("coEffectiveDirMaxCost", "coDirInlineBudgetAllows", "coreNeedsDevTailRecLowering"):
-            r_cfn = run([sidra, "verify", "--no-cache", "--check-wired", "--fn", core_fn, "--json", "--solver", z3_bin, "."], cwd=repo_root)
-            assert r_cfn.returncode == 0, f"core kernel {core_fn} verify failed:\n{r_cfn.stdout}\n{r_cfn.stderr}"
-            d_cfn = json.loads(r_cfn.stdout)
-            assert d_cfn["ok"] is True and d_cfn["failed"] == 0 and d_cfn["unknown"] == 0 and d_cfn["orphans"] == 0, (core_fn, d_cfn)
+        ec_cfn, d_cfn = pos_res["core_oz"]
+        assert ec_cfn == 0, f"core -Oz kernels verify failed:\n{d_cfn}"
+        assert (
+            d_cfn["ok"] is True
+            and d_cfn["failed"] == 0
+            and d_cfn["unknown"] == 0
+            and d_cfn["functions"] == len(core_fns)
+        ), d_cfn
 
         # 2. Negative mutants reusing exact production contracts (strictly mutating body after `\n= `, preserving contract header verbatim)
         def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
@@ -19115,18 +19301,6 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             ("mut_dev_tailrec_enables_wasmgc_oz", "coreNeedsDevTailRecLowering", make_mutant(core_src, "coreNeedsDevTailRecLowering", "= !runInline && (!isEscapeDisabled || isRepl)", "= !runInline")),
         ]
 
-        for mname, target_fn, src in mutants:
-            p = tmp / f"{mname}.sdr"
-            p.write_text(src, encoding="utf-8")
-            rm = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
-            assert rm.returncode != 0, f"Mutant {mname} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
-            refuted = [
-                o for o in dm.get("obligations", [])
-                if o.get("fn") == target_fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
-            ]
-            assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
-
         # Loop rank-conservation mutant (`rem - 1 -> rem - 2` in simdSelectNthBit16): must refute rank-conservation `invariant_preserve`
         nth_rem2_src = make_mutant(
             simd_src,
@@ -19135,11 +19309,37 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             "rem - 2",
             "use std.bits.{popCount, trailingZeros}\nuse std.simd.simdClearLowestBit16",
         )
-        p_rem2 = tmp / "mut_select_nth_rem2.sdr"
-        p_rem2.write_text(nth_rem2_src, encoding="utf-8")
-        rm_rem2 = run([sidra, "verify", "--no-project", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, str(p_rem2)])
-        assert rm_rem2.returncode != 0, f"Mutant mut_select_nth_rem2 unexpectedly verified:\n{rm_rem2.stdout}\n{rm_rem2.stderr}"
-        dm_rem2 = json.loads(rm_rem2.stdout)
+        mut_jobs: list[dict] = []
+        for mname, _target_fn, src in mutants:
+            fp = str(tmp / f"{mname}.sdr")
+            mut_jobs.append({
+                "id": mname,
+                "file": fp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": fp, "content": src}],
+            })
+        fp_rem2 = str(tmp / "mut_select_nth_rem2.sdr")
+        mut_jobs.append({
+            "id": "mut_select_nth_rem2",
+            "file": fp_rem2,
+            "no_project": True,
+            "no_cache": True,
+            "timeout": 15000,
+            "overlays": [{"path": fp_rem2, "content": nth_rem2_src}],
+        })
+        mut_res = _run_verify_batch(sidra, z3_bin, mut_jobs)
+        for mname, target_fn, _src in mutants:
+            ec, dm = mut_res[mname]
+            assert ec != 0, f"Mutant {mname} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == target_fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted, f"Mutant {mname} did not refute `ensures` on `{target_fn}`: {dm}"
+
+        ec_rem2, dm_rem2 = mut_res["mut_select_nth_rem2"]
+        assert ec_rem2 != 0, f"Mutant mut_select_nth_rem2 unexpectedly verified:\n{dm_rem2}"
         assert dm_rem2.get("unknown", 0) == 0, dm_rem2
         refuted_rank = [
             o for o in dm_rem2.get("obligations", [])
@@ -19433,26 +19633,8 @@ def main(): Void = printLn(f"{probe(0)}")
             ),
         ]
 
-        for name, src, expected_kind in neg_cases:
-            p = tmp / f"{name}.sdr"
-            p.write_text(src.strip() + "\n", encoding="utf-8")
-            rv = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
-            assert rv.returncode != 0, f"{name} unexpectedly verified:\n{rv.stdout}\n{rv.stderr}"
-            dv = json.loads(rv.stdout)
-            refuted = [o for o in dv.get("obligations", []) if o.get("verdict") == "refuted" and o.get("kind") == expected_kind]
-            assert refuted, f"{name} did not refute {expected_kind}: {dv}"
-
-            exe = tmp / f"{name}_checked"
-            rb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
-            assert rb.returncode == 0, f"{name} --contracts=check build failed:\n{rb.stdout}\n{rb.stderr}"
-            rr = run([str(exe)])
-            assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
-
-        # 2. Unmodeled branch condition (transcendental `sin`): must NOT fabricate a concrete
-        #    counterexample on `onlyzero` (report `unknown` / `unmodeled_branch_cond`), while still
-        #    proving `sinok` whose postcondition holds on both branches.
-        onlyzero_p = tmp / "onlyzero_sin.sdr"
-        onlyzero_p.write_text(
+        # Prepare all static verify cases (16 neg + 2 sin + 4 unmodeled-match + 1 pos) in a single batch.
+        onlyzero_src = (
             "use std.math.sin\n"
             "pub verified def opaque(n: Int): Int\n"
             "    requires n == 0\n"
@@ -19465,17 +19647,9 @@ def main(): Void = printLn(f"{probe(0)}")
             "        { i }\n"
             "    };\n"
             "    @c\n"
-            "}\n",
-            encoding="utf-8",
+            "}\n"
         )
-        rv_oz = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(onlyzero_p)])
-        assert rv_oz.returncode != 0, f"onlyzero_sin unexpectedly proved:\n{rv_oz.stdout}\n{rv_oz.stderr}"
-        dv_oz = json.loads(rv_oz.stdout)
-        assert dv_oz["failed"] == 0 and dv_oz["unknown"] >= 1, dv_oz
-        assert any(o.get("reason") == "unmodeled_branch_cond" for o in dv_oz.get("obligations", [])), dv_oz
-
-        sinok_p = tmp / "sinok.sdr"
-        sinok_p.write_text(
+        sinok_src = (
             "use std.math.sin\n"
             "pub verified def opaque(n: Int): Int\n"
             "    ensures r -> r == 3 || r == 9\n"
@@ -19487,18 +19661,9 @@ def main(): Void = printLn(f"{probe(0)}")
             "        { i }\n"
             "    };\n"
             "    @c\n"
-            "}\n",
-            encoding="utf-8",
+            "}\n"
         )
-        rv_sok = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(sinok_p)])
-        assert rv_sok.returncode == 0, f"sinok failed verify:\n{rv_sok.stdout}\n{rv_sok.stderr}"
-        dv_sok = json.loads(rv_sok.stdout)
-        assert dv_sok["ok"] is True and dv_sok["failed"] == 0 and dv_sok["unknown"] == 0, dv_sok
-
-        # 2b. Unmodeled match jumping to join:
-        #     - all arms agree on 7 (`alljump`, `sameboth`) -> proved!
-        #     - arms disagree (`matchall`: 7 vs 9) or mixed exit/normal (`matchhalf`) -> unknown (`join_path_incomplete`), never concrete counterexample!
-        for unk_name, unk_src in [
+        unk_cases = [
             (
                 "matchall_diff_unknown",
                 "pub verified def probe(n: Int, f: Int -> Bool): Int\n"
@@ -19561,16 +19726,7 @@ def main(): Void = printLn(f"{probe(0)}")
                 "    @c\n"
                 "}\n",
             ),
-        ]:
-            up = tmp / f"{unk_name}.sdr"
-            up.write_text(unk_src, encoding="utf-8")
-            ru = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(up)])
-            assert ru.returncode != 0, f"{unk_name} unexpectedly proved:\n{ru.stdout}\n{ru.stderr}"
-            du = json.loads(ru.stdout)
-            assert du["failed"] == 0 and du["unknown"] >= 1, (unk_name, du)
-            assert any(o.get("reason") == "join_path_incomplete" for o in du.get("obligations", [])), (unk_name, du)
-
-        # 3. Positive cases must verify statically AND pass at runtime under --contracts=check.
+        ]
         pos_src = (repo_root / "tests/cases/verify/state_for_entry_ok.sdr").read_text(encoding="utf-8")
         pos_run = tmp / "state_for_entry_pos_run.sdr"
         pos_run.write_text(
@@ -19599,13 +19755,62 @@ def main(): Void = printLn(f"{probe(0)}")
             + "}\n",
             encoding="utf-8",
         )
-        rv_pos = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(pos_run)])
-        assert rv_pos.returncode == 0, f"positive state_for_entry suite failed verify:\n{rv_pos.stdout}\n{rv_pos.stderr}"
-        dv_pos = json.loads(rv_pos.stdout)
+
+        sfe_jobs: list[dict] = []
+        neg_paths: list[tuple[str, Path, str]] = []
+        for name, src, expected_kind in neg_cases:
+            p = tmp / f"{name}.sdr"
+            p.write_text(src.strip() + "\n", encoding="utf-8")
+            neg_paths.append((name, p, expected_kind))
+            sfe_jobs.append({"id": f"neg:{name}", "file": str(p), "no_project": True, "no_cache": True})
+        oz_fp = str(tmp / "onlyzero_sin.sdr")
+        sok_fp = str(tmp / "sinok.sdr")
+        sfe_jobs.append({"id": "onlyzero_sin", "file": oz_fp, "no_project": True, "no_cache": True, "overlays": [{"path": oz_fp, "content": onlyzero_src}]})
+        sfe_jobs.append({"id": "sinok", "file": sok_fp, "no_project": True, "no_cache": True, "overlays": [{"path": sok_fp, "content": sinok_src}]})
+        for unk_name, unk_src in unk_cases:
+            up_fp = str(tmp / f"{unk_name}.sdr")
+            sfe_jobs.append({"id": f"unk:{unk_name}", "file": up_fp, "no_project": True, "no_cache": True, "overlays": [{"path": up_fp, "content": unk_src}]})
+        sfe_jobs.append({"id": "pos_run", "file": str(pos_run), "no_project": True, "no_cache": True})
+
+        sfe_res = _run_verify_batch(sidra, z3_bin, sfe_jobs)
+        for name, p, expected_kind in neg_paths:
+            ec, dv = sfe_res[f"neg:{name}"]
+            assert ec != 0, f"{name} unexpectedly verified:\n{dv}"
+            refuted = [o for o in dv.get("obligations", []) if o.get("verdict") == "refuted" and o.get("kind") == expected_kind]
+            assert refuted, f"{name} did not refute {expected_kind}: {dv}"
+
+            exe = tmp / f"{name}_checked"
+            rb = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe), str(p)])
+            assert rb.returncode == 0, f"{name} --contracts=check build failed:\n{rb.stdout}\n{rb.stderr}"
+            rr = run([str(exe)])
+            assert rr.returncode != 0, f"{name} --contracts=check unexpectedly succeeded at runtime: {rr.stdout}"
+
+        # 2. Unmodeled branch condition (transcendental `sin`): must NOT fabricate a concrete
+        #    counterexample on `onlyzero` (report `unknown` / `unmodeled_branch_cond`), while still
+        #    proving `sinok` whose postcondition holds on both branches.
+        ec_oz, dv_oz = sfe_res["onlyzero_sin"]
+        assert ec_oz != 0, f"onlyzero_sin unexpectedly proved:\n{dv_oz}"
+        assert dv_oz["failed"] == 0 and dv_oz["unknown"] >= 1, dv_oz
+        assert any(o.get("reason") == "unmodeled_branch_cond" for o in dv_oz.get("obligations", [])), dv_oz
+
+        ec_sok, dv_sok = sfe_res["sinok"]
+        assert ec_sok == 0, f"sinok failed verify:\n{dv_sok}"
+        assert dv_sok["ok"] is True and dv_sok["failed"] == 0 and dv_sok["unknown"] == 0, dv_sok
+
+        # 2b. Unmodeled match jumping to join
+        for unk_name, _unk_src in unk_cases:
+            ec_u, du = sfe_res[f"unk:{unk_name}"]
+            assert ec_u != 0, f"{unk_name} unexpectedly proved:\n{du}"
+            assert du["failed"] == 0 and du["unknown"] >= 1, (unk_name, du)
+            assert any(o.get("reason") == "join_path_incomplete" for o in du.get("obligations", [])), (unk_name, du)
+
+        # 3. Positive cases must verify statically AND pass at runtime under --contracts=check.
+        ec_pos, dv_pos = sfe_res["pos_run"]
+        assert ec_pos == 0, f"positive state_for_entry suite failed verify:\n{dv_pos}"
         assert dv_pos["ok"] is True and dv_pos["failed"] == 0 and dv_pos["unknown"] == 0 and dv_pos["proved"] >= 30, dv_pos
 
         exe_pos = tmp / "state_for_entry_pos_checked"
-        rb_pos = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
+        rb_pos = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(exe_pos), str(pos_run)])
         assert rb_pos.returncode == 0, f"positive --contracts=check build failed:\n{rb_pos.stdout}\n{rb_pos.stderr}"
         rr_pos = run([str(exe_pos)])
         assert rr_pos.returncode == 0 and rr_pos.stdout.strip() == "STATE_FOR_ENTRY_OK", (rr_pos.returncode, rr_pos.stdout, rr_pos.stderr)
@@ -19614,16 +19819,6 @@ def main(): Void = printLn(f"{probe(0)}")
         #    protocolInvariant verbatim, mutating only the action transitions).
         proto_path = repo_root / "verify/loop_entry_protocol.sdr"
         proto_base = proto_path.read_text(encoding="utf-8")
-        rp_pos = run([
-            sidra, "verify", "--no-project", "--no-cache",
-            "--src-root", str(repo_root),
-            "--protocol", "--induction",
-            "--json", "--solver", z3_bin, str(proto_path),
-        ])
-        assert rp_pos.returncode == 0, f"loop_entry_protocol positive failed:\n{rp_pos.stdout}\n{rp_pos.stderr}"
-        dp_pos = json.loads(rp_pos.stdout)
-        assert dp_pos["ok"] is True and dp_pos["vacuity_checked"] is True and dp_pos["vacuous_actions"] == [], dp_pos
-
         proto_mutants = [
             (
                 "outer_exit_enters_header",
@@ -19656,20 +19851,40 @@ def main(): Void = printLn(f"{probe(0)}")
                 "containerMetaDiverge",
             ),
         ]
+        le_jobs: list[dict] = [
+            {
+                "id": "proto_pos",
+                "file": str(proto_path),
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+            }
+        ]
         for mname, old_s, new_s, expected_action in proto_mutants:
             assert proto_base.count(old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
-            msrc = proto_base.replace(old_s, new_s, 1)
-            assert msrc != proto_base, f"protocol mutant {mname} was a no-op"
-            mp = tmp / f"le_proto_{mname}.sdr"
-            mp.write_text(msrc, encoding="utf-8")
-            rm = run([
-                sidra, "verify", "--timeout", "30000", "--no-project", "--no-cache",
-                "--src-root", str(repo_root),
-                "--protocol", "--induction", "--no-vacuity",
-                "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode == 1, f"loop_entry_protocol mutant {mname} unexpectedly passed:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+            assert old_s != new_s, f"protocol mutant {mname} was a no-op"
+            le_jobs.append({
+                "id": f"pm:{mname}",
+                "file": str(proto_path),
+                "timeout": 30000,
+                "no_project": True,
+                "no_cache": True,
+                "src_root": str(repo_root),
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+                "fn": [expected_action],
+                "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+            })
+        le_res = _run_verify_batch(sidra, z3_bin, le_jobs)
+        ec_pp, dp_pos = le_res["proto_pos"]
+        assert ec_pp == 0, f"loop_entry_protocol positive failed:\n{dp_pos}"
+        assert dp_pos["ok"] is True and dp_pos["vacuity_checked"] is True and dp_pos["vacuous_actions"] == [], dp_pos
+        for mname, _old_s, _new_s, expected_action in proto_mutants:
+            ec_m, dm = le_res[f"pm:{mname}"]
+            assert ec_m == 1, f"loop_entry_protocol mutant {mname} unexpectedly passed:\n{dm}"
             assert dm["ok"] is False and dm["obligations"][0]["reason"] in (
                 "inductive_step_failed", "protocol_invariant_violated", "protocol_inductive_invariant",
             ), (mname, dm)
@@ -19713,22 +19928,8 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
     with tempfile.TemporaryDirectory(prefix="sidra_verify_fw_mem_") as td:
         tmp = Path(td)
 
-        # 1. Production sys.fs, sys.mem, and FileWriter inductive protocol verify cold with zero unknowns
-        for mod_name in ("sys.fs", "sys.mem"):
-            r_mod = run([sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin, mod_name])
-            assert r_mod.returncode == 0, f"{mod_name} verify failed:\n{r_mod.stdout}\n{r_mod.stderr}"
-            d_mod = json.loads(r_mod.stdout)
-            assert d_mod["ok"] is True and d_mod["failed"] == 0 and d_mod["unknown"] == 0, (mod_name, d_mod)
-
-        r_proto = run([
-            sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction",
-            "--timeout", "60000", "--json", "--solver", z3_bin, str(proto_path),
-        ])
-        assert r_proto.returncode == 0, f"file_writer_protocol verify failed:\n{r_proto.stdout}\n{r_proto.stderr}"
-        d_proto = json.loads(r_proto.stdout)
-        assert d_proto["ok"] is True and d_proto["failed"] == 0 and d_proto["unknown"] == 0 and d_proto["vacuous_actions"] == [], d_proto
-
-        # 2. Negative kernel mutants (body mutated, production contract preserved verbatim)
+        # 1. Production sys.fs, sys.mem, and FileWriter inductive protocol (+ kernel & protocol mutants)
+        #    verified cold in batched single-process runs sharing stdlib `.sdri` and the `z3 -in` pool.
         outcome_prefix = (
             "use sys.fs.{fileWriterWritePlan, fileWriterFlushAfterWrite, fileWriterDirectWriteResult}"
         )
@@ -19775,12 +19976,27 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
             ("mut_mem_probe_ignore_status", "memProbeOption", make_mutant(mem_src, "memProbeOption", "if (status == 0 && rawBytes >= 0) Some(rawBytes) else None", "if (rawBytes >= 0) Some(rawBytes) else None", "use std.option.{Option, Some, None}")),
             ("mut_mem_pagesize_low", "memNormalizePageSize", make_mutant(mem_src, "memNormalizePageSize", "if (raw < 4096) 4096 else raw", "if (raw <= 0) 4096 else raw")),
         ]
-        for mname, target_fn, src in mutants:
-            p = tmp / f"{mname}.sdr"
-            p.write_text(src, encoding="utf-8")
-            rm = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(p)])
-            assert rm.returncode != 0, f"Mutant {mname} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+        fw_k_jobs: list[dict] = [
+            {"id": "mod:sys.fs", "file": "sys.fs", "no_cache": True, "timeout": 15000},
+            {"id": "mod:sys.mem", "file": "sys.mem", "no_cache": True, "timeout": 15000},
+        ]
+        for mname, _target_fn, src in mutants:
+            fp = str(tmp / f"{mname}.sdr")
+            fw_k_jobs.append({
+                "id": f"km:{mname}",
+                "file": fp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": fp, "content": src}],
+            })
+        fw_k_res = _run_verify_batch(sidra, z3_bin, fw_k_jobs)
+        for mod_name in ("sys.fs", "sys.mem"):
+            ec_m, d_mod = fw_k_res[f"mod:{mod_name}"]
+            assert ec_m == 0, f"{mod_name} verify failed:\n{d_mod}"
+            assert d_mod["ok"] is True and d_mod["failed"] == 0 and d_mod["unknown"] == 0, (mod_name, d_mod)
+        for mname, target_fn, _src in mutants:
+            ec, dm = fw_k_res[f"km:{mname}"]
+            assert ec != 0, f"Mutant {mname} unexpectedly verified:\n{dm}"
             refuted = [
                 o for o in dm.get("obligations", [])
                 if o.get("fn") == target_fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
@@ -19820,16 +20036,38 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
                 "closeShortFlushFail",
             ),
         ]
+        fw_p_jobs: list[dict] = [
+            {
+                "id": "proto_pos",
+                "file": str(proto_path),
+                "no_project": True,
+                "no_cache": True,
+                "protocol": True,
+                "induction": True,
+                "timeout": 60000,
+            }
+        ]
         for pm_name, old_s, new_s, expected_action in proto_mutants:
             assert proto_src.count(old_s) == 1, f"anchor count != 1 for {pm_name}"
-            mp = tmp / f"{pm_name}.sdr"
-            mp.write_text(proto_src.replace(old_s, new_s, 1), encoding="utf-8")
-            rm = run([
-                sidra, "verify", "--no-project", "--no-cache", "--protocol", "--induction", "--no-vacuity",
-                "--timeout", "30000", "--json", "--solver", z3_bin, str(mp),
-            ])
-            assert rm.returncode != 0, f"Protocol mutant {pm_name} unexpectedly verified:\n{rm.stdout}\n{rm.stderr}"
-            dm = json.loads(rm.stdout)
+            fw_p_jobs.append({
+                "id": f"pm:{pm_name}",
+                "file": str(proto_path),
+                "no_project": True,
+                "no_cache": True,
+                "protocol": True,
+                "induction": True,
+                "no_vacuity": True,
+                "timeout": 30000,
+                "fn": [expected_action],
+                "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+            })
+        fw_p_res = _run_verify_batch(sidra, z3_bin, fw_p_jobs)
+        ec_pr, d_proto = fw_p_res["proto_pos"]
+        assert ec_pr == 0, f"file_writer_protocol verify failed:\n{d_proto}"
+        assert d_proto["ok"] is True and d_proto["failed"] == 0 and d_proto["unknown"] == 0 and d_proto["vacuous_actions"] == [], d_proto
+        for pm_name, _old_s, _new_s, expected_action in proto_mutants:
+            ec, dm = fw_p_res[f"pm:{pm_name}"]
+            assert ec != 0, f"Protocol mutant {pm_name} unexpectedly verified:\n{dm}"
             refuted = [
                 o for o in dm.get("obligations", [])
                 if o.get("fn") == "protocolInvariant"
