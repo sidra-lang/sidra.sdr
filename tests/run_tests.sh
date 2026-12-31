@@ -11698,7 +11698,7 @@ def main(): Void = {
         mcStructTypes: newStructTypePool(), mcNames: newLocalNames(),
         mcStaticClosures: cell Nil, mcUseDirectMemcmp: false, mcIsLayoutOnly: false,
         mcParamEscapes: mapNew(), mcMaySuspendFns: cell mapNew(),
-        mcInterprocEffects: cell None, mcClsThunks: cell Nil,
+        mcInterprocEffects: cell None, mcInterprocCondEffects: cell None, mcClsThunks: cell Nil,
         mcRcDescs: cell Nil, mcRcDescMap: mapNew(),
         mcRcDropBodyMap: mapNew(), mcRcVisitBodyMap: mapNew(),
         mcRcDescPairMap: mapNew(), mcRcAggBodyMap: mapNew(), mcRcResetBodyMap: mapNew(),

@@ -970,7 +970,8 @@ def wideUlebBoundary(n: Int): Int = {
     let h4 = bumpWide(g4); let h5 = bumpWide(g5); let h6 = bumpWide(g6); let h7 = bumpWide(g7);
     let h8 = bumpWide(g8); let h9 = bumpWide(g9); let h10 = bumpWide(g10); let h11 = bumpWide(g11);
     let h12 = bumpWide(g12); let h13 = bumpWide(g13); let h14 = bumpWide(g14); let h15 = bumpWide(g15);
-    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15 + h0 + h15) % 97
+    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15
+        + h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7 + h8 + h9 + h10 + h11 + h12 + h13 + h14 + h15) % 97
 }
 
 pub extern "wave4_run" def wave4Run(n: Int): Int = {
@@ -1190,7 +1191,8 @@ def wideUlebBoundary(n: Int): Int = {
     let h4 = bumpWide(g4); let h5 = bumpWide(g5); let h6 = bumpWide(g6); let h7 = bumpWide(g7);
     let h8 = bumpWide(g8); let h9 = bumpWide(g9); let h10 = bumpWide(g10); let h11 = bumpWide(g11);
     let h12 = bumpWide(g12); let h13 = bumpWide(g13); let h14 = bumpWide(g14); let h15 = bumpWide(g15);
-    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15 + h0 + h15) % 97
+    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15
+        + h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7 + h8 + h9 + h10 + h11 + h12 + h13 + h14 + h15) % 97
 }
 def main(): Void = {
     let side = { gCounter <- @gCounter + 1; 42 };
