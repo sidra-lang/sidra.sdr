@@ -1574,8 +1574,10 @@ EOF
     SIM_PLAT="$(otool -l "$TMP_DIR/libt22_iossim.a" | grep -m1 'platform ' | awk '{print $2}')"
     assert_eq "ios_static_lib_platform" "2" "$IOS_PLAT"
     assert_eq "ios_sim_static_lib_platform" "7" "$SIM_PLAT"
-    IOS_HOST_OS_STR="$(ar p ./build/libsidra_runtime_ios.a ios_sdr_pal.o | strings -n 3 | grep -E '^(ios|macos)$' | head -n 1)"
-    SIM_HOST_OS_STR="$(ar p ./build/libsidra_runtime_ios_sim.a iossim_sdr_pal.o | strings -n 3 | grep -E '^(ios|macos)$' | head -n 1)"
+    ar p ./build/libsidra_runtime_ios.a ios_sdr_pal.o > "$TMP_DIR/ios_sdr_pal.o"
+    IOS_HOST_OS_STR="$(otool -v -s __TEXT __cstring "$TMP_DIR/ios_sdr_pal.o" | awk '$2 == "ios" || $2 == "macos" {print $2}')"
+    ar p ./build/libsidra_runtime_ios_sim.a iossim_sdr_pal.o > "$TMP_DIR/iossim_sdr_pal.o"
+    SIM_HOST_OS_STR="$(otool -v -s __TEXT __cstring "$TMP_DIR/iossim_sdr_pal.o" | awk '$2 == "ios" || $2 == "macos" {print $2}')"
     assert_eq "ios_runtime_host_os" "ios" "$IOS_HOST_OS_STR"
     assert_eq "ios_sim_runtime_host_os" "ios" "$SIM_HOST_OS_STR"
 fi
