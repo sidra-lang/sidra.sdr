@@ -605,8 +605,11 @@ def extract_prod_fn(src_text: str, fn_name: str) -> str:
     return "\n".join(out)
 
 def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
+    import re
     block = extract_prod_fn(prod_src, fn_name)
-    eq_idx = block.index("\n= ")
+    m_eq = re.search(r"\n[ \t]*= ", block)
+    assert m_eq is not None, f"body separator not found in {fn_name}: {block}"
+    eq_idx = m_eq.start()
     hdr = block[:eq_idx]
     body = block[eq_idx:]
     assert old_body in body, f"old body not found in {fn_name}: {body}"

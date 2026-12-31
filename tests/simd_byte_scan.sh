@@ -247,7 +247,7 @@ def checkAllScans(path: String, b: Bytes, wsSet: SimdByteSet, hiSet: SimdByteSet
     assertEqInt("genericDigest M", dS, dM);
 
     let starts = [-3, 0, 1, 15, 16, 63, 64, n / 2, n, n + 2];
-    let _ = withMmap(path, mm -> {
+    match withMmap(path, mm -> {
         for st in starts {
             // findByte
             for target in [-1, 0, 10, 32, 34, 128, 255, 256] {
@@ -336,8 +336,10 @@ def checkAllScans(path: String, b: Bytes, wsSet: SimdByteSet, hiSet: SimdByteSet
                 assertEqInt("findBytes M", exp, mmapFindBytes(mm, st, needle))
             }
         }
-    });
-    ()
+    }) {
+        Err(e) -> panic("withMmap failed in checkAllScans: " + e),
+        Ok(_) -> (),
+    }
 }
 
 def checkMemmemAndBit63Edges(path: String): Void = {
@@ -359,7 +361,7 @@ def checkMemmemAndBit63Edges(path: String): Void = {
     let s = bytesToString(b);
     let ib = bytesToImm(b);
     match writeFileBytes(path, b) { Err(e) -> panic(e), Ok(_) -> () };
-    let _ = withMmap(path, mm -> {
+    match withMmap(path, mm -> {
         assertEqInt("memmem bit63 S", 63, s.findBytes(0, "aZZZb"));
         assertEqInt("memmem bit63 B", 63, b.findBytes(0, "aZZZb"));
         assertEqInt("memmem bit63 I", 63, ib.findBytes(0, "aZZZb"));
@@ -405,6 +407,26 @@ def checkMemmemAndBit63Edges(path: String): Void = {
         assertEqInt("all-space skipWhileByte B", 131, sp.skipWhileByte(0, 32));
         assertEqInt("all-space findNotByte I", -1, spI.findNotByte(0, 32));
         assertEqInt("all-space skipWhileByte I", 131, spI.skipWhileByte(0, 32));
+        // Exact 64B boundary forward hit ("~"*64 + "a" -> 64) & same-block false-positive drain ("axbaab" + "~"*60 -> 3)
+        let b65 = bytesZeroed(65);
+        for (i = 0) {
+            if (i < 64) { bytesSet(b65, i, 126); continue(i + 1) }
+        };
+        bytesSet(b65, 64, 97);
+        assertEqInt("fwd 64B boundary S", 64, bytesToString(b65).findByte(0, 97));
+        assertEqInt("fwd 64B boundary B", 64, b65.findByte(0, 97));
+        assertEqInt("fwd 64B boundary I", 64, bytesToImm(b65).findByte(0, 97));
+
+        let bDrain = bytesZeroed(66);
+        for (i = 0) {
+            if (i < 66) { bytesSet(bDrain, i, 126); continue(i + 1) }
+        };
+        bytesSet(bDrain, 0, 97); bytesSet(bDrain, 1, 120); bytesSet(bDrain, 2, 98);
+        bytesSet(bDrain, 3, 97); bytesSet(bDrain, 4, 97); bytesSet(bDrain, 5, 98);
+        assertEqInt("same-block drain S", 3, bytesToString(bDrain).findBytes(0, "aab"));
+        assertEqInt("same-block drain B", 3, bDrain.findBytes(0, "aab"));
+        assertEqInt("same-block drain I", 3, bytesToImm(bDrain).findBytes(0, "aab"));
+
         // Mutate last byte (130) -> found at 130
         bytesSet(sp, 130, 33);
         let spS2 = bytesToString(sp);
@@ -412,8 +434,10 @@ def checkMemmemAndBit63Edges(path: String): Void = {
         assertEqInt("tail-diff skipWhileByte S", 130, spS2.skipWhileByte(0, 32));
         assertEqInt("tail-diff findNotByte B", 130, sp.findNotByte(0, 32));
         assertEqInt("tail-diff skipWhileByte B", 130, sp.skipWhileByte(0, 32))
-    });
-    ()
+    }) {
+        Err(e) -> panic("withMmap failed in checkMemmemAndBit63Edges: " + e),
+        Ok(_) -> (),
+    }
 }
 
 pub def main(): Void = {
@@ -537,12 +561,12 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Cold Z3 verification + 14 body-only negative mutants for new kernels
+# 3. Cold Z3 verification (--check-wired) + 22 body-only negative mutants
 # ---------------------------------------------------------------------------
 VERIFY_STATUS="SKIP(SIDRA_SKIP_VERIFY=1)"
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
     "$PYTHON" - "$ABS_SIDRA" "$ROOT_DIR" "$TMP_DIR" << 'PYEOF'
-import json, pathlib, shutil, subprocess, sys
+import json, pathlib, re, shutil, subprocess, sys
 
 sidra, root_dir, tmp_dir = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 z3_bin = shutil.which("z3")
@@ -565,7 +589,9 @@ def extract_prod_fn(fn_name: str) -> str:
 
 def make_mutant(fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
     block = extract_prod_fn(fn_name)
-    eq_idx = block.index("\n= ")
+    m_eq = re.search(r"\n[ \t]*= ", block)
+    assert m_eq is not None, f"body separator not found in {fn_name}:\n{block}"
+    eq_idx = m_eq.start()
     hdr, body = block[:eq_idx], block[eq_idx:]
     assert old_body in body, f"{old_body!r} not in {fn_name} body:\n{body}"
     mut_body = body.replace(old_body, new_body, 1)
@@ -573,39 +599,48 @@ def make_mutant(fn_name: str, old_body: str, new_body: str, prefix: str = "") ->
     full = (prefix + "\n" if prefix else "") + hdr + mut_body
     return full.strip() + "\n"
 
-# 1. Cold verify all 8 new kernels on std.simd with --check-wired
+# 1. Cold verify all 11 new kernels on std.simd with explicit --check-wired and 0-orphan assertion
 new_fns = [
     "simdClampCursor",
+    "simdForwardStep",
     "simdSelectFirst4x16",
     "simdSelectLast4x16",
+    "simdDrainMask64Step",
     "simdRevStepBase",
     "simdThresholdClass",
     "simdNormalizeAny3",
     "simdMemmemPlan",
     "simdMemmemBlockValid",
+    "simdMemmemBlockStep",
 ]
-cmd = [sidra, "verify", "--no-cache", "--timeout", "15000", "--json", "--solver", z3_bin]
+cmd = [sidra, "verify", "--no-cache", "--timeout", "15000", "--check-wired", "--allow-pub-unwired", "--json", "--solver", z3_bin]
 for fn in new_fns:
     cmd += ["--fn", fn]
 cmd.append("std.simd")
 r = subprocess.run(cmd, capture_output=True, text=True)
 assert r.returncode == 0, f"cold verify failed:\n{r.stdout}\n{r.stderr}"
 d = json.loads(r.stdout)
-assert d["ok"] and d["failed"] == 0 and d["unknown"] == 0, d
+assert d["ok"] and d["failed"] == 0 and d["unknown"] == 0 and d.get("orphans", 0) == 0, d
 
-# 2. 14 body-only negative mutants (exact production contract headers preserved)
+# 2. 22 body-only negative mutants (exact production contract headers preserved)
 p_first = "use std.bits.trailingZeros\nuse std.simd.simdPack4U16ToI64"
 p_last = "use std.bits.leadingZeros\nuse std.simd.simdPack4U16ToI64"
+p_drain = "use std.bits.{popCount, trailingZeros}"
 p_plan = "use std.simd.simdClampCursor"
 p_blk = "use std.bytes.bytesRangeValid"
+p_mstep = "use std.bytes.bytesRangeValid\nuse std.simd.simdMemmemBlockValid"
 
 mutants = [
     ("mut_clamp_neg", "simdClampCursor", make_mutant("simdClampCursor", "if (pos <= 0) 0", "if (pos <= 0) -1")),
     ("mut_clamp_hi", "simdClampCursor", make_mutant("simdClampCursor", "else if (pos >= len) len", "else if (pos > len) pos")),
+    ("mut_fwd_step_skip65", "simdForwardStep", make_mutant("simdForwardStep", "(true, off + width)", "(true, off + width + 1)", p_blk)),
+    ("mut_fwd_step_strict_lt", "simdForwardStep", make_mutant("simdForwardStep", "if (off <= len - width)", "if (off < len - width)", p_blk)),
     ("mut_sel_first_plus1", "simdSelectFirst4x16", make_mutant("simdSelectFirst4x16", "else trailingZeros(p64)", "else trailingZeros(p64) + 1", p_first)),
     ("mut_sel_first_zero", "simdSelectFirst4x16", make_mutant("simdSelectFirst4x16", "if (p64 == 0) -1", "if (p64 == 0) 0", p_first)),
     ("mut_sel_last_off1", "simdSelectLast4x16", make_mutant("simdSelectLast4x16", "63 - leadingZeros(p64)", "62 - leadingZeros(p64)", p_last)),
     ("mut_sel_last_tz", "simdSelectLast4x16", make_mutant("simdSelectLast4x16", "63 - leadingZeros(p64)", "trailingZeros(p64)", "use std.bits.{leadingZeros, trailingZeros}\nuse std.simd.simdPack4U16ToI64")),
+    ("mut_drain64_zero_rem", "simdDrainMask64Step", make_mutant("simdDrainMask64Step", "bits & (bits - 1)", "0", p_drain)),
+    ("mut_drain64_plus1", "simdDrainMask64Step", make_mutant("simdDrainMask64Step", "trailingZeros(bits)", "trailingZeros(bits) + 1", p_drain)),
     ("mut_rev_strict_gt", "simdRevStepBase", make_mutant("simdRevStepBase", "if (curEnd >= width)", "if (curEnd > width)")),
     ("mut_rev_plus1", "simdRevStepBase", make_mutant("simdRevStepBase", "(true, curEnd - width)", "(true, curEnd - width + 1)")),
     ("mut_thresh_zero", "simdThresholdClass", make_mutant("simdThresholdClass", "if (bound <= 0)", "if (bound < 0)")),
@@ -613,7 +648,11 @@ mutants = [
     ("mut_norm3_drop_b3", "simdNormalizeAny3", make_mutant("simdNormalizeAny3", "else if (d3) (2, b1, b3, 0)", "else if (d3) (1, b1, 0, 0)")),
     ("mut_norm3_no_dedup", "simdNormalizeAny3", make_mutant("simdNormalizeAny3", "let d2 = v2 && b2 != b1;", "let d2 = v2;")),
     ("mut_memmem_plan_oob", "simdMemmemPlan", make_mutant("simdMemmemPlan", "if (needleLen < 0 || start > hayLen)", "if (needleLen < 0)", p_plan)),
+    ("mut_memmem_plan_shift0", "simdMemmemPlan", make_mutant("simdMemmemPlan", "(0, s0, s0)", "(0, hayLen, hayLen)", p_plan)),
+    ("mut_memmem_plan_shift1", "simdMemmemPlan", make_mutant("simdMemmemPlan", "(1, s0, hayLen - 1)", "(1, hayLen - 1, hayLen - 1)", p_plan)),
+    ("mut_memmem_plan_shift2", "simdMemmemPlan", make_mutant("simdMemmemPlan", "(2, s0, hayLen - needleLen)", "(2, hayLen - needleLen, hayLen - needleLen)", p_plan)),
     ("mut_memmem_blk_oob", "simdMemmemBlockValid", make_mutant("simdMemmemBlockValid", "(blockWidth - 1) <= (hayLen - needleLen) - off", "(blockWidth - 2) <= (hayLen - needleLen) - off", p_blk)),
+    ("mut_memmem_step_skip", "simdMemmemBlockStep", make_mutant("simdMemmemBlockStep", "(true, off + blockWidth)", "(true, off + blockWidth + 1)", p_mstep)),
 ]
 
 for mname, fn, src in mutants:
@@ -625,7 +664,7 @@ for mname, fn, src in mutants:
     refuted = [o for o in dm.get("obligations", []) if o.get("fn") == fn and o.get("kind") == "ensures" and o.get("verdict") == "refuted"]
     assert refuted, f"Mutant {mname} did not refute ensures of {fn}: {dm}"
 
-print(f"Z3_BYTE_SCAN_VERIFY_OK (8 kernels, {len(mutants)} mutants refuted)")
+print(f"Z3_BYTE_SCAN_VERIFY_OK ({len(new_fns)} kernels, {len(mutants)} mutants refuted)")
 PYEOF
     VERIFY_STATUS="PASS"
 fi
