@@ -57,7 +57,8 @@ use core.rc.kernel.{
   rcParamSlotOrigin, rcNonRecJoinParamPlan, rcJoinRecParamModeStep, rcJoinRecOuterVarStaysPinned, rcJoinEntryArgPinsOuter,
   BorrowCellWinStep, BcwsStopOk, BcwsFailWrite, BcwsAdvanceTrack, BcwsAdvanceSkip, rcBorrowCellWindowStep,
   CellWriteOpKind, CwoNone, CwoDirectCellSet, CwoDirectCall, CwoIndirectOrExtern, CwoJoinJump,
-  rcCellBorrowInvalidatedByOp, rcCellBorrowArgSafe, rcLiveRefCountStep
+  rcCellBorrowInvalidatedByOp, rcCellBorrowArgSafe, rcLiveRefCountStep,
+  ScopedConcatPlan, ScpScopedCopy, ScpBorrowExisting, ScpTransferTempOwner, rcScopedConcatResultPlan
 }
 use core.escape.inline_cell.{InlineCellAdtSpec}
 use core.rc.classify.{
@@ -881,7 +882,7 @@ def isRcStringTerm(tm: TaggedTerm): Bool = match schemeBody(tm.tscm) {
   _ -> false,
 }
 
-def collectSingleConcatIdentityVar(tm: TaggedTerm, found: Cell (Option String), bad: Cell Bool): Void =
+def collectSingleConcatIdentityVar(pc: PerceusCtx, tm: TaggedTerm, found: Cell (Option String), bad: Cell Bool): Void =
   if (!@bad) match tm.tnode {
     TmLit(LitStr("")) -> (),
     TmVar(vn) -> match @found {
@@ -889,31 +890,55 @@ def collectSingleConcatIdentityVar(tm: TaggedTerm, found: Cell (Option String), 
       Some(_) -> bad <- true,
     },
     TmBin(OpAdd, l, r) if (isRcStringTerm(l)) -> {
-      collectSingleConcatIdentityVar(l, found, bad);
-      collectSingleConcatIdentityVar(r, found, bad)
+      collectSingleConcatIdentityVar(pc, l, found, bad);
+      collectSingleConcatIdentityVar(pc, r, found, bad)
     },
-    TmApplyDir(vd, Cons(l, Cons(r, Nil))) if (vd.vname == "strConcat" || vd.vname == "$gs$strConcat") -> {
-      collectSingleConcatIdentityVar(l, found, bad);
-      collectSingleConcatIdentityVar(r, found, bad)
+    TmApplyDir(vd, Cons(l, Cons(r, Nil))) if (isRcBuiltinStrConcatFn(pc, vd.vname) || vd.vname == "$gs$strConcat") -> {
+      collectSingleConcatIdentityVar(pc, l, found, bad);
+      collectSingleConcatIdentityVar(pc, r, found, bad)
     },
     _ -> bad <- true,
   }
 
-def singleConcatIdentityVar(tm: TaggedTerm): Option String = match tm.tnode {
+def singleConcatIdentityVar(pc: PerceusCtx, tm: TaggedTerm): Option String = match tm.tnode {
   TmBin(OpAdd, _, _) if (isRcStringTerm(tm)) -> {
     let found: Cell (Option String) = cell None;
     let bad = cell false;
-    collectSingleConcatIdentityVar(tm, found, bad);
+    collectSingleConcatIdentityVar(pc, tm, found, bad);
     if (@bad) None else @found
   },
-  TmApplyDir(vd, Cons(_, Cons(_, Nil))) if (vd.vname == "strConcat" || vd.vname == "$gs$strConcat") -> {
+  TmApplyDir(vd, Cons(_, Cons(_, Nil))) if (isRcBuiltinStrConcatFn(pc, vd.vname) || vd.vname == "$gs$strConcat") -> {
     let found: Cell (Option String) = cell None;
     let bad = cell false;
-    collectSingleConcatIdentityVar(tm, found, bad);
+    collectSingleConcatIdentityVar(pc, tm, found, bad);
     if (@bad) None else @found
   },
   _ -> None,
 }
+
+def findOwnedTempDrop(drops: List TaggedTerm, targetNm: String): Option (String, Type, RcMode) =
+  match drops {
+    Nil -> None,
+    Cons(d, rest) -> match d.tnode {
+      TmRcDrop(argTm, mode) if (mode != RcNone) -> match argTm.tnode {
+        TmVar(vn) if (vn == targetNm) -> Some((vn, schemeBody(argTm.tscm), mode)),
+        _ -> findOwnedTempDrop(rest, targetNm),
+      },
+      _ -> findOwnedTempDrop(rest, targetNm),
+    },
+  }
+
+def removeTempDrop(drops: List TaggedTerm, targetNm: String): List TaggedTerm =
+  match drops {
+    Nil -> Nil,
+    Cons(d, rest) -> match d.tnode {
+      TmRcDrop(argTm, _) -> match argTm.tnode {
+        TmVar(vn) if (vn == targetNm) -> rest,
+        _ -> Cons(d, removeTempDrop(rest, targetNm)),
+      },
+      _ -> Cons(d, removeTempDrop(rest, targetNm)),
+    },
+  }
 
 def isConfinedAliasExprRec(pc: PerceusCtx, env: Map String VarRcInfo, tm: TaggedTerm, budget: Cell Int): Bool =
   if (@budget <= 0 || rcTypeMode(pc.pcCls, schemeBody(tm.tscm)) == RcNone) false
@@ -2523,6 +2548,29 @@ def rebuildRcStrConcatShape(shape: StrConcatShape, outArgs: MutArray TaggedTerm)
   },
 }
 
+def perceusPlanStrConcatParts(
+  pc: PerceusCtx,
+  sp: Span,
+  tm: TaggedTerm,
+  env: Map String VarRcInfo,
+  joins: Map String JoinRcInfo,
+  liveAfter: Map String Bool,
+  pinnedOuter: Map String Bool
+): (List (VarDecl, TaggedTerm), List TaggedTerm, TaggedTerm, List TaggedTerm) = {
+  let leafArgsRev: Cell (List TaggedTerm) = cell Nil;
+  let leafModesRev: Cell (List BorrowMode) = cell Nil;
+  let nextIdx = cell 0;
+  let shape = collectRcStrConcatShape(pc, tm, leafArgsRev, leafModesRev, nextIdx);
+  let (preLets, preDrops, args2, postDrops) = evalCallArgs(
+    pc, sp, listRev(@leafArgsRev), listRev(@leafModesRev), env, joins, liveAfter, pinnedOuter, false
+  );
+  let nArgs = len(args2);
+  let outArr: MutArray TaggedTerm = arrayNew(if (nArgs > 0) nArgs else 1, tm);
+  let i = cell 0;
+  forEach(args2, a -> { arraySet(outArr, @i, a); i <- @i + 1 });
+  (preLets, preDrops, rebuildRcStrConcatShape(shape, outArr), postDrops)
+}
+
 def perceusFusedStrConcatTerm(
   pc: PerceusCtx,
   sp: Span,
@@ -2532,18 +2580,7 @@ def perceusFusedStrConcatTerm(
   liveAfter: Map String Bool,
   pinnedOuter: Map String Bool
 ): TaggedTerm = {
-  let leafArgsRev: Cell (List TaggedTerm) = cell Nil;
-  let leafModesRev: Cell (List BorrowMode) = cell Nil;
-  let nextIdx = cell 0;
-  let shape = collectRcStrConcatShape(pc, tm, leafArgsRev, leafModesRev, nextIdx);
-  let leafArgs = listRev(@leafArgsRev);
-  let leafModes = listRev(@leafModesRev);
-  let (preLets, preDrops, args2, postDrops) = evalCallArgs(pc, sp, leafArgs, leafModes, env, joins, liveAfter, pinnedOuter, false);
-  let nArgs = len(args2);
-  let outArr: MutArray TaggedTerm = arrayNew(if (nArgs > 0) nArgs else 1, tm);
-  let i = cell 0;
-  forEach(args2, a -> { arraySet(outArr, @i, a); i <- @i + 1 });
-  let built = rebuildRcStrConcatShape(shape, outArr);
+  let (preLets, preDrops, built, postDrops) = perceusPlanStrConcatParts(pc, sp, tm, env, joins, liveAfter, pinnedOuter);
   wrapPreCall(sp, preLets, preDrops, mkDropAfterExpr(pc, sp, built, postDrops))
 }
 
@@ -4559,7 +4596,7 @@ def perceusPlanAndBindLetRhs(
         Some((_, rootOwner)) -> Some(rootOwner),
         None -> if (bindMode == RcNone && !isImmBind) match val.tnode {
           TmVar(srcVn) -> rootBorrowedParent(env, srcVn),
-          _ -> match singleConcatIdentityVar(val) {
+          _ -> match singleConcatIdentityVar(pc, val) {
             Some(srcVn) -> rootBorrowedParent(env, srcVn),
             None -> None,
           },
@@ -4693,18 +4730,7 @@ def perceusLetSingle(
               _ -> false,
             };
             if (isConcatPrim) {
-              let leafArgsRev: Cell (List TaggedTerm) = cell Nil;
-              let leafModesRev: Cell (List BorrowMode) = cell Nil;
-              let nextIdx = cell 0;
-              let shape = collectRcStrConcatShape(pc, val, leafArgsRev, leafModesRev, nextIdx);
-              let (pls, pds, args2, posts) = evalCallArgs(
-                pc, sp, listRev(@leafArgsRev), listRev(@leafModesRev), env, joins, bodyFvs, pinnedOuter, false
-              );
-              let nArgs = len(args2);
-              let outArr: MutArray TaggedTerm = arrayNew(if (nArgs > 0) nArgs else 1, val);
-              let ai = cell 0;
-              forEach(args2, a -> { arraySet(outArr, @ai, a); ai <- @ai + 1 });
-              (pls, pds, rebuildRcStrConcatShape(shape, outArr), posts)
+              perceusPlanStrConcatParts(pc, sp, val, env, joins, bodyFvs, pinnedOuter)
             } else match val.tnode {
               TmApplyDir(avd, args) -> {
                 let pModes = lookupCalleeParamModes(pc.pcCls, pc.pcBorrows, avd.vname, len(args));
@@ -4744,14 +4770,51 @@ def perceusLetSingle(
         let (shellNeedsRc, _) = rcLocalBindingStorageClass(true, rawMode != RcNone);
         let bindMode = if (shellNeedsRc) rawMode else RcNone;
         let baseShellStackFvs = collectStackClsFvsFromTerm(pc, env, val);
+        let isBinAddRoot = isScopedAllocInit && match val2.tnode { TmBin(OpAdd, _, _) -> true, _ -> false };
+        let idVarOpt = if (isScopedAllocInit) singleConcatIdentityVar(pc, val2) else None;
+        let srcIsExistingEnvVar = match idVarOpt { Some(vn) -> mapContains(env, vn), None -> false };
+        let hoistedDropOpt = match idVarOpt {
+          Some(vn) if (!srcIsExistingEnvVar) -> findOwnedTempDrop(initPostDrops, vn),
+          _ -> None,
+        };
+        let srcIsHoistedTempOwned = match hoistedDropOpt { Some(_) -> true, None -> false };
+        let (_, dropTempAtEntry, transferTempToEnv, pinSourceInBody) =
+          rcScopedConcatResultPlan(
+            isBinAddRoot,
+            match idVarOpt { Some(_) -> true, None -> false },
+            srcIsExistingEnvVar,
+            srcIsHoistedTempOwned
+          );
+        let transferredTmpOpt: Option (String, Option VarRcInfo) =
+          if (transferTempToEnv) match hoistedDropOpt {
+            Some((tmpNm, tmpTy, tmpMode)) -> {
+              let prevTmpOpt = mapGet(env, tmpNm);
+              mapInsert(env, tmpNm, VarRcInfo {
+                vriName: tmpNm,
+                vriTy: tmpTy,
+                vriMode: tmpMode,
+                vriOwned: true,
+                vriBorrowedParent: None,
+                vriStackClsFvs: Nil,
+                vriOrder: nextBindOrder(pc),
+              });
+              Some((tmpNm, prevTmpOpt))
+            },
+            None -> None,
+          } else None;
+        let effInitPostDrops =
+          if (!dropTempAtEntry && transferTempToEnv) match hoistedDropOpt {
+            Some((tmpNm, _, _)) -> removeTempDrop(initPostDrops, tmpNm),
+            None -> initPostDrops,
+          } else initPostDrops;
         let localShellStackFvs =
-          if (isScopedAllocInit) match singleConcatIdentityVar(val) {
-            Some(srcVn) if (mapContains(env, srcVn)) ->
+          if (pinSourceInBody) match idVarOpt {
+            Some(srcVn) ->
               appendUniqueStrs(baseShellStackFvs, match rootBorrowedParent(env, srcVn) {
                 Some(rp) -> [srcVn, rp],
                 None -> [srcVn],
               }),
-            _ -> baseShellStackFvs,
+            None -> baseShellStackFvs,
           } else baseShellStackFvs;
         mapInsert(env, nm, VarRcInfo {
           vriName: nm,
@@ -4767,7 +4830,8 @@ def perceusLetSingle(
         let (entryDrops, deferredEntryDrops) = partitionDeadOwnedForSubterm(pc, sp, env, bodyFvs, pinnedOuter, bodyMayJump);
         let body2 = perceusTerm(pc, body, wantOwned, env, joins, liveAfter, pinnedOuter);
         restoreEnvBinding(env, nm, prevOpt);
-        let allEntryDrops = listAppend(initPostDrops, entryDrops);
+        forEach(transferredTmpOpt, ((tmpNm, prevTmpOpt)) -> restoreEnvBinding(env, tmpNm, prevTmpOpt));
+        let allEntryDrops = listAppend(effInitPostDrops, entryDrops);
         let letTm = TaggedTerm {
           tspan: sp, tscm: tm.tscm,
           tnode: TmLet(vd, val2, mkSeqBlock(sp, allEntryDrops, mkDropAfterExpr(pc, sp, body2, deferredEntryDrops))),
