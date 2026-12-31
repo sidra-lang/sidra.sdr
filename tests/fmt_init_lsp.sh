@@ -8,6 +8,11 @@ set -eu
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra}"
 PYTHON="${PYTHON:-python3}"
 
+IS_WIN=0
+case "${OS:-}:$(uname -s 2>/dev/null || true)" in
+    Windows_NT:*|*MINGW*|*MSYS*|*CYGWIN*) IS_WIN=1 ;;
+esac
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -793,12 +798,12 @@ cases = [
 ]
 for name, src in cases:
     p = td / f"{name}.sdr"
-    p.write_text(src, encoding="utf-8")
+    p.write_text(src, encoding="utf-8", newline="\n")
     r1 = subprocess.run([sidra, "fmt", "--stdout", str(p)], capture_output=True, text=True)
     assert r1.returncode == 0, f"FAIL [{name}] pass1:\n{r1.stderr}"
     assert r1.stdout == src, f"FAIL [{name}] mismatch:\n--- GOT ---\n{r1.stdout!r}\n--- EXP ---\n{src!r}"
     p2 = td / f"{name}.p2.sdr"
-    p2.write_text(r1.stdout, encoding="utf-8")
+    p2.write_text(r1.stdout, encoding="utf-8", newline="\n")
     chk = subprocess.run([sidra, "fmt", "--check", str(p2)], capture_output=True, text=True)
     assert chk.returncode == 0, f"FAIL [{name}] fmt --check:\n{chk.stderr}"
 PY
@@ -963,7 +968,11 @@ git -C "$APP_DIR" config user.name "Sidra Test"
 # Provide a `sidra` shim pointing at $SIDRA_ABS so hooks find it even when SIDRA_BIN is `build/sidra2`.
 HOOK_BIN="$TMP_DIR/hook_bin"
 mkdir -p "$HOOK_BIN"
-ln -sf "$SIDRA_ABS" "$HOOK_BIN/sidra"
+cat > "$HOOK_BIN/sidra" << EOF
+#!/bin/sh
+exec "$SIDRA_ABS" "\$@"
+EOF
+chmod 0755 "$HOOK_BIN/sidra"
 
 # (a) Silent pass with no staged .sdr
 printf "# note\n" > "$APP_DIR/README.md"
@@ -1037,6 +1046,7 @@ for flag in --assume-unchanged --skip-worktree; do
     fi
 done
 
+if [ "$IS_WIN" = "0" ]; then
 # R3 P1-1: parent directory replaced with symlink MUST abort pre-commit before modifying target outside repo
 R3_LINK_BASE="$TMP_DIR/r3_parent_symlink"
 mkdir -p "$R3_LINK_BASE"
@@ -1114,6 +1124,9 @@ if [ "$MODE_HEAD_C" != "100755" ]; then
     echo "FAIL [r3_p1_2_mode_lost_filemode_false]: expected HEAD mode 100755 preserved, got $MODE_HEAD_C" >&2
     exit 1
 fi
+else
+    echo "SKIP [r3_p1_1_parent_symlink, r3_p1_2_mode]: POSIX symlink/fileMode checks skipped on Windows"
+fi
 
 # (f) Cleanly staged dirty file is formatted and re-staged on actual `git commit`
 cat > "$APP_DIR/src/main.sdr" << 'EOF'
@@ -1149,6 +1162,7 @@ if [ -n "$(ls -A "$SHARED_HOOKS")" ]; then
     exit 1
 fi
 
+if [ "$IS_WIN" = "0" ]; then
 # R2 P1-3: dangling symlink at .git/hooks/pre-commit pointing into parent repo MUST NOT create target file
 DANGLING_OUTER="$TMP_DIR/dangling_outer"
 mkdir -p "$DANGLING_OUTER/nested"
@@ -1160,6 +1174,9 @@ if [ -e "$DANGLING_OUTER/.git/hooks/pre-commit" ] || [ -L "$DANGLING_OUTER/.git/
     echo "FAIL [r2_p1_3_dangling_symlink]: sidra init wrote through dangling pre-commit symlink into parent repo" >&2
     exit 1
 fi
+else
+    echo "SKIP [r2_p1_3_dangling_symlink]: POSIX symlink check skipped on Windows"
+fi
 
 # R2 P1-5: fresh `sidra init` in a dir with existing `tests/main.sdr` MUST NOT create shadowing `tests/spec.sdr`
 EXISTING_TEST_DIR="$TMP_DIR/existing_test_app"
@@ -1170,7 +1187,7 @@ if [ -e "$EXISTING_TEST_DIR/tests/spec.sdr" ]; then
     echo "FAIL [r2_p1_5_shadowed_spec]: sidra init created tests/spec.sdr over existing tests/main.sdr" >&2
     exit 1
 fi
-LIST_OUT="$(cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test --list)"
+LIST_OUT="$(cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test --list | tr -d '\r' | tr '\\' '/')"
 if ! printf '%s\n' "$LIST_OUT" | grep -q 'tests/main.sdr'; then
     echo "FAIL [r2_p1_5_test_list]: expected tests/main.sdr in test --list, got: $LIST_OUT" >&2
     exit 1
@@ -1180,6 +1197,7 @@ if (cd "$EXISTING_TEST_DIR" && "$SIDRA_ABS" test >/dev/null 2>&1); then
     exit 1
 fi
 
+if [ "$IS_WIN" = "0" ]; then
 # R3 P1-3: dangling symlinks on required paths (sidra.toml, src/<lib>.sdr, src/main.sdr) must fail cleanly
 # without creating dependent files or hooks, while preserving the dangling links.
 R3_DANG_TOML="$TMP_DIR/r3_dang_toml"
@@ -1223,6 +1241,9 @@ mkdir -p "$R3_FIFO_DIR"
 mkfifo "$R3_FIFO_DIR/AGENTS.md"
 "$SIDRA_ABS" init "$R3_FIFO_DIR" >/dev/null
 [ -p "$R3_FIFO_DIR/AGENTS.md" ] || { echo "FAIL [r3_p2_2_fifo]: FIFO AGENTS.md was modified or removed" >&2; exit 1; }
+else
+    echo "SKIP [r3_p1_3_dangling_*, r3_p2_2_fifo]: POSIX symlink/FIFO checks skipped on Windows"
+fi
 
 # Library starter kit + P1-5 re-run preserves existing library entry & diagnostics
 LIB_DIR="$TMP_DIR/starter_lib"
@@ -1288,7 +1309,7 @@ with tempfile.TemporaryDirectory() as td:
     proto_src = (root / "src/lsp/protocol.sdr").read_text(encoding="utf-8")
     lsp_step_standalone = extract_fn(proto_src, "lspAdvancePosStep") + "\n"
     lsp_pos_file = td_p / "lsp_step_only.sdr"
-    lsp_pos_file.write_text(lsp_step_standalone, encoding="utf-8")
+    lsp_pos_file.write_text(lsp_step_standalone, encoding="utf-8", newline="\n")
 
     # Unmutated positive baselines in exact same invocation mode.
     for path, fn in [
@@ -1334,7 +1355,7 @@ with tempfile.TemporaryDirectory() as td:
         raw = src_path.read_text(encoding="utf-8")
         mut = mutate_body_only(raw, fn, needle, repl)
         mp = td_p / f"{label}.sdr"
-        mp.write_text(mut, encoding="utf-8")
+        mp.write_text(mut, encoding="utf-8", newline="\n")
         r = subprocess.run([sidra, "verify", "--no-cache", "--no-project", "--fn", fn, str(mp)], capture_output=True, text=True)
         combined = r.stdout + r.stderr
         assert r.returncode != 0 and "error[verify]" in combined and fn in combined and "error[import]" not in combined, (
