@@ -687,8 +687,6 @@ extern "c_s8f" def cS8f(x: S8f, d: Float): S8f
 extern "c_s12" def cS12(x: S12, k: Int32): S12
 extern "c_s16_sret_mixed" def cS16SretMixed(d: Float, k: Int, inp: S16, m: Int): S16
 extern "c_s24_sret_many" def cS24SretMany(a: Int, b: Float, inp: S24, c: Int, d: Float): S24
-extern "c_win64_vararg" def cWin64Vararg(tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
-extern ptr def callVarargFp(fp: CFnPtr ((Int, Float, Int, Float, Int, Float) -> Int), tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
 extern "c_cell_out_s16" def cCellOutS16(a: Int, b: Float, out: Cell S16): Void
 extern "c_invoke_cb_check_xmm" def cInvokeCbCheckXmm(cb: CFnPtr ((Float, Int, S16, Int) -> S16), inp: S16): Int
 
@@ -717,8 +715,6 @@ def main(): Void = {
     let s16Orig = S16 { a: 7, b: 2.5 };
     let r16 = cS16SretMixed(1.5, 10, s16Orig, 20);
     let r24 = cS24SretMany(5, 6.0, S24 { x: 10, y: 20, z: 30 }, 7, 8.0);
-    let vaDir = cWin64Vararg(100, 1.5, 20, 2.5, 30, 3.5);
-    let vaInd = callVarargFp(fnPtrTyped(cWin64Vararg), 100, 1.5, 20, 2.5, 30, 3.5);
     let outCell: Cell S16 = cell (S16 { a: 0, b: 0.0 });
     cCellOutS16(9, 4.0, outCell);
     let outVal = @outCell;
@@ -733,7 +729,6 @@ def main(): Void = {
         + intToStr(i32ToInt(r12.a)) + "," + intToStr(i32ToInt(r12.b)) + "," + intToStr(i32ToInt(r12.c)) + "|"
         + intToStr(r16.a) + "," + floatToStr(r16.b) + ":" + intToStr(s16Orig.a) + "|"
         + intToStr(r24.x) + "," + intToStr(r24.y) + "," + intToStr(r24.z) + "|"
-        + intToStr(vaDir) + ":" + intToStr(vaInd) + "|"
         + intToStr(outVal.a) + "," + floatToStr(outVal.b) + "|"
         + intToStr(cbRes)
     )
@@ -752,12 +747,44 @@ if "$SIDRA" build --no-project --no-cache -O0 -c -o "$TMPDIR_P3B/06_llvm.o" "$TM
     fi
 fi
 if [ "$CABI_OK" -eq 1 ]; then
-    echo "[PASS] 06_win64_c_abi_structs_sret_variadic_callbacks ($(cat "$TMPDIR_P3B/06_nat.out"))"
+    echo "[PASS] 06_win64_c_abi_structs_sret_callbacks ($(cat "$TMPDIR_P3B/06_nat.out"))"
     PASS=$((PASS + 1))
 else
-    echo "[FAIL] 06_win64_c_abi_structs_sret_variadic_callbacks"
+    echo "[FAIL] 06_win64_c_abi_structs_sret_callbacks"
     cat "$TMPDIR_P3B/06_llvm.err" "$TMPDIR_P3B/06_nat.err" 2>/dev/null || true
     diff -u "$TMPDIR_P3B/06_llvm.out" "$TMPDIR_P3B/06_nat.out" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
+# 6b. Win64 direct & indirect variadic C call (`va_arg` double in slots 1,3 + stack slot 5 -> verifies GP+XMM dual-pass)
+cat > "$TMPDIR_P3B/06b_win64_vararg.sdr" <<'EOF'
+use std.str.intToStr
+use sys.ffi.{fnPtrTyped}
+
+extern "c_win64_vararg" def cWin64Vararg(tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
+extern ptr def callVarargFp(fp: CFnPtr ((Int, Float, Int, Float, Int, Float) -> Int), tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int
+
+def main(): Void = {
+    let vaDir = cWin64Vararg(100, 1.5, 20, 2.5, 30, 3.5);
+    let vaInd = callVarargFp(fnPtrTyped(cWin64Vararg), 100, 1.5, 20, 2.5, 30, 3.5);
+    printLn(intToStr(vaDir) + ":" + intToStr(vaInd))
+}
+EOF
+
+VA_OK=0
+if "$SIDRA" build --no-project --no-cache --backend=native -c -o "$TMPDIR_P3B/06b_nat.o" "$TMPDIR_P3B/06b_win64_vararg.sdr" >/dev/null 2>"$TMPDIR_P3B/06b_nat.err" \
+&& "$CC" "$TMPDIR_P3B/06b_nat.o" "$TMPDIR_P3B/win64_cabi_helper.o" "$RUNTIME" -lws2_32 -lbcrypt -ladvapi32 -Wl,/STACK:16777216 -o "$TMPDIR_P3B/06b_nat${EXE_EXT}" 2>>"$TMPDIR_P3B/06b_nat.err"; then
+    OUT_VA="$("$TMPDIR_P3B/06b_nat${EXE_EXT}")"
+    if [ "$OUT_VA" = "225:225" ]; then
+        VA_OK=1
+    fi
+fi
+if [ "$VA_OK" -eq 1 ]; then
+    echo "[PASS] 06b_win64_variadic_fp_dual_pass (225:225)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 06b_win64_variadic_fp_dual_pass (got '${OUT_VA:-}')"
+    cat "$TMPDIR_P3B/06b_nat.err" 2>/dev/null || true
     FAIL=$((FAIL + 1))
 fi
 

@@ -7,11 +7,11 @@
 use std.control.{forEach, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
-use std.map.{mapGet as get}
+use std.map.{mapGet as get, mapContains as has}
 use std.str.{strStartsWith}
-use ast.{Type, TyCon, TyArr, TyComp, VarDecl, schemeBody}
+use ast.{Type, TyCon, TyArr, TyComp, VarDecl, OpAdd, schemeBody}
 use infer.{buildPairMap}
-use core.ir.{TaggedTerm, ExternDef}
+use core.ir.{TaggedTerm, TmBin, TmApplyDir, ExternDef}
 use core.rc.classify.{RtkNone}
 use core.rc.kernel.{
   rcExternIsForeignBoxLink,
@@ -53,7 +53,7 @@ use backend.lir.abi.{
   planCellStorageLayout,
   FfmDirect, FfmStrToCStr, FfmForeignPtrRaw, FfmBytesRawBuf, FfmCStructByVal, FfmCellOutPtr, FfmReject,
   classifyNativeFfiArgMarshal,
-  unwrapTy, rcKindOf, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
+  unwrapTy, isStringTy, rcKindOf, isStackAggTy, aggWordCount, isCStructTy, cStructSizeAlign,
   emitStoreFieldInline, emitLoadFieldInline,
   stdBytesHasMetaField, classifyCAbiType, callArgKindForCAbi
 }
@@ -63,26 +63,87 @@ use backend.lir.rc.{emitRcAllocDyn}
 // 1. String & Division Runtime Helpers
 // ============================================================================
 
-pub def emitStrConcat2(s1: Int, s2: Int): Int / { LirMod, LirFnBuild } = {
-  let l1 = freshVReg(RcGp);
-  let l2 = freshVReg(RcGp);
-  emit(LiLoad(l1, s1, 0, Lw64));
-  emit(LiLoad(l2, s2, 0, Lw64));
-  let tot = emitIntBin(IbAdd, l1, l2, false);
-  let c9 = emitConstI64(9);
-  let allocSz = emitIntBin(IbAdd, tot, c9, false);
+def isFusibleStrFmtCallee(fnName: String): Bool / LirMod = {
+  let mc = curMod();
+  (fnName == "std.str.intToStr" || fnName == "std.str.i64ToStr"
+    || fnName == "std.str.i32ToStr" || fnName == "std.str.boolToStr")
+    && !mc.lmProg.coreExterns.has(fnName)
+    && mc.lmProg.coreFns.has(fnName)
+}
+
+def isBuiltinStrConcatCallee(fnName: String): Bool / LirMod = {
+  let mc = curMod();
+  fnName == "strConcat"
+    && !mc.lmProg.coreExterns.has("strConcat")
+    && !mc.lmProg.coreFns.has("strConcat")
+}
+
+def collectStrConcatLeavesRec(
+  tm: TaggedTerm,
+  outRev: Cell (List (TaggedTerm, Bool))
+): Void / LirMod = match tm.tnode {
+  TmBin(OpAdd, lhs, rhs) if (isStringTy(schemeBody(lhs.tscm))) -> {
+    collectStrConcatLeavesRec(lhs, outRev);
+    collectStrConcatLeavesRec(rhs, outRev)
+  },
+  TmApplyDir(vd, Cons(lhs, Cons(rhs, Nil))) if (
+    isBuiltinStrConcatCallee(vd.vname)
+    && isStringTy(schemeBody(lhs.tscm))
+    && isStringTy(schemeBody(rhs.tscm))
+  ) -> {
+    collectStrConcatLeavesRec(lhs, outRev);
+    collectStrConcatLeavesRec(rhs, outRev)
+  },
+  TmApplyDir(vd, Cons(_, Nil)) if (isFusibleStrFmtCallee(vd.vname)) ->
+    outRev <- Cons((tm, true), @outRev),
+  _ -> outRev <- Cons((tm, false), @outRev),
+}
+
+/// Flatten a Perceus-planned string concatenation chain (`TmBin(OpAdd)` / `strConcat`)
+/// into a single RC string allocation, releasing fusible format temporaries (`ScsFmt`)
+/// after copying to match `core.rc.perceus.collectRcStrConcatShape` ownership exactly.
+pub def emitStrConcatTerms(
+  lhs: TaggedTerm,
+  rhs: TaggedTerm,
+  locals: List (String, (Int, Type)),
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { LirMod, LirFnBuild }
+): Int / { LirMod, LirFnBuild } = {
+  let leavesRev: Cell (List (TaggedTerm, Bool)) = cell Nil;
+  collectStrConcatLeavesRec(lhs, leavesRev);
+  collectStrConcatLeavesRec(rhs, leavesRev);
+  let leaves = (@leavesRev).listRev();
+
+  let partsRev: Cell (List (Int, Int, Bool)) = cell Nil;
+  let totOpt: Cell (Option Int) = cell None;
+  leaves.forEach(((ltm, dropTemp)) -> {
+    let sv = lowerTermFn(ltm, locals);
+    let lv = freshVReg(RcGp);
+    emit(LiLoad(lv, sv, 0, Lw64));
+    partsRev <- Cons((sv, lv, dropTemp), @partsRev);
+    totOpt <- match @totOpt {
+      None -> Some(lv),
+      Some(prev) -> Some(emitIntBin(IbAdd, prev, lv, false)),
+    }
+  });
+  let parts = (@partsRev).listRev();
+  let tot = match @totOpt { Some(t) -> t, None -> emitConstI64(0) };
+
+  let allocSz = emitIntBin(IbAdd, tot, emitConstI64(9), false);
   let dst = emitRcAllocDyn(allocSz, rcDescNoscan(), false, false);
   emit(LiStore(tot, dst, 0, Lw64));
   let c8 = emitConstI64(8);
   let dstData = emitIntBin(IbAdd, dst, c8, false);
-  let s1Data = emitIntBin(IbAdd, s1, c8, false);
-  let s2Data = emitIntBin(IbAdd, s2, c8, false);
-  let _ = emitCall("memcpy", [(dstData, RcGp), (s1Data, RcGp), (l1, RcGp)], RcGp);
-  let dstData2 = emitIntBin(IbAdd, dstData, l1, false);
-  let _ = emitCall("memcpy", [(dstData2, RcGp), (s2Data, RcGp), (l2, RcGp)], RcGp);
-  let nulAddr = emitIntBin(IbAdd, dstData, tot, false);
+  let cursor = cell dstData;
+  parts.forEach(((sv, lv, _)) -> {
+    let srcData = emitIntBin(IbAdd, sv, c8, false);
+    let _ = emitCall("memcpy", [(@cursor, RcGp), (srcData, RcGp), (lv, RcGp)], RcGp);
+    cursor <- emitIntBin(IbAdd, @cursor, lv, false)
+  });
   let zero = emitConstI64(0);
-  emit(LiStore(zero, nulAddr, 0, Lw8U));
+  emit(LiStore(zero, @cursor, 0, Lw8U));
+  parts.forEach(((sv, _, dropTemp)) ->
+    if (dropTemp) emitVoidCall("rc_drop", [(sv, RcGp)])
+  );
   dst
 }
 
