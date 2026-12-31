@@ -2220,6 +2220,11 @@ def isBuiltinInterpPrimTy(ctx: KCtx, ty: Type): Bool = match ty {
   _ -> false,
 }
 
+def isBuiltinInterpIntLikeTy(ctx: KCtx, ty: Type): Bool = match ty {
+  TyCon(n) -> !mapContains(ctx.kAdtReg, n) && (n == "Int" || n == "Int32"),
+  _ -> false,
+}
+
 def isBuiltinStdBytesPushFn(ctx: KCtx, directName: String, target: String, calleeTy: Type): Bool =
   (target == "std.bytes.bytesPushStr" || target == "std.bytes.bytesPushLine")
   && (match assocLookup(@ctx.kLocalEnv, directName) { None -> true, Some(_) -> false })
@@ -2232,6 +2237,16 @@ def isBuiltinStdBytesPushFn(ctx: KCtx, directName: String, target: String, calle
       && (match retTy { TyVoid -> true, TyCon("Void") -> true, _ -> false }),
     _ -> false,
   })
+
+def hasBuiltinBytesPreReserveHelpers(ctx: KCtx): Bool =
+  mapContains(ctx.kTopDirect, "std.bytes.bytesReserve")
+  && mapContains(ctx.kTopDirect, "std.bytes.bytesCheckedAddLen")
+  && mapContains(ctx.kTopDirect, "std.bytes.bytesIntDecimalLen")
+  && mapContains(ctx.kTopDirect, "std.bytes.bytesIntRadixLen")
+  && !mapContains(ctx.kExterns, "std.bytes.bytesReserve")
+  && !mapContains(ctx.kExterns, "std.bytes.bytesCheckedAddLen")
+  && !mapContains(ctx.kExterns, "std.bytes.bytesIntDecimalLen")
+  && !mapContains(ctx.kExterns, "std.bytes.bytesIntRadixLen")
 
 def tryLowerBytesPushInterpStr(
   ctx: KCtx,
@@ -2247,58 +2262,181 @@ def tryLowerBytesPushInterpStr(
       let isBuiltinPushFn = isBuiltinStdBytesPushFn(ctx, directName, target, calleeTy);
       let (hasExpr, exprCount, nonEmptyLitCount, _, singleUnfmtStr) = interpPartsSummary(parts);
       let needsBuf = interpStrNeedsBuffer(hasExpr, exprCount, nonEmptyLitCount, singleUnfmtStr);
+      let hasPreReserve = hasBuiltinBytesPreReserveHelpers(ctx);
       let allPartsSafe = all(parts, (p: InterpPart) -> match p {
         IpLit(_) -> true,
         IpExpr(e, spOpt) -> {
-          let (hasSpec, kindTag, hasPrec, zeroPad) = match spOpt {
-            None -> (false, 0, false, false),
+          let (hasSpec, kindTag, hasPrec, hasWidth, zeroPad) = match spOpt {
+            None -> (false, 0, false, false, false),
             Some(spec) -> (
               true,
               interpFmtKindTag(spec.fsKind),
               match spec.fsPrec { Some(_) -> true, None -> false },
+              match spec.fsWidth { Some(_) -> true, None -> false },
               spec.fsZeroPad
             ),
           };
           let disp = classifyInterpSpecDispatch(hasSpec, kindTag, hasPrec, zeroPad);
-          interpPartCanFuseDirectToBytes(disp, isBuiltinInterpPrimTy(ctx, schemeBody(e.ty)))
+          let needsAlign = interpSpecNeedsAlign(hasSpec, hasWidth, zeroPad);
+          let eTy = schemeBody(e.ty);
+          interpPartCanFuseDirectToBytes(
+            disp,
+            isBuiltinInterpPrimTy(ctx, eTy),
+            isBuiltinInterpIntLikeTy(ctx, eTy),
+            needsAlign
+          )
         },
       });
-      if (!interpBytesPushCanFuse(isBuiltinPushFn, needsBuf, allPartsSafe)) None
+      if (!interpBytesPushCanFuse(isBuiltinPushFn, needsBuf, allPartsSafe, hasPreReserve)) None
       else {
         let bytesTy = TyCon("std.bytes.Bytes");
         let strTy = TyCon("String");
         let intTy = TyCon("Int");
+        let int32Ty = TyCon("Int32");
+        let floatTy = TyCon("Float");
+        let float32Ty = TyCon("Float32");
         let bufName = ".fstr_dst_" + intToStr(kUnique(ctx));
         let bufVar = tmVar(bufForm.pos, bytesTy, bufName);
         let bufTm = transformForm(ctx, bufForm);
         // Phase 1: evaluate destination `buf` then every `{e_i}` strictly left-to-right
-        // BEFORE any write mutates `buf` (preserving aliasing, mutation, and L3 multi-shot order).
+        // BEFORE any pre-reserve or write mutates `buf`.
         let evalBindsRev: Cell (List (Span, String, Type, TaggedTerm)) = cell Nil;
+        // Phase 1b: pure stringification bindings (for `Display Float`/`Float32`) and exact
+        // byte-length terms accumulated via `bytesCheckedAddLen` BEFORE writing byte 0.
+        let postBindsRev: Cell (List (Span, String, Type, TaggedTerm)) = cell Nil;
+        let staticBytes = cell 0;
+        let dynLensRev: Cell (List TaggedTerm) = cell Nil;
         let writeStmtsRev: Cell (List TaggedTerm) = cell Nil;
         forEach(parts, (p: InterpPart) -> match p {
-          IpLit(s) ->
-            if (strLen(s) > 0) {
+          IpLit(s) -> {
+            let n = strLen(s);
+            if (n > 0) {
+              staticBytes <- @staticBytes + n;
               let sLit = tt(sp, ScmMono(strTy), TmLit(LitStr(s)));
               writeStmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sLit]), @writeStmtsRev)
-            },
+            }
+          },
           IpExpr(e, spOpt) -> {
             let eTy = schemeBody(e.ty);
             let eTm = transformForm(ctx, e);
             let vName = ".fstr_v_" + intToStr(kUnique(ctx));
             let vVar = tmVar(e.pos, eTy, vName);
             evalBindsRev <- Cons((e.pos, vName, eTy, eTm), @evalBindsRev);
-            writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+            let (hasSpec, kindTag, hasPrec, zeroPad, specWidth, specKind) = match spOpt {
+              None -> (false, 0, false, false, 0, FmtKindDefault),
+              Some(spec) -> (
+                true,
+                interpFmtKindTag(spec.fsKind),
+                match spec.fsPrec { Some(_) -> true, None -> false },
+                spec.fsZeroPad,
+                spec.fsWidth ?? 0,
+                spec.fsKind
+              ),
+            };
+            let zpadW = if (zeroPad) specWidth else 0;
+            match classifyInterpSpecDispatch(hasSpec, kindTag, hasPrec, zeroPad) {
+              IfdDisplay -> match eTy {
+                TyCon("String") -> {
+                  dynLensRev <- Cons(tmDirArr(e.pos, "strLen", [strTy], intTy, [vVar]), @dynLensRev);
+                  writeStmtsRev <- Cons(tmDirVoid(e.pos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, vVar]), @writeStmtsRev)
+                },
+                TyCon("Char") -> {
+                  staticBytes <- @staticBytes + 1;
+                  writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+                },
+                TyCon("Bool") -> {
+                  dynLensRev <- Cons(tmIf(e.pos, ScmMono(intTy), vVar, tmIntLit(e.pos, 4), tmIntLit(e.pos, 5)), @dynLensRev);
+                  writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+                },
+                TyCon("Int") -> {
+                  dynLensRev <- Cons(tmDirArr(e.pos, "std.bytes.bytesIntDecimalLen", [intTy], intTy, [vVar]), @dynLensRev);
+                  writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+                },
+                TyCon("Int32") -> {
+                  let v64 = tmDirArr(e.pos, "i32ToInt", [int32Ty], intTy, [vVar]);
+                  dynLensRev <- Cons(tmDirArr(e.pos, "std.bytes.bytesIntDecimalLen", [intTy], intTy, [v64]), @dynLensRev);
+                  writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+                },
+                TyCon("Float") -> {
+                  let sName = ".fstr_fs_" + intToStr(kUnique(ctx));
+                  let sVar = tmVar(e.pos, strTy, sName);
+                  let sTm = tmDirArr(e.pos, "__floatToStr", [floatTy], strTy, [vVar]);
+                  postBindsRev <- Cons((e.pos, sName, strTy, sTm), @postBindsRev);
+                  dynLensRev <- Cons(tmDirArr(e.pos, "strLen", [strTy], intTy, [sVar]), @dynLensRev);
+                  writeStmtsRev <- Cons(tmDirVoid(e.pos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sVar]), @writeStmtsRev)
+                },
+                TyCon("Float32") -> {
+                  let sName = ".fstr_fs_" + intToStr(kUnique(ctx));
+                  let sVar = tmVar(e.pos, strTy, sName);
+                  let f64 = tmDirArr(e.pos, "f32ToFloat", [float32Ty], floatTy, [vVar]);
+                  let sTm = tmDirArr(e.pos, "__floatToStr", [floatTy], strTy, [f64]);
+                  postBindsRev <- Cons((e.pos, sName, strTy, sTm), @postBindsRev);
+                  dynLensRev <- Cons(tmDirArr(e.pos, "strLen", [strTy], intTy, [sVar]), @dynLensRev);
+                  writeStmtsRev <- Cons(tmDirVoid(e.pos, "std.bytes.bytesPushStr", [bytesTy, strTy], [bufVar, sVar]), @writeStmtsRev)
+                },
+                _ -> writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev),
+              },
+              IfdFmtInt -> {
+                let radix = match specKind {
+                  FmtKindHexLower -> 16,
+                  FmtKindHexUpper -> 16,
+                  FmtKindBin -> 2,
+                  FmtKindOct -> 8,
+                  _ -> 10,
+                };
+                let v64 = match eTy {
+                  TyCon("Int32") -> tmDirArr(e.pos, "i32ToInt", [int32Ty], intTy, [vVar]),
+                  _ -> vVar,
+                };
+                dynLensRev <- Cons(
+                  tmDirArr(e.pos, "std.bytes.bytesIntRadixLen", [intTy, intTy, intTy], intTy, [v64, tmIntLit(e.pos, radix), tmIntLit(e.pos, zpadW)]),
+                  @dynLensRev
+                );
+                writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+              },
+              IfdFmtZeroPad -> {
+                let v64 = match eTy {
+                  TyCon("Int32") -> tmDirArr(e.pos, "i32ToInt", [int32Ty], intTy, [vVar]),
+                  _ -> vVar,
+                };
+                dynLensRev <- Cons(
+                  tmDirArr(e.pos, "std.bytes.bytesIntRadixLen", [intTy, intTy, intTy], intTy, [v64, tmIntLit(e.pos, 10), tmIntLit(e.pos, zpadW)]),
+                  @dynLensRev
+                );
+                writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev)
+              },
+              _ -> writeStmtsRev <- Cons(emitInterpValWrite(ctx, e.pos, eTy, vVar, spOpt, bufVar), @writeStmtsRev),
+            }
           },
         });
+        // Phase 2: reserve exact total byte count of the formatted string ONCE before any write
+        // so growth happens strictly before byte 0 is written (matching single `bytesPushStr(buf, s)`).
+        let baseLenOpt: Option TaggedTerm =
+          if (@staticBytes > 0) Some(tmIntLit(sp, @staticBytes)) else None;
+        let totalLenOpt = foldl(listRev(@dynLensRev), baseLenOpt, (accOpt, lenTm) -> match accOpt {
+          None -> Some(lenTm),
+          Some(accTm) -> Some(tmDirArr(sp, "std.bytes.bytesCheckedAddLen", [intTy, intTy], intTy, [accTm, lenTm])),
+        });
+        let preReserveStmts = match totalLenOpt {
+          None -> Nil,
+          Some(totTm) -> [tmDirVoid(sp, "std.bytes.bytesReserve", [bytesTy, intTy], [bufVar, totTm])],
+        };
+        // Phase 3: write all formatted parts left-to-right, then trailing newline for `bytesPushLine`
+        // (matching `bytesPushLine(b, s) = { bytesPushStr(b, s); bytesPushByte(b, 10) }` identically).
         if (target == "std.bytes.bytesPushLine") {
           writeStmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushByte", [bytesTy, intTy], [bufVar, tmIntLit(sp, 10)]), @writeStmtsRev)
         };
-        let writes = match listRev(@writeStmtsRev) {
+        let allStmts = listAppend(preReserveStmts, listRev(@writeStmtsRev));
+        let writes = match allStmts {
           Nil -> tmUnit(sp),
           Cons(single, Nil) -> single,
           stmts -> tmBlock(sp, tform, stmts),
         };
-        let withExprs = foldl(@evalBindsRev, writes, (acc, bind) -> {
+        let withPost = foldl(@postBindsRev, writes, (acc, bind) -> {
+          let (bPos, bName, bTy, bTm) = bind;
+          tmLet(bPos, bName, bTy, bTm, acc)
+        });
+        let withExprs = foldl(@evalBindsRev, withPost, (acc, bind) -> {
           let (bPos, bName, bTy, bTm) = bind;
           tmLet(bPos, bName, bTy, bTm, acc)
         });
