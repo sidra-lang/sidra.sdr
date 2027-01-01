@@ -118,8 +118,41 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
 | ❌ Foreign Habit | ✅ Sidra Taste |
 | --- | --- |
 | **C / Go style**: mutable god structs full of `Cell` fields, string/int enums, `let rev = cell Nil; eachList(...); listRev(@rev)`, bare `Ptr`/`Int` handles | Small orthogonal ADTs + pure combinators (`mapList`/`foldList`) + `pub opaque data` / newtypes |
-| **Haskell style**: `Mk*` prefixes, `concept` for one-off strategies, `>>=`/`<$>`/`<*>`/Monad transformer stacks, non-tail recursion on large inputs | Same-name `data`, plain higher-order functions, Direct-Style (`?`, `??`, `Mappable.map` `/ e`) + local `cell`/`while` |
+| **Haskell style**: `Mk*` prefixes, `concept` for one-off strategies, `>>=`/`<$>`/`<*>`/Monad transformer stacks, non-tail recursion on large inputs | Same-name `data`, plain higher-order functions, Direct-Style (`?`, `??`, `Mappable.map` `/ e`) + `for` state loops & local `cell` |
 | **OOP ceremony**: `XxxManager` / `XxxService` / `XxxEngine` wrapper shells for hypothetical extension | Plain data types + flat module functions, guarded by `pub opaque data` where invariants matter |
+
+### Bad vs Good (Quick Taste Contrast)
+
+```sidra
+// 1. Hand-threaded mutable Ctx  vs  zero-overhead L1 std.eff.{Emit, Fresh, Ask}
+// ❌ Bad:
+def emitAdd(ctx: Ctx, x: Int): Int = {
+    let id = @ctx.nextId; ctx.nextId <- id + 1;
+    vecPush(ctx.out, Add(id, x + ctx.bias)); id
+}
+// ✅ Good (L1 static specialization -> zero handler allocation):
+use std.eff.{Emit, Fresh, Ask, collectVec, withFresh, runAsk}
+def emitAdd(x: Int): Int / {Emit Inst, Fresh, Ask Int} = {
+    let id = Fresh.fresh();
+    Emit.emit(Add(id, x + Ask.ask()));
+    id
+}
+let insts = collectVec(() -> withFresh(0, () -> runAsk(bias, () -> { let _ = emitAdd(x); () })));
+
+// 2. Magic Int tags + `_` catch-all  vs  Closed ADT + exhaustive match
+// ❌ Bad:  def evalOp(op: Int, x: Int): Int = if (op == 1) x + 1 else if (op == 2) -x else 0
+// ✅ Good:
+data Op { Inc, Neg }
+def evalOp(op: Op, x: Int): Int = match op { Inc -> x + 1, Neg -> -x }
+
+// 3. Module-prefix stutter (`ir.RoastInst`, `Mk*`)  vs  Clean module-scoped nouns
+// ❌ Bad:  pub data RoastInst { MkRoastAdd(Int, Int), MkRoastRet(Int) }
+// ✅ Good: pub data Inst { Add(Int, Int), Ret(Int) }
+
+// 4. `while` + `Cell` counter  vs  `for` state loop / combinators
+// ❌ Bad:  let i = cell 0; let s = cell 0; while (@i < n) { s <- @s + @i; i <- @i + 1 }; @s
+// ✅ Good: for (i = 0, s = 0) { if (i < n) continue(i + 1, s + i) else s }
+```
 
 ---
 
@@ -280,7 +313,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
   - **O(AST) LSP Hover & Inlay Hints (`core.effects.arm`)**: Hovering any `match ... effect` arm, or `boundary` displays **Effect Tier** (`L1`, `L2-Lexical`, `L2-Abort`, `L3-Fiber`, `L3-CPS`), **Runtime Cost**, and exact syntactic **Promotion Reason** with zero monomorphization on keystrokes; inlay hints suppress `L1` and `L2-Lexical` by default and highlight `/* L2 abort */`, `/* L3 fiber */`, and `/* L3 CPS */`.
   - **Post-Specialization Effect Report (`sidra build --report-effects` / `--report-effects=json`)**: Outputs deterministic post-planning results directly from `core.effects.plan`: every concrete specialized `(effect, targs)` instance and its final tier (`L1` / `L2` / `L3-Fiber` / `L3-CPS`), every handler site promoted above its local tier by enclosing/inner context, and whether the `effSpecMaxCount` (`4096`) specialization budget fallback was triggered. Note that `--report-effects` records instances visible during effect planning (prior to post-planning dead-function elimination).
   - **Reusable Lint Controls (`-W<lint>`, `-Wno-<lint>`, `-D<lint>`, `sidra.toml [lints]`)**: Valid lints are `deprecated`, `style`, `unused-result`, `effect-accidental-l3` (default `warn`: fires only when an implicit-`resume` arm without `, k` accidentally falls from `L1` to `L3-Fiber` via non-tail `resume`; silent for explicit `, k`), `effect-l3` (default `allow`: opt-in warning/error on any `L3-Fiber`/`L3-CPS` handler arm), and `all`. CLI flags override `[lints]` in `sidra.toml`.
-- **Standard Effects (`std.eff`) & LSP**: `std.eff` provides ready-to-use `State s` (`runState`/`evalState`/`execState`/`modifyState`), `Ask r` (`runAsk`/`localAsk`), `Fail err` (`runFail`/`failFromResult`/`failFromOption`/`mapFail`), `Missing` (`runMissing`), `Emit a` (`collectEmit`/`forEachEmit`/`ignoreEmit`), `Yield a` (`takeYield`/`collectYield`/`foldYield`/`findYield`), `Clock` (`runClockVirtual`/`runClockFixed`). `sidra lsp` supports `effect` declarations, `match ... effect` arms, `Resume`, and effect-row hover, completion, go-to-definition, references, document symbols, and diagnostics.
+- **Standard Effects (`std.eff`) & LSP**: `std.eff` provides ready-to-use L1 zero-overhead `State s` (`runState`/`evalState`/`execState`/`modifyState`), `Ask r` (`runAsk`/`localAsk`), `Emit a` (`collectVec`/`collectVecWith`/`collectList`/`collectEmit`/`forEachEmit`/`ignoreEmit`), `Fresh` (`withFresh`/`runFresh`/`freshNextStep`, strictly monotonic up to `Int64 max` and panicking on exhaustion rather than wrapping), `Clock` (`runClockVirtual`/`runClockFixed`), L2 `Fail err` (`runFail`/`failFromResult`/`failFromOption`/`mapFail`) and `Missing` (`runMissing`), and L3 `Yield a` (`takeYield`/`collectYield`/`foldYield`/`findYield`). Typical 1-line composition: `collectVec(() -> withFresh(0, () -> runAsk(cfg, () -> build())))`. `sidra lsp` supports `effect` declarations, `match ... effect` arms, `Resume`, and effect-row hover, completion, go-to-definition, references, document symbols, and diagnostics.
 
 ### Concurrency & FFI
 - `Send` concept is checked statically by the compiler for closures/values crossing thread or Fiber boundaries (`std.conc` `spawn`/`fiberSpawn`/`actorSpawn`/`MVar`/`Chan`).
@@ -337,7 +370,7 @@ Run `sidra doc <module>` to get exact public signatures before using any module.
 - `std.hash` — `concept (Eq a) => Hash a` (`def hash(x: a): Int`), with instances for `String`, `Int`, `Int32`, `Char`, `Bool` and pairs of hashable keys. Equal keys must have equal hashes. The standard hashes are deterministic and non-cryptographic.
 - `std.map` — opaque mutable hash tables `Map k v` and `Interner`. `mapNew` and `mapClear` leave the table unallocated until the next insert. `mapWithCapacity(n)` reserves room for `n` entries, subject to the target runtime’s address space. Use `mapGet`, `mapContains`, `mapInsert`, `mapGetOrInsert`, `mapGetOrInsertWith`, `mapUpdate`, `mapModify`, `mapRemove`, `mapClear`, `mapLen`, `mapIsEmpty`, `mapForEach`, `mapClone`, `mapMapValues`, and `mapFilter`. `mapEntries`, `mapKeys` and `mapValues` return `Vec` snapshots in unspecified order. (Import `Hash`/`hash` from `std.hash`.)
 - `std.conc` — unified production concurrency module consolidating `Task` futures & data-parallel combinators (`spawn`, `await`, `isReady`, `numCpu`, `par`, `waitAll`, `parMap`, `waitAny`, `parFor`, `parRange`), M:N stackful fibers (`Fiber`, `fiberSpawn`, `fiberAwait`, `fiberIsReady`, `fiberWaitAll`, `fiberToTask`, `fiberYield`, `isInFiber`, `FiberStats`, `fiberStats`), structured cancellation & scopes (`WaitResult` (`Completed`, `Cancelled`), `CancelSource`, `CancelToken`, `cancelSourceNew`, `cancelSourceWithTimeout`, `cancelChild`, `cancelToken`, `cancel`, `cancelClose`, `isCancelled`, `waitCancelled`, `withCancel`, `currentCancelToken`, `isCurrentCancelled`, `sleepMsCancel`, `mvarTakeCancel`, `mvarPutCancel`, `mvarReadCancel`, `chanSendCancel`, `chanRecvCancel`, `awaitCancel`, `fiberAwaitCancel`, `FiberScope`, `fiberScope`, `fiberScopeWithCancel`, `fiberScopeWithTimeout`, `scopeSpawn`, `scopeToken`, `scopeCancel`), shared-memory sync (`AtomicInt`, `MVar`, `Chan`), and thread-pinned sequential actors (`actorSpawn`, `actorCall`, `actorAsk`, `actorSend`, `actorStop`)
-- `std.eff` — standard algebraic effects and composable handlers (`State`, `Ask`, `Fail`, `Missing` (`runMissing`), `Emit`, `Yield`, `Clock`)
+- `std.eff` — standard algebraic effects and composable handlers: L1 zero-overhead `State` (`runState`, `evalState`, `execState`, `modifyState`), `Ask` (`runAsk`, `localAsk`), `Emit` (`collectVec`, `collectVecWith`, `collectList`, `collectEmit`, `forEachEmit`, `ignoreEmit`), `Fresh` (`withFresh`, `runFresh`, `freshNextStep`), `Clock` (`runClockVirtual`, `runClockFixed`); L2 `Fail` (`runFail`, `failFromResult`, `failFromOption`, `mapFail`), `Missing` (`runMissing`); L3 `Yield` (`takeYield`, `collectYield`, `foldYield`, `findYield`)
 - `std.rand` — portable pure-functional PRNG (SplitMix64) & entropy seeding (`Rng`, `fromSeed`, `fromEntropy`, `nextI64`, `nextInt`, `nextRange`, `nextBool`, `nextFloat`; zero `extern` declarations)
 - `std.math` — floating-point math (`sin`, `cos`, `acos`, `atan2`, `exp`, `log`, `sqrt`, `tanh`, `pow`, `abs`, `floor`, `ceil`, `fma`, `isNaN`, `isFinite`, `isInfinite` and `*F32` variants)
 - `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `withField`/`fieldName`/`withCtor`/`ctorName`/`labelName` with compile-time `KnownLabel l`, `proxyOf`/`proxyField*`/`proxyCtor*`/`proxyDatatype*`/`proxyCStruct*`/`proxyProd*`/`proxySum*`, plus `Eq`/`Ord` Generic instances)

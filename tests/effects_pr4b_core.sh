@@ -167,13 +167,54 @@ EOF
 run_all_5_modes "t01b_yield_3000_and_abort" "$TMP_DIR/t01b_yield_3000_and_abort.sdr" "4498500:2999:stop:1"
 
 doc_eff="$("$ABS_SIDRA_BIN" doc std.eff)"
-for sym in "pub effect State" "pub effect Ask" "pub effect Fail" "pub effect Emit" "pub effect Yield" "pub effect Clock" "runState" "takeYield"; do
+for sym in "pub effect State" "pub effect Ask" "pub effect Fail" "pub effect Emit" "pub effect Fresh" "pub effect Yield" "pub effect Clock" "runState" "collectVec" "collectList" "withFresh" "runFresh" "freshNextStep" "takeYield"; do
     if ! printf '%s\n' "$doc_eff" | grep -q "$sym"; then
         echo "FAIL [t01_doc_std_eff]: missing '$sym' in sidra doc std.eff" >&2
         exit 1
     fi
 done
 echo "PASS [t01_doc_std_eff]"
+PASS=$((PASS + 1))
+
+# `Fresh` upper-bound exhaustion must panic rather than silently wrap around at Int64 max.
+cat > "$TMP_DIR/t01c_fresh_exhaust_direct.sdr" << 'EOF'
+use std.eff.{Fresh, withFresh}
+def main(): Void = {
+    let _ = withFresh(9223372036854775807, () -> Fresh.fresh());
+    ()
+}
+EOF
+cat > "$TMP_DIR/t01c_fresh_exhaust_second.sdr" << 'EOF'
+use std.eff.{Fresh, runFresh}
+def main(): Void = {
+    let _ = runFresh(9223372036854775806, () -> {
+        let _ = Fresh.fresh();
+        Fresh.fresh()
+    });
+    ()
+}
+EOF
+for name in t01c_fresh_exhaust_direct t01c_fresh_exhaust_second; do
+    src="$TMP_DIR/${name}.sdr"
+    if err_eval="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"; then
+        echo "FAIL [${name}_eval]: expected exhaustion panic, succeeded with: $err_eval" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$err_eval" | grep -Fq "std.eff.Fresh: counter exhausted at Int64 max"; then
+        echo "FAIL [${name}_eval]: unexpected stderr: $err_eval" >&2
+        exit 1
+    fi
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT"
+    if err_nat="$("$TMP_DIR/${name}_o2$EXE_EXT" 2>&1)"; then
+        echo "FAIL [${name}_native_o2]: expected exhaustion panic, succeeded with: $err_nat" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$err_nat" | grep -Fq "std.eff.Fresh: counter exhausted at Int64 max"; then
+        echo "FAIL [${name}_native_o2]: unexpected stderr: $err_nat" >&2
+        exit 1
+    fi
+done
+echo "PASS [t01c_fresh_exhaust_panic]"
 PASS=$((PASS + 1))
 
 
