@@ -13,7 +13,7 @@ use std.str.intToStr
 use ast.{
   Type, TyCon, TyComp, TyArr, schemeBody, patBoundNames, eachChild,
   Lit, LitInt, LitInt32, LitPendingInt, LitBool, LitStr,
-  OpSub, OpMul, OpDiv, OpLt, OpLe, OpGt, OpGe, VarDecl, Pattern, PatLit, PatWild, PatVar, PatCtor
+  OpAdd, OpSub, OpMul, OpDiv, OpLt, OpLe, OpGt, OpGe, VarDecl, Pattern, PatLit, PatWild, PatVar, PatCtor
 }
 use core.{
   TaggedTerm, CoreProgram, FunDef, ExternDef,
@@ -81,7 +81,7 @@ use core.facts.env.{
   i64Min, isInInt32Bounds, defaultWhileBudget, defaultCondBudget, defaultPurityBudget, defaultWriteReplayBudget,
   singleWriteSliceCap, perGuardStepCap,
   bceTakeCap, bceDirtyContains,
-  refWidthEqual, emptyRefFact, minFact, maxFact, nonNegI64Fact, arrayLenFactForContainerTy, refFactIsEmpty,
+  refWidthEqual, emptyRefFact, minFact, maxFact, nonNegI64Fact, arrayLenMaxForElemBytes, arrayLenFactForContainerTy, refFactIsEmpty,
   refMeetFact, refJoinFact, refConstFact, refRangeFact,
   refFactProvesNonZero, refFactProvesNotNeg1, refFactProvesNotMin,
   VecFieldKind, VfkArr, VfkLen, VecAssumeMatch, VamIgnore, VamSameField, VamComplementary, vecAssumeMatchEntry,
@@ -92,7 +92,7 @@ use core.facts.env.{
   getMin64, getMax64, idIsNonNeg, getVarFact, getVarCtorTag,
   addVarId, bindVecArrCell, bindVecLenCell, bindBytesLenCell,
   setIdFact, replaceIdFact, addMin64, addMax64,
-  addLt, addLe, addEq, addLenOf, addSub, addVarSub, addMulConst, addMulVar, addDivConst, addDivVar, addLtOff,
+  addLt, addLe, addEq, addLenOf, addSub, addAddConst, addVarSub, addMulConst, addMulVar, addDivConst, addDivVar, addLtOff,
   setBoolPred, setBoolConst, setSplatFact, setIdCtorTag, ensureLenIdForVar, ensureLenIdForVarWithTy,
   replaceCellState, clearCell,
   PraParam, PraConst, PraContainerLen, PrcCmp, PrcParamBool, PrcParamCtor
@@ -100,7 +100,7 @@ use core.facts.env.{
 use core.facts.scalar.{evalFactRec, applyFactToTermTarget}
 use core.facts.rel.{
   getValInfo, initialValueFacts, applyStoredPred, narrowByCondPair, extractPred, factEvalBoolConstRel,
-  factIdsEq, factIdLt, factIdLe
+  factIdsEq, factIdLt, factIdLe, addPosOffsetSlack, joinIfRelBounds
 }
 use core.facts.loops.exitWhileWithWrites
 
@@ -118,7 +118,8 @@ def initFnStateCore(
   interprocEffsOpt: Option (Map String Int),
   verifiedSafe: Bool,
   verifiedSafeFns: Map String Bool,
-  verifiedSummaries: Map String VerifiedRetSummary
+  verifiedSummaries: Map String VerifiedRetSummary,
+  isFreestanding: Bool
 ): FactFnState = {
   let st = FactFnState {
     ffNextId: cell (FactId(1)),
@@ -130,6 +131,7 @@ def initFnStateCore(
     ffVerifiedSafe: verifiedSafe,
     ffVerifiedSafeFns: verifiedSafeFns,
     ffVerifiedSummaries: verifiedSummaries,
+    ffIsFreestanding: isFreestanding,
     ffEnv: cell emptyFactEnv(),
     ffCells: cell bceStrMapEmpty(),
     ffContainerLen: cell BceINil,
@@ -163,13 +165,14 @@ pub def factInitFnStateWithEffects(
   interprocEffsOpt: Option (Map String Int),
   verifiedSafe: Bool,
   verifiedSafeFns: Map String Bool,
-  verifiedSummaries: Map String VerifiedRetSummary
+  verifiedSummaries: Map String VerifiedRetSummary,
+  isFreestanding: Bool
 ): FactFnState =
   initFnStateCore(
     params, fvs, fns, externs, origFnNames,
     analyzeSafeCells(fnBody, params, fvs, fns, externs),
     interprocEffsOpt,
-    verifiedSafe, verifiedSafeFns, verifiedSummaries
+    verifiedSafe, verifiedSafeFns, verifiedSummaries, isFreestanding
   )
 
 pub def factInitFnState(
@@ -184,7 +187,7 @@ pub def factInitFnState(
 ): FactFnState =
   factInitFnStateWithEffects(
     fnBody, params, fvs, fns, externs, mapNew(), None,
-    verifiedSafe, verifiedSafeFns, verifiedSummaries
+    verifiedSafe, verifiedSafeFns, verifiedSummaries, false
   )
 
 pub def factClearLastCallOutcomeOpt(stOpt: Option FactFnState): Void = match stOpt {
@@ -359,6 +362,65 @@ pub def factExtractLeadingWhileInvariants(st: FactFnState, body: TaggedTerm): Li
 pub def factBindFresh(st: FactFnState, varName: String): Void =
   st.ffEnv <- addVarId(@st.ffEnv, varName, allocFactId(st))
 
+/// Seeds a proven interprocedural entry relation `valName <= len(arrName)` for an
+/// immutable-length container (`MutArray`/`ImmArray`/`String`) parameter into `FactEnv`,
+/// also propagating the container's exact element-stride-bounded maximum safe length onto
+/// both `len(arrName)` and `valName`.
+pub def factSeedParamLeContainerLen(
+  st: FactFnState,
+  valName: String,
+  arrName: String,
+  arrTy: Type,
+  elemBytes: Int64
+): Void = {
+  let env0 = @st.ffEnv;
+  match bceStrMapGet(env0.feVarIds, valName) {
+    Some(valId) -> {
+      let (env1, lenIdOpt) = ensureLenIdForVarWithTy(st, env0, arrName, arrTy);
+      st.ffEnv <- match lenIdOpt {
+        Some(lenId) -> {
+          let eLen = if (elemBytes > 1) addMax64(env1, lenId, arrayLenMaxForElemBytes(elemBytes)) else env1;
+          let e2 = addLe(eLen, valId, lenId);
+          match getMax64(e2, lenId) {
+            Some(mx) -> addMax64(e2, valId, mx),
+            None -> e2,
+          }
+        },
+        None -> env1,
+      }
+    },
+    None -> (),
+  }
+}
+
+/// Seeds a proven interprocedural entry lower bound `valName >= minVal` into `FactEnv`.
+pub def factSeedParamMin(st: FactFnState, valName: String, minVal: Int64): Void = {
+  let env0 = @st.ffEnv;
+  match bceStrMapGet(env0.feVarIds, valName) {
+    Some(valId) -> st.ffEnv <- addMin64(env0, valId, minVal),
+    None -> (),
+  }
+}
+
+/// Seeds a proven interprocedural entry order `aName <= bName` or `aName < bName` into `FactEnv`,
+/// also propagating any known upper bound on `bName` onto `aName`.
+pub def factSeedParamOrder(st: FactFnState, aName: String, bName: String, strict: Bool): Void = {
+  let env0 = @st.ffEnv;
+  match (bceStrMapGet(env0.feVarIds, aName), bceStrMapGet(env0.feVarIds, bName)) {
+    (Some(aid), Some(bid)) -> {
+      let e1 = if (strict) addLt(env0, aid, bid) else addLe(env0, aid, bid);
+      st.ffEnv <- match getMax64(e1, bid) {
+        Some(mx) ->
+          if (strict && mx > i64Min()) addMax64(e1, aid, mx - 1)
+          else if (!strict) addMax64(e1, aid, mx)
+          else e1,
+        None -> e1,
+      }
+    },
+    _ -> (),
+  }
+}
+
 pub def factBindPatVars(st: FactFnState, pat: Pattern): Void =
   forEach(patBoundNames(pat, Nil), nm -> factBindFresh(st, nm))
 
@@ -366,13 +428,32 @@ pub def factBindPatVars(st: FactFnState, pat: Pattern): Void =
 // Unified `let`, Cell Mutation, Cond Guard, Branch Join, & Match Narrowing
 // ============================================================================
 
+def ensureVecLenArrLink(st: FactFnState, env: FactEnv, lenId: FactId, arrId: FactId): FactEnv = {
+  let (eArr, arrLenId) = match factMapGet(env.feLenOf, arrId) {
+    Some(alid) -> (env, alid),
+    None -> {
+      let alid = allocFactId(st);
+      (addLenOf(env, arrId, alid), alid)
+    },
+  };
+  addLe(eArr, lenId, arrLenId)
+}
+
 def bindContainerLenForId(st: FactFnState, env0: FactEnv, varName: String, cId: FactId, linkVecArr: Bool): Void = {
   if (linkVecArr && factIdIsValid(cId)) {
     st.ffLastVecRead <- Some((factIdRaw(cId), @st.ffContainerMutCount, VfkLen))
   };
   match factMapGet(@st.ffContainerLen, cId) {
-    Some(existingLenId) ->
-      st.ffEnv <- addVarId(env0, varName, existingLenId),
+    Some(existingLenId) -> {
+      let e1 = setIdFact(addVarId(env0, varName, existingLenId), existingLenId, nonNegI64Fact());
+      let e2 =
+        if (!linkVecArr) e1
+        else match factMapGet(@st.ffContainerArr, cId) {
+          Some(arrId) -> ensureVecLenArrLink(st, e1, existingLenId, arrId),
+          None -> e1,
+        };
+      st.ffEnv <- e2
+    },
     None -> {
       let lenId = allocFactId(st);
       let e1 = setIdFact(addVarId(env0, varName, lenId), lenId, nonNegI64Fact());
@@ -380,16 +461,7 @@ def bindContainerLenForId(st: FactFnState, env0: FactEnv, varName: String, cId: 
       let e2 =
         if (!linkVecArr) e1
         else match factMapGet(@st.ffContainerArr, cId) {
-          Some(arrId) -> {
-            let (eArr, arrLenId) = match factMapGet(e1.feLenOf, arrId) {
-              Some(alid) -> (e1, alid),
-              None -> {
-                let alid = allocFactId(st);
-                (addLenOf(e1, arrId, alid), alid)
-              },
-            };
-            addLe(eArr, lenId, arrLenId)
-          },
+          Some(arrId) -> ensureVecLenArrLink(st, e1, lenId, arrId),
           None -> e1,
         };
       st.ffEnv <- e2
@@ -402,22 +474,34 @@ def bindVecArrForId(st: FactFnState, env0: FactEnv, varName: String, vecId: Fact
     st.ffLastVecRead <- Some((factIdRaw(vecId), @st.ffContainerMutCount, VfkArr))
   };
   match factMapGet(@st.ffContainerArr, vecId) {
-    Some(existingArrId) ->
-      st.ffEnv <- addVarId(env0, varName, existingArrId),
+    Some(existingArrId) -> {
+      let e1 = addVarId(env0, varName, existingArrId);
+      let e2 = match factMapGet(@st.ffContainerLen, vecId) {
+        Some(lenId) -> ensureVecLenArrLink(st, e1, lenId, existingArrId),
+        None -> e1,
+      };
+      st.ffEnv <- e2
+    },
     None -> {
       let arrId = allocFactId(st);
       let e1 = addVarId(env0, varName, arrId);
       st.ffContainerArr <- factMapSet(@st.ffContainerArr, vecId, arrId);
       let e2 = match factMapGet(@st.ffContainerLen, vecId) {
-        Some(lenId) -> {
-          let arrLenId = allocFactId(st);
-          addLe(addLenOf(e1, arrId, arrLenId), lenId, arrLenId)
-        },
+        Some(lenId) -> ensureVecLenArrLink(st, e1, lenId, arrId),
         None -> e1,
       };
       st.ffEnv <- e2
     },
   }
+}
+
+data RhsBinInfo {
+  RbiAddConst(core.facts.rel.ValInfo, Int64, Int64),
+  RbiVarSub(core.facts.rel.ValInfo, core.facts.rel.ValInfo),
+  RbiMulConst(core.facts.rel.ValInfo, Int64),
+  RbiMulVar(core.facts.rel.ValInfo, core.facts.rel.ValInfo),
+  RbiDivConst(core.facts.rel.ValInfo, Int64),
+  RbiDivVar(core.facts.rel.ValInfo, core.facts.rel.ValInfo),
 }
 
 def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: TaggedTerm, dirty: BceDirtyCells): Void = {
@@ -502,6 +586,7 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
             TmApplyDir(vd, Cons(lenArg, _)) if (isArrayAllocBuiltin(vd.vname, st.ffFns, st.ffExterns)) -> {
               let arrId = allocFactId(st);
               let e1 = addVarId(env0, varName, arrId);
+              let lenFact = arrayLenFactForContainerTy(varTy);
               match intLitVal(lenArg) {
                 Some(c) if (c >= 0) -> {
                   let lenId = allocFactId(st);
@@ -509,12 +594,52 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
                 },
                 _ -> match lenArg.tnode {
                   TmVar(lenVar) -> match bceStrMapGet(env0.feVarIds, lenVar) {
-                    Some(lenId) -> st.ffEnv <- addLenOf(e1, arrId, lenId),
+                    Some(lenId) -> {
+                      let eRef = cell setIdFact(addLenOf(e1, arrId, lenId), lenId, lenFact);
+                      // Since `arrayNew` succeeded, `0 <= lenId <= i64Max`, so any
+                      // `lenId == x + off` (`off >= 1`) satisfies `x + (off - 1) < lenId`.
+                      forEach(env0.feAddConst, ((sumId, xId, off)) -> {
+                        let slack = addPosOffsetSlack(off);
+                        if (sumId == lenId && slack >= 0) eRef <- addLtOff(@eRef, xId, lenId, slack)
+                      });
+                      st.ffEnv <- @eRef
+                    },
                     None -> st.ffEnv <- e1,
+                  },
+                  TmBin(OpAdd, al, ar) -> {
+                    let posAddOpt = match (intLitVal(ar), intLitVal(al)) {
+                      (Some(k), _) if (addPosOffsetSlack(k) >= 0) -> Some((al, addPosOffsetSlack(k))),
+                      (_, Some(k)) if (addPosOffsetSlack(k) >= 0) -> Some((ar, addPosOffsetSlack(k))),
+                      _ -> None,
+                    };
+                    match posAddOpt {
+                      Some((xTm, slack)) -> {
+                        let lenId = allocFactId(st);
+                        let (e2, xvi) = getValInfo(st, setIdFact(addLenOf(e1, arrId, lenId), lenId, lenFact), cells0, dirty, xTm);
+                        st.ffEnv <- match xvi.viId {
+                          Some(xId) -> addLtOff(e2, xId, lenId, slack),
+                          None -> e2,
+                        }
+                      },
+                      None -> st.ffEnv <- e1,
+                    }
                   },
                   _ -> st.ffEnv <- e1,
                 },
               }
+            },
+            TmMakeData("std.vec.Vec", _, Cons(a0, Cons(a1, Nil)), _, _) if (match varTy { TyComp(TyCon("std.vec.Vec"), _) -> true, _ -> false }) -> {
+              let vId = allocFactId(st);
+              let eRef = cell addVarId(env0, varName, vId);
+              match a0.tnode { TmVar(ac) -> eRef <- bindVecArrCell(@eRef, ac, vId), _ -> () };
+              match a1.tnode { TmVar(lc) -> eRef <- bindVecLenCell(@eRef, lc, vId), _ -> () };
+              st.ffEnv <- @eRef
+            },
+            TmMakeData("std.bytes.Bytes", _, Cons(_, Cons(a1, _)), _, _) if (match varTy { TyCon("std.bytes.Bytes") -> true, _ -> false }) -> {
+              let bId = allocFactId(st);
+              let eRef = cell addVarId(env0, varName, bId);
+              match a1.tnode { TmVar(lc) -> eRef <- bindBytesLenCell(@eRef, lc, bId), _ -> () };
+              st.ffEnv <- @eRef
             },
             TmApplyDir(vd, Cons(a0, Nil)) if (isCellGet(vd.vname, st.ffFns, st.ffExterns)) -> {
               match a0.tnode {
@@ -569,7 +694,10 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
                     },
                     _ -> evalFactRec(st, env0, cells0, dirty, val, w, 0),
                   };
-                  let (envRhs, subInfoOpt) =
+                  // Resolve all RHS binary-operation operands in pre-binding `env0` BEFORE
+                  // binding `varName -> id`, so self-shadowing bindings such as `let n = n + 2`
+                  // reference the outer `FactId` for `n` and never form a self-edge `id + k < id`.
+                  let (envAfterSub, subInfoOpt) =
                     if (refWidthEqual(w, RefW64)) {
                       match val.tnode {
                         TmBin(OpSub, l, r) -> match intLitVal(r) {
@@ -582,24 +710,65 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
                         _ -> (env0, None),
                       }
                     } else (env0, None);
+                  let (envRhs, rhsBinInfoOpt) =
+                    if (refWidthEqual(w, RefW64)) {
+                      match val.tnode {
+                        TmBin(OpAdd, l, r) -> {
+                          let addPairOpt = match (intLitVal(r), intLitVal(l)) {
+                            (Some(k), _) if (addPosOffsetSlack(k) >= 0) -> Some((l, k, addPosOffsetSlack(k))),
+                            (_, Some(k)) if (addPosOffsetSlack(k) >= 0) -> Some((r, k, addPosOffsetSlack(k))),
+                            _ -> None,
+                          };
+                          match addPairOpt {
+                            Some((xTm, k, slack)) -> {
+                              let (eA, xvi) = getValInfo(st, envAfterSub, cells0, dirty, xTm);
+                              (eA, Some(RbiAddConst(xvi, k, slack)))
+                            },
+                            None -> (envAfterSub, None),
+                          }
+                        },
+                        TmBin(OpSub, l, r) -> match intLitVal(r) {
+                          Some(_) -> (envAfterSub, None),
+                          None -> {
+                            let (eA, lvi) = getValInfo(st, envAfterSub, cells0, dirty, l);
+                            let (eB, rvi) = getValInfo(st, eA, cells0, dirty, r);
+                            (eB, Some(RbiVarSub(lvi, rvi)))
+                          },
+                        },
+                        TmBin(OpMul, l, r) -> match (intLitVal(l), intLitVal(r)) {
+                          (Some(k), _) if (k >= 1) -> {
+                            let (eA, rvi) = getValInfo(st, envAfterSub, cells0, dirty, r);
+                            (eA, Some(RbiMulConst(rvi, k)))
+                          },
+                          (_, Some(k)) if (k >= 1) -> {
+                            let (eA, lvi) = getValInfo(st, envAfterSub, cells0, dirty, l);
+                            (eA, Some(RbiMulConst(lvi, k)))
+                          },
+                          _ -> {
+                            let (eA, lvi) = getValInfo(st, envAfterSub, cells0, dirty, l);
+                            let (eB, rvi) = getValInfo(st, eA, cells0, dirty, r);
+                            (eB, Some(RbiMulVar(lvi, rvi)))
+                          },
+                        },
+                        TmBin(OpDiv, l, r) -> {
+                          let (eA, lvi) = getValInfo(st, envAfterSub, cells0, dirty, l);
+                          match intLitVal(r) {
+                            Some(k) if (k >= 1) -> (eA, Some(RbiDivConst(lvi, k))),
+                            _ -> {
+                              let (eB, rvi) = getValInfo(st, eA, cells0, dirty, r);
+                              (eB, Some(RbiDivVar(lvi, rvi)))
+                            },
+                          }
+                        },
+                        _ -> (envAfterSub, None),
+                      }
+                    } else (envAfterSub, None);
                   let env1 = addVarId(envRhs, varName, id);
                   let eRef = cell (if (!refFactIsEmpty(scalarF)) replaceIdFact(env1, id, scalarF) else env1);
                   if (refWidthEqual(w, RefW64)) {
                     match val.tnode {
-                      TmIf(condTm, tTm, eTm) -> match (condTm.tnode, tTm.tnode, eTm.tnode) {
-                        (TmBin(cmpOp, cl, cr), TmVar(tv), TmVar(ev)) -> match (cl.tnode, cr.tnode) {
-                          (TmVar(lv), TmVar(rv)) -> {
-                            let isMin =
-                              ((match cmpOp { OpLt -> true, OpLe -> true, _ -> false }) && tv == lv && ev == rv)
-                              || ((match cmpOp { OpGt -> true, OpGe -> true, _ -> false }) && tv == rv && ev == lv);
-                            if (isMin) {
-                              forEach(bceStrMapGet(env0.feVarIds, lv), lid -> eRef <- addLe(@eRef, id, lid));
-                              forEach(bceStrMapGet(env0.feVarIds, rv), rid -> eRef <- addLe(@eRef, id, rid))
-                            }
-                          },
-                          _ -> (),
-                        },
-                        _ -> (),
+                      TmIf(condTm, tTm, eTm) -> {
+                        eRef <- joinIfRelBounds(st, env0, @eRef, cells0, dirty, id, condTm, tTm, eTm)
                       },
                       _ -> (),
                     }
@@ -632,57 +801,31 @@ def bindLetWithDirty(st: FactFnState, varName: String, varTy: Type, rawVal: Tagg
                           Some(fid)
                         },
                     };
-                    match val.tnode {
-                      TmBin(OpSub, l, r) -> match intLitVal(r) {
-                        Some(_) -> (),
-                        None -> {
-                          let (eA, lvi) = getValInfo(st, @eRef, cells0, dirty, l);
-                          let (eB, rvi) = getValInfo(st, eA, cells0, dirty, r);
-                          eRef <- eB;
-                          match (matId(lvi), matId(rvi)) {
-                            (Some(lid), Some(rid)) -> eRef <- addVarSub(@eRef, id, lid, rid),
-                            _ -> (),
+                    forEach(rhsBinInfoOpt, info -> match info {
+                      RbiAddConst(xvi, k, slack) ->
+                        forEach(matId(xvi), xId -> {
+                          eRef <- addAddConst(@eRef, id, xId, k);
+                          if (match getMin64(@eRef, id) { Some(mn) -> mn >= 0, None -> false }) {
+                            eRef <- addLtOff(@eRef, xId, id, slack)
                           }
-                        },
+                        }),
+                      RbiVarSub(lvi, rvi) -> match (matId(lvi), matId(rvi)) {
+                        (Some(lid), Some(rid)) -> eRef <- addVarSub(@eRef, id, lid, rid),
+                        _ -> (),
                       },
-                      TmBin(OpMul, l, r) -> match (intLitVal(l), intLitVal(r)) {
-                        (Some(k), _) if (k >= 1) -> {
-                          let (eA, rvi) = getValInfo(st, @eRef, cells0, dirty, r);
-                          eRef <- eA;
-                          forEach(matId(rvi), rid -> eRef <- addMulConst(@eRef, id, rid, k))
-                        },
-                        (_, Some(k)) if (k >= 1) -> {
-                          let (eA, lvi) = getValInfo(st, @eRef, cells0, dirty, l);
-                          eRef <- eA;
-                          forEach(matId(lvi), lid -> eRef <- addMulConst(@eRef, id, lid, k))
-                        },
-                        _ -> {
-                          let (eA, lvi) = getValInfo(st, @eRef, cells0, dirty, l);
-                          let (eB, rvi) = getValInfo(st, eA, cells0, dirty, r);
-                          eRef <- eB;
-                          match (matId(lvi), matId(rvi)) {
-                            (Some(lid), Some(rid)) -> eRef <- addMulVar(@eRef, id, lid, rid),
-                            _ -> (),
-                          }
-                        },
+                      RbiMulConst(xvi, k) ->
+                        forEach(matId(xvi), xId -> eRef <- addMulConst(@eRef, id, xId, k)),
+                      RbiMulVar(lvi, rvi) -> match (matId(lvi), matId(rvi)) {
+                        (Some(lid), Some(rid)) -> eRef <- addMulVar(@eRef, id, lid, rid),
+                        _ -> (),
                       },
-                      TmBin(OpDiv, l, r) -> {
-                        let (eA, lvi) = getValInfo(st, @eRef, cells0, dirty, l);
-                        eRef <- eA;
-                        match intLitVal(r) {
-                          Some(k) if (k >= 1) -> forEach(lvi.viId, lid -> eRef <- addDivConst(@eRef, id, lid, k)),
-                          _ -> {
-                            let (eB, rvi) = getValInfo(st, @eRef, cells0, dirty, r);
-                            eRef <- eB;
-                            match (lvi.viId, rvi.viId) {
-                              (Some(lid), Some(rid)) -> eRef <- addDivVar(@eRef, id, lid, rid),
-                              _ -> (),
-                            }
-                          },
-                        }
+                      RbiDivConst(lvi, k) ->
+                        forEach(lvi.viId, lid -> eRef <- addDivConst(@eRef, id, lid, k)),
+                      RbiDivVar(lvi, rvi) -> match (lvi.viId, rvi.viId) {
+                        (Some(lid), Some(rid)) -> eRef <- addDivVar(@eRef, id, lid, rid),
+                        _ -> (),
                       },
-                      _ -> (),
-                    }
+                    })
                   };
                   st.ffEnv <- @eRef
                 },

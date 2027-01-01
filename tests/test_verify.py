@@ -1421,6 +1421,22 @@ def _submit_d1_tasks(
         thms_json = json.loads(r_thms.stdout)
         assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 14, thms_json
 
+    def _d1_wave3c1_theorems() -> None:
+        w3c1_thms = repo_root / "verify" / "wave3c1_bce_noalias_theorems.sdr"
+        assert w3c1_thms.exists(), f"Missing {w3c1_thms}"
+        r_thms = run([
+            sidra, "verify", "--json", "--solver", z3_bin,
+            "--src-root", str(repo_root),
+            "--fn", "addPosOffsetLenSound", "--fn", "constIdxMinLenSound",
+            "--fn", "ssaVarStepGuardSound", "--fn", "originSwapStepPreservesDistinct",
+            "--fn", "ifClampIsMinSound", "--fn", "allocOriginsDisjointSound",
+            "--fn", "doublingLoopStepSound",
+            str(w3c1_thms),
+        ])
+        assert r_thms.returncode == 0, f"D1 wave3c1_bce_noalias_theorems failed:\n{r_thms.stdout}\n{r_thms.stderr}"
+        thms_json = json.loads(r_thms.stdout)
+        assert thms_json["ok"] is True and thms_json["failed"] == 0 and thms_json["unknown"] == 0 and thms_json["proved"] >= 7, thms_json
+
     def _d1_pco_theorems() -> None:
         pco_thms = repo_root / "verify" / "pco_soundness_theorems.sdr"
         assert pco_thms.exists(), f"Missing {pco_thms}"
@@ -1661,12 +1677,16 @@ def _submit_d1_tasks(
     # Submit heaviest positive D1 jobs first (LPT order; weights calibrated to cold-run timings)
     futs.append(pool.submit(_d1_whole_repo_wired, name="d1_whole_repo_wired", weight=78))
     futs.append(pool.submit(_d1_wave2a_theorems, name="d1_wave2a_theorems", weight=21))
+    futs.append(pool.submit(_d1_wave3c1_theorems, name="d1_wave3c1_theorems", weight=4))
     futs.append(pool.submit(_d1_pco_theorems, name="d1_pco_theorems", weight=2))
     futs.append(pool.submit(_d1_tv_wired_and_fn_filter, name="d1_tv_wired_and_fn_filter", weight=3))
     futs.append(pool.submit(_d1_conc, name="d1_conc", weight=2))
     futs.append(pool.submit(_d1_pat_binds_target, name="d1_pat_binds_target", weight=5))
     spec_helper_items = [
-        (repo_root / "src/core/facts/rel.sdr", ["initialStrictSlack"], 4),
+        (repo_root / "src/core/facts/rel.sdr", [
+            "initialStrictSlack", "addPosOffsetSlack", "constIdxMinLenRequired",
+            "ifClampIsMin", "branchRelJoinMode",
+        ], 7),
         (repo_root / "src/ast/state_for.sdr", ["isStateHeader", "transitionError", "stateBindingError", "stateChildPolicy"], 16),
         (repo_root / "src/verify/solver.sdr", [
             "classifyEntryJumpEdge", "joinJumpTargetDeltaLen", "loopEntryInit", "loopEntryStepHeader",
@@ -1679,7 +1699,9 @@ def _submit_d1_tasks(
             "finiteStepSubOffOk", "finiteStepSubNoWrap",
             "finiteStepIncLeSafe", "finiteStepDecGeSafe", "finiteStepIncLtSafe",
             "ssaInitBoundTransfer", "ssaCanTransferUpperRel",
-        ], 13),
+            "ssaCombineMonotonicInc", "ssaCombineMonotonicDec",
+            "ssaVarStepGuardSafe", "containerMetaPreservedByElemWrite",
+        ], 17),
         (repo_root / "src" / "core" / "rc" / "kernel.sdr", [
             "rcModeRank", "borrowModeRank", "borrowModeJoin", "rcSccTermRank",
             "rcPinnedUseConservesOwner", "rcMapRestoreBoolSlot", "rcMapRestoreStrSlot",
@@ -1695,7 +1717,11 @@ def _submit_d1_tasks(
             "llvmMemEffectJoin", "llvmMemEffectMarkMayLoop", "llvmMemEffectDivIsTotal",
             "llvmMemEffectCanEmitFnAttrs", "llvmLocalStackCellIsPrivate",
             "llvmCellGetMemEffect", "adtFieldAllowsInvariantGroup",
-        ], 29),
+            "interprocClosedCallSetEligible", "interprocEntryBoundEligible",
+            "paramReadOnlyAttrEligible", "paramNoAliasAttrEligible",
+            "originSwapBackEdgeBijective",
+            "builtinParamEffectDecision", "allocOriginsDisjoint", "doublingLoopBackEdgeSafe",
+        ], 37),
         (repo_root / "src" / "core" / "fusion" / "kernel.sdr", [
             "fusSourceCanFuse", "fusPipeCanBetaReduce", "fusLenIsO1",
         ], 3),
@@ -3575,6 +3601,189 @@ def _submit_d1_tasks(
             "        else if (caseIdx < 0 || caseIdx >= fnCount) CicOutOfRange",
             "        else if (caseIdx < 0) CicOutOfRange",
             ["--fn", "validateCaseIndexBinding"],
+        ),
+        # Wave 3C-1: Relational BCE & interprocedural `noalias`/`readonly` kernel mutants
+        (
+            "w3c1_addPosOffsetSlack_allow_zero",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "= if (off >= 1) off - 1 else -1",
+            "= if (off >= 0) off else -1",
+            ["--fn", "addPosOffsetSlack"],
+        ),
+        (
+            "w3c1_constIdxMinLenRequired_allow_i64max",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "= if (k >= 0 && k < 9223372036854775807) k + 1 else -1",
+            "= if (k >= 0) k + 1 else -1",
+            ["--fn", "constIdxMinLenRequired"],
+        ),
+        (
+            "w3c1_branchRelJoinMode_ignore_dirty",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "= if (!dirtyIsNone) BrjNone\n  else if (condWritesCell || branchWritesCell) BrjSsaOnly\n  else BrjFull",
+            "= if (condWritesCell || branchWritesCell) BrjSsaOnly\n  else BrjFull",
+            ["--fn", "branchRelJoinMode"],
+        ),
+        (
+            "w3c1_branchRelJoinMode_ignore_branch_write",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "  else if (condWritesCell || branchWritesCell) BrjSsaOnly",
+            "  else if (condWritesCell) BrjSsaOnly",
+            ["--fn", "branchRelJoinMode"],
+        ),
+        (
+            "w3c1_ssaCombineMonotonicInc_allow_dec_edge",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "    MbeDecStep -> (false, false),\n    MbeOther -> (false, false),",
+            "    MbeDecStep -> (true, hasStrictInc),\n    MbeOther -> (false, false),",
+            ["--fn", "ssaCombineMonotonicInc"],
+        ),
+        (
+            "w3c1_ssaCombineMonotonicInc_ignore_step_safe",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "    MbeIncStep -> (edgeStepSafe, hasStrictInc || edgeStepSafe),",
+            "    MbeIncStep -> (true, true),",
+            ["--fn", "ssaCombineMonotonicInc"],
+        ),
+        (
+            "w3c1_ssaCombineMonotonicDec_ignore_step_safe",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "    MbeDecStep -> (edgeStepSafe, hasStrictDec || edgeStepSafe),",
+            "    MbeDecStep -> (true, true),",
+            ["--fn", "ssaCombineMonotonicDec"],
+        ),
+        (
+            "w3c1_ssaVarStepGuardSafe_drop_step_min",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "= stepMin >= 1\n    && stepMin <= stepMax\n    && stepMax <= refMaxBound(w)\n    && guardMax <= refMaxBound(w) - stepMax",
+            "= stepMin >= 0\n    && stepMin <= stepMax\n    && stepMax <= refMaxBound(w)\n    && guardMax <= refMaxBound(w) - stepMax",
+            ["--fn", "ssaVarStepGuardSafe"],
+        ),
+        (
+            "w3c1_ssaVarStepGuardSafe_drop_guard_headroom",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "= stepMin >= 1\n    && stepMin <= stepMax\n    && stepMax <= refMaxBound(w)\n    && guardMax <= refMaxBound(w) - stepMax",
+            "= stepMin >= 1\n    && stepMin <= stepMax\n    && stepMax <= refMaxBound(w)\n    && guardMax <= refMaxBound(w)",
+            ["--fn", "ssaVarStepGuardSafe"],
+        ),
+        (
+            "w3c1_containerMetaPreservedByElemWrite_allow_freestanding",
+            repo_root / "src" / "core" / "facts" / "loops.sdr",
+            "= isElementOnlyWrite && !isFreestanding",
+            "= isElementOnlyWrite",
+            ["--fn", "containerMetaPreservedByElemWrite"],
+        ),
+        (
+            "w3c1_interprocClosedCallSetEligible_allow_addr_taken",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= !isDebug && !isLayoutOnly && !isExported && !isMain\n    && !isCallback && !isAvailExt && directCallCount >= 1 && !isAddrTaken",
+            "= !isDebug && !isLayoutOnly && !isExported && !isMain\n    && !isCallback && !isAvailExt && directCallCount >= 1",
+            ["--fn", "interprocClosedCallSetEligible"],
+        ),
+        (
+            "w3c1_interprocClosedCallSetEligible_allow_exported",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= !isDebug && !isLayoutOnly && !isExported && !isMain\n    && !isCallback && !isAvailExt && directCallCount >= 1 && !isAddrTaken",
+            "= !isDebug && !isLayoutOnly && !isMain\n    && !isCallback && !isAvailExt && directCallCount >= 1 && !isAddrTaken",
+            ["--fn", "interprocClosedCallSetEligible"],
+        ),
+        (
+            "w3c1_interprocEntryBoundEligible_drop_self_rec",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= closedCallSet && isImmutableLenOrScalar && allSitesProve && selfRecPreserves",
+            "= closedCallSet && isImmutableLenOrScalar && allSitesProve",
+            ["--fn", "interprocEntryBoundEligible"],
+        ),
+        (
+            "w3c1_paramReadOnlyAttrEligible_allow_rc_load",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= !isDebug && !isLayoutOnly && !isFreestanding && isPtrParam\n    && isNoCapture && !rcReuseMutated && !rcHeaderMutated\n    && !bodyWritesParam && !loadedElemMayRcMutate",
+            "= !isDebug && !isLayoutOnly && !isFreestanding && isPtrParam\n    && isNoCapture && !rcReuseMutated && !rcHeaderMutated\n    && !bodyWritesParam",
+            ["--fn", "paramReadOnlyAttrEligible"],
+        ),
+        (
+            "w3c1_paramNoAliasAttrEligible_drop_nocapture",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && isNoCapture && allCallersDisjointFresh && elemIsFlatNoPtr && !hasFvs))",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && allCallersDisjointFresh && elemIsFlatNoPtr && !hasFvs))",
+            ["--fn", "paramNoAliasAttrEligible"],
+        ),
+        (
+            "w3c1_paramNoAliasAttrEligible_drop_flat_elem",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && isNoCapture && allCallersDisjointFresh && elemIsFlatNoPtr && !hasFvs))",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && isNoCapture && allCallersDisjointFresh && !hasFvs))",
+            ["--fn", "paramNoAliasAttrEligible"],
+        ),
+        (
+            "w3c1_paramNoAliasAttrEligible_drop_no_fvs",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && isNoCapture && allCallersDisjointFresh && elemIsFlatNoPtr && !hasFvs))",
+            "    && ((isReadOnly && fnIsPureRead)\n        || (closedCallSet && isNoCapture && allCallersDisjointFresh && elemIsFlatNoPtr))",
+            ["--fn", "paramNoAliasAttrEligible"],
+        ),
+        (
+            "w3c1_originSwapBackEdgeBijective_allow_same_src",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= aFresh && bFresh && aDistinctB\n    && ((nextAFrom == 0 && nextBFrom == 1) || (nextAFrom == 1 && nextBFrom == 0))",
+            "= aFresh && bFresh && aDistinctB\n    && ((nextAFrom == 0 && nextBFrom == 0) || (nextAFrom == 1 && nextBFrom == 0))",
+            ["--fn", "originSwapBackEdgeBijective"],
+        ),
+        (
+            "w3c1_ifClampIsMin_admit_gt_max",
+            repo_root / "src" / "core" / "facts" / "rel.sdr",
+            "= ((cmpKind == IckLt || cmpKind == IckLe) && thenIsLhs && elseIsRhs)\n  || ((cmpKind == IckGt || cmpKind == IckGe) && thenIsRhs && elseIsLhs)",
+            "= ((cmpKind == IckLt || cmpKind == IckLe) && thenIsLhs && elseIsRhs)\n  || ((cmpKind == IckGt || cmpKind == IckGe) && thenIsLhs && elseIsRhs)",
+            ["--fn", "ifClampIsMin"],
+        ),
+        (
+            "w3c1_builtinParamEffectDecision_write_arg0_false",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    BaeWriteArg0StoreRest -> if (isArg0) (true, false) else (false, !argIsFlatNoPtr),",
+            "    BaeWriteArg0StoreRest -> if (isArg0) (false, false) else (false, !argIsFlatNoPtr),",
+            ["--fn", "builtinParamEffectDecision"],
+        ),
+        (
+            "w3c1_builtinParamEffectDecision_drop_rest_store_alias",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    BaeWriteArg0StoreRest -> if (isArg0) (true, false) else (false, !argIsFlatNoPtr),",
+            "    BaeWriteArg0StoreRest -> if (isArg0) (true, false) else (false, false),",
+            ["--fn", "builtinParamEffectDecision"],
+        ),
+        (
+            "w3c1_allocOriginsDisjoint_allow_unknown_origin",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    (AoUnknown, _) -> false,\n    (_, AoUnknown) -> false,",
+            "    (AoUnknown, _) -> true,\n    (_, AoUnknown) -> false,",
+            ["--fn", "allocOriginsDisjoint"],
+        ),
+        (
+            "w3c1_allocOriginsDisjoint_ignore_swap_outer_alias",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    (AoSwapSlot(_, _, a1, b1), AoFresh(a2)) -> a2 != a1 && a2 != b1,",
+            "    (AoSwapSlot(_, _, a1, b1), AoFresh(a2)) -> true,",
+            ["--fn", "allocOriginsDisjoint"],
+        ),
+        (
+            "w3c1_allocOriginsDisjoint_allow_same_swap_slot",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    (AoSwapSlot(g1, s1, a1, b1), AoSwapSlot(g2, s2, a2, b2)) ->\n        (g1 == g2 && ((s1 == 0 && s2 == 1) || (s1 == 1 && s2 == 0)))",
+            "    (AoSwapSlot(g1, s1, a1, b1), AoSwapSlot(g2, s2, a2, b2)) ->\n        (g1 == g2)",
+            ["--fn", "allocOriginsDisjoint"],
+        ),
+        (
+            "w3c1_doublingLoopBackEdgeSafe_ignore_outside_true",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= initMin >= 1 && elemBytes >= 2\n    && allBackEdgesInTrueLtBranch && noBackEdgeOutsideTrueBranch && allBackEdgesDouble",
+            "= initMin >= 1 && elemBytes >= 2\n    && allBackEdgesInTrueLtBranch && allBackEdgesDouble",
+            ["--fn", "doublingLoopBackEdgeSafe"],
+        ),
+        (
+            "w3c1_doublingLoopBackEdgeSafe_allow_byte_elem",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "= initMin >= 1 && elemBytes >= 2\n    && allBackEdgesInTrueLtBranch && noBackEdgeOutsideTrueBranch && allBackEdgesDouble",
+            "= initMin >= 1 && elemBytes >= 1\n    && allBackEdgesInTrueLtBranch && noBackEdgeOutsideTrueBranch && allBackEdgesDouble",
+            ["--fn", "doublingLoopBackEdgeSafe"],
         ),
     ]
     # Group file mutants by source file to maximize ParsedModMemCache + baseSourceCache
