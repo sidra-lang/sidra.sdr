@@ -425,16 +425,21 @@ def run_b(out, extra):
     return tuple(map(int, m.groups()))
 
 b1 = os.path.join(d, "mcgu_nat1")
-t1, h1, m1 = run_b(b1, ["--backend=native"])
+t1, h1, m1 = run_b(b1, ["--backend=native", "-O0"])
 assert t1 >= 4 and h1 == 0 and m1 == t1, (t1, h1, m1)
 
 b2 = os.path.join(d, "mcgu_nat2")
-t2, h2, m2 = run_b(b2, ["--backend=native"])
+t2, h2, m2 = run_b(b2, ["--backend=native", "-O0"])
 assert t2 == t1 and h2 == t2 and m2 == 0, (t2, h2, m2)
+
+# Same output path warm rebuild must hit whole-project cache (`project_hit=1`)
+p_skip = subprocess.run([sidra, "build", "--runtime", runtime, "--backend=native", "-O0", "-o", b2, os.path.join(proj, "src", "main.sdr")],
+                        cwd=proj, env=env, text=True, capture_output=True)
+assert p_skip.returncode == 0 and "project_hit=1" in (p_skip.stdout + p_skip.stderr), p_skip.stdout + p_skip.stderr
 
 open(os.path.join(proj, "src", "mod_b.sdr"), "w").write('pub def computeB(x: Int): Int = x * 5 + 11\n')
 b3 = os.path.join(d, "mcgu_nat3")
-t3, h3, m3 = run_b(b3, ["--backend=native"])
+t3, h3, m3 = run_b(b3, ["--backend=native", "-O0"])
 assert t3 == t1 and m3 == 1 and h3 == t3 - 1, (t3, h3, m3)
 
 b_llvm = os.path.join(d, "mcgu_llvm")
@@ -442,7 +447,7 @@ tl, hl, ml = run_b(b_llvm, ["-O0"])
 assert hl == 0 and ml == tl, (tl, hl, ml)
 
 b4 = os.path.join(d, "mcgu_nat4")
-t4, h4, m4 = run_b(b4, ["--backend=native"])
+t4, h4, m4 = run_b(b4, ["--backend=native", "-O0"])
 assert h4 == t4 and m4 == 0, (t4, h4, m4)
 
 assert subprocess.check_output([b1], text=True).strip() == "15:25:28:37"

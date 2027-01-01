@@ -11000,6 +11000,7 @@ def main() -> int:
     sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=19)
     sched.submit(test_verify_native_wave_n0_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n0_kernels", weight=18)
     sched.submit(test_verify_taste_lint_kernels, sidra_abs, z3_bin, repo_root, name="verify_taste_lint_kernels", weight=8)
+    sched.submit(test_verify_native_wave_n2_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n2_kernels", weight=12)
     sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
@@ -20932,6 +20933,95 @@ def test_verify_wave3c2_stdlib_kernels(sidra: str, z3_bin: str, repo_root: Path)
             assert refuted and dm.get("unknown", 0) == 0, f"Wave 3C-2 mutant {jid} did not refute {fn_name}: {dm}"
 
     print(f"PASS [verify_wave3c2_stdlib_kernels]: std.bigint + std.regex kernels + {len(expected)} cold Z3 mutants verified")
+
+
+def test_verify_native_wave_n2_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N2 kernels:
+      - Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` header flags (`machoObjectHeaderFlags`)
+      - Flat RC descriptor structural classification (`classifyNativeFlatRcDesc`)
+      - Multi-CGU RC header initialization guard elimination (`planNativeRcHeaderMode`)
+      - Core-opt backend capability boundary (`planCoreOptForBackend`)
+      - Whole-project & dev-fast cache gates (`planDriverCacheGates`)
+      - Parallel CGU worker count planner (`planNativeCguWorkers`)
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    macho_flags_src = slice_between("src/backend/macho.sdr", "/// Verified Mach-O `mach_header_64.flags`", "// ============================================================================\n// 2. Object Section")
+    rc_n2_src = slice_between("src/backend/roast/rc.sdr", "/// Structural classification of a flat heap object", "/// Register a user `RcTypeDesc`")
+    cgu_n2_src = slice_between("src/backend/cgu.sdr", "/// Verified Core-optimization and escape-capability boundary", "// ============================================================================\n// 2. Program Partitioning")
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("macho_flags", macho_flags_src, [
+            ("wrong_subsection_bit", "machoObjectHeaderFlags", "= if (subsectionsViaSymbols) 8192 else 0", "= if (subsectionsViaSymbols) 4096 else 0"),
+            ("always_zero_flags", "machoObjectHeaderFlags", "= if (subsectionsViaSymbols) 8192 else 0", "= 0"),
+        ]),
+        ("rc_n2", rc_n2_src, [
+            ("flat_cell_nonzero_off", "classifyNativeFlatRcDesc", "else if (nOffsets == 1 && firstOff == 0) NfrdPtrCell", "else if (nOffsets == 1) NfrdPtrCell"),
+            ("flat_empty_custom", "classifyNativeFlatRcDesc", "= if (nOffsets == 0) NfrdNoscan", "= if (nOffsets < 0) NfrdNoscan"),
+            ("rc_hdr_drop_early_guard", "planNativeRcHeaderMode", "else if (hasEarlyModInit) NrhmCguGuardedSlot", "else if (false) NrhmCguGuardedSlot"),
+            ("rc_hdr_builtin_cgu", "planNativeRcHeaderMode", "= if (!isMultiCgu || !isUserDesc) NrhmConstHeader", "= if (!isMultiCgu) NrhmConstHeader"),
+        ]),
+        ("cgu_n2", cgu_n2_src, [
+            ("native_enables_inline_cells", "planCoreOptForBackend", "cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,", "cobEnableInlineCells: doOpt && !isFreestanding,"),
+            ("native_keeps_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: true,"),
+            ("llvm_debug_drops_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: doOpt && !isNativeBackend,"),
+            ("native_skips_tailrec", "planCoreOptForBackend", "cobForceAllSelfTailRec: doOpt && isNativeBackend,", "cobForceAllSelfTailRec: false,"),
+            ("native_enables_dev_fast", "planDriverCacheGates", "dcgCanTryDevFast: !useNativeBackend && allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects,", "dcgCanTryDevFast: allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects,"),
+            ("skip_whole_ignores_dump", "planDriverCacheGates", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasExternalLinkFlags && !hasDumpCore && !hasReportEffects,", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasExternalLinkFlags && !hasReportEffects,"),
+            ("skip_whole_ignores_ext_link_flags", "planDriverCacheGates", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasExternalLinkFlags && !hasDumpCore && !hasReportEffects,", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasDumpCore && !hasReportEffects,"),
+            ("workers_exceeds_cap8", "planNativeCguWorkers", "let cap = if (maxJobs > 8) 8 else maxJobs;", "let cap = maxJobs;"),
+            ("workers_underutilizes_cap", "planNativeCguWorkers", "let cap = if (maxJobs > 8) 8 else maxJobs;", "let cap = 2;"),
+            ("workers_single_dirty_par", "planNativeCguWorkers", "if (dirtyCount < cap) dirtyCount else cap", "cap"),
+            ("mod_shard_threshold", "nativeModShardCount", "= if (modWeight <= 25000) 1", "= if (modWeight <= 20000) 1"),
+            ("mod_shard_max_cap", "nativeModShardCount", "else 8", "else 16"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n2_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave N2 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N2 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N2 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n2_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
 
 
 if __name__ == "__main__":

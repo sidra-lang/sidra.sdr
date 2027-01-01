@@ -21,7 +21,7 @@ use ast.{
 }
 use infer.{buildPairMap}
 use core.ir.{
-  TaggedTerm, CoreArm,
+  TaggedTerm, CoreArm, EscapeInfo,
   TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
   TmBin, TmUn, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
   TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
@@ -54,7 +54,7 @@ use backend.roast.types.{
 }
 use backend.roast.emit.{
   Ask, Emit, RoastMod, RoastFn, withRoastMod, withRoastFn, curMod, curFn,
-  setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, internStringLit, internStaticClosure, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx,
+  setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, emitStringLitAddr, emitStaticClosureAddr, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx, newLowerFnCtxWithSidraName,
   freshVReg, newBlock, setBlock, curTerminated, emit, emitTerm,
   emitStackSlotAddr, saveLocalStackCursor, restoreLocalStackCursor,
   emitConstI64, emitConstF64, emitConstF32, emitSymAddr,
@@ -75,11 +75,17 @@ use backend.roast.ffi.{
   emitStrConcatTerms, emitDivZeroGuard, lowerExternCall, lowerCExportWrapper, lowerCAbiWrapperEx,
   cellStoragePlanOf, emitStoreCellPayload
 }
-use backend.roast.builtins.{tryLowerBuiltinCall}
+use backend.roast.builtins.{tryLowerBuiltinCall, tryLowerStdlibDirectOverride}
 
 // ============================================================================
 // 1. Core Term -> Roast Expression Lowering
 // ============================================================================
+
+def isNativeStackAlloc(esc: EscapeInfo, fnName: String, varName: String): Bool =
+  match esc.escFnStackVars.get(fnName) {
+    Some(m) -> m.has(varName),
+    None -> false,
+  }
 
 def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst } = {
   let mc = curMod();
@@ -95,7 +101,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       LitUnit -> emitConstI64(0),
       LitFloat(d) -> emitConstF64(d),
       LitFloat32(f) -> emitConstF32(f),
-      LitStr(s) -> emitSymAddr(internStringLit(s)),
+      LitStr(s) -> emitStringLitAddr(s),
     },
 
     TmVar(nm) -> match lookupLocal(locals, nm) {
@@ -109,7 +115,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
         None -> match mc.lmProg.coreFns.get(nm) {
           Some(_) -> {
             let fnSym = allocUniqueFnSym(nm);
-            emitSymAddr(internStaticClosure(fnSym))
+            emitStaticClosureAddr(fnSym)
           },
           None -> {
             setLowerErr("unbound variable '" + nm + "' in '" + fc.lfcName + "'");
@@ -160,8 +166,13 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
     TmLet(vd, valTm, bodyTm) -> {
       let savedBeforeLet = saveLocalStackCursor();
       let vTy = schemeBody(vd.vscm);
+      let isStackVar = isNativeStackAlloc(mc.lmProg.coreEscape, fc.lfcSidraName, vd.vname);
       let (vReg, cleanupOpt) = match valTm.tnode {
-        TmApplyDir(avd, Cons(initTm, Nil)) if (avd.vname == "$gs$localCellNew") -> {
+        TmApplyDir(avd, Cons(initTm, Nil)) if (
+          avd.vname == "$gs$localCellNew"
+          || (isStackVar && (avd.vname == "cellNew" || avd.vname == "$gs$cellNew")
+            && !mc.lmProg.coreFns.has(avd.vname) && !mc.lmProg.coreExterns.has(avd.vname))
+        ) -> {
           let initV = lowerTerm(initTm, locals);
           let elemTy = schemeBody(initTm.tscm);
           let cellPlan = cellStoragePlanOf(elemTy);
@@ -183,6 +194,12 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
             },
             _ -> (lowerTerm(valTm, locals), None),
           },
+        TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) if (isStackVar && isNativeLocalDataStackAllocable(valTm)) -> {
+          let fvals = fieldExprs.map(e -> lowerTerm(e, locals));
+          let adtPtr = emitStackMakeDataRoast(vTy, adtName, tag, fvals, fieldTys);
+          let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(vTy) != RtkNone);
+          (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None)
+        },
         _ -> (lowerTerm(valTm, locals), None),
       };
       if (!isStackAggTy(vTy)) restoreLocalStackCursor(savedBeforeLet);
@@ -527,14 +544,16 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       let fnSym = allocUniqueFnSym(cls.clsEntry);
       let clsTy = schemeBody(vd.vscm);
       let clsPtr = match cls.clsFvs {
-        Nil -> emitSymAddr(internStaticClosure(fnSym)),
+        Nil -> emitStaticClosureAddr(fnSym),
         fvs -> {
+          let stackAlloc = cls.clsLocalAlloc || isNativeStackAlloc(mc.lmProg.coreEscape, fc.lfcSidraName, vd.vname);
           let fvTysRev: Cell (List Type) = cell Nil;
           let selfFlagsRev: Cell (List Bool) = cell Nil;
           let fvRegsRev: Cell (List (Int, Type, Bool)) = cell Nil;
           fvs.forEach(fvName -> {
             let isSelf = fvName == vd.vname;
-            selfFlagsRev <- Cons(isSelf, @selfFlagsRev);
+            let skipRc = isSelf || mc.lmRcSkipClsFvs.has(fc.lfcSidraName + "\n" + vd.vname + "\n" + fvName);
+            selfFlagsRev <- Cons(skipRc, @selfFlagsRev);
             if (isSelf) {
               fvTysRev <- Cons(clsTy, @fvTysRev);
               fvRegsRev <- Cons((0, clsTy, true), @fvRegsRev)
@@ -554,9 +573,14 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
           let selfFlags = (@selfFlagsRev).listRev();
           let fvRegs = (@fvRegsRev).listRev();
           let byteSz = 8 + fieldListTotalWords(fvTys) * 8;
-          let descId = ensureClosureDesc(cls.clsEntry, fvTys, selfFlags, byteSz);
-          let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, CdStLocal);
-          let ptr = emitRcAllocFixed(byteSz, descId, mayCyc, false);
+          let ptr =
+            if (stackAlloc) {
+              emitStackShellWithImmortalHeader(byteSz)
+            } else {
+              let descId = ensureClosureDesc(cls.clsEntry, fvTys, selfFlags, byteSz);
+              let mayCyc = rcHeaderMayCycleBit(true, descId == rcDescNoscan(), false, CdStLocal);
+              emitRcAllocFixed(byteSz, descId, mayCyc, false)
+            };
           let fnAddr = emitSymAddr(fnSym);
           emit(Store(fnAddr, ptr, 0, Lw64));
           let curOff = cell 8;
@@ -604,36 +628,39 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
 
     TmApplyDir(vd, args) -> {
       let nm = vd.vname;
-      match mc.lmProg.coreFns.get(nm) {
-        Some(targetFd) -> {
-          let fnSym = allocUniqueFnSym(nm);
-          let argPairs = args.map(a -> {
-            let v = lowerTerm(a, locals);
-            (v, regClassOfTy(schemeBody(a.tscm)))
-          });
-          let fnRetTy = match schemeBody(targetFd.fnScm) {
-            TyArr(_, _, _, r) -> r,
-            _ -> resTy,
-          };
-          if (isStackAggTy(fnRetTy)) {
-            let sret = emitStackSlotAddr(aggWordCount(fnRetTy) * 8);
-            emitVoidCall(fnSym, Cons((sret, RcGp), argPairs));
-            sret
-          } else match retClassOfTy(fnRetTy) {
-            None -> {
-              emitVoidCall(fnSym, argPairs);
-              emitConstI64(0)
-            },
-            Some(rc) -> emitCall(fnSym, argPairs, rc),
-          }
-        },
-        None -> match mc.lmProg.coreExterns.get(nm) {
-          Some(ext) -> lowerExternCall(ext, args, resTy, locals, lowerTerm),
-          None -> match tryLowerBuiltinCall(nm, args, resTy, locals, lowerTerm) {
-            Some(r) -> r,
-            None -> {
-              setLowerErr("native backend: unsupported direct call '" + nm + "'");
-              emitConstI64(0)
+      match tryLowerStdlibDirectOverride(nm, args, resTy, locals, lowerTerm) {
+        Some(r) -> r,
+        None -> match mc.lmProg.coreFns.get(nm) {
+          Some(targetFd) -> {
+            let fnSym = allocUniqueFnSym(nm);
+            let argPairs = args.map(a -> {
+              let v = lowerTerm(a, locals);
+              (v, regClassOfTy(schemeBody(a.tscm)))
+            });
+            let fnRetTy = match schemeBody(targetFd.fnScm) {
+              TyArr(_, _, _, r) -> r,
+              _ -> resTy,
+            };
+            if (isStackAggTy(fnRetTy)) {
+              let sret = emitStackSlotAddr(aggWordCount(fnRetTy) * 8);
+              emitVoidCall(fnSym, Cons((sret, RcGp), argPairs));
+              sret
+            } else match retClassOfTy(fnRetTy) {
+              None -> {
+                emitVoidCall(fnSym, argPairs);
+                emitConstI64(0)
+              },
+              Some(rc) -> emitCall(fnSym, argPairs, rc),
+            }
+          },
+          None -> match mc.lmProg.coreExterns.get(nm) {
+            Some(ext) -> lowerExternCall(ext, args, resTy, locals, lowerTerm),
+            None -> match tryLowerBuiltinCall(nm, args, resTy, locals, lowerTerm) {
+              Some(r) -> r,
+              None -> {
+                setLowerErr("native backend: unsupported direct call '" + nm + "'");
+                emitConstI64(0)
+              },
             },
           },
         },
@@ -722,7 +749,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
 
 def lowerFunDef(fd: FunDef): Fn / { RoastMod, Ask TargetSpec } = {
   let fnSym = allocUniqueFnSym(fd.fnName);
-  let fc = newLowerFnCtx(fnSym);
+  let fc = newLowerFnCtxWithSidraName(fnSym, fd.fnName);
   withRoastFn(fc, () -> {
     let fnRetTy = match schemeBody(fd.fnScm) {
       TyArr(_, _, _, r) -> r,
@@ -920,9 +947,9 @@ def emitCMainEntry(
         let errMsg = match errTy {
           TyCon("String") -> match lookupLocal(errLocs, ".main_err") {
             Some((er, _)) -> er,
-            None -> emitSymAddr(internStringLit("main returned Err")),
+            None -> emitStringLitAddr("main returned Err"),
           },
-          _ -> emitSymAddr(internStringLit("main returned Err")),
+          _ -> emitStringLitAddr("main returned Err"),
         };
         emitVoidCall("sdr_main_report_err_len", [(errMsg, RcGp)]);
         emit(ConstI64(rcOut, 1));
@@ -944,7 +971,7 @@ def emitCMainEntry(
         setBlock(noneArmBlk);
         let failBlk = newBlock();
         let _ = emitPatCheckAndBind(rv, mainRetTy, PatCtor("std.option.None", Nil), Nil, failBlk);
-        let msg = emitSymAddr(internStringLit("main returned None"));
+        let msg = emitStringLitAddr("main returned None");
         emitVoidCall("sdr_main_report_err_len", [(msg, RcGp)]);
         emit(ConstI64(rcOut, 1));
         emitTerm(Jump(mergeBlk));
@@ -1028,27 +1055,7 @@ def emitCguDynRcInitFns(tblSym: String, nDescs: Int): (Fn, Fn) / RoastMod = {
   let mc = curMod();
   let stateSym = "L$sdr_cgu_rc_state";
   mc.lmDataRev <- Cons(ZeroData(stateSym, 8), @mc.lmDataRev);
-
-  let bodyFc = newLowerFnCtx("__sdr_ncgu_rc_init_body");
-  let bodyFn = withRoastFn(bodyFc, () -> {
-    let tblPtr = emitSymAddr(tblSym);
-    let mask20 = emitConstI64(1048575);
-    for (idx = 0) {
-      if (idx < nDescs && idx < 524288) {
-        let byteOff = nativeRcDescEntryByteOffset(idx);
-        let entryPtr =
-          if (byteOff == 0) tblPtr
-          else emitIntBin(IbAdd, tblPtr, emitConstI64(byteOff), false);
-        let rawId = emitCall("rc_register_desc", [(entryPtr, RcGp)], RcGp);
-        let id64 = emitIntBin(IbAnd, rawId, mask20, false);
-        let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
-        emit(Store(id64, slotPtr, 0, Lw64));
-        continue(idx + 1)
-      }
-    };
-    emitTerm(Ret(None));
-    finishFn(false, Nil, None)
-  });
+  let bodyFn = emitCguDynRcInitBodyFn(tblSym, nDescs);
 
   let onceFc = newLowerFnCtx("__sdr_ncgu_rc_init_once");
   let onceFn = withRoastFn(onceFc, () -> {
@@ -1069,6 +1076,29 @@ def emitCguDynRcInitFns(tblSym: String, nDescs: Int): (Fn, Fn) / RoastMod = {
   });
 
   (bodyFn, onceFn)
+}
+
+def emitCguDynRcInitBodyFn(tblSym: String, nDescs: Int): Fn / RoastMod = {
+  let bodyFc = newLowerFnCtx("__sdr_ncgu_rc_init_body");
+  withRoastFn(bodyFc, () -> {
+    let tblPtr = emitSymAddr(tblSym);
+    let mask20 = emitConstI64(1048575);
+    for (idx = 0) {
+      if (idx < nDescs && idx < 524288) {
+        let byteOff = nativeRcDescEntryByteOffset(idx);
+        let entryPtr =
+          if (byteOff == 0) tblPtr
+          else emitIntBin(IbAdd, tblPtr, emitConstI64(byteOff), false);
+        let rawId = emitCall("rc_register_desc", [(entryPtr, RcGp)], RcGp);
+        let id64 = emitIntBin(IbAnd, rawId, mask20, false);
+        let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
+        emit(Store(id64, slotPtr, 0, Lw64));
+        continue(idx + 1)
+      }
+    };
+    emitTerm(Ret(None));
+    finishFn(false, Nil, None)
+  })
 }
 
 /// Verified 7-bit bijective digest word over `NativeBootDepSummary`.
@@ -1238,15 +1268,21 @@ pub def buildNativeBootDepSummary(
 }
 
 pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Module String = {
-  let layout = newLayoutEnvFromCoreProgram(prog, false);
+  let (layout, cbTargetSet, hasAnyCallbackProg) = match opts.neoPrecomputedOpt {
+    Some(pre) -> (pre.npLayout, pre.npCbTargetSet, pre.npHasAnyCallback),
+    None -> {
+      let lay = newLayoutEnvFromCoreProgram(prog, false);
+      let cbTargets = collectNativeCallbackTargets(prog);
+      let cbs = mapNew();
+      cbTargets.forEach(t -> cbs.insert(t, true));
+      let hasAny = match cbTargets { Nil -> false, _ -> true };
+      (lay, cbs, hasAny)
+    },
+  };
   let (isMultiCgu, isBootUnit, targetFnNames) = match opts.neoCguUnitOpt {
     None -> (false, true, prog.coreFnNames),
     Some(unit) -> (true, unit.ncuIsBoot, unit.ncuFns),
   };
-  let cbTargets = collectNativeCallbackTargets(prog);
-  let cbTargetSet = mapNew();
-  cbTargets.forEach(t -> cbTargetSet.insert(t, true));
-  let hasAnyCallbackProg = match cbTargets { Nil -> false, _ -> true };
   let bootDep = buildNativeBootDepSummary(prog, opts, isMultiCgu, hasAnyCallbackProg);
   let preModInitPlan = planNativeModInitVisibility(bootDep, false);
   let mc = LowerModCtx {
@@ -1258,6 +1294,12 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     lmRcKindMemo: mapNew(),
     lmRcReachMutMemo: mapNew(),
     lmRcMayCycleMemo: mapNew(),
+    lmAdtReprMemo: mapNew(),
+    lmAggWordsMemo: mapNew(),
+    lmRcSkipClsFvs: match opts.neoRcSkipClsFvsOpt { Some(m) -> m, None -> mapNew() },
+    lmRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> m, None -> mapNew() },
+    lmRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> m, None -> mapNew() },
+    lmHasFmtI64Helper: cell false,
     lmFnSymMap: mapNew(),
     lmUsedSyms: mapNew(),
     lmStrPool: mapNew(),
@@ -1347,12 +1389,17 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     let initFuncsRev: Cell (List String) = cell Nil;
     if (isMultiCgu) {
       match descTableOpt {
-        Some((tblSym, nDescs)) -> {
-          let (rcBodyFn, rcOnceFn) = emitCguDynRcInitFns(tblSym, nDescs);
-          fnsRev <- Cons(rcBodyFn, @fnsRev);
-          fnsRev <- Cons(rcOnceFn, @fnsRev);
-          initFuncsRev <- Cons("__sdr_ncgu_rc_init_once", @initFuncsRev)
-        },
+        Some((tblSym, nDescs)) ->
+          if (preModInitPlan.nmipRegisterModInit) {
+            let (rcBodyFn, rcOnceFn) = emitCguDynRcInitFns(tblSym, nDescs);
+            fnsRev <- Cons(rcBodyFn, @fnsRev);
+            fnsRev <- Cons(rcOnceFn, @fnsRev);
+            initFuncsRev <- Cons("__sdr_ncgu_rc_init_once", @initFuncsRev)
+          } else {
+            let rcBodyFn = emitCguDynRcInitBodyFn(tblSym, nDescs);
+            fnsRev <- Cons(rcBodyFn, @fnsRev);
+            initFuncsRev <- Cons("__sdr_ncgu_rc_init_body", @initFuncsRev)
+          },
         None -> (),
       }
     };

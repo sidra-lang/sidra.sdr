@@ -415,7 +415,13 @@ assert_contains "$T2_B1" "native_miss=1" "t2_build_cold_native_miss"
 
 T2_B2="$(cd "$T2_PROJ" && XDG_CACHE_HOME="$T2_XDG" SIDRA_CACHE_DIR="$T2_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_SIDRA_RUNTIME" 2>&1)"
 assert_eq "t2_build_warm_out" "VAL=11" "$("$T2_PROJ/build/t2_rpath_rsp$EXE_EXT")"
-assert_contains "$T2_B2" "project_hit=1" "t2_build_warm_project_hit"
+if [ "$IS_WIN" = "1" ]; then
+    assert_contains "$T2_B2" "project_hit=1" "t2_build_warm_project_hit"
+else
+    assert_not_contains "$T2_B2" "project_hit=1" "t2_build_ext_link_flags_fail_closed"
+    assert_contains "$T2_B2" "cgu_hit=1" "t2_build_warm_cgu_hit"
+    assert_contains "$T2_B2" "native_hit=1" "t2_build_warm_native_hit"
+fi
 
 cat > "$T2_PROJ/rpath/flags.rsp" << 'EOF'
 -DRSP_VAL=29
@@ -427,7 +433,13 @@ assert_not_contains "$T2_B3" "project_hit=1" "t2_build_edited_must_miss_project"
 assert_contains "$T2_B3" "native_miss=1" "t2_build_edited_must_miss_native"
 
 T2_B4="$(cd "$T2_PROJ" && XDG_CACHE_HOME="$T2_XDG" SIDRA_CACHE_DIR="$T2_CACHE" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_BIN" build --dev --runtime "$ABS_SIDRA_RUNTIME" 2>&1)"
-assert_contains "$T2_B4" "project_hit=1" "t2_build_rewarm_project_hit"
+if [ "$IS_WIN" = "1" ]; then
+    assert_contains "$T2_B4" "project_hit=1" "t2_build_rewarm_project_hit"
+else
+    assert_not_contains "$T2_B4" "project_hit=1" "t2_build_rewarm_ext_link_flags_fail_closed"
+    assert_contains "$T2_B4" "cgu_hit=1" "t2_build_rewarm_cgu_hit"
+    assert_contains "$T2_B4" "native_hit=1" "t2_build_rewarm_native_hit"
+fi
 
 # 2b. `sidra run script.sdr` cold -> warm hit -> edit `rpath/flags.rsp` -> cache miss & rebuild -> warm hit
 cat > "$T2_PROJ/rpath/flags.rsp" << 'EOF'

@@ -6,10 +6,13 @@
 
 use std.control.{map, lookup}
 use std.option.{Option, Some, None}
+use std.map.{mapGet as get, mapContains as has}
 use std.str.{strStartsWith}
-use ast.{Type, TyVoid, TyComp, LitInt, LitStr, schemeBody}
+use ast.{Type, TyVoid, TyCon, TyComp, LitInt, LitStr, schemeBody}
+use diag.{diagGetFile}
 use core.ir.{TaggedTerm, TmLit}
 use core.rc.classify.{RtkNone, RtkHeapPtr}
+use core.rc.kernel.{BmOwned}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{rcDescNoscan}
 use codegen.shared.{isVoidTy}
@@ -32,22 +35,22 @@ use backend.target.{TargetSpec}
 use backend.roast.types.{
   RcGp, RcFp64, RcFp32,
   CakArgGp64, RetVoid, RetScalar,
-  Lw8S, Lw8U, Lw16U, Lw32U, Lw64, LwF32, LwF64,
-  IbAdd, IbSub, IbMul, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  Lw8S, Lw8U, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext8,
-  IcEq, IcNe, IcSLt, IcSGt,
+  IcEq, IcNe, IcSLt, IcSGt, IcSGe,
   FuAbs, FuSqrt,
   CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvI32ToF64, CvF64ToI32,
   CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
   Inst, Mov, StackAddr, Load, Store, IntUn, FpUn, Conv, CallInd,
-  Jump, Branch, Unreachable
+  Jump, Branch, Ret, Unreachable
 }
 use backend.roast.emit.{
-  Ask, Emit, RoastMod, RoastFn,
-  internStringLit,
+  Ask, Emit, RoastMod, RoastFn, withRoastFn, curMod,
+  emitStringLitAddr, newLowerFnCtx,
   freshVReg, newBlock, setBlock, emit, emitTerm, ensureDynAllocaHeadSlot,
-  emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
-  emitVoidCall, emitCall, emitZeroWords
+  emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp,
+  emitVoidCall, emitCall, emitZeroWords, finishFn
 }
 use backend.roast.abi.{
   gcHandleNeedsBox, rcKindOf, rcMayCycleOf, isStackAggTy, aggWordCount, retClassOfTy,
@@ -127,6 +130,263 @@ pub def normalizeBuiltinName(rawName: String): String =
   }
 
 // ============================================================================
+// 1b. Hot Stdlib Runtime Intrinsic Overrides (`sha256`, `crc32`, `intToStr`, `math`)
+// ============================================================================
+
+def isBuiltinStdlibFnNative(fnName: String, expectedPath: String): Bool / RoastMod = {
+  let mc = curMod();
+  !mc.lmProg.coreExterns.has(fnName)
+    && match mc.lmProg.coreFns.get(fnName) {
+      Some(fd) -> match diagGetFile(fd.fnSpan.fileId) {
+        Some(sf) -> sf.sfIsBuiltinStdlib && sf.sfPath == expectedPath,
+        None -> false,
+      },
+      None -> false,
+    }
+}
+
+def calleeParamIsOwnedNative(fnName: String, paramIdx: Int): Bool / RoastMod = {
+  let mc = curMod();
+  match mc.lmRcFnParamModes.get(fnName) {
+    Some(modes) -> match lookup(modes, paramIdx) {
+      Some(m) -> m == BmOwned,
+      None -> false,
+    },
+    None -> mc.lmRcOwnedParamFns.has(fnName),
+  }
+}
+
+def ensureFmtI64Helper(): String / RoastMod = {
+  let mc = curMod();
+  let sym = "__sdr_nfmt_i64";
+  if (!@mc.lmHasFmtI64Helper) {
+    mc.lmHasFmtI64Helper <- true;
+    let fc = newLowerFnCtx(sym);
+    let helperFn = withRoastFn(fc, () -> {
+      let nReg = freshVReg(RcGp);
+      let buf = emitStackSlotAddr(32);
+      let pos = emitConstI64(31);
+      let zero = emitConstI64(0);
+      emit(Store(zero, buf, 31, Lw8U));
+
+      let isZero = emitIntCmp(IcEq, nReg, zero, false);
+      let zeroBlk = newBlock();
+      let nonZeroBlk = newBlock();
+      let allocBlk = newBlock();
+      emitTerm(Branch(isZero, zeroBlk, nonZeroBlk));
+
+      setBlock(zeroBlk);
+      emit(Store(emitConstI64(48), buf, 30, Lw8U));
+      emit(Mov(pos, emitConstI64(30), RcGp));
+      emitTerm(Jump(allocBlk));
+
+      setBlock(nonZeroBlk);
+      let isNeg = emitIntCmp(IcSLt, nReg, zero, false);
+      let negVal = freshVReg(RcGp);
+      let negBlk = newBlock();
+      let posBlk = newBlock();
+      let loopBlk = newBlock();
+      let signBlk = newBlock();
+      let minusBlk = newBlock();
+      emitTerm(Branch(isNeg, negBlk, posBlk));
+
+      setBlock(negBlk);
+      emit(Mov(negVal, nReg, RcGp));
+      emitTerm(Jump(loopBlk));
+
+      setBlock(posBlk);
+      let flipped = emitIntBin(IbSub, zero, nReg, false);
+      emit(Mov(negVal, flipped, RcGp));
+      emitTerm(Jump(loopBlk));
+
+      setBlock(loopBlk);
+      let c10 = emitConstI64(10);
+      let q = emitIntBin(IbSDiv, negVal, c10, false);
+      let r = emitIntBin(IbSRem, negVal, c10, false);
+      let digit = emitIntBin(IbSub, emitConstI64(48), r, false);
+      let nextPos = emitIntBin(IbSub, pos, emitConstI64(1), false);
+      emit(Mov(pos, nextPos, RcGp));
+      let dstByte = emitIntBin(IbAdd, buf, pos, false);
+      emit(Store(digit, dstByte, 0, Lw8U));
+      emit(Mov(negVal, q, RcGp));
+      let more = emitIntCmp(IcNe, negVal, zero, false);
+      emitTerm(Branch(more, loopBlk, signBlk));
+
+      setBlock(signBlk);
+      emitTerm(Branch(isNeg, minusBlk, allocBlk));
+
+      setBlock(minusBlk);
+      let signPos = emitIntBin(IbSub, pos, emitConstI64(1), false);
+      emit(Mov(pos, signPos, RcGp));
+      let signByte = emitIntBin(IbAdd, buf, pos, false);
+      emit(Store(emitConstI64(45), signByte, 0, Lw8U));
+      emitTerm(Jump(allocBlk));
+
+      setBlock(allocBlk);
+      let slen = emitIntBin(IbSub, emitConstI64(31), pos, false);
+      let allocSz = emitIntBin(IbAdd, slen, emitConstI64(9), false);
+      let dst = emitRcAllocDyn(allocSz, rcDescNoscan(), false, false);
+      emit(Store(slen, dst, 0, Lw64));
+      let dstData = emitIntBin(IbAdd, dst, emitConstI64(8), false);
+      let srcData = emitIntBin(IbAdd, buf, pos, false);
+      let copyLen = emitIntBin(IbAdd, slen, emitConstI64(1), false);
+      let _ = emitCall("memcpy", [(dstData, RcGp), (srcData, RcGp), (copyLen, RcGp)], RcGp);
+      emitTerm(Ret(Some((dst, RetScalar(RcGp)))));
+      finishFn(false, [(nReg, RcGp)], Some(RcGp))
+    });
+    mc.lmSynthFnsRev <- Cons(helperFn, @mc.lmSynthFnsRev)
+  };
+  sym
+}
+
+/// Intercept hot stdlib functions backed by hardware-accelerated runtime intrinsics
+/// (`std.sha256`, `std.crc32`, `std.str.intToStr`, `std.math.{sqrt,abs}`) before
+/// falling through to their pure-Sidra fallback bodies.
+pub def tryLowerStdlibDirectOverride(
+  calleeName: String,
+  args: List TaggedTerm,
+  retTy: Type,
+  locals: List (String, (Int, Type)),
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst }
+): Option Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst } =
+  match (calleeName, args, retTy) {
+    (fnNm, Cons(srcArg, Cons(lenArg, Cons(outArg, Nil))), TyVoid)
+    if ((fnNm == "std.sha256.digestPtrToOutPtr" || fnNm == "$gs$borrow$0$std.sha256.digestPtrToOutPtr")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.sha256")) -> {
+      let srcPtr = lowerTermFn(srcArg, locals);
+      let byteLen = lowerTermFn(lenArg, locals);
+      let outPtr = lowerTermFn(outArg, locals);
+      emitVoidCall("sdr_sha256_oneshot", [(srcPtr, RcGp), (byteLen, RcGp), (outPtr, RcGp)]);
+      Some(emitConstI64(0))
+    },
+    (fnNm, Cons(strArg, Cons(outArg, Nil)), TyVoid)
+    if ((fnNm == "std.sha256.digestStrToOutPtr" || fnNm == "$gs$borrow$0$std.sha256.digestStrToOutPtr")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.sha256")) -> {
+      let sVal = lowerTermFn(strArg, locals);
+      let outPtr = lowerTermFn(outArg, locals);
+      let zero = emitConstI64(0);
+      let isNull = emitIntCmp(IcEq, sVal, zero, false);
+      let nullBlk = newBlock();
+      let nonNullBlk = newBlock();
+      let doneBlk = newBlock();
+      emitTerm(Branch(isNull, nullBlk, nonNullBlk));
+      setBlock(nullBlk);
+      emitVoidCall("sdr_sha256_oneshot", [(zero, RcGp), (zero, RcGp), (outPtr, RcGp)]);
+      emitTerm(Jump(doneBlk));
+      setBlock(nonNullBlk);
+      let sLen = freshVReg(RcGp);
+      emit(Load(sLen, sVal, 0, Lw64));
+      let sData = emitIntBin(IbAdd, sVal, emitConstI64(8), false);
+      emitVoidCall("sdr_sha256_oneshot", [(sData, RcGp), (sLen, RcGp), (outPtr, RcGp)]);
+      if (calleeParamIsOwnedNative(calleeName, 0)) {
+        emitVoidCall("rc_drop", [(sVal, RcGp)])
+      };
+      emitTerm(Jump(doneBlk));
+      setBlock(doneBlk);
+      Some(emitConstI64(0))
+    },
+    (fnNm, Cons(stArg, Cons(dataArg, Cons(offArg, Cons(cntArg, Cons(wArg, Nil))))), TyVoid)
+    if ((fnNm == "std.sha256.compressBlocksPtr" || fnNm == "$gs$borrow$0$std.sha256.compressBlocksPtr")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.sha256")) -> {
+      let stArr = lowerTermFn(stArg, locals);
+      let dataPtr = lowerTermFn(dataArg, locals);
+      let byteOff = lowerTermFn(offArg, locals);
+      let numBlocks = lowerTermFn(cntArg, locals);
+      let wArr = lowerTermFn(wArg, locals);
+      let stLen = freshVReg(RcGp);
+      emit(Load(stLen, stArr, 0, Lw64));
+      let lenOk = emitIntCmp(IcSGe, stLen, emitConstI64(8), false);
+      let cntOk = emitIntCmp(IcSGt, numBlocks, emitConstI64(0), false);
+      let runOk = emitIntBin(IbAnd, lenOk, cntOk, false);
+      let okBlk = newBlock();
+      let doneBlk = newBlock();
+      emitTerm(Branch(runOk, okBlk, doneBlk));
+      setBlock(okBlk);
+      // Roast stores `MutArray Int32` with 8-byte word stride; pack/unpack the 8-word
+      // state through a 32-byte stack buffer matching C `int32_t state[8]`.
+      let stateBuf = emitStackSlotAddr(32);
+      for (i = 0) {
+        if (i < 8) {
+          let wv = freshVReg(RcGp);
+          emit(Load(wv, stArr, 8 + i * 8, Lw64));
+          emit(Store(wv, stateBuf, i * 4, Lw32U));
+          continue(i + 1)
+        }
+      };
+      let srcPtr = emitIntBin(IbAdd, dataPtr, byteOff, false);
+      emitVoidCall("sdr_sha256_compress_blocks", [(stateBuf, RcGp), (srcPtr, RcGp), (numBlocks, RcGp)]);
+      for (i = 0) {
+        if (i < 8) {
+          let uv = freshVReg(RcGp);
+          emit(Load(uv, stateBuf, i * 4, Lw32S));
+          emit(Store(uv, stArr, 8 + i * 8, Lw64));
+          continue(i + 1)
+        }
+      };
+      emitTerm(Jump(doneBlk));
+      setBlock(doneBlk);
+      if (calleeParamIsOwnedNative(calleeName, 0)) emitVoidCall("rc_drop", [(stArr, RcGp)]);
+      if (calleeParamIsOwnedNative(calleeName, 4)) emitVoidCall("rc_drop", [(wArr, RcGp)]);
+      Some(emitConstI64(0))
+    },
+    (fnNm, Cons(crcArg, Cons(dataArg, Cons(offArg, Cons(lenArg, Nil)))), TyCon("Int"))
+    if ((fnNm == "std.crc32.crc32cUpdatePtr" || fnNm == "$gs$borrow$0$std.crc32.crc32cUpdatePtr")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.crc32")) -> {
+      let crcVal = lowerTermFn(crcArg, locals);
+      let dataPtr = lowerTermFn(dataArg, locals);
+      let byteOff = lowerTermFn(offArg, locals);
+      let byteLen = lowerTermFn(lenArg, locals);
+      let srcPtr = emitIntBin(IbAdd, dataPtr, byteOff, false);
+      Some(emitCall("sdr_crc32c_update", [(crcVal, RcGp), (srcPtr, RcGp), (byteLen, RcGp)], RcGp))
+    },
+    (fnNm, Cons(nArg, Nil), TyCon("String"))
+    if ((fnNm == "std.str.intToStr" || fnNm == "std.str.i64ToStr")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.str")) -> {
+      let nVal = lowerTermFn(nArg, locals);
+      let helperSym = ensureFmtI64Helper();
+      Some(emitCall(helperSym, [(nVal, RcGp)], RcGp))
+    },
+    (fnNm, Cons(nArg, Nil), TyCon("String"))
+    if (fnNm == "std.str.i32ToStr"
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.str")) -> {
+      let n32 = lowerTermFn(nArg, locals);
+      let n64 = freshVReg(RcGp);
+      emit(IntUn(n64, IuSext32, n32, false));
+      let helperSym = ensureFmtI64Helper();
+      Some(emitCall(helperSym, [(n64, RcGp)], RcGp))
+    },
+    ("std.math.sqrt", Cons(xArg, Nil), TyCon("Float"))
+    if (isBuiltinStdlibFnNative(calleeName, "<builtin>/std.math")) -> {
+      let x = lowerTermFn(xArg, locals);
+      let dst = freshVReg(RcFp64);
+      emit(FpUn(dst, FuSqrt, x, true));
+      Some(dst)
+    },
+    ("std.math.abs", Cons(xArg, Nil), TyCon("Float"))
+    if (isBuiltinStdlibFnNative(calleeName, "<builtin>/std.math")) -> {
+      let x = lowerTermFn(xArg, locals);
+      let dst = freshVReg(RcFp64);
+      emit(FpUn(dst, FuAbs, x, true));
+      Some(dst)
+    },
+    ("std.math.sqrtF32", Cons(xArg, Nil), TyCon("Float32"))
+    if (isBuiltinStdlibFnNative(calleeName, "<builtin>/std.math")) -> {
+      let x = lowerTermFn(xArg, locals);
+      let dst = freshVReg(RcFp32);
+      emit(FpUn(dst, FuSqrt, x, false));
+      Some(dst)
+    },
+    ("std.math.absF32", Cons(xArg, Nil), TyCon("Float32"))
+    if (isBuiltinStdlibFnNative(calleeName, "<builtin>/std.math")) -> {
+      let x = lowerTermFn(xArg, locals);
+      let dst = freshVReg(RcFp32);
+      emit(FpUn(dst, FuAbs, x, false));
+      Some(dst)
+    },
+    _ -> None,
+  }
+
+// ============================================================================
 // 2. Builtin Direct Call Dispatcher
 // ============================================================================
 
@@ -161,7 +421,7 @@ pub def tryLowerBuiltinCall(
     Some(emitConstI64(0))
   } else if (baseName == "$rc_borrow_cell_get") {
     let c = ea(0);
-    Some(emitLoadFieldInline(retTy, c, 0))
+    Some(emitLoadCellPayload(retTy, c))
   } else if (baseName == "$rc_borrow_array_get" || baseName == "$rc_borrow_imm_array_get") {
     let arr = ea(0);
     let idx = ea(1);
@@ -859,7 +1119,7 @@ pub def tryLowerBuiltinCall(
                 let okBlk = newBlock();
                 emitTerm(Branch(cond, okBlk, failBlk));
                 setBlock(failBlk);
-                let msg = emitSymAddr(internStringLit("assertion failed"));
+                let msg = emitStringLitAddr("assertion failed");
                 emitVoidCall("sdr_panic_len", [(msg, RcGp)]);
                 emitTerm(Unreachable);
                 setBlock(okBlk);
