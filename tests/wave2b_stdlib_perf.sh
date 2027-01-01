@@ -205,44 +205,7 @@ PY
 
 # mapForEach callback removing a sibling key in the same 8-lane group must skip
 # the cleared slot across native, eval, JS, and WasmGC without reading cleared MapSlot.
-cat > "$TMP_DIR/map_foreach_del.sdr" << 'EOF'
-use std.map.{Map, mapNew, mapInsert, mapRemove, mapForEach}
-use std.str.intToStr
-
-def main(): Void = {
-    let m: Map String Int = mapNew();
-    mapInsert(m, "a", 1);
-    mapInsert(m, "b", 2);
-    let seen = cell 0;
-    mapForEach(m, (k, _) -> {
-        seen <- @seen + 1;
-        let _ = mapRemove(m, if (k == "a") "b" else "a")
-    });
-    printLn(intToStr(@seen))
-}
-EOF
-
-"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/map_foreach_del$EXE_EXT" "$TMP_DIR/map_foreach_del.sdr"
-FE_NAT="$(strip_cr "$("$TMP_DIR/map_foreach_del$EXE_EXT")")"
-FE_EVAL="$(strip_cr "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/map_foreach_del.sdr")")"
-if [ "$FE_NAT" != "1" ] || [ "$FE_EVAL" != "1" ]; then
-    echo "FAIL [wave2b1_map_foreach_del]: expected '1' (native='$FE_NAT', eval='$FE_EVAL')" >&2
-    exit 1
-fi
-if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" build --no-project --no-cache --target js -o "$TMP_DIR/map_foreach_del.mjs" "$TMP_DIR/map_foreach_del.sdr"
-    FE_JS="$(strip_cr "$(node "$TMP_DIR/map_foreach_del.mjs")")"
-    if [ "$FE_JS" != "1" ]; then
-        echo "FAIL [wave2b1_map_foreach_del_js]: expected '1', got '$FE_JS'" >&2
-        exit 1
-    fi
-    "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/map_foreach_del_wgc.wasm" "$TMP_DIR/map_foreach_del.sdr"
-    FE_WASM="$(strip_cr "$(node "$TMP_DIR/map_foreach_del_wgc.mjs")")"
-    if [ "$FE_WASM" != "1" ]; then
-        echo "FAIL [wave2b1_map_foreach_del_wasmgc]: expected '1', got '$FE_WASM'" >&2
-        exit 1
-    fi
-fi
+# Migrated map_foreach_del (run -O2, eval, js, wasmgc) to tests/cases/migrated/wave2b_stdlib_perf/
 
 # Vec OOB trap test
 cat > "$TMP_DIR/vec_oob.sdr" << 'EOF'
@@ -265,18 +228,7 @@ if [ "$VOOB_RC" -eq 0 ] || printf '%s' "$VOOB_OUT" | grep -q "SHOULD_NOT_REACH";
 fi
 
 # User-shadowed `panic` function must NOT be treated as noreturn builtin panic
-cat > "$TMP_DIR/shadow_panic.sdr" << 'EOF'
-use std.str.intToStr
-def panic(x: Int): Int = x + 1
-pub def plus(x: Int): Int = panic(x)
-def main(): Void = printLn(intToStr(plus(42)))
-EOF
-"$SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/shadow_panic$EXE_EXT" "$TMP_DIR/shadow_panic.sdr"
-SP_OUT="$(strip_cr "$("$TMP_DIR/shadow_panic$EXE_EXT")")"
-if [ "$SP_OUT" != "43" ]; then
-    echo "FAIL [wave2b1_shadow_panic]: expected '43', got '$SP_OUT'" >&2
-    exit 1
-fi
+# Migrated shadow_panic (run -O2) to tests/cases/migrated/wave2b_stdlib_perf/
 
 # ---------------------------------------------------------------------------
 # 2. std.crc32 hardware-dispatched Castagnoli CRC-32C: RFC 3720, boundary

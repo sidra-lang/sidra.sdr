@@ -366,26 +366,8 @@ assert_eq "ml_cleanup_void_direct_import_shadow" "42" "$("$TMP_DIR/void_direct_i
 # ============================================================================
 # 4. Uniform block tail statements (`{ let x = 1 }`, `{ let (a,b) = p }`, `{ defer ... }`)
 # ============================================================================
-cat > "$TMP_DIR/block_tail_uniform.sdr" << 'EOF'
-use std.str.intToStr
-
-def main(): Void = {
-    let log = cell "";
-    let u1: Void = { let x = 10 };
-    let u2: Void = { let (a, b) = (1, 2) };
-    let u3: Void = { defer log <- @log + "D" };
-    let u4: Void = {
-        defer log <- @log + "L";
-        let y = 99
-    };
-    let _ = (u1, u2, u3, u4);
-    printLn(@log)
-}
-EOF
-"$SIDRA_BIN" check "$TMP_DIR/block_tail_uniform.sdr" >/dev/null
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/block_tail_bin$EXE_EXT" "$TMP_DIR/block_tail_uniform.sdr"
-assert_eq "ml_cleanup_block_tail_native" "DL" "$("$TMP_DIR/block_tail_bin$EXE_EXT")"
-assert_eq "ml_cleanup_block_tail_eval" "DL" "$("$SIDRA_BIN" eval "$(cat "$TMP_DIR/block_tail_uniform.sdr")")"
+# Migrated block_tail_uniform (run, eval) to tests/cases/migrated/ml_syntax_cleanup/; keep CLI check exit-code assertion here
+"$SIDRA_BIN" check "$(dirname "$0")/cases/migrated/ml_syntax_cleanup/block_tail_uniform_run.sdr" >/dev/null
 
 # ============================================================================
 # 5. `sidra fmt` trailing deriving (brace, multiline tuple, qualified) & unary `@` idempotency + re-parse

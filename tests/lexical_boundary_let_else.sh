@@ -92,14 +92,14 @@ PASS=$((PASS + 1))
 # ============================================================================
 # 7. `sidra verify` compatibility on Tier A `boundary`/`exit` + `let ... else` + `??`
 # ============================================================================
-# 13 neg_* cases migrated to tests/cases/migrated/lexical_boundary_let_else/; keep exact VERIFIED: assertion here
+# Migrated 13 neg_* cases to tests/cases/migrated/lexical_boundary_let_else/; share t07_verify_tier_a.sdr with compiletest (JSON schema check) while asserting text VERIFIED: + 3 proofs here
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ] && command -v z3 >/dev/null 2>&1; then
     _LEX_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/lexical_boundary_let_else"
     vout="$("$ABS_SIDRA_BIN" verify --no-project --no-cache "$_LEX_MIG/t07_verify_tier_a.sdr")"
-    printf '%s\n' "$vout" | grep -q "VERIFIED:" || {
-        echo "FAIL [t07_verify_tier_a]: expected VERIFIED, got: $vout" >&2
+    if ! printf '%s\n' "$vout" | grep -q "VERIFIED:" || ! printf '%s\n' "$vout" | grep -qE '(^|[^0-9])3 obligations proved'; then
+        echo "FAIL [t07_verify_tier_a]: expected VERIFIED with 3 obligations proved, got: $vout" >&2
         exit 1
-    }
+    fi
     echo "PASS [t07_verify_tier_a]"
     PASS=$((PASS + 1))
 else

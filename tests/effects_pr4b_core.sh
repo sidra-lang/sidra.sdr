@@ -10,161 +10,14 @@ set -eu
 SIDRA_TEST_PREFIX="sidra_effects_pr4b"
 . "$(dirname "$0")/lib_test.sh"
 
-run_all_5_modes() {
-    prefix="$1"
-    src="$2"
-    expected="$3"
-
-    out="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src")"
-    assert_eq "${prefix}_eval" "$expected" "$out"
-
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${prefix}_o2$EXE_EXT"
-    out="$("$TMP_DIR/${prefix}_o2$EXE_EXT")"
-    assert_eq "${prefix}_native_o2" "$expected" "$out"
-
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" --dev "$src" -o "$TMP_DIR/${prefix}_dev$EXE_EXT"
-    out="$("$TMP_DIR/${prefix}_dev$EXE_EXT")"
-    assert_eq "${prefix}_native_dev" "$expected" "$out"
-
-    if command -v node >/dev/null 2>&1; then
-        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$src" -o "$TMP_DIR/${prefix}_js_o2.mjs"
-        out="$(node "$TMP_DIR/${prefix}_js_o2.mjs")"
-        assert_eq "${prefix}_js_o2" "$expected" "$out"
-
-        "$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O0 "$src" -o "$TMP_DIR/${prefix}_js_o0.mjs"
-        out="$(node "$TMP_DIR/${prefix}_js_o0.mjs")"
-        assert_eq "${prefix}_js_o0" "$expected" "$out"
-
-        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 "$src" -o "$TMP_DIR/${prefix}_wgc_o2.wasm"
-        out="$(run_wgc "$TMP_DIR/${prefix}_wgc_o2.wasm" "$TMP_DIR/${prefix}_wgc_o2.mjs")"
-        assert_eq "${prefix}_wgc_o2" "$expected" "$out"
-
-        "$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O0 "$src" -o "$TMP_DIR/${prefix}_wgc_o0.wasm"
-        out="$(run_wgc "$TMP_DIR/${prefix}_wgc_o0.wasm" "$TMP_DIR/${prefix}_wgc_o0.mjs")"
-        assert_eq "${prefix}_wgc_o0" "$expected" "$out"
-    fi
-}
-
 # ============================================================================
 # 1. `std.eff` Standard Library Suite Across All 5 Modes + `sidra doc`
 # ============================================================================
 
-cat > "$TMP_DIR/t01_std_eff.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.control.map
-use std.str.{intToStr, strJoin}
-use std.vec.{Vec, vecNew, vecPush, vecToList}
-use std.eff.{
-    State, modifyState, runState, evalState, execState,
-    Ask, runAsk, localAsk,
-    Fail, runFail, failFromResult, failFromOption, mapFail,
-    Emit, collectEmit, forEachEmit, ignoreEmit,
-    Yield, takeYield, collectYield, foldYield, findYield,
-    Clock, runClockVirtual, runClockFixed
-}
-
-def main(): Void = {
-    let logs: Vec String = vecNew();
-    // State + Ask + localAsk
-    let (stRes, stFin) = runState(10, () ->
-        runAsk(3, () -> {
-            modifyState(x -> x + Ask.ask());
-            localAsk(r -> r * 2, () -> modifyState(x -> x + Ask.ask()));
-            State.get()
-        })
-    );
-    let ev = evalState(4, () -> { State.put(9); State.get() });
-    let ex = execState(4, () -> State.put(12));
-
-    // Fail + failFromResult + failFromOption + mapFail
-    let f1 = runFail(() -> failFromResult(Ok(7)) + failFromOption(Some(8), "missing"));
-    let f2 = runFail(() -> mapFail(e -> "wrapped:" + e, () -> failFromOption(None, "empty")));
-    let f1s = match f1 { Ok(v) -> intToStr(v), Err(e) -> e };
-    let f2s = match f2 { Ok(v) -> intToStr(v), Err(e) -> e };
-
-    // Emit
-    let (eRes, eList) = collectEmit(() -> { Emit.emit("a"); Emit.emit("b"); 42 });
-    let feAcc = cell 0;
-    let feRes = forEachEmit(() -> { Emit.emit(3); Emit.emit(4); 99 }, x -> feAcc <- @feAcc + x);
-    let igRes = ignoreEmit(() -> { Emit.emit(1); 7 });
-
-    // Yield (takeYield + early discontinue defer, collectYield, foldYield, findYield)
-    let taken = takeYield(2, () -> {
-        defer { vecPush(logs, "take_d") };
-        Yield.yield(10);
-        Yield.yield(20);
-        Yield.yield(30)
-    });
-    let allY = collectYield(() -> { Yield.yield(1); Yield.yield(2); Yield.yield(3) });
-    let folded = foldYield(0, () -> { Yield.yield(4); Yield.yield(5); Yield.yield(6) }, (a, x) -> a + x);
-    let found = findYield(() -> {
-        defer { vecPush(logs, "find_d") };
-        Yield.yield(3);
-        Yield.yield(8);
-        Yield.yield(11)
-    }, x -> x > 5);
-    let foundS = match found { Some(v) -> intToStr(v), None -> "none" };
-
-    // Clock
-    let (cRes, cEnd) = runClockVirtual(1000, () -> {
-        let t0 = Clock.nowMs();
-        Clock.sleepMs(250);
-        let t1 = Clock.nowMs();
-        t1 - t0
-    });
-    let cFix = runClockFixed(555, () -> { Clock.sleepMs(9999); Clock.nowMs() });
-
-    printLn(
-        intToStr(stRes) + ":" + intToStr(stFin) + ":" + intToStr(ev) + ":" + intToStr(ex) + "|" +
-        f1s + ":" + f2s + "|" +
-        intToStr(eRes) + ":" + strJoin(eList, ",") + ":" + intToStr(feRes) + ":" + intToStr(@feAcc) + ":" + intToStr(igRes) + "|" +
-        strJoin(map(taken, intToStr), ",") + ":" + strJoin(map(allY, intToStr), ",") + ":" + intToStr(folded) + ":" + foundS + "|" +
-        intToStr(cRes) + ":" + intToStr(cEnd) + ":" + intToStr(cFix) + "|" +
-        strJoin(vecToList(logs), ",")
-    )
-}
-EOF
-
-EXPECTED_T01="19:19:9:12|15:wrapped:empty|42:a,b:99:7:7|10,20:1,2,3:15:8|250:1250:555|take_d,find_d"
-run_all_5_modes "t01_std_eff" "$TMP_DIR/t01_std_eff.sdr" "$EXPECTED_T01"
+# Migrated t01_std_eff (all 7 modes) to tests/cases/migrated/effects_pr4b_core/
 
 # O(1)-stack 3,000-yield stress test for `foldYield` / `findYield` + abort-during-step `defer` cleanup
-cat > "$TMP_DIR/t01b_yield_3000_and_abort.sdr" << 'EOF'
-use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.str.{intToStr}
-use std.eff.{Yield, Fail, foldYield, findYield, runFail}
-
-def main(): Void = {
-    let sum = foldYield(0, () -> {
-        for (i = 0) {
-            if (i < 3000) {
-                Yield.yield(i);
-                continue(i + 1)
-            }
-        }
-    }, (a, x) -> a + x);
-    let found = findYield(() -> {
-        for (i = 0) {
-            if (i < 3000) {
-                Yield.yield(i);
-                continue(i + 1)
-            }
-        }
-    }, x -> x == 2999);
-    let foundV = match found { Some(v) -> v, None -> -1 };
-    let cleaned = cell 0;
-    let ab = runFail(() -> foldYield(0, () -> {
-        defer { cleaned <- @cleaned + 1 };
-        Yield.yield(1);
-        Yield.yield(2)
-    }, (a, x) -> if (x == 2) Fail.fail("stop") else a + x));
-    let abS = match ab { Ok(v) -> intToStr(v), Err(e) -> e };
-    printLn(intToStr(sum) + ":" + intToStr(foundV) + ":" + abS + ":" + intToStr(@cleaned))
-}
-EOF
-run_all_5_modes "t01b_yield_3000_and_abort" "$TMP_DIR/t01b_yield_3000_and_abort.sdr" "4498500:2999:stop:1"
+# Migrated t01b_yield_3000_and_abort (all 7 modes) to tests/cases/migrated/effects_pr4b_core/
 
 doc_eff="$("$ABS_SIDRA_BIN" doc std.eff)"
 for sym in "pub effect State" "pub effect Ask" "pub effect Fail" "pub effect Emit" "pub effect Fresh" "pub effect Yield" "pub effect Clock" "runState" "collectVec" "collectList" "withFresh" "runFresh" "freshNextStep" "takeYield"; do
@@ -194,16 +47,9 @@ def main(): Void = {
     ()
 }
 EOF
+# Eval-fail checks migrated to tests/cases/migrated/effects_pr4b_core/
 for name in t01c_fresh_exhaust_direct t01c_fresh_exhaust_second; do
     src="$TMP_DIR/${name}.sdr"
-    if err_eval="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"; then
-        echo "FAIL [${name}_eval]: expected exhaustion panic, succeeded with: $err_eval" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$err_eval" | grep -Fq "std.eff.Fresh: counter exhausted at Int64 max"; then
-        echo "FAIL [${name}_eval]: unexpected stderr: $err_eval" >&2
-        exit 1
-    fi
     "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT"
     if err_nat="$("$TMP_DIR/${name}_o2$EXE_EXT" 2>&1)"; then
         echo "FAIL [${name}_native_o2]: expected exhaustion panic, succeeded with: $err_nat" >&2
@@ -219,20 +65,11 @@ PASS=$((PASS + 1))
 
 
 # Demand-driven effect gating: pure program importing `std.conc` without using `Conc` emits ZERO effect IR
-cat > "$TMP_DIR/t02d_pure_conc_zero_eff.sdr" << 'EOF'
-use std.str.{intToStr}
-use std.conc.{atomicNew, atomicAdd, atomicLoad}
-def main(): Void = {
-    let a = atomicNew(40);
-    let _ = atomicAdd(a, 2);
-    printLn(intToStr(atomicLoad(a)))
-}
-EOF
-run_all_5_modes "t02d_pure_conc_zero_eff" "$TMP_DIR/t02d_pure_conc_zero_eff.sdr" "42"
+# Migrated t02d_pure_conc_zero_eff (all 7 modes) to tests/cases/migrated/effects_pr4b_core/
 for tgt in js wasm-gc; do
     ext="mjs"
     if [ "$tgt" = "wasm-gc" ]; then ext="wasm"; fi
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --target "$tgt" -O2 --dump-core "$TMP_DIR/t02d_${tgt}.core" "$TMP_DIR/t02d_pure_conc_zero_eff.sdr" -o "$TMP_DIR/t02d_${tgt}.${ext}"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache --target "$tgt" -O2 --dump-core "$TMP_DIR/t02d_${tgt}.core" "$(dirname "$0")/cases/migrated/effects_pr4b_core/t02d_pure_conc_zero_eff_o2.sdr" -o "$TMP_DIR/t02d_${tgt}.${ext}"
     if grep -Fq '$EffCpsStep' "$TMP_DIR/t02d_${tgt}.core" || grep -Fq '$EffRes' "$TMP_DIR/t02d_${tgt}.core" || grep -Fq '$EffRec$' "$TMP_DIR/t02d_${tgt}.core"; then
         echo "FAIL [t02d_pure_conc_zero_eff_${tgt}]: unexpected effect symbols when importing std.conc purely" >&2
         exit 1
@@ -705,67 +542,6 @@ PASS=$((PASS + 1))
 # ============================================================================
 
 # Invariant 1: Order independence (swapped effect rows & arms with `std.eff`)
-cat > "$TMP_DIR/t04a_ord1.sdr" << 'EOF'
-use std.str.{intToStr, strJoin}
-use std.control.map
-use std.eff.{State, Yield, runState, takeYield, modifyState}
-def work(): Void / {State Int, Yield Int} = {
-    let a = State.get();
-    Yield.yield(a);
-    modifyState(n -> n + 5);
-    Yield.yield(State.get())
-}
-def main(): Void = {
-    let (ys, st) = runState(10, () -> takeYield(2, () -> work()));
-    printLn(strJoin(map(ys, intToStr), ",") + "|" + intToStr(st))
-}
-EOF
-cat > "$TMP_DIR/t04a_ord2.sdr" << 'EOF'
-use std.str.{intToStr, strJoin}
-use std.control.map
-use std.eff.{State, Yield, runState, takeYield, modifyState}
-def work(): Void / {Yield Int, State Int} = {
-    let a = State.get();
-    Yield.yield(a);
-    modifyState(n -> n + 5);
-    Yield.yield(State.get())
-}
-def main(): Void = {
-    let (ys, st) = runState(10, () -> takeYield(2, () -> work()));
-    printLn(strJoin(map(ys, intToStr), ",") + "|" + intToStr(st))
-}
-EOF
-run_all_5_modes "t04a_ord1" "$TMP_DIR/t04a_ord1.sdr" "10,15|15"
-run_all_5_modes "t04a_ord2" "$TMP_DIR/t04a_ord2.sdr" "10,15|15"
-
-# Invariant 2: Deep diamond DAG sharing across `std.eff` combinators
-cat > "$TMP_DIR/t04b_dag.sdr" << 'EOF'
-use std.str.{intToStr}
-use std.eff.{State, Ask, runState, runAsk, modifyState}
-def s0(x: Int): Int / {State Int, Ask Int} = { modifyState(v -> v + x); State.get() + Ask.ask() }
-def s1(x: Int): Int / {State Int, Ask Int} = s0(x) + s0(x)
-def s2(x: Int): Int / {State Int, Ask Int} = s1(x) + s1(x)
-def s3(x: Int): Int / {State Int, Ask Int} = s2(x) + s2(x)
-def main(): Void = {
-    let (res, fin) = runAsk(2, () -> runState(0, () -> s3(1)));
-    printLn(intToStr(res) + ":" + intToStr(fin))
-}
-EOF
-run_all_5_modes "t04b_dag" "$TMP_DIR/t04b_dag.sdr" "52:8"
-
-# Invariant 3: User shadowing of `std.eff.State` / `resume` + `!Send (Resume)` in `Conc.spawn`
-cat > "$TMP_DIR/t04c_shadow.sdr" << 'EOF'
-use std.str.{intToStr}
-effect State { def get(): Int }
-def resumeWith(x: Int, y: Int): Int = x * 100 + y
-def main(): Void = {
-    let a = resumeWith(6, 7);
-    let b = match State.get() {
-        effect State.get() -> 42,
-    };
-    printLn(intToStr(a) + ":" + intToStr(b))
-}
-EOF
-run_all_5_modes "t04c_shadow" "$TMP_DIR/t04c_shadow.sdr" "607:42"
+# Migrated t04a_ord1, t04a_ord2, t04b_dag, t04c_shadow (all 7 modes each) to tests/cases/migrated/effects_pr4b_core/
 
 echo "PASS [effects_pr4b_core]: preserved std.eff, LSP, zero-eff & invariants passed!"

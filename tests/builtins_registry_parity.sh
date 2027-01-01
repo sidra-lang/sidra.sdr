@@ -1,6 +1,6 @@
 #!/bin/sh
-# Regression tests for declarative builtin registry (`src/builtins.sdr`),
-# legacy `eval` fallback parity, and fail-closed prelude ceiling checks.
+# Regression tests for declarative builtin registry (`src/builtins.sdr`) and
+# legacy `eval` fallback parity (prelude ceiling checks moved to test_agent_docs.py).
 set -eu
 
 SIDRA_BIN="${SIDRA_BIN:-build/sidra2}"
@@ -73,43 +73,6 @@ if [ "$REG_OUT" != "ok" ]; then
     exit 1
 fi
 
-# 3. Fail-closed prelude ceiling check in `scripts/check_agent_docs.py`.
-"$PYTHON" - << 'EOF'
-import pathlib, sys, tempfile
-sys.path.insert(0, "scripts")
-import check_agent_docs as cad
+# 3. Prelude ceiling check migrated to tests/test_agent_docs.py.
 
-def run_ceiling(builtins_text):
-    with tempfile.TemporaryDirectory() as td:
-        root = pathlib.Path(td)
-        (root / "src" / "infer").mkdir(parents=True)
-        (root / "src" / "builtins.sdr").write_text(builtins_text, encoding="utf-8")
-        (root / "src" / "infer" / "unify.sdr").write_text(
-            pathlib.Path("src/infer/unify.sdr").read_text(encoding="utf-8"),
-            encoding="utf-8",
-        )
-        old_root = cad.ROOT
-        cad.ROOT = root
-        try:
-            errs = []
-            cad.check_prelude_ceiling(errs)
-            return errs
-        finally:
-            cad.ROOT = old_root
-
-cur_b = pathlib.Path("src/builtins.sdr").read_text(encoding="utf-8")
-assert run_ceiling(cur_b) == [], run_ceiling(cur_b)
-
-desc_anchor = "def builtinDescs(): List BuiltinDesc = [\n"
-e_expr = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "probe", "Int -> Int", 0, 1 + 32),\n', 1))
-assert any("Unrecognized `builtinDescs()`" in e and "1 + 32" in e for e in e_expr), e_expr
-
-e_lit = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "probe", "Int -> Int", 0, 33),\n', 1))
-assert any("232" in e for e in e_lit) and any("38" in e for e in e_lit), e_lit
-
-alias_anchor = "def builtinAliases(): List (String, String) = [\n"
-e_alias = run_ceiling(cur_b.replace(alias_anchor, alias_anchor + "    badAliasEntry(),\n", 1))
-assert any("Unrecognized `builtinAliases()`" in e for e in e_alias), e_alias
-EOF
-
-echo "PASS [builtins_registry_parity]: eval fallback, 24-query/suffix parity, and fail-closed prelude ceiling verified"
+echo "PASS [builtins_registry_parity]: eval fallback and 24-query/suffix parity verified"

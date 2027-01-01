@@ -9,199 +9,9 @@ SIDRA_TEST_PREFIX="sidra_p8_2_tests"
 # ==============================================================================
 # 1. Core Semantics: Boundary Values, Concat, strConcat, Standalone, bytesPushStr, NUL/UTF-8
 # ==============================================================================
-cat > "$TMP_DIR/p82_core.sdr" << 'EOF'
-use std.control.{Foldable, forEach}
-use std.str.{intToStr, i64ToStr, i32ToStr, boolToStr}
-use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesGet, bytesPushStr, bytesSliceToString, bytesToString}
+P82_CORE_SRC="$(dirname "$0")/cases/migrated/p8_2_str_fusion/p82_core_o2.sdr"
 
-def noInlineI64(x: Int): Int = {
-    let c = cell x;
-    @c
-}
-
-def noInlineI32(x: Int32): Int32 = {
-    let c = cell x;
-    @c
-}
-
-def noInlineBool(b: Bool): Bool = {
-    let c = cell b;
-    @c
-}
-
-def noInlineStr(s: String): String = {
-    let c = cell s;
-    @c
-}
-
-def hotConcatFmt(p: String, a: Int, b: Int32, flag: Bool, s: String): String =
-    p + intToStr(a) + ":" + i32ToStr(b) + ":" + i64ToStr(a - 1) + ":" + boolToStr(flag) + ":" + s
-
-def hotStrConcatFn(p: String, a: Int, flag: Bool): String =
-    strConcat(strConcat(p, intToStr(a)), boolToStr(flag))
-
-def hotConstFold(): String =
-    "k=" + intToStr(42) + ",neg=" + intToStr(-7) + ",min=" + intToStr(-9223372036854775808)
-    + ",i32=" + i32ToStr(-2147483648i32) + ",b=" + boolToStr(true) + "," + boolToStr(false)
-
-def hotStandalone(x: Int, y: Int32, flag: Bool): String = {
-    let a = intToStr(x);
-    let b = i64ToStr(x);
-    let c = i32ToStr(y);
-    let d = boolToStr(flag);
-    let e = intToStr(-123);
-    let f = i32ToStr(45i32);
-    let g = boolToStr(false);
-    a + "|" + b + "|" + c + "|" + d + "|" + e + "|" + f + "|" + g
-}
-
-def hotBytesPushBuilder(b: Bytes, p: String, x: Int, y: Int32, flag: Bool, tail: String): Void =
-    bytesPushStr(b, p + intToStr(x) + ":" + i32ToStr(y) + ":" + boolToStr(flag) + ":" + tail)
-
-def hotBytesPush(p: String, x: Int, y: Int32, flag: Bool, tail: String): String = {
-    let b = bytesNew();
-    hotBytesPushBuilder(b, p, x, y, flag, tail);
-    bytesPushStr(b, "|");
-    bytesPushStr(b, intToStr(x));
-    bytesPushStr(b, "|");
-    bytesPushStr(b, i32ToStr(y));
-    bytesPushStr(b, "|");
-    bytesPushStr(b, boolToStr(!flag));
-    bytesPushStr(b, "|");
-    bytesPushStr(b, strConcat("sc=", intToStr(x + 1)));
-    bytesToString(b)
-}
-
-def hotScopedFmt(x: Int, flag: Bool): Int = {
-    let s1 = "sc:" + intToStr(x) + ":" + boolToStr(flag);
-    let s2 = "" + intToStr(x);
-    strLen(s1) + strLen(s2)
-}
-
-def hotBytesPushReserve(s1: String, s2: String, s3: String): String = {
-    let b = bytesWithCap(32);
-    bytesPushStr(b, "0123456789abcdef0123456789abcdef");
-    bytesPushStr(b, s1 + s2 + s3);
-    bytesToString(b)
-}
-
-def hotBytesPushExactIntReserve(n: Int): String = {
-    let b = bytesWithCap(32);
-    bytesPushStr(b, "0123456789abcdefghij");
-    bytesPushStr(b, "x" + intToStr(n));
-    bytesToString(b)
-}
-
-def hotBytesPushSingleIntExact(n: Int): String = {
-    let b = bytesZeroed(31);
-    bytesPushStr(b, intToStr(n));
-    intToStr(bytesLen(b)) + ":" + bytesSliceToString(b, 31, bytesLen(b) - 31)
-}
-
-def longLetChain(x: Int): String = {
-    let k0 = noInlineI64(x + 1);
-    let k1 = noInlineI64(k0 + 1);
-    let k2 = noInlineI64(k1 + 1);
-    let k3 = noInlineI64(k2 + 1);
-    let k4 = noInlineI64(k3 + 1);
-    let k5 = noInlineI64(k4 + 1);
-    let k6 = noInlineI64(k5 + 1);
-    let k7 = noInlineI64(k6 + 1);
-    let k8 = noInlineI64(k7 + 1);
-    let k9 = noInlineI64(k8 + 1);
-    let k10 = noInlineI64(k9 + 1);
-    let k11 = noInlineI64(k10 + 1);
-    let k12 = noInlineI64(k11 + 1);
-    "done:" + intToStr(k12)
-}
-
-def testEvalOrderAndAlias(): String = {
-    let log = bytesNew();
-    let step = (tag: String, v: Int) -> {
-        bytesPushStr(log, tag + ";");
-        v
-    };
-    let s = "A:" + intToStr(step("first", 11)) + ":B:" + boolToStr({ bytesPushStr(log, "second;"); true }) + ":C:" + intToStr(step("third", 22));
-    let b = bytesNew();
-    bytesPushStr(b, "a:" + intToStr(bytesLen(b)) + ":" + { bytesPushStr(b, "X"); "b" });
-    s + "#" + bytesToString(log) + "#" + bytesToString(b)
-}
-
-def testNulAndUtf8(n: Int): String = {
-    let s = "中文\0" + intToStr(n) + "\0🚀";
-    let b = bytesNew();
-    bytesPushStr(b, "前\0" + intToStr(n) + "\0後");
-    let bs = bytesToString(b);
-    let b0 = strByteAt(s, 6);
-    let b1 = bytesGet(b, 3);
-    intToStr(strLen(s)) + ":" + intToStr(strLen(bs)) + ":" + intToStr(b0) + ":" + intToStr(b1) + ":" + intToStr(strByteAt(s, 7))
-}
-
-def checkBoundary(v: Int): String = {
-    let dv = noInlineI64(v);
-    let s1 = intToStr(dv);
-    let s2 = i64ToStr(dv);
-    let s3 = "[" + intToStr(dv) + "]";
-    let b = bytesNew();
-    bytesPushStr(b, "[" + intToStr(dv) + "]");
-    let s4 = bytesToString(b);
-    if (s1 == s2 && s3 == s4 && ("[" + s1 + "]") == s3) s1 else "MISMATCH:" + s1 + "/" + s2 + "/" + s3 + "/" + s4
-}
-
-def checkBoundary32(v: Int32): String = {
-    let dv = noInlineI32(v);
-    let s1 = i32ToStr(dv);
-    let s2 = "(" + i32ToStr(dv) + ")";
-    let b = bytesNew();
-    bytesPushStr(b, "(" + i32ToStr(dv) + ")");
-    let s3 = bytesToString(b);
-    if (s2 == s3 && ("(" + s1 + ")") == s2) s1 else "MISMATCH32:" + s1
-}
-
-def main(): Void = {
-    let min64 = -9223372036854775807 - 1;
-    let max64 = 9223372036854775807;
-    let min32 = -2147483647i32 - 1i32;
-    let max32 = 2147483647i32;
-    let bounds = [
-        checkBoundary(0),
-        checkBoundary(1),
-        checkBoundary(-1),
-        checkBoundary(9),
-        checkBoundary(10),
-        checkBoundary(-10),
-        checkBoundary(min64),
-        checkBoundary(max64),
-        checkBoundary32(0i32),
-        checkBoundary32(min32),
-        checkBoundary32(max32)
-    ];
-    let bOut = bytesNew();
-    let first = cell true;
-    forEach(bounds, x -> {
-        if (!@first) bytesPushStr(bOut, ",") else first <- false;
-        bytesPushStr(bOut, x)
-    });
-    printLn(bytesToString(bOut));
-    printLn(hotConcatFmt("P:", noInlineI64(-42), noInlineI32(-99i32), noInlineBool(true), "Z"));
-    printLn(hotStrConcatFn("S:", noInlineI64(0), noInlineBool(false)));
-    printLn(hotConstFold());
-    printLn(hotStandalone(noInlineI64(min64), noInlineI32(min32), noInlineBool(true)));
-    printLn(hotBytesPush("B:", noInlineI64(-10), noInlineI32(2147483647i32), noInlineBool(false), "end"));
-    let segA = noInlineStr("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-    let segB = noInlineStr("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
-    let segC = noInlineStr("CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC");
-    printLn(hotBytesPushReserve(segA, segB, segC));
-    printLn(hotBytesPushExactIntReserve(noInlineI64(1)));
-    printLn(hotBytesPushSingleIntExact(noInlineI64(-10)));
-    printLn(longLetChain(noInlineI64(1000)));
-    printLn(intToStr(hotScopedFmt(noInlineI64(12345), noInlineBool(false))));
-    printLn(testEvalOrderAndAlias());
-    printLn(testNulAndUtf8(noInlineI64(707)))
-}
-EOF
-
-SIDRA_STR_FUSION_STATS=1 "$ABS_SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p82_core_o2.ll" "$TMP_DIR/p82_core.sdr" 2>"$TMP_DIR/p82_stats.txt"
+SIDRA_STR_FUSION_STATS=1 "$ABS_SIDRA_BIN" -c -e -O2 -o "$TMP_DIR/p82_core_o2.ll" "$P82_CORE_SRC" 2>"$TMP_DIR/p82_stats.txt"
 cat "$TMP_DIR/p82_stats.txt"
 "$PYTHON" - "$TMP_DIR/p82_stats.txt" << 'PYEOF'
 import re, sys
@@ -297,10 +107,7 @@ assert "@std.str.intToStr" not in bp_ir and "@std.str.i32ToStr" not in bp_ir and
 assert "@__sdr_fmt_i64_tail" in bp_ir and "std.bytes.bytesPushStr" in bp_ir and "bytesPushInt" not in bp_ir, f"hotBytesPush should directly call @__sdr_fmt_i64_tail + bytesPushStr:\n{bp_ir}"
 PYEOF
 
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_core_o2$EXE_EXT" "$TMP_DIR/p82_core.sdr"
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O0 -o "$TMP_DIR/p82_core_o0$EXE_EXT" "$TMP_DIR/p82_core.sdr"
-OUT_O2="$("$TMP_DIR/p82_core_o2$EXE_EXT")"
-OUT_O0="$("$TMP_DIR/p82_core_o0$EXE_EXT")"
+# p82_core {-O0,-O2,GC stress,js,wasmgc} migrated to tests/cases/migrated/p8_2_str_fusion/
 EXPECTED_CORE="$(cat << 'EOF'
 0,1,-1,9,10,-10,-9223372036854775808,9223372036854775807,0,-2147483648,2147483647
 P:-42:-99:-43:true:Z
@@ -317,9 +124,6 @@ A:11:B:true:C:22#first;second;third;#Xa:0:b
 15:11:0:0:55
 EOF
 )"
-assert_eq "p82_core_o2" "$EXPECTED_CORE" "$OUT_O2"
-assert_eq "p82_core_o0_vs_o2" "$OUT_O0" "$OUT_O2"
-assert_eq "p82_core_gc_stress" "$EXPECTED_CORE" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/p82_core_o2$EXE_EXT")"
 
 # ==============================================================================
 # 2. Panic Ordering Guard: RHS panic in bytesPushStr must NOT touch Bytes buffer
@@ -357,22 +161,7 @@ PASS=$((PASS + 1))
 # ==============================================================================
 # 3. Negative Guard: User-defined intToStr / bytesPushStr & --no-project std/str.sdr
 # ==============================================================================
-cat > "$TMP_DIR/p82_shadow_local.sdr" << 'EOF'
-def intToStr(n: Int): String = if (n == 0) "CUSTOM_ZERO" else "CUSTOM_NUM"
-
-data MyBuf { MyBuf(Cell String) }
-def bytesPushStr(b: MyBuf, s: String): Void = match b {
-    MyBuf(c) -> c <- @c + "[" + s + "]",
-}
-
-def main(): Void = {
-    let b = MyBuf(cell "");
-    bytesPushStr(b, "v=" + intToStr(0) + ":" + intToStr(42));
-    match b { MyBuf(c) -> printLn(@c) }
-}
-EOF
-"$ABS_SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/p82_shadow_local$EXE_EXT" "$TMP_DIR/p82_shadow_local.sdr"
-assert_eq "p82_shadow_local" "[v=CUSTOM_ZERO:CUSTOM_NUM]" "$("$TMP_DIR/p82_shadow_local$EXE_EXT")"
+# Migrated p82_shadow_local (run -O2) to tests/cases/migrated/p8_2_str_fusion/
 
 # Extern-shadowed intToStr / bytesPushStr under --no-project must NEVER be fused
 cat > "$TMP_DIR/p82_shadow_ext.c" << 'EOF'
@@ -455,7 +244,7 @@ EOF
 (cd "$TMP_DIR/mcgu" && SIDRA_JOBS=4 SIDRA_CACHE_DIR="$TMP_DIR/mcgu_cache" "$ABS_SIDRA_BIN" build -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/mcgu_app$EXE_EXT")
 assert_eq "p82_multicgu_jobs4" "A[-9223372036854775808,-2147483648,true];B{9223372036854775807:false};42" "$("$TMP_DIR/mcgu_app$EXE_EXT")"
 
-"$ABS_SIDRA_BIN" -e -g -O0 -o "$TMP_DIR/p82_core_dbg.ll" "$TMP_DIR/p82_core.sdr"
+"$ABS_SIDRA_BIN" -e -g -O0 -o "$TMP_DIR/p82_core_dbg.ll" "$P82_CORE_SRC"
 verify_ir "$TMP_DIR/p82_core_dbg.ll"
 link_ir "-g -O0" "$TMP_DIR/p82_core_dbg.ll" "$TMP_DIR/p82_core_dbg$EXE_EXT"
 assert_eq "p82_debug_info_e2e" "$EXPECTED_CORE" "$("$TMP_DIR/p82_core_dbg$EXE_EXT")"
@@ -545,23 +334,6 @@ PYEOF
     -o "$TMP_DIR/p82_sym_col$EXE_EXT"
 assert_eq "p82_fmt_symbol_collision_safe" "ext=123,num=-42" "$("$TMP_DIR/p82_sym_col$EXE_EXT")"
 
-# ==============================================================================
-# 6. JS & WasmGC Parity
-# ==============================================================================
-if command -v node >/dev/null 2>&1; then
-    "$ABS_SIDRA_BIN" --target js -O2 -o "$TMP_DIR/p82_core.mjs" "$TMP_DIR/p82_core.sdr"
-    JS_OUT="$(node "$TMP_DIR/p82_core.mjs")"
-    assert_eq "p82_js_parity" "$EXPECTED_CORE" "$JS_OUT"
-
-    "$ABS_SIDRA_BIN" --target wasm-gc -O2 -o "$TMP_DIR/p82_core.wasm" "$TMP_DIR/p82_core.sdr"
-    cat > "$TMP_DIR/p82_run_wgc.mjs" << 'EOF'
-import { readFileSync } from "node:fs";
-import { instantiate } from "./p82_core.mjs";
-const wasmBytes = readFileSync(new URL("./p82_core.wasm", import.meta.url));
-await instantiate(wasmBytes);
-EOF
-    WGC_OUT="$(node "$TMP_DIR/p82_run_wgc.mjs")"
-    assert_eq "p82_wasmgc_parity" "$EXPECTED_CORE" "$WGC_OUT"
-fi
+# [6] JS & WasmGC parity migrated to tests/cases/migrated/p8_2_str_fusion/
 
 echo "All $PASS P8.2 tests passed!"
