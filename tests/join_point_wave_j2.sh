@@ -22,6 +22,7 @@ cmp_out() {
 }
 
 cat > "$TMP_DIR/j2_multishot.sdr" << 'EOF'
+use std.iter.range
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listAppend}
@@ -38,12 +39,9 @@ def branchResult(stopAt: Int, useErr: Bool, log: Vec String): Result Int String 
     let tag = if (choice) "T" else "F";
     vecPush(log, "enter_" + tag);
     let acc = cell 0;
-    let i = cell 0;
     let r = boundary done {
         defer { vecPush(log, "bnd_" + tag) };
-        while (@i < 5) {
-            let cur = @i;
-            i <- cur + 1;
+        for cur in range(0, 5) {
             defer { vecPush(log, "iter_" + tag + intToStr(cur)) };
             if (cur == 1) continue;
             if (choice && cur == stopAt) {
@@ -110,11 +108,8 @@ def condCtrlAndGuard(limit: Int, opt: Option Int, log: Vec String): Option Int =
 }
 
 def inLoopAskWork(log: Vec String): Int / Choice = {
-    let i = cell 0;
     let s = cell 0;
-    while (@i < 4) {
-        let cur = @i;
-        i <- cur + 1;
+    for cur in range(0, 4) {
         defer { vecPush(log, "d" + intToStr(cur)) };
         let a = if (cur == 0) {
             if (Choice.pick()) -1 else 1
@@ -223,6 +218,7 @@ if command -v z3 >/dev/null 2>&1; then
     echo "[4/5] Running Wave J2 sidra verify tests (while + invariant + decreases + ?/break/continue)..."
     cat > "$TMP_DIR/j2_verify.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
+use std.iter.range
 use std.option.{Option, Some, None}
 
 pub verified def addRes(a: Result Int Int, b: Result Int Int): Result Int Int
@@ -257,15 +253,16 @@ pub verified def loopTryWithInv(xs: Result Int Int, n: Int): Result Int Int
     requires n >= 0
     ensures r -> match r { Ok(v) -> v >= 0, Err(_) -> true }
 = {
-    let i = cell 0;
-    while (@i < n)
-        invariant @i >= 0
-        decreases n - @i
+    let i = for (i = 0)
+        invariant i >= 0
+        decreases n - i
     {
-        let _ = xs?;
-        i <- @i + 1
+        if (i < n) {
+            let _ = xs?;
+            continue(i + 1)
+        } else i
     };
-    Ok(@i)
+    Ok(i)
 }
 
 def main(): Void = ()
@@ -333,14 +330,12 @@ EOF
 pub verified def h(f: Int -> Bool, n: Int): Int
     requires n >= 0
 = {
-    let i = cell 0;
-    while (f(0))
+    for (i = 0)
         $invline
-        decreases n - @i
+        decreases n - i
     {
-        i <- @i - 1
-    };
-    @i
+        if (f(0)) continue(i - 1) else i
+    }
 }
 def main(): Void = ()
 EOF
@@ -448,9 +443,9 @@ echo "[6/6] Checking floatJumps linear scaling on 800 sequential break/continue 
 python3 - "$TMP_DIR/j2_stress800.sdr" <<'PY'
 import sys
 with open(sys.argv[1], "w", encoding="utf-8") as f:
-    f.write("def f(n: Int): Int = {\n    let i = cell 0;\n    let s = cell 0;\n    while (@i < n) {\n        i <- @i + 1;\n")
+    f.write("use std.iter.range\ndef f(n: Int): Int = {\n    let s = cell 0;\n    for i in range(1, n + 1) {\n")
     for k in range(800):
-        f.write(f"        if (@i == {k+3}) {{ if (@s > {k}) break; s <- @s + 1 }} else {{ if (@s == {k}) continue; s <- @s + 2 }};\n")
+        f.write(f"        if (i == {k+3}) {{ if (@s > {k}) break; s <- @s + 1 }} else {{ if (@s == {k}) continue; s <- @s + 2 }};\n")
     f.write("    };\n    @s\n}\ndef main(): Void = ()\n")
 PY
 python3 - "$SIDRA_BIN" "$TMP_DIR/j2_stress800.sdr" "$TMP_DIR/j2_stress800.ll" <<'PY'

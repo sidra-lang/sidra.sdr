@@ -14192,12 +14192,13 @@ def assume(b: Bool): Void = {
 def g(i: Int): Option Int = Some(i)
 
 def f(): Option Int = {
-    let i = cell 0;
-    while (@i < 3) invariant @i >= 0 {
-        let v = g(@i)?;
-        i <- v + 1
+    let i = for (i = 0) invariant i >= 0 {
+        if (i < 3) {
+            let v = g(i)?;
+            continue(v + 1)
+        } else i
     };
-    Some(@i)
+    Some(i)
 }
 
 def main(): Void = match f() {
@@ -33886,11 +33887,14 @@ def (From a b) => relayWrap(r: Result Int (FWrap a)): Result Int (FBox b) = Ok(r
 
 def nestedTryFn(): Result Int String = {
     let x = cell 0;
-    while (@x == 0) invariant (@x == 0) {
-        for s in [Err("bad")] {
-            x <- 1;
-            let v: Int = s?;
-            x <- v
+    for () invariant (@x == 0) {
+        if (@x == 0) {
+            for s in [Err("bad")] {
+                x <- 1;
+                let v: Int = s?;
+                x <- v
+            };
+            continue()
         }
     };
     Ok(@x)
@@ -34051,20 +34055,24 @@ def loopCondCont(b: Bool): Void = {
 
 def closureTryWork(): Result Int String = {
     let x = cell 0;
-    while (@x == 0) invariant (@x == 0) {
-        let f = (v: Int) -> v + @x;
-        x <- applyInt(f, 1);
-        let stop: Result Int String = Err("bad");
-        let _ = stop?;
-        x <- 0
+    for () invariant (@x == 0) {
+        if (@x == 0) {
+            let f = (v: Int) -> v + @x;
+            x <- applyInt(f, 1);
+            let stop: Result Int String = Err("bad");
+            let _ = stop?;
+            x <- 0;
+            continue()
+        }
     };
     Ok(@x)
 }
 
 def walkIterTry(v: Result Int String): Result Int String = {
     for x in {
-        let n = cell 0;
-        while (@n == 0) { n <- v? };
+        for (n = 0) {
+            if (n == 0) continue(v?)
+        };
         [1]
     } { () };
     Ok(0)
