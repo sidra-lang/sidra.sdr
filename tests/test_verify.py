@@ -20860,6 +20860,7 @@ def test_verify_wave3c2_stdlib_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ("umuladd_zero_cin", "uMulAddCarry", "= uMulAddCarryHalves(a & 4294967295, a >>> 32, b, acc, cin)", "= uMulAddCarryHalves(a & 4294967295, a >>> 32, b, acc, 0)"),
         ("div2by1_wrong_q1init", "div2by1Correct", "let q1 = q1Init + 1;", "let q1 = 1;"),
         ("div2by1_drop_reduce", "div2by1Correct", "if (r2 < 0 && r2 >= d) (q2 + 1, r2 - d) else (q2, r2)", "(q2, r2)"),
+        ("div2by1_drop_plus2_inc", "div2by1Correct", "if (r2 < 0 && r2 >= d) (q2 + 1, r2 - d) else (q2, r2)", "if (r2 < 0 && r2 >= d) (q2, r2 - d) else (q2, r2)"),
         ("div2by1_flip_cmp", "div2by1Correct", "let q2 = if (lt) q1 - 1 else q1;", "let q2 = if (!lt) q1 - 1 else q1;"),
         ("knuth_d3_drop_ov", "knuthD3Step", "= if (!rhOv && (uLt(rh, pHi) || (pHi == rh && uLt(u0, pLo)))) {", "= if (uLt(rh, pHi) || (pHi == rh && uLt(u0, pLo))) {"),
         ("knuth_d3_no_dec", "knuthD3Step", "(true, qh - 1, nrh, c != 0)", "(true, qh, nrh, c != 0)"),
