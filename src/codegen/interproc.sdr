@@ -18,7 +18,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.str.{intToStr, strStartsWith, strEndsWith}
 use ast.{
-  Type, TyCon, TyComp, TyTuple, TyArr, schemeBody, listContainsStr, patBoundNames, eachChild,
+  Type, TyVoid, TyVar, TyFresh, TyCon, TyComp, TyTuple, TyArr, schemeBody, listContainsStr, patBoundNames, eachChild,
   LitInt, LitPendingInt, LitStr,
   OpAdd, OpSub, OpMul, OpLt, OpLe, OpGt, OpGe, OpAnd,
   VarDecl, Pattern, PatVar, PatCtor
@@ -154,6 +154,9 @@ pub def lookupInterprocEntryBounds(
 def typeContainsOpaqueHandleRec(ty: Type, depth: Int): Bool =
   if (depth > 16) true
   else match ty {
+    TyVoid -> false,
+    TyVar(_) -> false,
+    TyFresh(_) -> false,
     TyCon(n) -> n == "Ptr" || n == "ForeignPtr" || n == "CFnPtr" || n == "GCHandle",
     TyComp(b, a) -> {
       let head = inlineTyHeadName(ty);
@@ -163,7 +166,6 @@ def typeContainsOpaqueHandleRec(ty: Type, depth: Int): Bool =
     },
     TyTuple(es) -> any(es, e -> typeContainsOpaqueHandleRec(e, depth + 1)),
     TyArr(_, _, _, _) -> true,
-    _ -> false,
   }
 
 /// Returns `true` iff `ty` is an unboxed scalar or flat value type containing zero
@@ -1591,68 +1593,21 @@ def selfCallsPreserveRel(fd: FunDef, rel: InterprocParamRel): Bool = {
   @preserved
 }
 
-/// Checks whether every self-recursive call inside `fd` preserves parameter `pIdx`
-/// without shadowing or aliasing it with another parameter position.
-def selfCallsPreserveDisjointParam(fd: FunDef, pIdx: Int): Bool = {
-  let nP = len(fd.fnParams);
-  let pNames: MutArray String = arrayNew(nP, "");
-  let pi = cell 0;
-  forEach(fd.fnParams, (vd: VarDecl) -> { arraySet(pNames, @pi, vd.vname); pi <- @pi + 1 });
-  let myNm = if (pIdx >= 0 && pIdx < nP) arrayGet(pNames, pIdx) else "";
-  let ok = cell true;
-  let scan = (tm: TaggedTerm, shadowed: List String) -> if (@ok) {
+/// Returns `true` iff `fd.fnBody` contains any direct self-recursive call to `fd.fnName`.
+/// Self-recursive functions fail closed for `noalias` inference.
+def fnHasSelfDirectCall(fd: FunDef): Bool = {
+  let hit = cell false;
+  let scan = (tm: TaggedTerm) -> if (!@hit) {
     match tm.tnode {
-      TmApplyDir(vd, args) if (vd.vname == fd.fnName) -> {
-        if (listContainsStr(shadowed, myNm)) ok <- false
-        else {
-          let i = cell 0;
-          forEach(args, a -> {
-            let k = @i;
-            i <- k + 1;
-            if (k == pIdx) {
-              match (stripRcDup(a)).tnode {
-                TmVar(v) if (v == myNm) -> (),
-                _ -> ok <- false,
-              }
-            } else {
-              let chk = (x: TaggedTerm) -> match x.tnode {
-                TmVar(v) if (v == myNm) -> ok <- false,
-                _ -> eachChild(x, c -> if (@ok) chk(c)),
-              };
-              chk(a)
-            }
-          })
-        };
-        forEach(args, a -> scan(a, shadowed))
+      TmApplyDir(vd, args) -> {
+        if (vd.vname == fd.fnName) hit <- true
+        else forEach(args, scan)
       },
-      TmLet(vd, val, body) -> {
-        scan(val, shadowed);
-        scan(body, Cons(vd.vname, shadowed))
-      },
-      TmMatch(scrut, arms) -> {
-        scan(scrut, shadowed);
-        forEach(arms, (arm: CoreArm) -> {
-          let armSh = patBoundNames(arm.caPat, shadowed);
-          forEach(arm.caGuard, g -> scan(g, armSh));
-          scan(arm.caBody, armSh)
-        })
-      },
-      TmJoin(js, entry) -> {
-        scan(entry, shadowed);
-        let jSh = cell shadowed;
-        forEach(js.jsParams, (p: VarDecl) -> jSh <- Cons(p.vname, @jSh));
-        scan(js.jsBody, @jSh)
-      },
-      TmMakeCls(param, _, body) -> scan(body, Cons(param.vname, shadowed)),
-      TmRcReset(tok, s, _, _, _, b) -> {
-        scan(s, shadowed);
-        scan(b, Cons(tok, shadowed))
-      },
-      _ -> eachChild(tm, c -> scan(c, shadowed)),
+      _ -> eachChild(tm, scan),
     }
   };
-  scan(fd.fnBody, Nil);
-  @ok
+  scan(fd.fnBody);
+  @hit
 }
 
 // ============================================================================
@@ -1868,6 +1823,7 @@ pub def computeInterprocSummary(
       };
       let fnIsPureRead = llvmMemEffectIsPure(fnEff);
       let hasFvs = match fd.fnFvs { Nil -> false, Cons(_, _) -> true };
+      let hasSelfRec = fnHasSelfDirectCall(fd);
       let ncOpt = mapGet(paramNoCap, fnm);
       let pwOpt = mapGet(paramWrites, fnm);
       let accOpt = mapGet(accums, fnm);
@@ -1899,11 +1855,12 @@ pub def computeInterprocSummary(
           isDebug, isLayoutOnly, isFreestanding, isPtr, isNoCap,
           rcReuse, rcHeader, bodyWrites, loadedMayRc
         );
-        let allDisjoint = match accOpt {
-          Some(acc) if (@acc.csaSites >= 1 && i < arrayLen(acc.csaParamDisjointFresh)) ->
-            arrayGet(acc.csaParamDisjointFresh, i) && selfCallsPreserveDisjointParam(fd, i),
-          _ -> false,
-        };
+        let allDisjoint =
+          !hasSelfRec && match accOpt {
+            Some(acc) if (@acc.csaSites >= 1 && i < arrayLen(acc.csaParamDisjointFresh)) ->
+              arrayGet(acc.csaParamDisjointFresh, i),
+            _ -> false,
+          };
         let isNa = paramNoAliasAttrEligible(
           isDebug, isLayoutOnly, isFreestanding, isPtr, isNoCap, isRo, fnIsPureRead,
           isClosed, allDisjoint, flatElem, hasFvs, rcReuse, rcHeader
