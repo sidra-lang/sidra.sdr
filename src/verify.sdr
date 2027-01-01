@@ -4842,6 +4842,18 @@ def bindJoinParamsChecked(
     }
   }
 
+def uniqueLoopUserVarName(userVars: List (String, String), baseName: String): String =
+  match assocLookup(userVars, baseName) {
+    None -> baseName,
+    Some(_) -> for (k = 2) {
+      let cand = baseName + "@loop" + intToStr(k);
+      match assocLookup(userVars, cand) {
+        None -> cand,
+        Some(_) -> continue(k + 1),
+      }
+    },
+  }
+
 def bindFreshJoinParamsInSym(ctx: VerifyCtx, st: SymState, params: List VarDecl): SymState = {
   let cur = cell st;
   forEach(params, (vd: VarDecl) -> {
@@ -4851,7 +4863,9 @@ def bindFreshJoinParamsInSym(ctx: VerifyCtx, st: SymState, params: List VarDecl)
         let sym = freshSym(ctx, vd.vname);
         let decl = SmtDeclConst(sym, sort);
         let (d1, p1) = addTypeRangeInvariants(ctx, sym, vty, Cons(decl, (@cur).stDecls), (@cur).stPath);
-        stWithVar(stWithDeclsAndPath(@cur, d1, p1), vd.vname, SymModeled(sym))
+        let uvars = if (isInternalVarName(vd.vname) || ctx.vcHideUserVars) (@cur).stUserVars
+          else assocSet((@cur).stUserVars, uniqueLoopUserVarName((@cur).stUserVars, vd.vname), sym);
+        stWithVar(stWithDeclsPathUsers(@cur, d1, p1, uvars), vd.vname, SymModeled(sym))
       },
       None -> stWithVar(@cur, vd.vname, SymUnmodeled),
     }
@@ -5458,7 +5472,14 @@ def evalJump(
                             stepGoal, None
                           )
                         },
-                        None -> (),
+                        None ->
+                          if (ctx.vcInAutoProbe) {
+                            dischargeObligation(
+                              ctx, stBound, "decreases", sp,
+                              "auto-inferred loop `decreases` target unmodeled on back-edge in `" + ctx.vcCurFn + "`",
+                              "false", None
+                            )
+                          },
                       },
                     _ -> (),
                   },
@@ -5551,9 +5572,10 @@ def evalJoinLoopRec(
       scanEffectsInTerm(ctx, loopSpec.jsBody, st.stVars, modCellsCell, modArrsCell, hasOpaque);
       let modCells = if (@hasOpaque) assocKeysUnique(st.stCells) else @modCellsCell;
       let modArrs = if (@hasOpaque) assocKeysUnique(st.stArrMems) else @modArrsCell;
-      let missingInvHint: Option String = match (invs, modCells, modArrs) {
-        (Nil, Cons(_, _), _) -> Some("loop modifies mutable state without an `invariant`"),
-        (Nil, _, Cons(_, _)) -> Some("loop modifies a `MutArray` without an `invariant`"),
+      let missingInvHint: Option String = match (invs, modCells, modArrs, loopSpec.jsParams) {
+        (Nil, Cons(_, _), _, _) -> Some("loop modifies mutable state without an `invariant`"),
+        (Nil, _, Cons(_, _), _) -> Some("loop modifies a `MutArray` without an `invariant`"),
+        (Nil, _, _, Cons(_, _)) -> Some("loop modifies state parameters without an `invariant`"),
         _ -> None,
       };
 
@@ -5561,19 +5583,21 @@ def evalJoinLoopRec(
       // assumed only after Z3 returns `unsat`, without duplicating user-facing invariant obligations).
       // When the user omitted `decreases`, also synthesize and prove a termination measure.
       let needAutoDec = match decOpt { None -> true, Some(_) -> false };
-      let (autoInvs, autoDecOpt) =
+      let entryEdges = listRev(@entryIncoming);
+      let (autoInvs, autoDecOpt, autoDecls) =
         if (emitObs && !ctx.vcInAutoProbe)
           inferAutoLoopContracts(
-            ctx, st, sp, modCells, modArrs, @hasOpaque, true,
+            ctx, st, entryEdges, sp, modCells, modArrs, @hasOpaque, true,
             loopSpec.jsName, loopSpec.jsParams, None, loopSpec.jsBody,
-            brkJoinOpt, afterJoinOpt, needAutoDec, evalTerm
+            brkJoinOpt, afterJoinOpt, needAutoDec, evalTerm,
+            bindJoinParamsChecked, bindFreshJoinParamsInSym
           )
-        else (Nil, None);
+        else (Nil, None, st.stDecls);
 
       // 1. Base case: invariants hold on every arriving entry edge with full parameter binding.
-      let initDecls = cell st.stDecls;
+      let initDecls = cell autoDecls;
       let initUsers = cell st.stUserVars;
-      forEach(listRev(@entryIncoming), (ji: JoinIncoming) -> {
+      forEach(entryEdges, (ji: JoinIncoming) -> {
         let edgeSt = stWithHeapFrom(ji.jiSt, ji.jiSt, outer.stVars, @initDecls, ji.jiSt.stPath);
         match bindJoinParamsChecked(ctx, edgeSt, loopSpec.jsParams, ji.jiArgs) {
           Some(stBound) -> {
@@ -5648,7 +5672,7 @@ def evalJoinLoopRec(
         Nil if (emitObs && @sawEarlyExit) ->
           recordUnknownReason(
             ctx, "invariant", sp,
-            "while loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
+            "loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
             "missing_loop_invariant",
             "add an explicit `invariant` clause to verify loops containing `?`"
           ),
@@ -5895,17 +5919,19 @@ def evalWhile(
   };
 
   // Sound-by-Verification auto-inferred monotonic loop invariants (proved inside `probeAutoInvSet`)
-  let (autoInvsW, _) =
+  let (autoInvsW, _, autoDeclsW) =
     if (emitObs && !ctx.vcInAutoProbe)
       inferAutoLoopContracts(
-        ctx, st, sp, modCells, modArrs, @hasOpaque, false,
-        "", Nil, Some(cond), actualBody, None, None, false, evalTerm
+        ctx, st, Nil, sp, modCells, modArrs, @hasOpaque, false,
+        "", Nil, Some(cond), actualBody, None, None, false, evalTerm,
+        bindJoinParamsChecked, bindFreshJoinParamsInSym
       )
-    else (Nil, None);
+    else (Nil, None, st.stDecls);
+  let stW = stWithDeclsAndPath(st, autoDeclsW, st.stPath);
 
   // 1. Base case: invariants hold on entry (also check invariant well-formedness, chaining proved invariants sequentially)
   let stInitEnd = checkLoopInvariants(
-    ctx, st, invs, "invariant_init",
+    ctx, stW, invs, "invariant_init",
     "loop invariant may not hold on entry in `" + ctx.vcCurFn + "`", emitObs
   );
 

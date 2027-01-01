@@ -8,7 +8,7 @@
 #   04. `std.conc` (AtomicInt, MVar, Chan, Task, Fiber, Actor, parTabulate) + L3-Fiber algebraic effects
 #   05. ARM64 NEON `std.simd` (128-bit & 256-bit) parity + hardware disassembly verification
 #   06. Multi-CGU native `.o` cache (cold, warm, 1-module incremental rebuild, LLVM cache isolation)
-#   07. L1 Reader effect (`LirFnBuild`) zero-overhead `-O2` LLVM IR specialization check
+#   07. L1 Reader effect (`RoastFn`) zero-overhead `-O2` LLVM IR specialization check
 #   08. Cold Z3 negative mutation checks for every Phase 2 `verified def` kernel
 
 set -eu
@@ -462,7 +462,7 @@ else
     FAIL=$((FAIL + 1))
 fi
 
-# 7. L1 Reader effect (`LirFnBuild`) zero-overhead `-O2` LLVM IR specialization check
+# 7. L1 Reader effect (`RoastFn`) zero-overhead `-O2` LLVM IR specialization check
 if python3 - "$SIDRA" "$TMPDIR_P2" <<'PY'
 import subprocess, os, re, sys
 
@@ -470,16 +470,16 @@ sidra = os.path.abspath(sys.argv[1])
 d = sys.argv[2]
 src = os.path.join(d, "l1_ir.sdr")
 ll = os.path.join(d, "l1_ir.ll")
-open(src, "w").write('''use backend.lir.types.{RcGp, IbAdd, LirFn, LtRet, LrkScalar}
-use backend.lir.emit.{withLirFn, newLowerFnCtx, emitConstI64, emitIntBin, emitTerm, finishFn}
+open(src, "w").write('''use backend.roast.types.{RcGp, IbAdd, Fn, Ret, RetScalar}
+use backend.roast.emit.{withRoastFn, newLowerFnCtx, emitConstI64, emitIntBin, emitTerm, finishFn}
 use std.str.intToStr
-def buildSample(): LirFn = {
+def buildSample(): Fn = {
     let fc = newLowerFnCtx("sample");
-    withLirFn(fc, () -> {
+    withRoastFn(fc, () -> {
         let a = emitConstI64(10);
         let b = emitConstI64(32);
         let c = emitIntBin(IbAdd, a, b, false);
-        emitTerm(LtRet(Some((c, LrkScalar(RcGp)))));
+        emitTerm(Ret(Some((c, RetScalar(RcGp)))));
         finishFn(false, Nil, Some(RcGp))
     })
 }
@@ -491,7 +491,7 @@ blocks = re.split(r'\ndefine ', ir)
 checked = 0
 for b in blocks[1:]:
     hdr = b.split('\n', 1)[0]
-    if any(k in hdr for k in ('backend.lir.emit.freshVReg', 'backend.lir.emit.emitConstI64', 'buildSample(')):
+    if any(k in hdr for k in ('backend.roast.emit.freshVReg', 'backend.roast.emit.emitConstI64', 'buildSample(')):
         checked += 1
         assert not re.search(r'call\s+(?:fastcc\s+)?\S+\s+%[0-9a-zA-Z_.]+\(', b), f"Unexpected indirect call in {hdr}"
         if 'freshVReg' in hdr or 'buildSample(' in hdr:
@@ -588,8 +588,8 @@ verify_mutants("regalloc", ra_pure, [
     ("spill_reuse_ivend", "raSpillSlotCanReuse", "\n  = prevMaxEnd < ivStart", "\n  = prevMaxEnd < ivEnd"),
 ])
 
-# Group D: lir/abi.sdr verbatim (mergeAapcs64LeafSummary + cStructFieldStep + classifyAapcs64Struct + planCellStorageLayout)
-abi_pure = slice_between("src/backend/lir/abi.sdr", "pub data NativeCAbiKind", "/// Pure null-niche runtime check")
+# Group D: roast/abi.sdr verbatim (mergeAapcs64LeafSummary + cStructFieldStep + classifyAapcs64Struct + planCellStorageLayout)
+abi_pure = slice_between("src/backend/roast/abi.sdr", "pub data NativeCAbiKind", "/// Pure null-niche runtime check")
 verify_mutants("abi", abi_pure, [
     ("hfa_merge_mix", "mergeAapcs64LeafSummary", "else if (accKind == leafKind && leafKind != 3) leafKind", "else if (leafKind != 3) leafKind"),
     ("cstruct_field_step", "cStructFieldStep", "let aligned = (curOff + fieldAlign - 1) & (0 - fieldAlign);", "let aligned = curOff;"),
@@ -599,17 +599,17 @@ verify_mutants("abi", abi_pure, [
     ("cell_has_rc_inline", "planCellStorageLayout", "= if (innerHasRc) {", "= if (false) {"),
 ])
 
-# Group E: lir/conc.sdr verbatim (concConsumerUnboxMode + nativeConcFastMoveSentinels + classifyNativeConcUnbox)
+# Group E: roast/conc.sdr verbatim (concConsumerUnboxMode + nativeConcFastMoveSentinels + classifyNativeConcUnbox)
 mt_unbox = slice_between("src/core/rc/mt_kernel.sdr", "pub def rcUnboxShouldFastMove", "// 3. Monotonic")
-conc_pure = slice_between("src/backend/lir/conc.sdr", "/// Consumer concurrency operation", "// 2. Boxing / Unboxing", extra_prefix=mt_unbox + "\n")
+conc_pure = slice_between("src/backend/roast/conc.sdr", "/// Consumer concurrency operation", "// 2. Boxing / Unboxing", extra_prefix=mt_unbox + "\n")
 verify_mutants("conc", conc_pure, [
     ("mvar_read_cancel_mode", "concConsumerUnboxMode", "NccoMVarReadCancel -> 2,", "NccoMVarReadCancel -> 1,"),
     ("fast_move_mt_minus2", "nativeConcFastMoveSentinels", "ConcFastMoveSentinels { cfmsStUniqueRc: 1, cfmsMtUniqueRc: -1 }", "ConcFastMoveSentinels { cfmsStUniqueRc: 1, cfmsMtUniqueRc: -2 }"),
     ("mvar_void_read_drop", "classifyNativeConcUnbox", "if (mode == 0 || mode == 2) NcupVoidDropBox else NcupVoidNoop", "if (mode == 0) NcupVoidDropBox else NcupVoidNoop"),
 ])
 
-# Group F: lir/simd.sdr verbatim (selectNeonBinPlan + selectNeonUnaryPlan + planSimdReduce + planSimdElemCast + planSimdMaskedLoad + planSimdActiveRangeCheck)
-simd_pure = slice_between("src/backend/lir/simd.sdr", "/// Verified mapping from SIMD", "// 2. Lane Load / Store")
+# Group F: roast/simd.sdr verbatim (selectNeonBinPlan + selectNeonUnaryPlan + planSimdReduce + planSimdElemCast + planSimdMaskedLoad + planSimdActiveRangeCheck)
+simd_pure = slice_between("src/backend/roast/simd.sdr", "/// Verified mapping from SIMD", "// 2. Lane Load / Store")
 verify_mutants("simd", simd_pure, [
     ("bin_add", "selectNeonBinPlan", "sz, 16) // ADD", "sz, 17) // ADD"),
     ("bin_min_max", "selectNeonBinPlan", "isUnsigned, sz, 13)", "isUnsigned, sz, 12)"),
@@ -624,11 +624,11 @@ verify_mutants("simd", simd_pure, [
     ("range_str_scale1", "planSimdActiveRangeCheck", "sarpClzSubBase: 64, sarpUnitScale: elemBytes", "sarpClzSubBase: 64, sarpUnitScale: 1"),
 ])
 
-# Group G: lir/lower.sdr verbatim (nativeRcDescEntryByteOffset + nativeBootKeyDepsWord + planNativeModInitVisibility + planCallbackTrampolineEmission)
-lower_off_pure = slice_between("src/backend/lir/lower.sdr", "/// Verified byte offset of entry", "def emitCguDynRcInitFns")
-lower_types_prefix = slice_between("src/backend/lir/types.sdr", "/// Program-level dependency summary", "pub data LowerModCtx")
+# Group G: roast/lower.sdr verbatim (nativeRcDescEntryByteOffset + nativeBootKeyDepsWord + planNativeModInitVisibility + planCallbackTrampolineEmission)
+lower_off_pure = slice_between("src/backend/roast/lower.sdr", "/// Verified byte offset of entry", "def emitCguDynRcInitFns")
+lower_types_prefix = slice_between("src/backend/roast/types.sdr", "/// Program-level dependency summary", "pub data LowerModCtx")
 lower_init_pure = slice_between(
-    "src/backend/lir/lower.sdr",
+    "src/backend/roast/lower.sdr",
     "/// Verified 7-bit bijective digest word",
     "def collectTermCallbackTargets",
     extra_prefix=lower_types_prefix + "\n"

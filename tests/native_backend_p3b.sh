@@ -444,8 +444,8 @@ verify_mutants("x64_win64_enc", x64_pure, [
     ("win64_chkstk_4096", "x64NeedsStackProbe", "= isWin64 && frameBytes >= 4096", "= isWin64 && frameBytes > 4096"),
 ])
 
-# Group 4: lir/abi.sdr (`classifyWin64Struct` & `cBufRequiredAlign`: 1/2/4/8B vs non-pow2/large indirect 16B align)
-abi_win64 = slice_between("src/backend/lir/abi.sdr", "/// Win64 (`windows-x86_64`)", "/// Unified `Cell T`")
+# Group 4: roast/abi.sdr (`classifyWin64Struct` & `cBufRequiredAlign`: 1/2/4/8B vs non-pow2/large indirect 16B align)
+abi_win64 = slice_between("src/backend/roast/abi.sdr", "/// Win64 (`windows-x86_64`)", "/// Unified `Cell T`")
 verify_mutants("abi_win64", abi_win64, [
     ("win64_struct_16b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 16) WacGpReg(byteSz)"),
     ("win64_struct_3b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 8) WacGpReg(byteSz)"),
@@ -453,8 +453,8 @@ verify_mutants("abi_win64", abi_win64, [
     ("win64_cbuf_nat16_align_8", "cBufRequiredAlign", "= if (naturalAlign >= 16) 16", "= if (naturalAlign >= 16) 8"),
 ])
 
-# Group 4b: lir/emit.sdr (`planLocalStackSlot`: slot alignment, separation, and capacity)
-emit_slot = slice_between("src/backend/lir/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
+# Group 4b: roast/emit.sdr (`planLocalStackSlot`: slot alignment, separation, and capacity)
+emit_slot = slice_between("src/backend/roast/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
 verify_mutants("emit_stack_slot", emit_slot, [
     ("slot_unaligned_start", "planLocalStackSlot", "let off = (curLocalBytes + alignBytes - 1) & (0 - alignBytes);", "let off = curLocalBytes;"),
     ("slot_under_cap", "planLocalStackSlot", "let sz = (reqBytes + 7) & (0 - 8);", "let sz = 0;"),
