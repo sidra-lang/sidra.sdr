@@ -40,7 +40,7 @@ use core.facts.{
   factQueryFactAfterEval, factCheckDivFacts, factEvalBoolConst,
   refWidthOfType, RefW64, RefW32
 }
-use core.facts.env.{BceWriteSummary, BceWritesList, BceWritesAll, bceMakeDirtyCells}
+use core.facts.env.{BceWriteSummary, BceWritesList, BceWritesAll, BceDirtyCells, bceMakeDirtyCells, factMergeDirtyCells}
 use core.pco.kernel.{pcoDivLoweringDecision}
 use core.layout.{newLayoutEnv, newLayoutEnvFromCoreProgram}
 use core.escape.{InlineCellAdtSpec, InlineCellPlan}
@@ -108,9 +108,10 @@ def isNativeStackAlloc(esc: EscapeInfo, fnName: String, varName: String): Bool =
 
 /// Verified fact-state transition for a `TmMatch` arm failure edge (joining pattern-match
 /// failure with guard-false failure before entering the next arm):
-/// whenever a guard wrote any `Cell` or mutated any container, the next arm's entry state
-/// MUST invalidate the written `Cell` facts and/or container length/alias facts rather than
-/// restoring the pre-match snapshot verbatim.
+/// whenever a guard writes any `Cell` or mutates any container, the next arm's entry state
+/// MUST invalidate written `Cell` facts, merge the guard write set into the cumulative
+/// scrutinee dirty set so stale scrutinee values can NEVER re-narrow an invalidated `Cell`,
+/// and/or invalidate container length/alias facts.
 pub data MatchFailFactAction {
   MffaKeepEntry,
   MffaInvalidateCellsOnly,
@@ -118,30 +119,55 @@ pub data MatchFailFactAction {
   MffaInvalidateBoth,
 } : Eq
 
+pub data MatchGuardFailState {
+  mgfsAction: MatchFailFactAction,
+  mgfsMergeScrutDirty: Bool,
+  mgfsNextScrutCellDirty: Bool,
+  mgfsAllowScrutCellNarrow: Bool,
+  mgfsNextContMut: Bool,
+} : Eq
+
 pub verified def roastPlanMatchGuardFailFacts(
   hasGuard: Bool,
   guardWroteCells: Bool,
   guardMutatedContainers: Bool,
+  priorScrutCellDirty: Bool,
   priorContainersMutated: Bool
-): MatchFailFactAction
-  ensures act -> {
+): MatchGuardFailState
+  ensures st -> {
     let invCells = hasGuard && guardWroteCells;
     let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);
-    (act == MffaKeepEntry <==> (!invCells && !invCont))
-      && (act == MffaInvalidateCellsOnly <==> (invCells && !invCont))
-      && (act == MffaInvalidateContainersOnly <==> (!invCells && invCont))
-      && (act == MffaInvalidateBoth <==> (invCells && invCont))
-      && ((hasGuard && guardWroteCells) ==> (act == MffaInvalidateCellsOnly || act == MffaInvalidateBoth))
-      && ((hasGuard && guardMutatedContainers) ==> (act == MffaInvalidateContainersOnly || act == MffaInvalidateBoth))
-      && (priorContainersMutated ==> (act == MffaInvalidateContainersOnly || act == MffaInvalidateBoth))
+    let nextDirty = priorScrutCellDirty || invCells;
+    (st.mgfsAction == MffaKeepEntry <==> (!invCells && !invCont))
+      && (st.mgfsAction == MffaInvalidateCellsOnly <==> (invCells && !invCont))
+      && (st.mgfsAction == MffaInvalidateContainersOnly <==> (!invCells && invCont))
+      && (st.mgfsAction == MffaInvalidateBoth <==> (invCells && invCont))
+      && (st.mgfsMergeScrutDirty <==> invCells)
+      && (st.mgfsNextScrutCellDirty <==> nextDirty)
+      && (st.mgfsAllowScrutCellNarrow <==> !nextDirty)
+      && (st.mgfsNextContMut <==> invCont)
+      && (invCells ==> (st.mgfsMergeScrutDirty && st.mgfsNextScrutCellDirty && !st.mgfsAllowScrutCellNarrow))
+      && (priorScrutCellDirty ==> (st.mgfsNextScrutCellDirty && !st.mgfsAllowScrutCellNarrow))
+      && ((hasGuard && guardWroteCells) ==> (st.mgfsAction == MffaInvalidateCellsOnly || st.mgfsAction == MffaInvalidateBoth))
+      && ((hasGuard && guardMutatedContainers) ==> (st.mgfsAction == MffaInvalidateContainersOnly || st.mgfsAction == MffaInvalidateBoth))
+      && (priorContainersMutated ==> (st.mgfsAction == MffaInvalidateContainersOnly || st.mgfsAction == MffaInvalidateBoth))
   }
 = {
   let invCells = hasGuard && guardWroteCells;
   let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);
-  if (invCells && invCont) MffaInvalidateBoth
-  else if (invCells) MffaInvalidateCellsOnly
-  else if (invCont) MffaInvalidateContainersOnly
-  else MffaKeepEntry
+  let nextDirty = priorScrutCellDirty || invCells;
+  let act =
+    if (invCells && invCont) MffaInvalidateBoth
+    else if (invCells) MffaInvalidateCellsOnly
+    else if (invCont) MffaInvalidateContainersOnly
+    else MffaKeepEntry;
+  MatchGuardFailState {
+    mgfsAction: act,
+    mgfsMergeScrutDirty: invCells,
+    mgfsNextScrutCellDirty: nextDirty,
+    mgfsAllowScrutCellNarrow: !nextDirty,
+    mgfsNextContMut: invCont,
+  }
 }
 
 /// Verified two-arm control-flow exit divergence merge:
@@ -964,6 +990,11 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       let scrutV = lowerTerm(scrutTm, locals);
       if (!isStackAggTy(scrutTy)) restoreLocalStackCursor(savedScrut);
       let dirtyScrut = factWritesSinceOpt(@fc.lfcFactState, logBeforeScrut);
+      let scrutWroteCells = match dirtyScrut {
+        BceWritesAll -> true,
+        BceWritesList(Nil) -> false,
+        BceWritesList(_) -> true,
+      };
       let factMatchOpt = match @fc.lfcFactState {
         Some(st) -> {
           let initCells = factSnapshotCells(st);
@@ -976,7 +1007,9 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
             factContainerMutCountOpt(Some(st)),
             factGetDiverged(st),
             cell initCells,
-            cell false
+            cell false,
+            cell (bceMakeDirtyCells(dirtyScrut)),
+            cell scrutWroteCells
           ))
         },
         None -> None,
@@ -993,7 +1026,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
         if (!curTerminated()) {
           fc.lfcInlineCells <- prevInlineCells;
           match factMatchOpt {
-            Some((st, savedEnv, _, savedCont, _, _, _, armEntryCells, armContMut)) -> {
+            Some((st, savedEnv, _, savedCont, _, _, _, armEntryCells, armContMut, _, _)) -> {
               factRestoreEnv(st, savedEnv);
               factRestoreCells(st, @armEntryCells);
               if (@armContMut) factFinishContainersAfterLoop(st, savedCont)
@@ -1005,7 +1038,13 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
           let nextArmBlk = newBlock();
           let armLocals = emitPatCheckAndBind(scrutV, scrutTy, arm.caPat, locals, nextArmBlk);
           roastWithFactEnvScope(
-            st -> factBindMatchArmVar(st, scrutTm, arm.caPat, bceMakeDirtyCells(dirtyScrut)),
+            st -> {
+              let scrutDirty: BceDirtyCells = match factMatchOpt {
+                Some((_, _, _, _, _, _, _, _, _, armScrutDirty, _)) -> @armScrutDirty,
+                None -> bceMakeDirtyCells(dirtyScrut),
+              };
+              factBindMatchArmVar(st, scrutTm, arm.caPat, scrutDirty)
+            },
             () -> {
               match arm.caGuard {
                 Some(gTm) -> {
@@ -1022,18 +1061,30 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
                     BceWritesList(_) -> true,
                   };
                   match factMatchOpt {
-                    Some((_, _, _, _, _, _, _, armEntryCells, armContMut)) ->
-                      match roastPlanMatchGuardFailFacts(true, guardWroteCells, guardMutCont, @armContMut) {
+                    Some((_, _, _, _, _, _, _, armEntryCells, armContMut, armScrutDirty, armScrutCellDirty)) -> {
+                      let gPlan = roastPlanMatchGuardFailFacts(
+                        true, guardWroteCells, guardMutCont, @armScrutCellDirty, @armContMut
+                      );
+                      match gPlan.mgfsAction {
                         MffaKeepEntry -> (),
-                        MffaInvalidateCellsOnly ->
-                          armEntryCells <- factClearWrittenFromCells(@armEntryCells, dirtyG),
+                        MffaInvalidateCellsOnly -> {
+                          armEntryCells <- factClearWrittenFromCells(@armEntryCells, dirtyG);
+                          if (gPlan.mgfsMergeScrutDirty) {
+                            armScrutDirty <- factMergeDirtyCells(@armScrutDirty, dirtyG)
+                          }
+                        },
                         MffaInvalidateContainersOnly ->
-                          armContMut <- true,
+                          armContMut <- gPlan.mgfsNextContMut,
                         MffaInvalidateBoth -> {
                           armEntryCells <- factClearWrittenFromCells(@armEntryCells, dirtyG);
-                          armContMut <- true
+                          if (gPlan.mgfsMergeScrutDirty) {
+                            armScrutDirty <- factMergeDirtyCells(@armScrutDirty, dirtyG)
+                          };
+                          armContMut <- gPlan.mgfsNextContMut
                         },
-                      },
+                      };
+                      armScrutCellDirty <- gPlan.mgfsNextScrutCellDirty
+                    },
                     None -> (),
                   };
                   let bodyBlk = newBlock();
@@ -1065,7 +1116,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       };
       setBlock(mergeBlk);
       match factMatchOpt {
-        Some((st, savedEnv, savedCells, savedCont, logBeforeMatch, mutBeforeMatch, savedDiv, _, _)) -> {
+        Some((st, savedEnv, savedCells, savedCont, logBeforeMatch, mutBeforeMatch, savedDiv, _, _, _, _)) -> {
           factRestoreEnv(st, savedEnv);
           factRestoreCells(st, factClearWrittenFromCells(savedCells, factWritesSince(st, logBeforeMatch)));
           if (factContainerMutCountOpt(Some(st)) == mutBeforeMatch) factRestoreContainers(st, savedCont)

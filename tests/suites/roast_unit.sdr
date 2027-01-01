@@ -16,7 +16,7 @@ use ast.{
   Type, TyVoid, TyCon, TyComp, TyTuple, TyArr,
   Scheme, ScmMono,
   LitInt, LitBool, LitUnit,
-  Pattern, PatWild, PatVar,
+  Pattern, PatWild, PatVar, PatLit,
   BinOp, OpLt,
   VarDecl, emptySpan
 }
@@ -34,7 +34,7 @@ use backend.roast.{
   FbAdd, CvF64ToBits,
   SwitchDispatchPlan, planSwitchTableDispatch, computeSwitchRel32Entry,
   MatchFailFactAction, MffaKeepEntry, MffaInvalidateCellsOnly, MffaInvalidateContainersOnly, MffaInvalidateBoth,
-  roastPlanMatchGuardFailFacts,
+  MatchGuardFailState, roastPlanMatchGuardFailFacts,
   roastMergeTwoWayDivergence,
   CellNewBindingMode, CnbDeferredInline, CnbStackShell, CnbHeapRc, roastPlanCellNewBinding,
   SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
@@ -723,8 +723,16 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
   if (optCanHoistLoopInst(false, true, false, true, 1, true, false, true)) panic("non-header load must not hoist");
   if (optCanHoistLoopInst(false, true, false, true, 1, true, true, false)) panic("post-trap header load must not hoist");
   if (!optCanHoistLoopInst(false, true, false, true, 1, true, true, true)) panic("unconditional header load should hoist");
-  if (roastPlanMatchGuardFailFacts(true, true, false, false) != MffaInvalidateCellsOnly) panic("guard cell fail");
-  if (roastPlanMatchGuardFailFacts(true, true, true, false) != MffaInvalidateBoth) panic("guard both fail");
+  let gCell = roastPlanMatchGuardFailFacts(true, true, false, false, false);
+  if (gCell.mgfsAction != MffaInvalidateCellsOnly || !gCell.mgfsMergeScrutDirty || !gCell.mgfsNextScrutCellDirty || gCell.mgfsAllowScrutCellNarrow) {
+    panic("guard cell fail")
+  };
+  let gBoth = roastPlanMatchGuardFailFacts(true, true, true, false, false);
+  if (gBoth.mgfsAction != MffaInvalidateBoth || !gBoth.mgfsMergeScrutDirty || gBoth.mgfsAllowScrutCellNarrow || !gBoth.mgfsNextContMut) {
+    panic("guard both fail")
+  };
+  let gPrior = roastPlanMatchGuardFailFacts(false, false, false, true, false);
+  if (gPrior.mgfsAllowScrutCellNarrow || !gPrior.mgfsNextScrutCellDirty) panic("prior dirty scrut cell must stay non-narrowable");
   if (roastMergeTwoWayDivergence(false, false, true) || !roastMergeTwoWayDivergence(false, true, true)) panic("two-way divergence merge");
   if (roastPlanCellNewBinding(true, true) != CnbDeferredInline || roastPlanCellNewBinding(false, true) != CnbStackShell || roastPlanCellNewBinding(false, false) != CnbHeapRc) {
     panic("cellNew binding mode")
@@ -742,6 +750,35 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
   if (computeSwitchRel32Entry(100, 164) != 64) panic("switch rel32 entry");
   let divPlan10 = computeSignedDivMagic64(10);
   if (divPlan10.scdpMagicM == 0 || divPlan10.scdpShift != 2 || divPlan10.scdpAddInput) panic("unexpected magic for d=10");
+  // Concrete magic-multiplier runtime check for `d = 7` (`7 / 7 == (1, 0)`) and `d = 2^62 - 1` (`addInput = true`)
+  let smulhRef = (x: Int, m: Int) -> {
+    let mask32 = 4294967295;
+    let xLo = x & mask32;
+    let xHi = x >> 32;
+    let mLo = m & mask32;
+    let mHi = m >> 32;
+    let p0 = xLo * mLo;
+    let p1 = xHi * mLo;
+    let p2 = xLo * mHi;
+    let p3 = xHi * mHi;
+    let mid = (p0 >>> 32) + (p1 & mask32) + (p2 & mask32);
+    p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+  };
+  let evalDivPlan = (x: Int, d: Int, p: SignedConstDivPlan) -> {
+    let hi = smulhRef(x, p.scdpMagicM);
+    let t = if (p.scdpAddInput) hi + x else hi;
+    let q = (t >> p.scdpShift) + (x >>> p.scdpSignShift);
+    (q, x - q * d)
+  };
+  let divPlan7 = computeSignedDivMagic64(7);
+  if (evalDivPlan(7, 7, divPlan7) != (1, 0) || evalDivPlan(-7, 7, divPlan7) != (-1, 0)) {
+    panic("computeSignedDivMagic64(7) exact 7/7 check failed")
+  };
+  let dMax = 4611686018427387903;
+  let divPlanMax = computeSignedDivMagic64(dMax);
+  if (!divPlanMax.scdpAddInput || evalDivPlan(dMax, dMax, divPlanMax) != (1, 0) || evalDivPlan(-9223372036854775807 - 1, dMax, divPlanMax) != (-2, -2)) {
+    panic("computeSignedDivMagic64(2^62 - 1) exact check failed")
+  };
 
   // 2. Magic signed div/rem -> IbSMulH (0 IbSDiv/IbSRem left) + ARM64 & x86_64 codegen
   let divFn = withRoastFn(newLowerFnCtx("n4_div10"), () -> {
@@ -838,16 +875,16 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
     setBlock(hdr);
     let lenV = freshVReg(RcGp);
     emit(Load(lenV, arr, 0, Lw64)); // header unconditional load -> safe to hoist!
+    let cF0 = freshVReg(RcFp64);
+    emit(ConstF64(cF0, 4576918229304087675)); // hoisted from hdr -> body's duplicate ConstF64 becomes equal-length Mov!
     emitTerm(BranchIntCmp(IcSLt, idx, lenV, false, body, exitB));
     setBlock(body);
     let elem0 = freshVReg(RcGp);
     emit(Load(elem0, arr, 8, Lw64)); // guarded body load -> MUST NOT hoist!
-    let cF1 = freshVReg(RcFp64);
-    emit(ConstF64(cF1, 4576918229304087675)); // 0.01 (live consumer!)
     let cF2 = freshVReg(RcFp64);
-    emit(ConstF64(cF2, 4576918229304087675)); // duplicate 0.01 (live consumer -> deduped!)
+    emit(ConstF64(cF2, 4576918229304087675)); // ONLY rewrite in body (equal-length ConstF64 -> Mov)!
     let fSum = freshVReg(RcFp64);
-    emit(FpBin(fSum, FbAdd, cF1, cF2, true));
+    emit(FpBin(fSum, FbAdd, cF0, cF2, true));
     let fBits = freshVReg(RcGp);
     emit(Conv(fBits, CvF64ToBits, fSum));
     let accMid = emitIntBin(IbAdd, acc, elem0, false);
@@ -887,6 +924,27 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
   if (!@preSawHeaderLoad0) panic("expected unconditional header Load(arr, 0) to hoist into preheader");
   if (@preSawUnsafeBodyLoad8) panic("guarded body Load(arr, 8) MUST NOT hoist into preheader");
   if (@preConstF64Count != 1) panic("expected duplicate live ConstF64 to hoist and deduplicate to exactly 1 in preheader");
+  // Verify equal-length ConstF64 -> Mov rewrite in body was written back (0 ConstF64 left in loop body)
+  let bodyConstF64Left = cell false;
+  for (bi = 1) {
+    if (bi < vecLen(optLicmFn.lfBlocks)) {
+      match vecGet(optLicmFn.lfBlocks, bi) {
+        Some(blk) ->
+          for (ii = 0) {
+            if (ii < vecLen(blk.lbInsts)) {
+              match vecGet(blk.lbInsts, ii) {
+                Some(ConstF64(_, 4576918229304087675)) -> bodyConstF64Left <- true,
+                _ -> (),
+              };
+              continue(ii + 1)
+            }
+          },
+        None -> (),
+      };
+      continue(bi + 1)
+    }
+  };
+  if (@bodyConstF64Left) panic("expected equal-length ConstF64 -> Mov dedup in loop body to write back");
 
   // 4b. Direct Core-IR `TmMatch` with explicit `CoreArm.caGuard` mutating a Cell before returning false:
   //     verifies `lowerCoreToRoastEx` invalidates written Cell facts on the guard-false edge directly
@@ -913,10 +971,11 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
     ), tInt)
   ), tInt);
   let matchTm = mkTm(TmMatch(
-    mkTm(TmVar("tag"), tInt),
+    mkTm(TmApplyDir(mkVd("cellGet", cellGetFnTy), [mkTm(TmVar("x"), tCellInt)]), tInt),
     [
       CoreArm { caPat: PatWild, caGuard: Some(guardBody), caBody: mkTm(TmLit(LitInt(999)), tInt) },
-      CoreArm { caPat: PatWild, caGuard: None, caBody: arm2Body }
+      CoreArm { caPat: PatLit(LitInt(1)), caGuard: None, caBody: arm2Body },
+      CoreArm { caPat: PatWild, caGuard: None, caBody: mkTm(TmLit(LitInt(33)), tInt) }
     ]
   ), tInt);
   let fnBodyGuard = mkTm(TmLet(

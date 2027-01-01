@@ -21829,7 +21829,7 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
     passes_n4_src = slice_between(
         "src/backend/roast/opt/passes.sdr",
         "/// Verified unsigned 64-bit",
-        "/// Compute the shared `SignedConstDivPlan`",
+        "// ============================================================================\n// 3. Shared Local CFG/Inst Utilities for Wave N4 Passes",
         prefix=opt_types_prefix,
     )
     ra_n4_src = slice_between(
@@ -21901,9 +21901,11 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("const_div_allow_pow2", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= !is32 && d >= 3 && d <= 4611686018427387904"),
             ("const_div_allow_i32", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0"),
             ("div_magic_init_q2base_zero", "optInitSignedDivMagic", "let q2Base = i64Max / d;\n  let (q2Init", "let q2Base = 0;\n  let (q2Init"),
+            ("div_magic_double_drop_carry", "optDivMagicDoublePair", "let nq = qa + 1;", "let nq = qa;"),
             ("div_magic_shift_plus_one", "optFinalizeSignedDivMagic", "scdpShift: np - 64,", "scdpShift: np - 63,"),
             ("div_magic_drop_add_input", "optFinalizeSignedDivMagic", "scdpAddInput: m < 0,", "scdpAddInput: false,"),
-            ("div_magic_step_no_term_cap", "optSignedDivMagicStep", "let keepGoing = np < 127 && (optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0));", "let keepGoing = optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0);"),
+            ("div_magic_step_no_term_cap", "optSignedDivMagicStep", "let keepGoing = np < 127 && (nq1 < delta || (nq1 == delta && nr1 == 0));", "let keepGoing = nq1 < delta || (nq1 == delta && nr1 == 0);"),
+            ("div_magic_loop_stale_r2", "optSignedDivMagicLoop", "optSignedDivMagicLoop(np, nq1, nr1, nq2, nr2, anc, d)", "optSignedDivMagicLoop(np, nq1, nr1, nq2, r2, anc, d)"),
             ("admit_allow_escaped", "optCanAdmitStackPromoteCand", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1", "= uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1"),
             ("promote_allow_live_entry", "optCanPromoteStackField", "= optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry", "= optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount)"),
             ("use_role_drop_store_value_escape", "optStackUseEscapesRoot", "SaurStoreValue -> true,", "SaurStoreValue -> false,"),
@@ -21953,6 +21955,8 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ("lower_cgu_n4", lower_cgu_n4_src, [
             ("match_guard_keep_on_cell_write", "roastPlanMatchGuardFailFacts", "else if (invCells) MffaInvalidateCellsOnly", "else if (invCells) MffaKeepEntry"),
             ("match_guard_drop_prior_cont_mut", "roastPlanMatchGuardFailFacts", "= {\n  let invCells = hasGuard && guardWroteCells;\n  let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);", "= {\n  let invCells = hasGuard && guardWroteCells;\n  let invCont = hasGuard && guardMutatedContainers;"),
+            ("match_guard_drop_merge_scrut_dirty", "roastPlanMatchGuardFailFacts", "mgfsMergeScrutDirty: invCells,", "mgfsMergeScrutDirty: false,"),
+            ("match_guard_allow_stale_scrut_narrow", "roastPlanMatchGuardFailFacts", "mgfsAllowScrutCellNarrow: !nextDirty,", "mgfsAllowScrutCellNarrow: !priorScrutCellDirty,"),
             ("two_way_div_or_instead_of_and", "roastMergeTwoWayDivergence", "= entryDiverged || (armADiverged && armBDiverged)", "= entryDiverged || armADiverged || armBDiverged"),
             ("cell_new_deferred_alloc_heap", "roastPlanCellNewBinding", "= if (isDeferredInline) CnbDeferredInline", "= if (isDeferredInline) CnbHeapRc"),
             ("rewind_allow_deferred_agg", "canRewindStackAfterLetVal", "= !valIsStackAgg && !(isDeferredInlineCell && deferredPayloadIsStackAgg)", "= !valIsStackAgg"),
@@ -21996,9 +22000,9 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
             assert ec != 0, f"Wave N4 mutant {jid} unexpectedly verified:\n{dm}"
             refuted = [
                 o for o in dm.get("obligations", [])
-                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "requires", "precondition", "assert", "decreases") and o.get("verdict") == "refuted"
             ]
-            assert refuted and dm.get("unknown", 0) == 0, f"Wave N4 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N4 mutant {jid} did not refute contract on {fn_name}: {dm}"
 
     print(f"PASS [verify_native_wave_n4_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
 
@@ -22006,7 +22010,7 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
     assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
         f"verify/roast_wave_n4_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
-    print("PASS [verify_roast_wave_n4_theorems]: 10 universal/boundary Wave N4 soundness theorems proved over production kernels")
+    print("PASS [verify_roast_wave_n4_theorems]: 11 universal/boundary Wave N4 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":
