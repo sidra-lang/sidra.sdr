@@ -82,7 +82,7 @@ total 50g
 
 ## Why Sidra?
 
-- **Pure Native ARM64 & LLVM 20**: `--backend=native` (Phases 1–2) emits ARM64 Mach-O objects and `.a` archives directly without LLVM — self-hosting the full compiler (~1.5× faster total / ~7.5× faster codegen vs. `LLVM -O0` on medium programs). `--backend=llvm` remains default with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`.
+- **Pure Native Backend & LLVM 20**: `--backend=native` emits Mach-O (macOS/iOS/iOS-Simulator arm64 + `macos-app`/`ios-app`/`ios-sim-app` bundles), ELF64 (Linux arm64/x86_64), and PE/COFF (Windows x86_64) objects, `.a` archives, and executables directly without LLVM, with hardware ARM64 NEON & x86_64 SSE2/SSSE3/SSE4.1 128-bit SIMD and full self-hosting. `--backend=llvm` remains default with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`.
 - **Perceus RC, Zero STW Pauses**: Pure-Sidra 4 MiB TLS slab allocator (`RcPage`), borrow inference, FBIP in-place reuse, static no-evacuation `RcRegionV2` 16 KiB bump slabs with O(1) reset, bounded remote slab sweep, and two-phase multi-threaded cycle collection.
 - **Direct-Style Algebraic Effects**: Declare `effect` interfaces and handle them inline with `match ... { effect Op(...) -> ... }` or `reify { ... }` — no `async`/`await` coloring. L1 tail-resumptive handlers compile to direct calls with zero handler allocation; L2 aborts unwind with LIFO `defer`; L3 lowers to M:N Fibers and Selective CPS.
 - **Clean ML + Systems Ergonomics**: Hindley-Milner inference, ADTs with exhaustive matching, open Concepts & zero-keyword deriving (`: Eq, Ord`), dot-syntax UFCS (`xs.map(f).filter(p).len()`, `42.toStr()`), `for (i = 0, acc = 0)` state loops, `f"..."` interpolation, orthogonal `ToStr` / Debug `Show`, and polymorphic `ByteScan` SIMD (`String`, `Bytes`, `ImmBytes`, `Mmap`).
@@ -96,7 +96,7 @@ total 50g
 | Target | Flag / Backend | Output |
 | --- | --- | --- |
 | Native (default) | `--backend=llvm` | Linux, macOS, Windows `x86_64-pc-windows-msvc` binaries & libraries |
-| Native ARM64 (MVP) | `--backend=native` | Direct ARM64 Mach-O `.o` / `.a` / executables (bypasses LLVM) |
+| Native (pure Sidra) | `--backend=native` | Direct Mach-O (macOS/iOS arm64), ELF64 (Linux arm64/x86_64), PE/COFF (Windows x86_64) `.o`/`.a`/bundles/executables |
 | Apple Bundles | `--target ios\|ios-sim\|macos-app\|ios-app\|ios-sim-app` | Static archives & signed `.app` / `.appex` bundles |
 | WebAssembly GC | `--target wasm-gc` | Native `.wasm` + companion `.mjs` glue + `.d.ts` |
 | JavaScript | `--target js` | Zero-dependency ES Module `.mjs` + TypeScript `.d.ts` |
