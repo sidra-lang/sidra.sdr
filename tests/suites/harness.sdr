@@ -16,16 +16,17 @@ use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, st
 use std.list.{listRev, listAppend}
 use std.path.{pathJoin, pathDirname, pathBasename, isWinHost}
 use sys.env.{getEnv, hostOs, hostArch}
-use sys.time.{monotonicNanos}
+use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
+use sys.time.{monotonicNanos, sleepMs}
 use sys.fs.{fileExists, isDir, readDir, mkdirAll, writeFile, readFile, readFileBytes, removeFile, removeDirAll, fileMtimeMs}
 use sys.proc.{
   Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, ExitStatus, Exited, Signaled,
   Pipe, Child, SigTerm, SigKill,
-  run as procRun, spawn as procSpawn, childStdin, childStdout, childWait, childWaitTimeout,
-  childSignal, pipeWrite, pipeReadBytes, pipeReadAll, pipeClose,
+  run as procRun, spawn as procSpawn, childStdin, childStdout, childStderr, childWait, childTryWait, childWaitTimeout,
+  childSignal, pipeWrite, pipeTryWriteBytes, pipeTryReadBytes, pipeReadBytes, pipeClose,
 }
 use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
-use compiletest.kernel.{stripTrailingLf}
+use compiletest.kernel.{stripTrailingLf, stepStdinExecLoop, SelaContinue, SelaDone, SelaTimedOut}
 use compiletest.json.{parseJson, jsonObjGet, jsonAsInt}
 use host_path.{absPath}
 
@@ -424,13 +425,16 @@ pub def runOkStdout(
   r.stdout
 }
 
-/// Spawn command with piped `stdin`, write `stdinText`, close `stdin`, read `stdout`/`stderr`, and wait.
-pub def tryRunCmdStdin(
+/// Spawn command with piped `stdin`/`stdout`/`stderr` and concurrently pump all three streams
+/// using non-blocking I/O guided by `compiletest.kernel.stepStdinExecLoop` under a shared timeout.
+/// Closes each pipe exactly once, propagates read/write errors, and kills/reaps on timeout.
+pub def tryRunCmdStdinTimeout(
   prog: String,
   args: List String,
   cwdOpt: Option String,
   envMode: EnvMode,
-  stdinText: String
+  stdinText: String,
+  timeoutMs: Int
 ): Result CmdOut String = {
   let cmd = Command {
     program: prog,
@@ -444,45 +448,181 @@ pub def tryRunCmdStdin(
   };
   match procSpawn(cmd) {
     Err(e) -> Err(e),
-    Ok(child) -> {
-      let writeErr: Cell (Option String) = cell None;
-      match childStdin(child) {
-        Some(pin) -> {
-          match pipeWrite(pin, stdinText) {
-            Ok(()) -> (),
-            Err(e) -> writeErr <- Some(e),
-          };
-          pipeClose(pin)
-        },
-        None -> writeErr <- Some("child missing stdin pipe"),
-      };
-      let outStr = match childStdout(child) {
-        Some(pout) -> {
-          let s = match pipeReadAll(pout) { Ok(v) -> v, Err(_) -> "" };
-          pipeClose(pout);
-          s
-        },
-        None -> "",
-      };
-      let errStr = match sys.proc.childStderr(child) {
-        Some(perr) -> {
-          let s = match pipeReadAll(perr) { Ok(v) -> v, Err(_) -> "" };
-          pipeClose(perr);
-          s
-        },
-        None -> "",
-      };
-      let stRes = childWait(child);
-      match @writeErr {
-        Some(e) -> Err(e),
-        None -> match stRes {
-          Err(e) -> Err(e),
-          Ok(st) -> Ok(CmdOut { rc: exitCodeOf(st), stdout: outStr, stderr: errStr }),
-        },
-      }
+    Ok(child) -> match (childStdin(child), childStdout(child), childStderr(child)) {
+      (Some(pin), Some(pout), Some(perr)) -> {
+        let inLen = strLen(stdinText);
+        let inOff = cell 0;
+        let inOpen = cell true;
+        let outOpen = cell true;
+        let errOpen = cell true;
+        let waitDone = cell false;
+        let waitStatus: Cell (Option ExitStatus) = cell None;
+        let ioErrOpt: Cell (Option String) = cell None;
+        let outBuf = bytesNew();
+        let errBuf = bytesNew();
+        let chunkCap = 16384;
+        let rChunk = bytesZeroed(chunkCap);
+        let deadlineNs = monotonicNanos() + timeoutMs * 1000000;
+        let timedOut = cell false;
+
+        if (inLen == 0) {
+          pipeClose(pin);
+          inOpen <- false
+        };
+
+        for () {
+          let expired = monotonicNanos() >= deadlineNs;
+          match stepStdinExecLoop(@waitDone, @inOpen, @outOpen, @errOpen, expired) {
+            SelaDone -> (),
+            SelaTimedOut -> {
+              timedOut <- true;
+              ()
+            },
+            SelaContinue -> {
+              let progressed = cell false;
+              if (@inOpen) {
+                let rem = inLen - @inOff;
+                if (rem <= 0) {
+                  pipeClose(pin);
+                  inOpen <- false;
+                  progressed <- true
+                } else {
+                  let nWrite = if (rem > chunkCap) chunkCap else rem;
+                  let slice = strSlice(stdinText, @inOff, @inOff + nWrite);
+                  let wc = bytesNew();
+                  for (k = 0) {
+                    if (k < nWrite) {
+                      bytesPushByte(wc, strByteAt(slice, k));
+                      continue(k + 1)
+                    }
+                  };
+                  match pipeTryWriteBytes(pin, wc, nWrite) {
+                    Ready(w) if (w > 0) -> {
+                      inOff <- @inOff + w;
+                      progressed <- true;
+                      if (@inOff >= inLen) {
+                        pipeClose(pin);
+                        inOpen <- false
+                      }
+                    },
+                    Ready(_) -> (),
+                    WouldBlock -> (),
+                    IoErr(e) -> {
+                      if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                        ioErrOpt <- Some("stdin write failed: " + ioErrorToString(e))
+                      };
+                      pipeClose(pin);
+                      inOpen <- false;
+                      progressed <- true
+                    },
+                  }
+                }
+              };
+              if (@outOpen) {
+                match pipeTryReadBytes(pout, rChunk, chunkCap) {
+                  Ready(0) -> {
+                    pipeClose(pout);
+                    outOpen <- false;
+                    progressed <- true
+                  },
+                  Ready(n) -> {
+                    bytesPushSlice(outBuf, rChunk, 0, n);
+                    progressed <- true
+                  },
+                  WouldBlock -> (),
+                  IoErr(e) -> {
+                    if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                      ioErrOpt <- Some("stdout read failed: " + ioErrorToString(e))
+                    };
+                    pipeClose(pout);
+                    outOpen <- false;
+                    progressed <- true
+                  },
+                }
+              };
+              if (@errOpen) {
+                match pipeTryReadBytes(perr, rChunk, chunkCap) {
+                  Ready(0) -> {
+                    pipeClose(perr);
+                    errOpen <- false;
+                    progressed <- true
+                  },
+                  Ready(n) -> {
+                    bytesPushSlice(errBuf, rChunk, 0, n);
+                    progressed <- true
+                  },
+                  WouldBlock -> (),
+                  IoErr(e) -> {
+                    if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                      ioErrOpt <- Some("stderr read failed: " + ioErrorToString(e))
+                    };
+                    pipeClose(perr);
+                    errOpen <- false;
+                    progressed <- true
+                  },
+                }
+              };
+              if (!@waitDone) {
+                match childTryWait(child) {
+                  Ok(Some(st)) -> {
+                    waitDone <- true;
+                    waitStatus <- Some(st);
+                    progressed <- true
+                  },
+                  Ok(None) -> (),
+                  Err(e) -> {
+                    if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                      ioErrOpt <- Some("childTryWait failed: " + e)
+                    };
+                    waitDone <- true;
+                    progressed <- true
+                  },
+                }
+              };
+              if (!@progressed) sleepMs(1);
+              continue()
+            },
+          }
+        };
+
+        if (@inOpen) pipeClose(pin);
+        if (@outOpen) pipeClose(pout);
+        if (@errOpen) pipeClose(perr);
+        if (@timedOut) {
+          let _ = childSignal(child, SigKill);
+          let _ = childWait(child);
+          Err("command timed out after " + intToStr(timeoutMs) + "ms: " + prog)
+        } else match @ioErrOpt {
+          Some(e) -> {
+            if (!@waitDone) { let _ = childWait(child); };
+            Err(e)
+          },
+          None -> match @waitStatus {
+            Some(st) -> Ok(CmdOut { rc: exitCodeOf(st), stdout: bytesToString(outBuf), stderr: bytesToString(errBuf) }),
+            None -> Err("missing exit status for " + prog),
+          },
+        }
+      },
+      (mIn, mOut, mErr) -> {
+        match mIn { Some(p) -> pipeClose(p), None -> () };
+        match mOut { Some(p) -> pipeClose(p), None -> () };
+        match mErr { Some(p) -> pipeClose(p), None -> () };
+        let _ = childSignal(child, SigKill);
+        let _ = childWait(child);
+        Err("child missing stdin/stdout/stderr pipe")
+      },
     },
   }
 }
+
+pub def tryRunCmdStdin(
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode,
+  stdinText: String
+): Result CmdOut String =
+  tryRunCmdStdinTimeout(prog, args, cwdOpt, envMode, stdinText, 60000)
 
 pub def runCmdStdin(
   prog: String,
@@ -549,15 +689,32 @@ pub def strReplaceAll(s: String, needle: String, repl: String): String = {
   }
 }
 
-/// Drop `source_filename` and `; ModuleID` header lines from LLVM IR before structural comparison.
+/// Drop `source_filename` and `; ModuleID` header lines from LLVM IR,
+/// preserving all remaining bytes (including CR bytes and trailing newlines) verbatim.
 pub def stripIrModuleHeaders(irText: String): String = {
-  let kept: Cell (List String) = cell Nil;
-  for rawLine in strSplitChar(stripCrBytes(irText), '\n') {
-    if (!strStartsWith(rawLine, "source_filename") && !strStartsWith(rawLine, "; ModuleID")) {
-      kept <- Cons(rawLine, @kept)
+  let n = strLen(irText);
+  let out = bytesNew();
+  let lineStart = cell 0;
+  for (i = 0) {
+    if (i <= n) {
+      if (i == n || strByteAt(irText, i) == 10) {
+        let ls = @lineStart;
+        let lineEnd = if (i < n) i + 1 else n;
+        let line = strSlice(irText, ls, lineEnd);
+        if (!strStartsWith(line, "source_filename") && !strStartsWith(line, "; ModuleID")) {
+          for (j = ls) {
+            if (j < lineEnd) {
+              bytesPushByte(out, strByteAt(irText, j));
+              continue(j + 1)
+            }
+          }
+        };
+        lineStart <- i + 1
+      };
+      continue(i + 1)
     }
   };
-  strJoin(listRev(@kept), "\n")
+  bytesToString(out)
 }
 
 pub def fileIsNewerOrSame(target: String, refPath: String): Bool =
@@ -700,7 +857,7 @@ pub def lspWaitResp(s: LspSession, wantId: Int): String / TestFail = {
           },
           None -> continue(step + 1),
         },
-        Err(_) -> continue(step + 1),
+        Err(e) -> failTest("lspWaitResp: invalid JSON frame (" + e + "): " + body),
       },
     }
   }
@@ -1355,6 +1512,15 @@ pub def assertEqLf(label: String, expected: String, actual: String): Void / Test
 pub def assertEqInt(label: String, expected: Int, actual: Int): Void / TestFail =
   if (expected != actual) failTest(f"FAIL [{label}]: expected {expected}, got {actual}")
 
+/// True when any line in `text` (after stripping trailing `\r`) starts with `prefix`.
+pub def hasLineStartingWith(text: String, prefix: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(text), '\n') {
+    if (!@found && strStartsWith(raw, prefix)) found <- true
+  };
+  @found
+}
+
 pub def assertTrue(label: String, cond: Bool, detail: String): Void / TestFail =
   if (!cond) failTest(f"FAIL [{label}]: {detail}")
 
@@ -1615,7 +1781,7 @@ def test_harness_smoke(): Void = {
     assertEqInt("cache_stat_int", 3, match parseCacheStatInt("check=sdri_hit dirty_mods=3", "dirty_mods") { Some(v) -> v, None -> -1 });
     assertEqExact("lsp_frame", "Content-Length: 2\r\n\r\n{}", lspEncodeFrame("{}"));
     assertEqExact("str_replace_all", "x_y_z", strReplaceAll("x/y/z", "/", "_"));
-    assertEqExact("strip_ir_hdr", "define void @a() {}", stripIrModuleHeaders("; ModuleID = 'x'\nsource_filename = \"x\"\ndefine void @a() {}"));
+    assertEqExact("strip_ir_hdr", "define void @a() {}\r\n", stripIrModuleHeaders("; ModuleID = 'x'\r\nsource_filename = \"x\"\ndefine void @a() {}\r\n"));
     let parsedFrames = lspParseFrames(lspEncodeFrame("{\"id\":1,\"ok\":true}") + lspEncodeFrame("{\"method\":\"notify\"}"));
     assertEqInt("lsp_parse_frames", 2, match parsedFrames { Cons(_, Cons(_, Nil)) -> 2, _ -> 0 });
     assertTrue("lsp_find_id", match lspFindResponseById(parsedFrames, 1) { Some(b) -> strContains(b, "\"ok\":true"), None -> false }, "missing id 1");
@@ -1624,9 +1790,25 @@ def test_harness_smoke(): Void = {
     assertTrue("dir_contains_bytes_hit", dirContainsBytes(dir, "#sdri-v12"), "missed #sdri-v12");
     assertTrue("dir_contains_bytes_miss", !dirContainsBytes(dir, "#no-such-tag"), "false positive");
     if (!isWinHost()) {
-      let si = runCmdStdin("/bin/sh", ["-c", "cat"], None, InheritEnv, "hello\nstdin");
+      let catBin = match findTool("cat") { Some(p) -> p, None -> failTest("missing cat") };
+      let si = runCmdStdin(catBin, Nil, None, InheritEnv, "hello\nstdin");
       assertEqInt("stdin_rc", 0, si.rc);
-      assertEqExact("stdin_echo", "hello\nstdin", si.stdout)
+      assertEqExact("stdin_echo", "hello\nstdin", si.stdout);
+      // Concurrent 3-way I/O regression: child keeps stdout open while writing 512 KiB to stderr.
+      let bigErr = match tryRunCmdStdinTimeout(
+        "/bin/sh",
+        ["-c", "head -c 524288 /dev/zero | tr '\\0' 'E' >&2; echo OUT_OK"],
+        None,
+        InheritEnv,
+        "",
+        15000
+      ) {
+        Ok(r) -> r,
+        Err(e) -> failTest("512KiB stderr test deadlocked or failed: " + e),
+      };
+      assertEqInt("big_stderr_rc", 0, bigErr.rc);
+      assertEqInt("big_stderr_len", 524288, strLen(bigErr.stderr));
+      assertEqExact("big_stderr_stdout", "OUT_OK\n", bigErr.stdout)
     };
     match winBuildCmdCallArgs("C:\\Program Files (x86)\\my tool.exe", ["-o", "C:\\tmp\\a b\\x.ll", "a & b"]) {
       Ok(xs) -> assertEqExact("win_cmd_call_args", "/d|/c|call|C:\\Program Files (x86)\\my tool.exe|-o|C:\\tmp\\a b\\x.ll|a & b|2>&1", strJoin(xs, "|")),

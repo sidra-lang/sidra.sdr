@@ -5,14 +5,14 @@
 use std.option.{Some, None}
 use std.result.{Ok, Err}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
-use std.path.{pathJoin}
+use std.path.{pathJoin, isWinHost}
 use std.str.{intToStr, strContains, strJoin}
 use std.list.{listRev}
 use sys.time.{monotonicNanos}
 use sys.proc.{OverrideEnv}
 use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsArr, jsonAsStr}
 use suites.harness.{
-  TestFail, failTest, resolveSidraBin, withTempDir, writeFileOrFail, readFileOrFail,
+  TestFail, failTest, resolveSidraBin, findTool, withTempDir, writeFileOrFail, readFileOrFail,
   runCmd, runOkStdout, countSubstr, assertEqInt, assertEqExact, assertContains, assertTrue,
 }
 
@@ -218,30 +218,75 @@ def test_infer_bigo_delayed(): Void = {
     writeOnlyHof(srcH4096, 4096);
     checkIrJobsParity(sidra, tmp, "hof", srcH1024);
 
-    // Warm up then take min over 5 interleaved pairs (resilient to parallel scheduling jitter).
-    let _ = runOkStdout("hof_warm_1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
-    let _ = runOkStdout("hof_warm_4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
-    let min1024 = cell 9223372036854775807;
-    let min4096 = cell 9223372036854775807;
-    for (iter = 0) {
-      if (iter < 5) {
-        let t0 = monotonicNanos();
-        let _ = runOkStdout("hof_t1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
-        let d1024 = monotonicNanos() - t0;
-        if (d1024 < @min1024) min1024 <- d1024;
-        let t1 = monotonicNanos();
-        let _ = runOkStdout("hof_t4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
-        let d4096 = monotonicNanos() - t1;
-        if (d4096 < @min4096) min4096 <- d4096;
-        continue(iter + 1)
-      }
+    // Measure child CPU time (user+sys) on POSIX via Python `resource.getrusage(RUSAGE_CHILDREN)`
+    // so OS preemption from sibling parallel tests does not distort scaling ratios.
+    // Fall back to monotonic wall time when Windows or Python/`resource` is unavailable.
+    let pyOpt = if (isWinHost()) None else match findTool("python3") {
+      Some(p) -> Some(p),
+      None -> findTool("python"),
     };
-    let denom = if (@min1024 > 1000000) @min1024 else 1000000;
-    // ratio < 5.5 expressed as exact integer multiply: min4096 * 10 < denom * 55
-    assertTrue(
-      "onlyhof_linear_scaling",
-      @min4096 * 10 < denom * 55,
-      f"onlyhof scaling looks superlinear: T(1024)={@min1024 / 1000000}ms, T(4096)={@min4096 / 1000000}ms"
-    )
+    let usedPosixCpu = cell false;
+    match pyOpt {
+      Some(pyBin) -> {
+        let pyScript = "import os, subprocess, sys\n"
+          + "try:\n"
+          + "    import resource\n"
+          + "except ImportError:\n"
+          + "    print('NO_RESOURCE')\n"
+          + "    sys.exit(0)\n"
+          + "sidra, s1024, s4096 = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+          + "env = dict(os.environ, SIDRA_JOBS='1')\n"
+          + "def run_chk(p):\n"
+          + "    r = subprocess.run([sidra, 'check', '--no-cache', p], env=env, capture_output=True, text=True)\n"
+          + "    if r.returncode != 0:\n"
+          + "        sys.stderr.write(f'check failed rc={r.returncode} path={p}\\n{r.stdout}{r.stderr}\\n')\n"
+          + "        sys.exit(1)\n"
+          + "def child_cpu_ms():\n"
+          + "    ru = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
+          + "    return (ru.ru_utime + ru.ru_stime) * 1000.0\n"
+          + "run_chk(s1024)\n"
+          + "run_chk(s4096)\n"
+          + "ts_1024, ts_4096 = [], []\n"
+          + "for _ in range(5):\n"
+          + "    t0 = child_cpu_ms(); run_chk(s1024); ts_1024.append(child_cpu_ms() - t0)\n"
+          + "    t1 = child_cpu_ms(); run_chk(s4096); ts_4096.append(child_cpu_ms() - t1)\n"
+          + "t_1024, t_4096 = min(ts_1024), min(ts_4096)\n"
+          + "ratio = t_4096 / max(t_1024, 1.0)\n"
+          + "if ratio >= 5.5:\n"
+          + "    sys.stderr.write(f'onlyhof scaling looks superlinear: T(1024)={t_1024:.1f}ms, T(4096)={t_4096:.1f}ms (ratio={ratio:.2f})\\n')\n"
+          + "    sys.exit(2)\n"
+          + "print('OK')\n";
+        let pr = runCmd(pyBin, ["-c", pyScript, sidra, srcH1024, srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+        if (pr.rc != 0) failTest(f"onlyhof_linear_scaling failed (rc={pr.rc}):\nstdout:\n{pr.stdout}\nstderr:\n{pr.stderr}");
+        if (!strContains(pr.stdout, "NO_RESOURCE")) usedPosixCpu <- true
+      },
+      None -> (),
+    };
+    if (!@usedPosixCpu) {
+      let _ = runOkStdout("hof_warm_1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+      let _ = runOkStdout("hof_warm_4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+      let min1024 = cell 9223372036854775807;
+      let min4096 = cell 9223372036854775807;
+      for (iter = 0) {
+        if (iter < 5) {
+          let t0 = monotonicNanos();
+          let _ = runOkStdout("hof_t1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+          let d1024 = monotonicNanos() - t0;
+          if (d1024 < @min1024) min1024 <- d1024;
+          let t1 = monotonicNanos();
+          let _ = runOkStdout("hof_t4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+          let d4096 = monotonicNanos() - t1;
+          if (d4096 < @min4096) min4096 <- d4096;
+          continue(iter + 1)
+        }
+      };
+      let denom = if (@min1024 > 1000000) @min1024 else 1000000;
+      // ratio < 5.5 expressed as exact integer multiply: min4096 * 10 < denom * 55
+      assertTrue(
+        "onlyhof_linear_scaling",
+        @min4096 * 10 < denom * 55,
+        f"onlyhof scaling looks superlinear: T(1024)={@min1024 / 1000000}ms, T(4096)={@min4096 / 1000000}ms"
+      )
+    }
   })
 }
