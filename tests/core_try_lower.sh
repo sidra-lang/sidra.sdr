@@ -85,43 +85,6 @@ run_all_backends() {
     fi
 }
 
-assert_reject_check_and_build() {
-    name="$1"
-    src="$2"
-    needle="$3"
-
-    set +e
-    chk_out="$("$SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
-    chk_rc=$?
-    bld_out="$("$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_bad$EXE_EXT" 2>&1)"
-    bld_rc=$?
-    evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
-    evl_rc=$?
-    vfy_out="$("$SIDRA_BIN" verify --no-project "$src" 2>&1)"
-    vfy_rc=$?
-    set -e
-
-    if [ "$chk_rc" -eq 0 ]; then
-        echo "FAIL [${name}_check_reject]: expected sidra check to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$bld_rc" -eq 0 ]; then
-        echo "FAIL [${name}_build_reject]: expected sidra build to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$evl_rc" -eq 0 ]; then
-        echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$vfy_rc" -eq 0 ]; then
-        echo "FAIL [${name}_verify_reject]: expected sidra verify to fail, but it succeeded" >&2
-        exit 1
-    fi
-    assert_contains "${name}_check_msg" "$needle" "$chk_out"
-    assert_contains "${name}_build_msg" "$needle" "$bld_out"
-    assert_contains "${name}_eval_msg" "$needle" "$evl_out"
-    assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
-}
 
 assert_reject_try_barrier() {
     name="$1"

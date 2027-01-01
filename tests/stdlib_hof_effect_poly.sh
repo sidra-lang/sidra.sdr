@@ -72,68 +72,6 @@ run_compiled_modes() {
     fi
 }
 
-expect_build_err_all_targets() {
-    name="$1"
-    src="$2"
-    pattern="$3"
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_eval]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_native]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-
-    if command -v node >/dev/null 2>&1; then
-        set +e
-        out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$src" -o "$TMP_DIR/${name}_js.mjs" 2>&1)"
-        rc=$?
-        set -e
-        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-            echo "FAIL [${name}_js]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-            exit 1
-        fi
-
-        set +e
-        out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 "$src" -o "$TMP_DIR/${name}_wgc.wasm" 2>&1)"
-        rc=$?
-        set -e
-        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-            echo "FAIL [${name}_wgc]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-            exit 1
-        fi
-    fi
-    echo "PASS [${name}_rejected_all_targets]"
-    PASS=$((PASS + 1))
-}
-
-expect_check_err() {
-    name="$1"
-    src="$2"
-    pattern="$3"
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_check]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-    echo "PASS [${name}_check_rejected]"
-    PASS=$((PASS + 1))
-}
 
 # 1. All 4 effect tiers (L1 State/Ask, L2 Fail/?, L3-Fiber Yield, L3-CPS Choice) inside listMap, foldl, forEach, map, Foldable, Option, Result, Map
 cat > "$TMP_DIR/t01_four_tiers_hofs.sdr" << 'EOF'

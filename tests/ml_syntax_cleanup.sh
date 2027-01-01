@@ -21,24 +21,6 @@ assert_eq() {
     PASS=$((PASS + 1))
 }
 
-expect_check_err() {
-    name="$1"
-    file="$2"
-    pat="$3"
-    set +e
-    out="$("$SIDRA_BIN" check "$file" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected compile error matching '$pat', but succeeded: $out" >&2
-        exit 1
-    fi
-    if ! printf '%s' "$out" | grep -Eq "$pat"; then
-        echo "FAIL [$name]: expected error matching '$pat', got: $out" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-}
 
 # ============================================================================
 # 1. Trailing-colon `data` deriving: tuple, record, sum, qualified, phantom, HKT

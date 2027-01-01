@@ -14,10 +14,6 @@ assert_check_ok() {
     assert_check_ok_jobs "$1" "$2" 4
 }
 
-assert_check_err() {
-    assert_check_err_jobs "$1" "$2" "$3" 1
-    assert_check_err_jobs "$1" "$2" "$3" 4
-}
 
 # ============================================================================
 # 1. Core Positive E2E across Native (O2 & dev), Interp (-e), JS, WasmGC
@@ -324,7 +320,15 @@ assert_eq "alloca_zero_gc_runtime" "ZERO_GC_OK" "$("$TMP_DIR/alloca_zero_gc$EXE_
 # ============================================================================
 # 5. `sidra verify` Erasure Parity & `old(localVal)` Rejection
 # ============================================================================
-# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (verify_local_ok)
+# Reuse migrated verify_local_ok.sdr directly so Z3 runs unconditionally (unaffected by SIDRA_SKIP_VERIFY=1)
+# and no-Z3 falls back to assert_check_ok (SIDRA_JOBS=1 and SIDRA_JOBS=4).
+_MSL_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/modes_send_local_2a"
+if command -v z3 >/dev/null 2>&1; then
+    "$SIDRA_BIN" verify "$_MSL_MIG/verify_local_ok.sdr" >/dev/null
+    echo "PASS [verify_local_ok]"
+else
+    assert_check_ok "verify_local_ok_check" "$_MSL_MIG/verify_local_ok.sdr"
+fi
 
 # Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_verify_old_local_j1, neg_verify_old_local_j4)
 

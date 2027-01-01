@@ -30,25 +30,6 @@ expect_check_ok() {
     PASS=$((PASS + 1))
 }
 
-expect_check_err() {
-    name="$1"
-    file="$2"
-    pattern="$3"
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected sidra check error matching '$pattern', but succeeded" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [$name]: error did not match '$pattern': $out" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
-}
 
 run_4backends() {
     name="$1"
@@ -556,17 +537,6 @@ done
 # 6. Round 2 Review Regressions (Unified SSOT Wildcard vs Variable Effect Rows)
 # ============================================================================
 
-expect_cross_mode_ok() {
-    cm_name="$1"
-    cm_file="$2"
-    expect_check_ok "${cm_name}_check" "$cm_file"
-    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$cm_file" -o "$TMP_DIR/${cm_name}.ll"
-    echo "PASS [${cm_name}_build_e]"
-    PASS=$((PASS + 1))
-    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$cm_file" >/dev/null
-    echo "PASS [${cm_name}_verify]"
-    PASS=$((PASS + 1))
-}
 
 # Migrated 4 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06a_eff_param_pair_pos_first, t06b_eff_param_pair_neg_first, t06d_eff_param_pair_only_neg_pass, t06i_var_pair_disjoint_ok x check,verify)
 # Keep build -e and unconditional verify checks here (compiletest skips verify when SIDRA_SKIP_VERIFY=1)

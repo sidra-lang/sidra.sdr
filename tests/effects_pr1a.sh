@@ -15,10 +15,6 @@ expect_check_ok() {
     echo "PASS [$1]"
 }
 
-expect_check_err() {
-    assert_check_err "$@"
-    echo "PASS [$1]"
-}
 
 # ============================================================================
 # 1. Parser, Contextual Keywords & Positive Effect Inference
@@ -485,29 +481,6 @@ PASS=$((PASS + 1))
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10g_let_pure_poly_and_uncalled_ok)
 
 # 11. P1-B soundness & order-independence regressions: forward-referenced and mutually-recursive HOFs
-check_err_j1_j4() {
-    cj_name="$1"
-    cj_file="$2"
-    cj_needle="$3"
-    for J in 1 4; do
-        set +e
-        cj_out="$(SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$cj_file" 2>&1)"
-        cj_rc=$?
-        set -e
-        if [ "$cj_rc" -eq 0 ]; then
-            echo "FAIL [$cj_name J=$J]: expected error matching '$cj_needle', got OK" >&2
-            exit 1
-        fi
-        if ! printf '%s\n' "$cj_out" | grep -Fq "$cj_needle"; then
-            echo "FAIL [$cj_name J=$J]: expected '$cj_needle', got:" >&2
-            printf '%s\n' "$cj_out" >&2
-            exit 1
-        fi
-    done
-    echo "PASS [$cj_name]"
-    PASS=$((PASS + 1))
-}
-
 # Migrated 20 case(s) to tests/cases/migrated/effects_pr1a/ (t11a_*, t11b_*, t11c_*, t11d_*, t11e_* x J=1,4)
 
 # ============================================================================

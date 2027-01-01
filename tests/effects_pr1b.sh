@@ -15,34 +15,6 @@ set -eu
 SIDRA_TEST_PREFIX="sidra_effects_pr1b"
 . "$(dirname "$0")/lib_test.sh"
 
-expect_build_err() {
-    name="$1"
-    file="$2"
-    pattern="$3"
-    set +e
-    out="$("$ABS_SIDRA_BIN" build --no-project --no-cache -e "$file" -o "$TMP_DIR/$name.ll" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected build error matching '$pattern', but succeeded" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [$name]: error did not match '$pattern': $out" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
-}
-
-run_native_and_check() {
-    name="$1"
-    file="$2"
-    expected="$3"
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$file" -o "$TMP_DIR/${name}_o2$EXE_EXT"
-    out="$("$TMP_DIR/${name}_o2$EXE_EXT")"
-    assert_eq "$name" "$expected" "$out"
-}
 
 # ============================================================================
 # 1. Core 4-Target End-to-End Parity (Clock, State, Log, HOF, Coercions, Defer)

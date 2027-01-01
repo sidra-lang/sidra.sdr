@@ -60,21 +60,6 @@ run_all_modes() {
     fi
 }
 
-expect_check_fail() {
-    name="$1"
-    src="$2"
-    pattern="$3"
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}]: expected compile failure matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-    echo "PASS [${name}]"
-    PASS=$((PASS + 1))
-}
 
 # ============================================================================
 # 1. Tier A: Local boundary/exit, nesting, shadowing, loops, non-tail, defer, `?`

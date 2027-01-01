@@ -32,22 +32,6 @@ run_all_modes() {
     fi
 }
 
-check_neg() {
-    name="$1"
-    pat="$2"
-    src="$3"
-    f="$TMP_DIR/${name}.sdr"
-    printf '%s\n' "$src" > "$f"
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$f" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pat"; then
-        echo "FAIL [$name]: expected error matching '$pat', got rc=$rc out='$out'" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-}
 
 # ============================================================================
 # 1. `resume(v)` vs `resumeWith(k, v)` split & non-shadowing
