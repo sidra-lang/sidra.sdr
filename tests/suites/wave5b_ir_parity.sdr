@@ -1,0 +1,774 @@
+// Pure-Sidra Wave 5B migration parity suite (`sidra test`).
+// Preserves non-declarative assertions (cache stats matrices, combined stdout+stderr
+// panic-ordering checks, C helper linking, LLVM IR structural/order/attr checks,
+// freestanding probes, and Z3 `status=unknown` reason assertions) from 8 deleted
+// legacy `tests/*.sh` scripts:
+//   1. `core_try_purity_resume.sh`
+//   2. `list_len_cmp.sh`
+//   3. `rev_append.sh`
+//   4. `str_hash_perf.sh`
+//   5. `join_point_wave_j2.sh`
+//   6. `p8_1_stream_fusion.sh`
+//   7. `p8_2_str_fusion.sh`
+//   8. `p8_5_cpr_accum.sh`
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, strContains, strJoin, parseInt}
+use std.list.{listRev, listAppend}
+use std.control.{forEach, any, findMap}
+use std.path.{pathJoin, isWinHost, isAbsPath}
+use std.regex.{compile as reCompile, find as reFind, findAll as reFindAll, matchGroup as reGroup}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsArr}
+use compiletest.ir_blocks.extractLlvmFnBlocks
+use compiletest.kernel.stripTrailingLf
+use sys.env.{getEnv, hostOs, hostArch}
+use sys.time.{monotonicNanos, monotonicMs}
+use sys.fs.{fileExists, mkdirAll, writeFile, readFile, removeDirAll}
+use sys.proc.{Command, EnvMode, InheritEnv, OverrideEnv, Piped, Null, Exited, run as procRun}
+
+def resolveAbs(p: String): String =
+  if (isAbsPath(p)) p
+  else match getEnv("PWD") {
+    Some(d) if (strLen(d) > 0) -> pathJoin(d, p),
+    _ -> {
+      let (rc, out, _) =
+        if (isWinHost()) runCmd("cmd", ["/C", "cd"], None, InheritEnv)
+        else runCmd("pwd", [], None, InheritEnv);
+      if (rc == 0) pathJoin(stripTrailingLf(out), p) else p
+    },
+  }
+
+def resolveSidraBin(): String = {
+  let raw = match getEnv("SIDRA_BIN") {
+    Some(p) if (strLen(p) > 0) -> p,
+    _ -> if (fileExists("build/sidra2")) "build/sidra2"
+      else if (fileExists("build/sidra2.exe")) "build/sidra2.exe"
+      else if (fileExists("build/sidra")) "build/sidra"
+      else "sidra",
+  };
+  if (strContains(raw, "/") || strContains(raw, "\\")) resolveAbs(raw) else raw
+}
+
+def resolveSidraRuntime(): String = match getEnv("SIDRA_RUNTIME") {
+  Some(p) if (strLen(p) > 0) -> resolveAbs(p),
+  _ -> if (fileExists("build/libsidra_runtime.a")) resolveAbs("build/libsidra_runtime.a")
+    else panic("wave5b_ir_parity: SIDRA_RUNTIME not set and build/libsidra_runtime.a not found"),
+}
+
+def resolveCc(): String = match getEnv("CC") {
+  Some(c) if (strLen(c) > 0) -> c,
+  _ -> "clang",
+}
+
+def ccFlagsWithOpt(opt: String): List String = {
+  let os = hostOs();
+  let arch = hostArch();
+  if (os == "macos" || os == "darwin") {
+    let tgt = if (arch == "arm64" || arch == "aarch64") "arm64-apple-macosx14.0" else "x86_64-apple-macosx14.0";
+    ["-target", tgt, opt, "-Wno-override-module", "-pthread"]
+  } else if (isWinHost()) {
+    [opt, "-Wno-override-module"]
+  } else {
+    [opt, "-Wno-override-module", "-pthread"]
+  }
+}
+
+def ccBaseFlags(): List String = ccFlagsWithOpt("-O2")
+
+def ccLinkTail(): List String =
+  if (isWinHost()) ["-lws2_32", "-lbcrypt", "-Wl,/STACK:16777216"]
+  else if (hostOs() == "linux") ["-lm"]
+  else []
+
+def skipVerify(): Bool = match getEnv("SIDRA_SKIP_VERIFY") {
+  Some("1") -> true,
+  _ -> false,
+}
+
+def exePath(dir: String, stem: String): String =
+  pathJoin(dir, if (isWinHost()) stem + ".exe" else stem)
+
+def makeTempDir(tag: String): String = {
+  let base = match getEnv("TMPDIR") {
+    Some(d) if (strLen(d) > 0) -> d,
+    _ -> match getEnv("TEMP") {
+      Some(d) if (strLen(d) > 0) -> d,
+      _ -> "/tmp",
+    },
+  };
+  let dir = pathJoin(base, "sidra_w5b_" + tag + "_" + intToStr(monotonicNanos()));
+  match mkdirAll(dir) {
+    Ok(()) -> dir,
+    Err(e) -> panic("mkdirAll failed: " + e),
+  }
+}
+
+def writeMust(path: String, content: String): Void =
+  match writeFile(path, content) {
+    Ok(()) -> (),
+    Err(e) -> panic("writeFile failed for " + path + ": " + e),
+  }
+
+def readMust(path: String): String =
+  match readFile(path) {
+    Ok(s) -> s,
+    Err(e) -> panic("readFile failed for " + path + ": " + e),
+  }
+
+def runCmd(prog: String, args: List String, cwd: Option String, envMode: EnvMode): (Int, String, String) = {
+  let cmd = Command {
+    program: prog,
+    args: args,
+    cwd: cwd,
+    env: envMode,
+    stdin: Null,
+    stdout: Piped,
+    stderr: Piped,
+    ownGroup: false,
+  };
+  match procRun(cmd) {
+    Err(e) -> panic("failed to spawn " + prog + ": " + e),
+    Ok(out) -> {
+      let rc = match out.status { Exited(c) -> c, _ -> -1 };
+      (rc, out.stdout, out.stderr)
+    },
+  }
+}
+
+def mustOk(tag: String, prog: String, args: List String, cwd: Option String, envMode: EnvMode): (String, String) = {
+  let (rc, out, err) = runCmd(prog, args, cwd, envMode);
+  if (rc != 0) panic(tag + " failed (rc=" + intToStr(rc) + ")\nstdout:\n" + out + "\nstderr:\n" + err);
+  (out, err)
+}
+
+def hasNode(): Bool = {
+  let (rc, _, _) = runCmd("node", ["--version"], None, InheritEnv);
+  rc == 0
+}
+
+def maybeLeanCheckCore(tag: String, corePath: String): Void = {
+  let checker = "./formal/.lake/build/bin/sidra-check";
+  if (fileExists(checker)) {
+    let _ = mustOk(tag + "_lean", checker, [corePath], None, InheritEnv);
+    ()
+  }
+}
+
+def getEnvBase(): List (String, String) = {
+  let rt = resolveSidraRuntime();
+  let home = match getEnv("HOME") { Some(h) -> h, None -> "" };
+  let path = match getEnv("PATH") { Some(p) -> p, None -> "" };
+  let tmp = match getEnv("TMPDIR") { Some(t) -> t, None -> "/tmp" };
+  let base = [("PATH", path), ("HOME", home), ("TMPDIR", tmp), ("SIDRA_RUNTIME", rt)];
+  if (hostOs() == "macos" || hostOs() == "darwin") Cons(("MACOSX_DEPLOYMENT_TARGET", "14.0"), base) else base
+}
+
+def envWith(extra: List (String, String)): EnvMode = OverrideEnv(listAppend(extra, getEnvBase()))
+
+def fnBlockOf(ll: String, fnName: String): String = {
+  let blocks = extractLlvmFnBlocks(ll);
+  match findMap(blocks, entry -> match entry {
+    (sym, body) ->
+      if (sym == fnName || sym == "__sdr_fn_" + fnName || strContains(sym, "__sdr_fn_" + fnName))
+        Some(body)
+      else None,
+  }) {
+    Some(b) -> b,
+    None -> panic("missing LLVM function block for: " + fnName),
+  }
+}
+
+def fnBlockExact(ll: String, sym: String): String = {
+  let blocks = extractLlvmFnBlocks(ll);
+  let target = "__sdr_fn_" + sym;
+  match findMap(blocks, entry -> match entry {
+    (k, body) -> if (k == sym || k == target) Some(body) else None,
+  }) {
+    Some(b) -> b,
+    None -> panic("missing exact LLVM function block for: " + sym),
+  }
+}
+
+def countMatches(text: String, pat: String): Int = match reCompile(pat) {
+  Err(e) -> panic("bad regex " + pat + ": " + e),
+  Ok(rx) -> std.control.len(reFindAll(rx, text)),
+}
+
+def hasRegex(text: String, pat: String): Bool = match reCompile(pat) {
+  Err(e) -> panic("bad regex " + pat + ": " + e),
+  Ok(rx) -> match reFind(rx, text) { Some(_) -> true, None -> false },
+}
+
+def assertPosIntAfterKey(tag: String, text: String, key: String): Void = {
+  let needle = key + "=";
+  let rx = match reCompile(needle + "([0-9]+)") { Ok(r) -> r, Err(e) -> panic(e) };
+  match reFind(rx, text) {
+    None -> panic(tag + ": missing counter " + key + " in:\n" + text),
+    Some(m) -> match parseInt(reGroup(m, 1) ?? "") {
+      Ok(n) if (n > 0) -> (),
+      _ -> panic(tag + ": expected " + key + " > 0 in:\n" + text),
+    },
+  }
+}
+
+def findSubstr(hay: String, needle: String): Option Int = {
+  let hl = strLen(hay);
+  let nl = strLen(needle);
+  for (i = 0) {
+    if (i + nl > hl) None
+    else if (strSlice(hay, i, i + nl) == needle) Some(i)
+    else continue(i + 1)
+  }
+}
+
+def assertTrapForbids(tag: String, flags: List String, src: String, forbid: String, require: String): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let dir = makeTempDir(tag);
+  defer { let _ = removeDirAll(dir); () };
+  let sp = pathJoin(dir, "case.sdr");
+  let exe = exePath(dir, "case");
+  writeMust(sp, src);
+  let _ = mustOk(tag + "_b", sidra, listAppend(flags, ["--runtime", rt, "-o", exe, sp]), None, InheritEnv);
+  let (rc, out, err) = runCmd(exe, [], None, InheritEnv);
+  if (rc == 0) panic(tag + ": expected non-zero trap exit");
+  let combined = out + err;
+  if (forbid != "" && strContains(combined, forbid)) panic(tag + ": forbidden text '" + forbid + "' ran before trap:\n" + combined);
+  if (require != "" && !strContains(combined, require)) panic(tag + ": missing '" + require + "' in:\n" + combined)
+}
+
+def test_core_try_sdri_cache(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let dir = makeTempDir("core_try_sdri");
+  defer { let _ = removeDirAll(dir); () };
+  let pkg = pathJoin(dir, "pkg");
+  let src = pathJoin(pkg, "src");
+  let cache = pathJoin(dir, "cache");
+  let _ = mkdirAll(src);
+  writeMust(pathJoin(pkg, "sidra.toml"), "[package]\nname = \"sdri_purity_resume_pkg\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+  writeMust(pathJoin(src, "helper.sdr"),
+    "pub effect Ask { def ask(): Int }\n\n"
+    + "pub def compute(x: Int, useTen: Bool): Int = {\n"
+    + "    let n = match Ask.ask() + x {\n"
+    + "        effect Ask.ask(), k -> {\n"
+    + "            let saved = k;\n"
+    + "            let f = resumeWith;\n"
+    + "            if (useTen) f(saved, 10) else f(saved, 20)\n"
+    + "        },\n"
+    + "    };\n"
+    + "    n + 1\n"
+    + "}\n"
+  );
+  writeMust(pathJoin(src, "main.sdr"),
+    "use std.str.intToStr\nuse helper.compute\ndef main(): Void = printLn(intToStr(compute(5, true)))\n"
+  );
+  let (j1o, j1e) = mustOk("t06_j1", sidra, ["check", "--no-cache"], Some(pkg), envWith([("SIDRA_JOBS", "1")]));
+  let (j4o, j4e) = mustOk("t06_j4", sidra, ["check", "--no-cache"], Some(pkg), envWith([("SIDRA_JOBS", "4")]));
+  if (j1o + j1e != j4o + j4e) panic("t06_jobs_determinism mismatch");
+  let (mo, me) = mustOk("t06_miss", sidra, ["check"], Some(pkg), envWith([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+  let (ho, he) = mustOk("t06_hit", sidra, ["check"], Some(pkg), envWith([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+  if (!strContains(mo + me, "check=miss")) panic("expected check=miss, got: " + mo + me);
+  if (!strContains(ho + he, "check=hit")) panic("expected check=hit, got: " + ho + he);
+  writeMust(pathJoin(src, "main.sdr"),
+    "use std.str.intToStr\nuse helper.compute\ndef main(): Void = printLn(intToStr(compute(7, false)))\n"
+  );
+  let (so, se) = mustOk("t06_sdri", sidra, ["check"], Some(pkg), envWith([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+  if (!strContains(so + se, "check=sdri_hit")) panic("expected check=sdri_hit, got: " + so + se);
+  let exe = exePath(dir, "app");
+  let _ = mustOk("t06_build", sidra, ["build", "--runtime", rt, "-O2", "-o", exe], Some(pkg), envWith([("SIDRA_CACHE_DIR", cache)]));
+  let (ro, _) = mustOk("t06_run", exe, [], None, InheritEnv);
+  if (stripTrailingLf(ro) != "28") panic("t06_run expected 28, got: " + ro)
+}
+
+def checkSdriAndJobsDet(tag: String, toml: String, ops: String, main: String): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir(tag);
+  defer { let _ = removeDirAll(dir); () };
+  let pkg = pathJoin(dir, "p");
+  let src = pathJoin(pkg, "src");
+  let cache = pathJoin(dir, "cache");
+  let _ = mkdirAll(src);
+  writeMust(pathJoin(pkg, "sidra.toml"), toml);
+  writeMust(pathJoin(src, "ops.sdr"), ops);
+  writeMust(pathJoin(src, "main.sdr"), main);
+  let _ = mustOk(tag + "_chk1", sidra, ["check"], Some(pkg), envWith([("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "1")]));
+  let ll1 = pathJoin(pkg, "j1.ll");
+  let _ = mustOk(tag + "_b1", sidra, ["build", "-O2", "--no-cache", "-e", "-o", ll1], Some(pkg), envWith([("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "1")]));
+  writeMust(pathJoin(src, "main.sdr"), main + "\n// Only the importing module changed.\n");
+  let (co, ce) = mustOk(tag + "_chk4", sidra, ["check"], Some(pkg), envWith([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+  if (!strContains(co + ce, "check=sdri_hit dirty_mods=1")) panic(tag + " expected check=sdri_hit dirty_mods=1, got: " + co + ce);
+  let ll4 = pathJoin(pkg, "j4.ll");
+  let _ = mustOk(tag + "_b4", sidra, ["build", "-O2", "-e", "-o", ll4], Some(pkg), envWith([("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+  if (readMust(ll1) != readMust(ll4)) panic(tag + " j1.ll != j4.ll")
+}
+
+def test_list_len_cmp_sdri_and_det(): Void =
+  checkSdriAndJobsDet(
+    "list_len_cmp",
+    "name = \"list_len_cmp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n",
+    "use std.control.len\npub def bit(b: Bool): Int = if (b) 1 else 0\npub def classify(xs: List a): Int = bit(len(xs) == 0) + 2 * bit(1 == len(xs)) + 4 * bit(len(xs) >= 2)\npub def comparisons(xs: List Int): Int = bit(0 != len(xs)) + 2 * bit(len(xs) != 1) + 4 * bit(len(xs) < 1) + 8 * bit(len(xs) <= 1) + 16 * bit(len(xs) > 1) + 32 * bit(2 <= len(xs)) + 64 * bit(1 < len(xs)) + 128 * bit(2 > len(xs)) + 256 * bit(0 >= len(xs))\n",
+    "use ops.{bit, classify, comparisons}\nuse std.str.intToStr\nuse std.control.{len, map, filter}\ndef main(): Void = { printLn(intToStr(classify([1,2])) + \":\" + intToStr(comparisons([1,2]))) }\n"
+  )
+
+def test_rev_append_sdri_and_det(): Void =
+  checkSdriAndJobsDet(
+    "rev_append",
+    "name = \"rev_append\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n",
+    "use std.list.{listAppend, listRev}\npub def direct(xs: List a, ys: List a): List a = listAppend(listRev(xs), ys)\npub def single(xs: List a, ys: List a): List a = { let tmp = listRev(xs); listAppend(tmp, ys) }\n",
+    "use ops.{direct, single}\nuse std.str.intToStr\nuse std.control.foldl\ndef main(): Void = printLn(intToStr(foldl(direct([1,2],[3]), 0, (a,b) -> 10*a+b)) + \":\" + intToStr(foldl(single([4],[5]), 0, (a,b) -> 10*a+b)))\n"
+  )
+
+def test_str_hash_perf_and_cse(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let dir = makeTempDir("str_hash_perf");
+  defer { let _ = removeDirAll(dir); () };
+
+  let hp = pathJoin(dir, "hash_parity.sdr");
+  writeMust(hp, readMust("tests/cases/migrated/str_hash_perf/hash_parity_det_ir.sdr"));
+  let o2Exe = exePath(dir, "hash_o2");
+  let o0Exe = exePath(dir, "hash_o0");
+  let _ = mustOk("sh_b_o2", sidra, ["--release", "--single-cgu", "--no-cache", "--runtime", rt, "-o", o2Exe, hp], None, InheritEnv);
+  let _ = mustOk("sh_b_o0", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", o0Exe, hp], None, InheritEnv);
+  let (o2Out, _) = mustOk("sh_r_o2", o2Exe, [], None, InheritEnv);
+  let (o0Out, _) = mustOk("sh_r_o0", o0Exe, [], None, InheritEnv);
+  if (o2Out != o0Out || stripTrailingLf(o2Out) == "") panic("str_hash_o2_vs_o0 mismatch: " + o2Out + " vs " + o0Out);
+  if (hasNode()) {
+    let jm = pathJoin(dir, "hash.mjs");
+    let _ = mustOk("sh_b_js", sidra, ["--target", "js", "--release", "--no-cache", "-o", jm, hp], None, InheritEnv);
+    let (jo, _) = mustOk("sh_r_js", "node", [jm], None, InheritEnv);
+    if (jo != o2Out) panic("str_hash_native_vs_js mismatch");
+    let ww = pathJoin(dir, "hash.wasm");
+    let wm = pathJoin(dir, "hash.mjs");
+    let _ = mustOk("sh_b_wgc", sidra, ["--target", "wasm-gc", "--release", "--no-cache", "-o", ww, hp], None, InheritEnv);
+    let (wo, _) = mustOk("sh_r_wgc", "node", [wm], None, InheritEnv);
+    if (wo != o2Out) panic("str_hash_native_vs_wasmgc mismatch")
+  };
+
+  let cseSrc = pathJoin(dir, "hash_cse.sdr");
+  writeMust(cseSrc,
+    "use std.hash.hash\n"
+    + "use std.str.intToStr\n"
+    + "use sys.env.{argCount, argAt}\n"
+    + "pub extern \"w0a_hash_other\" def hashOther(s: String): Int = hash(s)\n"
+    + "pub extern \"w0a_hash_cse\" def hashCse(s: String, salt: Int): Int = {\n"
+    + "    let s2 = if (salt > 0) s else s;\n"
+    + "    let h1 = hash(s);\n"
+    + "    let h2 = hash(s2);\n"
+    + "    h1 + h2 + (salt & 15)\n"
+    + "}\n"
+    + "def main(): Void = {\n"
+    + "    let s = if (argCount() > 1) argAt(1) else \"0123456789abcdef\";\n"
+    + "    printLn(intToStr(hashCse(s, argCount()) + (hashOther(s) & 0)))\n"
+    + "}\n"
+  );
+  let rawLl = pathJoin(dir, "hash_cse.ll");
+  let optLl = pathJoin(dir, "hash_cse_opt.ll");
+  let _ = mustOk("sh_cse_ll", sidra, ["-e", "--release", "--no-cache", "-o", rawLl, cseSrc], None, InheritEnv);
+  let _ = mustOk("sh_cse_opt", cc, ["-O2", "-S", "-emit-llvm", "-Wno-override-module", "-x", "ir", rawLl, "-o", optLl], None, InheritEnv);
+  let rawIr = readMust(rawLl);
+  let optIr = readMust(optLl);
+  if (!strContains(rawIr, "ptr nocapture readonly %s") || !strContains(rawIr, "memory(argmem: read)") || !strContains(rawIr, "willreturn") || !strContains(rawIr, "nounwind")) {
+    panic("missing expected attributes on @__sdr_str_hash_len")
+  };
+  let hashFnBody = fnBlockExact(rawIr, "__sdr_str_hash_len");
+  if (!strContains(hashFnBody, "load i64, ptr") || !strContains(hashFnBody, "align 1") || strContains(hashFnBody, "gc_safepoint_slow")) {
+    panic("@__sdr_str_hash_len body attribute/load invariant violated")
+  };
+  let rawHc = fnBlockOf(rawIr, "hashCse");
+  if (countMatches(rawHc, "@__sdr_str_hash_len\\(") != 2) {
+    panic("expected 2 raw calls to @__sdr_str_hash_len in hashCse, got body:\n" + rawHc)
+  };
+  let optBlocks = extractLlvmFnBlocks(optIr);
+  let optHc = match findMap(optBlocks, entry -> match entry {
+    (k, body) -> if (k == "__sdr_fn_hashCse" || k == "w0a_hash_cse") Some(body) else None,
+  }) {
+    Some(b) -> b,
+    None -> panic("missing hashCse/w0a_hash_cse in opt IR"),
+  };
+  if (countMatches(optHc, "@__sdr_str_hash_len\\(") != 1) {
+    panic("expected LLVM -O2 CSE to collapse 2 calls to exactly 1, got body:\n" + optHc)
+  };
+  let cseExe = exePath(dir, "hash_cse");
+  let _ = mustOk("sh_cse_b", sidra, ["--release", "--no-cache", "--runtime", rt, "-o", cseExe, cseSrc], None, InheritEnv);
+  let (co, _) = mustOk("sh_cse_r", cseExe, [], None, InheritEnv);
+  if (stripTrailingLf(co) != "1386302011") panic("str_hash_cse_run expected 1386302011, got: " + co)
+}
+
+def assertVerifyUnknownReason(tag: String, src: String, wantReason: String): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir(tag);
+  defer { let _ = removeDirAll(dir); () };
+  let p = pathJoin(dir, "case.sdr");
+  writeMust(p, src);
+  let (rc, out, err) = runCmd(sidra, ["verify", "--no-project", "--no-cache", "--json", p], None, InheritEnv);
+  if (rc == 0) panic(tag + ": expected non-zero verify exit");
+  match parseJson(out) {
+    Err(e) -> panic(tag + ": bad verify json: " + e + "\nout=" + out + "\nerr=" + err),
+    Ok(doc) -> {
+      match jsonObjGet(doc, "ok") {
+        Some(v) -> match jsonAsBool(v) { Some(false) -> (), _ -> panic(tag + ": expected ok=false") },
+        None -> panic(tag + ": missing ok"),
+      };
+      let obs = match jsonObjGet(doc, "obligations") {
+        Some(v) -> match jsonAsArr(v) { Some(xs) -> xs, None -> panic(tag + ": obligations not array") },
+        None -> panic(tag + ": missing obligations"),
+      };
+      let matched = any(obs, ob -> {
+        let st = match jsonObjGet(ob, "status") { Some(v) -> jsonAsStr(v) ?? "", None -> "" };
+        let rsn = match jsonObjGet(ob, "reason") { Some(v) -> jsonAsStr(v) ?? "", None -> "" };
+        st == "unknown" && rsn == wantReason
+      });
+      if (!matched) panic(tag + ": missing unknown/" + wantReason + " in: " + out)
+    },
+  }
+}
+
+def test_j2_verify_unknown_and_stress800(): Void = {
+  if (!skipVerify()) {
+    assertVerifyUnknownReason(
+      "j2_verify_neg",
+      "use std.result.{Result, Ok, Err}\npub verified def unannotatedTryWhile(xs: Result Int Int, n: Int): Result Int Int = {\n    let i = for (i = 0) { if (i < n) { let _ = xs?; continue(i + 1) } else i };\n    Ok(i)\n}\ndef main(): Void = ()\n",
+      "missing_loop_invariant"
+    );
+    assertVerifyUnknownReason(
+      "j2_unmod_with_inv",
+      "pub verified def h(f: Int -> Bool, n: Int): Int\n    requires n >= 0\n= {\n    for (i = 0)\n        invariant true\n        decreases n - i\n    {\n        if (f(0)) continue(i - 1) else i\n    }\n}\ndef main(): Void = ()\n",
+      "unmodeled_branch_cond"
+    );
+    assertVerifyUnknownReason(
+      "j2_unmod_no_inv",
+      "pub verified def h(f: Int -> Bool, n: Int): Int\n    requires n >= 0\n= {\n    for (i = 0)\n        decreases n - i\n    {\n        if (f(0)) continue(i - 1) else i\n    }\n}\ndef main(): Void = ()\n",
+      "unmodeled_branch_cond"
+    )
+  };
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir("j2_stress800");
+  defer { let _ = removeDirAll(dir); () };
+  let sb = for (k = 0, acc = ["use std.iter.range\ndef f(n: Int): Int = {\n    let s = cell 0;\n    for i in range(1, n + 1) {\n"]) {
+    if (k < 800) {
+      let line = "        if (i == " + intToStr(k + 3) + ") { if (@s > " + intToStr(k) + ") break; s <- @s + 1 } else { if (@s == " + intToStr(k) + ") continue; s <- @s + 2 };\n";
+      continue(k + 1, Cons(line, acc))
+    } else acc
+  };
+  let src = strJoin(listRev(Cons("    };\n    @s\n}\ndef main(): Void = ()\n", sb)), "");
+  let sp = pathJoin(dir, "stress800.sdr");
+  let ll = pathJoin(dir, "stress800.ll");
+  writeMust(sp, src);
+  let t0 = monotonicMs();
+  let _ = mustOk("j2_stress800", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, sp], None, InheritEnv);
+  let dt = monotonicMs() - t0;
+  if (dt >= 5000) panic("floatJumps 800-stmt regression: took " + intToStr(dt) + "ms (limit 5000ms)")
+}
+
+def test_p8_1_fusion_showcase_panics_and_ext_clash(): Void = {
+  assertTrapForbids("p81_panic_div", ["-O2"],
+    "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = { let xs = [1, 2, 0]; forEach(map(xs, x -> 10 / x), y -> printLn(\"G:\" + intToStr(y))) }\n",
+    "G:", "");
+  assertTrapForbids("p81_panic_bounds", ["-O2"],
+    "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = { let arr = arrayNewZeroed(2); arraySet(arr, 0, 10); arraySet(arr, 1, 20); forEach(map([0, 1, 5], i -> arrayGet(arr, i)), y -> printLn(\"G:\" + intToStr(y))) }\n",
+    "G:", "");
+  assertTrapForbids("p81_panic_explicit", ["-O2"],
+    "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = { forEach(map([1, 2, 3], x -> if (x == 2) panic(\"boom\") else x), y -> printLn(\"G:\" + intToStr(y))) }\n",
+    "G:", "");
+
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let dir = makeTempDir("p81_fusion");
+  defer { let _ = removeDirAll(dir); () };
+
+  // Fusion stats + IR + zero-alloc run + optional Lean 4 check
+  let fusionSrc =
+    "use std.control.{Foldable, forEach, foldl, any, all, findMap, map, filter, len}\n"
+    + "use std.list.listRev\n"
+    + "use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}\n"
+    + "use std.map.{Map, mapNew, mapInsert, mapKeys, mapValues}\n"
+    + "use std.option.{Option, Some, None}\n"
+    + "use std.str.intToStr\n"
+    + "use sys.gc.{trim as gcTrim, heapLiveBytes as gcHeapLiveBytes}\n"
+    + "def buildList(n: Int): List Int = for (i = (n - 1), acc = Nil) { if (i >= 0) continue(i - 1, Cons(i, acc)) else acc }\n"
+    + "def testMapKeysPushOut(): Int = { let m: Map Int Int = mapNew(); mapInsert(m, 10, 1); mapInsert(m, 20, 2); let out: Vec Int = vecNew(); forEach(mapKeys(m), k -> vecPush(out, k)); vecLen(out) }\n"
+    + "def testMapKeysForEach(): Int = { let m: Map Int Int = mapNew(); mapInsert(m, 10, 1); mapInsert(m, 20, 2); mapInsert(m, 30, 3); let sum = cell 0; forEach(vecToList(mapKeys(m)), k -> sum <- @sum + k); @sum }\n"
+    + "def testPureMapEffectForEach(xs: List Int): Int = { let acc = cell 0; forEach(map(xs, x -> x * 3 + 1), y -> acc <- @acc + y); @acc }\n"
+    + "def testMapMapSum(xs: List Int): Int = { let ys = map(map(xs, x -> x + 1), y -> y * 2); foldl(ys, 0, (a, b) -> a + b) }\n"
+    + "def testLenFilter(xs: List Int): Int = len(filter(xs, x -> (x & 1) == 0))\n"
+    + "def testLenMap(xs: List Int): Int = len(map(xs, x -> intToStr(x)))\n"
+    + "def testFoldFilterMapEffect(xs: List Int): Int = { let ticks = cell 0; let res = foldl(filter(map(xs, x -> x + 1), y -> y > 2), 0, (acc, z) -> { ticks <- @ticks + 1; acc + z }); res * 100 + @ticks }\n"
+    + "def testAnyAllFindMap(xs: List Int): String = { let a1 = any(map(xs, x -> x * 2), y -> y == 6); let a2 = all(filter(xs, x -> x > 1), y -> y >= 2); let fm = findMap(map(xs, x -> x + 10), y -> if (y == 13) Some(y) else None); let fv = match fm { Some(v) -> v, None -> -1 }; (if (a1) \"1\" else \"0\") + \":\" + (if (a2) \"1\" else \"0\") + \":\" + intToStr(fv) }\n"
+    + "def testAnfSingleUse(xs: List Int): Int = { let tmp = map(xs, x -> x * 5); let sum = cell 0; forEach(tmp, y -> sum <- @sum + y); @sum }\n"
+    + "def testVecMapFilter(): String = { let v: Vec Int = vecNew(); vecPush(v, 1); vecPush(v, 2); vecPush(v, 3); vecPush(v, 4); let ms = foldl(map(vecToList(v), x -> x * 10), 0, (a, b) -> a + b); let fs = foldl(filter(vecToList(v), x -> x >= 3), 0, (a, b) -> a + b); intToStr(ms) + \":\" + intToStr(fs) }\n"
+    + "def makeMappedList(xs: List Int): List Int = map(map(xs, x -> x + 1), y -> y * 10)\n"
+    + "def testListPipeReturn(xs: List Int): String = { let ys = makeMappedList(xs); let n = len(listRev(ys)); let has40 = any(listRev(ys), x -> x == 40); let headVal = match ys { Cons(v, _) -> v, Nil -> -1 }; intToStr(n) + \":\" + (if (has40) \"1\" else \"0\") + \":\" + intToStr(headVal) }\n"
+    + "def testZeroAllocPipeline(): String = { let xs = buildList(200); let m: Map Int Int = mapNew(); for (j = 0) { if (j < 50) { mapInsert(m, j, j * 2); continue(j + 1) } }; gcTrim(); let liveBefore = gcHeapLiveBytes(); let total = for (total = 0, r = 0) { if (r < 200) { let s1 = foldl(filter(map(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b); let s2 = len(filter(xs, x -> x < 100)); let s3 = cell 0; forEach(vecToList(mapKeys(m)), k -> s3 <- @s3 + k); continue(total + s1 + s2 + @s3, r + 1) } else total }; let delta = gcHeapLiveBytes() - liveBefore; intToStr(total) + \":\" + (if (delta <= 4096) \"zero_alloc\" else \"grew:\" + intToStr(delta)) }\n"
+    + "def main(): Void = { let xs = [1, 2, 3, 4]; printLn(intToStr(testMapKeysForEach())); printLn(intToStr(testMapKeysPushOut())); printLn(intToStr(testPureMapEffectForEach(xs))); printLn(intToStr(testMapMapSum(xs))); printLn(intToStr(testLenFilter(xs))); printLn(intToStr(testLenMap(xs))); printLn(intToStr(testFoldFilterMapEffect(xs))); printLn(testAnyAllFindMap(xs)); printLn(intToStr(testAnfSingleUse(xs))); printLn(testVecMapFilter()); printLn(testListPipeReturn(xs)); printLn(testZeroAllocPipeline()) }\n";
+  let fSdr = pathJoin(dir, "fusion_ok.sdr");
+  let fLl = pathJoin(dir, "fusion_ok.ll");
+  let fCore = pathJoin(dir, "fusion_ok.sdrcore");
+  let fExe = exePath(dir, "fusion_ok");
+  writeMust(fSdr, fusionSrc);
+  let (fo, fe) = mustOk("p81_stats", sidra, ["-O2", "-e", "--dump-core", fCore, "-o", fLl, fSdr], None, envWith([("SIDRA_FUSION_STATS", "1")]));
+  let stats = fo + fe;
+  if (!strContains(stats, "[sidra-fusion]")) panic("missing [sidra-fusion] stats:\n" + stats);
+  forEach(["vec_to_list", "map_iter", "list_map", "list_filter", "list_len", "foldl", "any_all", "find_map", "list_rev", "anf_let"], k ->
+    assertPosIntAfterKey("p81_fusion", stats, k)
+  );
+  let fIr = readMust(fLl);
+  forEach(["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectForEach", "testLenFilter", "testFoldFilterMapEffect", "makeMappedList", "testZeroAllocPipeline"], nm -> {
+    let body = fnBlockOf(fIr, nm);
+    if (strContains(body, "vecToList") || strContains(body, "mapKeys") || strContains(body, "Mappable_List_std.control.map") || hasRegex(body, "Filterable_[^(\\s]*List[^(\\s]*std[._]control[._]filter")) {
+      panic(nm + " still contains unfused intermediate stdlib call")
+    }
+  });
+  let _ = mustOk("p81_link", cc, listAppend(ccBaseFlags(), listAppend(["-x", "ir", fLl, "-x", "none", rt], listAppend(ccLinkTail(), ["-o", fExe]))), None, InheritEnv);
+  let (fRun, _) = mustOk("p81_run", fExe, [], None, InheritEnv);
+  let fExp = "60\n2\n34\n28\n2\n4\n1203\n1:1:13\n50\n100:7\n4:1:20\n2285000:zero_alloc";
+  if (stripTrailingLf(fRun) != fExp) panic("p8_1_fusion_ok mismatch:\n" + fRun);
+  maybeLeanCheckCore("p81_fusion", fCore);
+
+  // extLink collision avoidance for $fus$ and $gs$region$ helpers
+  let probeSrc =
+    "use std.control.{map, filter, len}\n"
+    + "use std.str.intToStr\n"
+    + "def sample(xs: List Int): List Int = filter(map(xs, x -> x + 1), x -> x > 1)\n"
+    + "extern \"ordinaryRegion\" def externalValue(): Int\n"
+    + "def main(): Void = { let sink: Cell (List Int) = cell []; sink <- sample([1, 2, 3]); printLn(intToStr(len(sample([1, 2, 3])) + len(@sink) - 3 + externalValue())) }\n";
+  let probeSdr = pathJoin(dir, "probe.sdr");
+  let probeLl = pathJoin(dir, "probe.ll");
+  writeMust(probeSdr, probeSrc);
+  let _ = mustOk("p81_probe", sidra, ["-O2", "--no-cache", "-e", "-o", probeLl, probeSdr], None, InheritEnv);
+  let probeIr = readMust(probeLl);
+  let rxFus = match reCompile("define [^\\n]*@\"(__sdr_fn_sample\\$fus\\$[0-9]+)\"\\(") { Ok(r) -> r, Err(e) -> panic(e) };
+  let rxReg = match reCompile("define [^\\n]*@\"(__sdr_fn_\\$gs\\$region\\$[0-9]+\\$sample\\$fus\\$[0-9]+)\"\\(") { Ok(r) -> r, Err(e) -> panic(e) };
+  let symFus = match reFind(rxFus, probeIr) { Some(m) -> reGroup(m, 1) ?? "", None -> panic("missing sample$fus helper in probe IR") };
+  let symReg = match reFind(rxReg, probeIr) { Some(m) -> reGroup(m, 1) ?? "", None -> panic("missing region clone in probe IR") };
+  forEach([symFus, symReg], sym -> {
+    let cs = pathJoin(dir, "clash.c");
+    let co = pathJoin(dir, "clash.o");
+    let ss = pathJoin(dir, "clash.sdr");
+    let sl = pathJoin(dir, "clash.ll");
+    let ex = exePath(dir, "clash");
+    writeMust(cs, "#include <stdint.h>\nint64_t " + sym + "(void) { return 39; }\n");
+    let replaced = match findSubstr(probeSrc, "\"ordinaryRegion\"") {
+      Some(idx) -> strSlice(probeSrc, 0, idx) + "\"" + sym + "\"" + strSlice(probeSrc, idx + 16, strLen(probeSrc)),
+      None -> panic("missing ordinaryRegion"),
+    };
+    writeMust(ss, replaced);
+    let _ = mustOk("p81_cc", cc, listAppend(ccBaseFlags(), ["-c", cs, "-o", co]), None, InheritEnv);
+    let _ = mustOk("p81_ll", sidra, ["-O2", "--no-cache", "-e", "-o", sl, ss], None, InheritEnv);
+    let ir2 = readMust(sl);
+    if (!strContains(ir2, "declare ") || !strContains(ir2, "@\"" + sym + "\"(")) panic("missing extern declare for " + sym);
+    if (hasRegex(ir2, "define [^\\n]*@\"" + sym + "\"\\(")) panic("synthesized symbol collided with " + sym);
+    let _ = mustOk("p81_cl_lk", cc, listAppend(ccBaseFlags(), listAppend(["-x", "ir", sl, "-x", "none", co, rt], listAppend(ccLinkTail(), ["-o", ex]))), None, InheritEnv);
+    let (ro, _) = mustOk("p81_cl_r", ex, [], None, InheritEnv);
+    if (stripTrailingLf(ro) != "42") panic("p81_extlink_collision expected 42, got: " + ro)
+  })
+}
+
+def test_p8_2_str_fusion_stats_ir_and_c_guards(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let dir = makeTempDir("p82");
+  defer { let _ = removeDirAll(dir); () };
+
+  let coreSrc = "tests/cases/migrated/p8_2_str_fusion/p82_core_o2.sdr";
+  let coreLl = pathJoin(dir, "core.ll");
+  let (_, se) = mustOk("p82_stats", sidra, ["-c", "-e", "-O2", "-o", coreLl, coreSrc], None, envWith([("SIDRA_STR_FUSION_STATS", "1")]));
+  if (!strContains(se, "[sidra-str-fusion]")) panic("missing [sidra-str-fusion] stats: " + se);
+  forEach(["concat_int_fused", "concat_bool_fused", "concat_lit_folded", "standalone_int_fused", "bytes_push_fused"], k ->
+    assertPosIntAfterKey("p82_str_fusion", se, k)
+  );
+  let ll = readMust(coreLl);
+  let fmtBody = fnBlockExact(ll, "__sdr_fmt_i64_tail");
+  if (!strContains(fmtBody, "udiv i64") || !strContains(fmtBody, "urem i64") || strContains(fmtBody, "ptrtoint")) {
+    panic("@__sdr_fmt_i64_tail check failed")
+  };
+  let cf = fnBlockOf(ll, "hotConcatFmt");
+  if (strContains(cf, "@std.str.intToStr") || strContains(cf, "@std.str.boolToStr") || !strContains(cf, "@__sdr_fmt_i64_tail") || !strContains(cf, "!range !")) {
+    panic("hotConcatFmt fusion check failed")
+  };
+  if (countMatches(cf, "@rc_alloc(?:_small|_large)?\\(") != 1) panic("expected 1 alloc in hotConcatFmt");
+  let sc = fnBlockOf(ll, "hotStrConcatFn");
+  if (strContains(sc, "@std.str.intToStr") || !strContains(sc, "@__sdr_fmt_i64_tail")) panic("hotStrConcatFn fusion check failed");
+  let fold = fnBlockOf(ll, "hotConstFold");
+  if (strContains(fold, "@__sdr_fmt_i64_tail") || strContains(fold, "@rc_alloc")) panic("hotConstFold should have 0 allocs");
+  if (!strContains(ll, "k=42,neg=-7,min=-9223372036854775808,i32=-2147483648,b=true,false")) panic("missing folded .rodata string");
+  let st = fnBlockOf(ll, "hotStandalone");
+  if (strContains(st, "@std.str.intToStr") || !strContains(st, "@__sdr_fmt_i64_tail")) panic("hotStandalone fusion check failed");
+  let bpb = fnBlockOf(ll, "hotBytesPushBuilder");
+  if (strContains(bpb, "bytesPushInt") || strContains(bpb, "@rc_alloc") || !strContains(bpb, "@__sdr_fmt_i64_tail") || !strContains(bpb, "std.bytes.bytesPushStr")) {
+    panic("hotBytesPushBuilder fusion check failed")
+  };
+  let bpr = fnBlockOf(ll, "hotBytesPushReserve");
+  if (countMatches(bpr, "call[^\\n]*(?:ensureExtra|growExtraSlow)\"?\\(") != 1 || countMatches(bpr, "call[^\\n]*bytesPushStr\"?\\(") != 4) {
+    panic("hotBytesPushReserve expected 1 pre-reserve + 4 pushes")
+  };
+  let bpe = fnBlockOf(ll, "hotBytesPushExactIntReserve");
+  if (!strContains(bpe, "@__sdr_fmt_i64_tail") || strContains(bpe, "bytesPushInt") || countMatches(bpe, "call[^\\n]*bytesPushStr\"?\\(") != 3) {
+    panic("hotBytesPushExactIntReserve fusion check failed")
+  };
+  let bps = fnBlockOf(ll, "hotBytesPushSingleIntExact");
+  if (!strContains(bps, "@__sdr_fmt_i64_tail") || strContains(bps, "bytesPushInt") || countMatches(bps, "call[^\\n]*bytesPushStr\"?\\(") != 1 || countMatches(bps, "@rc_alloc(?:_small|_large)?\\(") != 1) {
+    panic("hotBytesPushSingleIntExact fusion check failed")
+  };
+  let scoped = fnBlockOf(ll, "hotScopedFmt");
+  if (!strContains(scoped, "@__sdr_fmt_i64_tail") || !strContains(scoped, "llvm.launder.invariant.group")) panic("hotScopedFmt check failed");
+  let bp = fnBlockOf(ll, "hotBytesPush");
+  if (strContains(bp, "bytesPushInt") || !strContains(bp, "@__sdr_fmt_i64_tail") || !strContains(bp, "std.bytes.bytesPushStr")) panic("hotBytesPush check failed");
+
+  // Debug info (-g -O0)
+  let dbgLl = pathJoin(dir, "core_dbg.ll");
+  let dbgExe = exePath(dir, "core_dbg");
+  let _ = mustOk("p82_dbg_ll", sidra, ["-e", "-g", "-O0", "-o", dbgLl, coreSrc], None, InheritEnv);
+  let _ = mustOk("p82_dbg_lk", cc, listAppend(ccFlagsWithOpt("-O0"), listAppend(["-g", "-x", "ir", dbgLl, "-x", "none", rt], listAppend(ccLinkTail(), ["-o", dbgExe]))), None, InheritEnv);
+  let (do_, _) = mustOk("p82_dbg_r", dbgExe, [], None, InheritEnv);
+  if (!strContains(do_, "k=42,neg=-7,min=-9223372036854775808,i32=-2147483648,b=true,false")) panic("p82_debug_info_e2e mismatch:\n" + do_);
+
+  // Panic order: RHS panic must observe unmodified buffer len=0 (printed to stdout)
+  assertTrapForbids("p82_panic_order", ["-O2"],
+    "use std.str.intToStr\nuse std.bytes.{bytesNew, bytesLen, bytesPushStr}\ndef failRight(bLen: Int): String = { printLn(\"before_panic_len=\" + intToStr(bLen)); panic(\"rhs_boom\") }\ndef main(): Void = { let b = bytesNew(); bytesPushStr(b, \"prefix:\" + intToStr(bytesLen(b)) + \":\" + failRight(bytesLen(b))) }\n",
+    "", "before_panic_len=0");
+
+  // Extern-shadowed intToStr / bytesPushStr under --no-project
+  let shC = pathJoin(dir, "sh.c");
+  let shSdr = pathJoin(dir, "sh.sdr");
+  let shLl = pathJoin(dir, "sh.ll");
+  let shExe = exePath(dir, "sh");
+  writeMust(shC,
+    "#include <stdio.h>\n#include <string.h>\n"
+    + "const char *p82_ext_int_to_str(long long n) { return n == 0 ? \"EXT_Z\" : \"EXT_N\"; }\n"
+    + "static char g_ext_buf[256]; static size_t g_ext_len = 0;\n"
+    + "void p82_ext_push_str(long long h, const char *s) { (void)h; size_t sl = strlen(s); if (g_ext_len + sl + 2 < sizeof(g_ext_buf)) { g_ext_buf[g_ext_len++] = '<'; memcpy(g_ext_buf + g_ext_len, s, sl); g_ext_len += sl; g_ext_buf[g_ext_len++] = '>'; g_ext_buf[g_ext_len] = '\\0'; } }\n"
+    + "const char *p82_ext_finish(void) { return g_ext_buf; }\n"
+  );
+  writeMust(shSdr,
+    "extern \"p82_ext_int_to_str\" def intToStr(n: Int): String\n"
+    + "extern \"p82_ext_push_str\" def bytesPushStr(b: Int, s: String): Void\n"
+    + "extern \"p82_ext_finish\" def extFinish(): String\n"
+    + "def main(): Void = { bytesPushStr(1, \"v=\" + intToStr(0) + \":\" + intToStr(42)); printLn(extFinish()) }\n"
+  );
+  let _ = mustOk("p82_sh_ll", sidra, ["--no-project", "-e", "-O2", "-o", shLl, shSdr], None, InheritEnv);
+  if (strContains(readMust(shLl), "@__sdr_fmt_i64_tail")) panic("extern-shadowed intToStr was erroneously fused");
+  let _ = mustOk("p82_sh_lk", cc, listAppend(ccBaseFlags(), listAppend(["-x", "ir", shLl, "-x", "c", shC, "-x", "none", rt], listAppend(ccLinkTail(), ["-o", shExe]))), None, InheritEnv);
+  let (sho, _) = mustOk("p82_sh_r", shExe, [], None, InheritEnv);
+  if (stripTrailingLf(sho) != "<v=EXT_Z:EXT_N>") panic("p82_shadow_ext got: " + sho);
+
+  // Freestanding string concat (zero heap alloc calls)
+  let fsC = pathJoin(dir, "fs.c");
+  let fsSdr = pathJoin(dir, "fs.sdr");
+  let fsLl = pathJoin(dir, "fs.ll");
+  let fsExe = exePath(dir, "fs");
+  writeMust(fsC,
+    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    + "extern int64_t p82_fs_run(int64_t sel);\n"
+    + "void *sdr_scoped_alloc(int64_t n) { return malloc((size_t)(n > 0 ? n : 1)); }\n"
+    + "void sdr_scoped_free(void *p) { free(p); }\n"
+    + "void sdr_scoped_ptr_free(void *p) { free(p); }\n"
+    + "void sdr_div_zero_fail(void) { abort(); }\n"
+    + "void sdr_match_fail(void) { abort(); }\n"
+    + "void sdr_bounds_fail64(int64_t a, int64_t b) { (void)a; (void)b; abort(); }\n"
+    + "void sdr_contract_fail_len(void *p) { (void)p; abort(); }\n"
+    + "void sdr_panic_len(void *p) { (void)p; abort(); }\n"
+    + "int32_t sdr_str_cmp_len(void *a, void *b) { int64_t la = *(int64_t *)a, lb = *(int64_t *)b; if (la != lb) return la < lb ? -1 : 1; return memcmp((char *)a + 8, (char *)b + 8, (size_t)la); }\n"
+    + "int main(void) { printf(\"%lld:%lld\\n\", (long long)p82_fs_run(1), (long long)p82_fs_run(0)); return 0; }\n"
+  );
+  writeMust(fsSdr,
+    "extern \"sdr_scoped_alloc\" def fsScopedAlloc(n: Int): Ptr\n"
+    + "extern \"sdr_scoped_free\" def fsScopedFree(p: Ptr): Void\n"
+    + "pub extern \"p82_fs_run\" def fsRun(sel: Int): Int = { let a = if (sel != 0) \"alpha\" else \"b\"; let b = if (sel != 0) \"omega\" else \"c\"; let s = a + \":\" + b; let s2 = \"v=\" + a + \"#\" + b + \"!\"; let ok = if (sel != 0) s == \"alpha:omega\" && s2 == \"v=alpha#omega!\" else s == \"b:c\" && s2 == \"v=b#c!\"; if (ok) strLen(s) * 100 + strLen(s2) else -1 }\n"
+  );
+  let _ = mustOk("p82_fs_ll", sidra, ["--freestanding", "-O2", "-e", "-o", fsLl, fsSdr], None, InheritEnv);
+  let fsIr = readMust(fsLl);
+  if (strContains(fsIr, "@rc_alloc") || strContains(fsIr, "@gc_alloc")) panic("freestanding concat leaked heap alloc");
+  let _ = mustOk("p82_fs_lk", cc, listAppend(ccBaseFlags(), listAppend(["-x", "ir", fsLl, "-x", "c", fsC], listAppend(ccLinkTail(), ["-o", fsExe]))), None, InheritEnv);
+  let (fso, _) = mustOk("p82_fs_r", fsExe, [], None, InheritEnv);
+  if (stripTrailingLf(fso) != "1114:306") panic("p82_freestanding_str_concat got: " + fso);
+
+  // Symbol collision safe on @__sdr_fmt_i64_tail
+  let scC = pathJoin(dir, "sc.c");
+  let scSdr = pathJoin(dir, "sc.sdr");
+  let scLl = pathJoin(dir, "sc.ll");
+  let scExe = exePath(dir, "sc");
+  writeMust(scC, "#include <stdint.h>\nint64_t __sdr_fmt_i64_tail(int64_t x) { return x + 100; }\n");
+  writeMust(scSdr,
+    "use std.str.intToStr\nextern \"__sdr_fmt_i64_tail\" def extHelper(x: Int): Int\ndef noInline(x: Int): Int = { let c = cell x; @c }\ndef main(): Void = { let r = extHelper(noInline(23)); printLn(\"ext=\" + intToStr(r) + \",num=\" + intToStr(noInline(-42))) }\n"
+  );
+  let _ = mustOk("p82_sc_ll", sidra, ["-e", "-O2", "-o", scLl, scSdr], None, InheritEnv);
+  if (!hasRegex(readMust(scLl), "@\"?__sdr_fmt_i64_tail\\$[0-9]+\"?")) panic("missing collision-avoided @__sdr_fmt_i64_tail$N helper");
+  let _ = mustOk("p82_sc_lk", cc, listAppend(ccBaseFlags(), listAppend(["-x", "ir", scLl, "-x", "c", scC, "-x", "none", rt], listAppend(ccLinkTail(), ["-o", scExe]))), None, InheritEnv);
+  let (sco, _) = mustOk("p82_sc_r", scExe, [], None, InheritEnv);
+  if (stripTrailingLf(sco) != "ext=123,num=-42") panic("p82_sym_col got: " + sco)
+}
+
+def test_p8_5_cpr_panics_freestanding_and_order(): Void = {
+  assertTrapForbids("p85_panic_right", ["-O2"],
+    "use std.str.intToStr\ndef panicRight(xs: List Int): Int = match xs { Nil -> panic(\"base-boom\"), Cons(h, t) -> panicRight(t) + { printLn(\"SHOULD_NOT_RUN_R:\" + intToStr(h)); h }, }\ndef main(): Void = printLn(intToStr(panicRight([1, 2])))\n",
+    "SHOULD_NOT_RUN_R:", "");
+  assertTrapForbids("p85_guard_rhs_panic", ["-O2"],
+    "use std.str.intToStr\ndef panicBeforeGuardTrap(xs: List Int): Int = match xs { Nil -> panic(\"base-boom-before-guard\"), Cons(h, t) -> panicBeforeGuardTrap(t) + (match h { n if ({ printLn(\"SHOULD_NOT_RUN_GUARD:\" + intToStr(n)); n > 0 }) -> 1, _ -> 2 }), }\ndef main(): Void = printLn(intToStr(panicBeforeGuardTrap([-1])))\n",
+    "SHOULD_NOT_RUN_GUARD:", "base-boom-before-guard");
+
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let dir = makeTempDir("p85");
+  defer { let _ = removeDirAll(dir); () };
+
+  // Freestanding custom sdr_str_cmp_len evaluation order
+  let fsC = pathJoin(dir, "fs.c");
+  let fsSdr = pathJoin(dir, "fs.sdr");
+  let fsLl0 = pathJoin(dir, "fs0.ll");
+  let fsLl2 = pathJoin(dir, "fs2.ll");
+  let fsCore = pathJoin(dir, "fs2.sdrcore");
+  let fsExe0 = exePath(dir, "fs0");
+  let fsExe2 = exePath(dir, "fs2");
+  writeMust(fsC, "#include <stdio.h>\n#include <stdint.h>\nextern int64_t p85_free_str_probe(void);\nint main(void) { printf(\"%lld\\n\", (long long)p85_free_str_probe()); return 0; }\n");
+  writeMust(fsSdr,
+    "extern \"memcmp\" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32\n"
+    + "pub extern \"keep_memcmp\" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)\n"
+    + "pub extern \"sdr_str_cmp_len\" def cmp(a: Ptr, b: Ptr): Int32 = { let tr: Cell Int = __rtGlobal(\"p85_free_trace\"); tr <- @tr * 10 + 2; 1i32 }\n"
+    + "def recMatchStr(n: Int, s: String): Int = if (n <= 0) { let tr: Cell Int = __rtGlobal(\"p85_free_trace\"); tr <- @tr * 10 + 1; 0 } else recMatchStr(n - 1, s) + (match s { \"a\" -> 1, _ -> 0 })\n"
+    + "def recEqStr(n: Int, s: String): Int = if (n <= 0) { let tr: Cell Int = __rtGlobal(\"p85_free_trace\"); tr <- @tr * 10 + 1; 0 } else recEqStr(n - 1, s) + (if (s == \"a\") 1 else 0)\n"
+    + "pub extern \"p85_free_str_probe\" def runProbe(): Int = { let tr: Cell Int = __rtGlobal(\"p85_free_trace\"); tr <- 0; let r1 = recMatchStr(2, \"b\"); let t1 = @tr; tr <- 0; let r2 = recEqStr(2, \"b\"); let t2 = @tr; r1 * 1000000 + r2 * 100000 + t1 * 1000 + t2 }\n"
+  );
+  let _ = mustOk("p85_fs_ll0", sidra, ["--freestanding", "--no-cache", "-O0", "-e", "-o", fsLl0, fsSdr], None, InheritEnv);
+  let _ = mustOk("p85_fs_ll2", sidra, ["--freestanding", "--no-cache", "-O2", "--dump-core", fsCore, "-e", "-o", fsLl2, fsSdr], None, InheritEnv);
+  let fc = readMust(fsCore);
+  if (strContains(fc, "recMatchStr$acc$") || strContains(fc, "recEqStr$acc$")) panic("freestanding string match/cmp rewritten to $acc$");
+  let _ = mustOk("p85_fs_lk0", cc, listAppend(ccFlagsWithOpt("-O0"), listAppend([fsC, "-x", "ir", fsLl0, "-x", "none"], listAppend(ccLinkTail(), ["-o", fsExe0]))), None, InheritEnv);
+  let _ = mustOk("p85_fs_lk2", cc, listAppend(ccBaseFlags(), listAppend([fsC, "-x", "ir", fsLl2, "-x", "none"], listAppend(ccLinkTail(), ["-o", fsExe2]))), None, InheritEnv);
+  let (o0, _) = mustOk("p85_fs_r0", fsExe0, [], None, InheritEnv);
+  let (o2, _) = mustOk("p85_fs_r2", fsExe2, [], None, InheritEnv);
+  if (o0 != o2 || stripTrailingLf(o2) != "122122") panic("p85_free_str mismatch: o0=" + o0 + " o2=" + o2);
+
+  // Native custom `pub extern "memcmp"` evaluation order preservation
+  let sp = pathJoin(dir, "memcmp.sdr");
+  let ll = pathJoin(dir, "memcmp.ll");
+  let core = pathJoin(dir, "memcmp.sdrcore");
+  let exe = exePath(dir, "memcmp");
+  writeMust(sp,
+    "use std.str.intToStr\nuse sys.ffi.byteAt\n"
+    + "def gProbe: Cell Bool = cell false\ndef gTrace: Cell Int = cell 0\n"
+    + "pub extern \"memcmp\" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = {\n"
+    + "    if (@gProbe) { gTrace <- @gTrace * 10 + 2 };\n"
+    + "    for (i = 0, diff = 0i32) {\n"
+    + "        if (i < n && diff == 0i32) { let ba = byteAt(a, i); let bb = byteAt(b, i); let diff = if (ba != bb) (if (ba < bb) -1i32 else 1i32) else diff; continue(i + 1, diff) } else diff\n"
+    + "    }\n}\n"
+    + "def cmpOrderRec(n: Int, s: String, t: String): Int = if (n <= 0) { gTrace <- @gTrace * 10 + 1; 0 } else cmpOrderRec(n - 1, s, t) + (if (s < t) 1 else 0)\n"
+    + "def main(): Void = { gTrace <- 0; gProbe <- true; let r = cmpOrderRec(2, \"ab\", \"ac\"); gProbe <- false; printLn(intToStr(r) + \":\" + intToStr(@gTrace)) }\n"
+  );
+  let _ = mustOk("p85_mc_ll", sidra, ["-O2", "--no-cache", "--dump-core", core, "-e", "-o", ll, sp], None, InheritEnv);
+  if (strContains(readMust(core), "cmpOrderRec$acc$")) panic("cmpOrderRec was rewritten to $acc$ under custom memcmp");
+  let mcBody = fnBlockOf(readMust(ll), "cmpOrderRec");
+  let posRec = match findSubstr(mcBody, "@__sdr_fn_cmpOrderRec(") { Some(i) -> i, None -> panic("missing recursive call in cmpOrderRec") };
+  let posCmp = match findSubstr(mcBody, "@sdr_str_cmp_len(") { Some(i) -> i, None -> panic("missing sdr_str_cmp_len in cmpOrderRec") };
+  if (!(posRec < posCmp)) panic("expected recursive call before sdr_str_cmp_len in cmpOrderRec");
+  let _ = mustOk("p85_mc_lk", cc, listAppend(ccFlagsWithOpt("-O0"), listAppend(["-x", "ir", ll, "-x", "none", rt], listAppend(ccLinkTail(), ["-o", exe]))), None, InheritEnv);
+  let (mo, _) = mustOk("p85_mc_r", exe, [], None, InheritEnv);
+  if (stripTrailingLf(mo) != "2:122") panic("p85_native_memcmp expected 2:122, got: " + mo);
+  maybeLeanCheckCore("p85_memcmp", core)
+}
