@@ -94,14 +94,57 @@ def _chunk_list(items: list, chunk_size: int) -> list[list]:
     return [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
 
 
+def _find_anchor_spans(base_text: str, old_s: str) -> list[tuple[int, int]]:
+    """Find literal occurrences of `old_s`, falling back to indent-agnostic line matching."""
+    if not old_s:
+        return []
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        idx = base_text.find(old_s, start)
+        if idx < 0:
+            break
+        spans.append((idx, idx + len(old_s)))
+        start = idx + max(1, len(old_s))
+    if spans:
+        return spans
+    if "\n" not in old_s and not old_s.startswith((" ", "\t")):
+        return []
+    lines = old_s.split("\n")
+    pat_parts: list[str] = []
+    for i, line in enumerate(lines):
+        stripped = line.lstrip(" \t")
+        if i == 0 and not line.startswith((" ", "\t")):
+            pat_parts.append(re.escape(line))
+        elif stripped:
+            pat_parts.append(r"[ \t]*" + re.escape(stripped))
+        else:
+            pat_parts.append(r"[ \t]*")
+    pat = "\n".join(pat_parts)
+    return [(m.start(), m.end()) for m in re.finditer(pat, base_text)]
+
+
+def _anchor_count(base_text: str, old_s: str) -> int:
+    return len(_find_anchor_spans(base_text, old_s))
+
+
+def _replace_anchor_once(base_text: str, old_s: str, new_s: str, label: str = "anchor") -> str:
+    spans = _find_anchor_spans(base_text, old_s)
+    assert len(spans) >= 1, f"mutant anchor not found for {label}"
+    s0, e0 = spans[0]
+    return base_text[:s0] + new_s + base_text[e0:]
+
+
 def _make_batch_mutation(path: Path, base_text: str, old_s: str, new_s: str, label: str) -> dict:
     """Build an in-memory `replacements` (exact single match) or `overlays` (first-match) spec."""
-    cnt = base_text.count(old_s)
-    assert cnt >= 1, f"mutant anchor not found for {label}"
+    spans = _find_anchor_spans(base_text, old_s)
+    assert len(spans) >= 1, f"mutant anchor not found for {label}"
     p_str = str(path)
-    if cnt == 1:
-        return {"replacements": [{"path": p_str, "old": old_s, "new": new_s}]}
-    return {"overlays": [{"path": p_str, "content": base_text.replace(old_s, new_s, 1)}]}
+    s0, e0 = spans[0]
+    if len(spans) == 1:
+        matched_old = base_text[s0:e0]
+        return {"replacements": [{"path": p_str, "old": matched_old, "new": new_s}]}
+    return {"overlays": [{"path": p_str, "content": base_text[:s0] + new_s + base_text[e0:]}]}
 
 
 def _proto_priority_fn_field(base_text: str, old_s: str) -> dict:
@@ -110,9 +153,10 @@ def _proto_priority_fn_field(base_text: str, old_s: str) -> dict:
     Used as an inductive-step action-ordering hint (`--protocol --induction --fn ...`) so the
     mutated action is checked first while still checking all remaining actions if it passes.
     """
-    idx = base_text.find(old_s)
-    if idx < 0:
+    spans = _find_anchor_spans(base_text, old_s)
+    if not spans:
         return {}
+    idx = spans[0][0]
     matches = list(re.finditer(r"^\s*(?:pub\s+)?(?:verified\s+)?def\s+([A-Za-z0-9_]+)\s*\(", base_text[:idx], re.M))
     if matches and matches[-1].group(1).startswith("protocolStep_"):
         return {"fn": [matches[-1].group(1)]}
@@ -1607,14 +1651,14 @@ def _submit_d1_tasks(
             if msrc is None:
                 msrc = mpath.read_text(encoding="utf-8")
                 base_cache[mpath] = msrc
-            assert msrc.count(old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
+            assert _anchor_count(msrc, old_s) == 1, f"w2a mutant anchor count!=1 for {mname}"
             job = _apply_cli_flags_to_batch_job(
                 {
                     "id": mname,
                     "file": str(mpath),
                     "no_cache": True,
                     "src_root": str(repo_root),
-                    "replacements": [{"path": str(mpath), "old": old_s, "new": new_s}],
+                    **_make_batch_mutation(mpath, msrc, old_s, new_s, mname),
                 },
                 mflags,
             )
@@ -1646,8 +1690,8 @@ def _submit_d1_tasks(
         ("state_slot_last_stop", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },", "ScsBlockLast -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },"),
         ("state_slot_barrier_tail", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: false, scpInStateScope: true },", "ScsScopeBarrier -> StateChildPolicy { scpPropagatesTail: true, scpInStateScope: true },"),
     ]:
-        assert state_src.count(old) == 1, f"anchor count!=1 for {label}"
-        inline_pre_mutants.append((label, state_src.replace(old, new, 1)))
+        assert _anchor_count(state_src, old) == 1, f"anchor count!=1 for {label}"
+        inline_pre_mutants.append((label, _replace_anchor_once(state_src, old, new, label)))
 
     loops_src = (repo_root / "src/core/facts/loops.sdr").read_text(encoding="utf-8")
     loops_bound_block = loops_src[loops_src.index("pub data InitBoundRole {"):loops_src.index("def findLenOwnerArrId(")]
@@ -1656,8 +1700,8 @@ def _submit_d1_tasks(
         ("dec_rel_ignores_len_id", "if (srcLenId < 0 || dstLenId < 0 || srcLenId != dstLenId || off < 0) false", "if (srcLenId < 0 || dstLenId < 0 || off < 0) false"),
         ("dec_rel_ignores_step_safe", "IbrDecParam -> if (stepSafe && step >= 1) IbtUpperOnly else IbtNone,", "IbrDecParam -> if (step >= 1) IbtUpperOnly else IbtNone,"),
     ]:
-        assert loops_bound_block.count(old) == 1, f"anchor count!=1 for {label}"
-        inline_pre_mutants.append((label, loops_bound_block.replace(old, new, 1)))
+        assert _anchor_count(loops_bound_block, old) == 1, f"anchor count!=1 for {label}"
+        inline_pre_mutants.append((label, _replace_anchor_once(loops_bound_block, old, new, label)))
 
     solver_src = (repo_root / "src/verify/solver.sdr").read_text(encoding="utf-8")
     entry_block = solver_src[solver_src.index("pub data LoopEntryEdgeAction {"):solver_src.index("pub data JoinIncoming {")]
@@ -1672,8 +1716,8 @@ def _submit_d1_tasks(
         ("container_merge_ignores_vec_len", "let lenAct = if (!hasLen || lenAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let lenAct = if (!hasLen || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
         ("container_merge_ignores_map_dom", "let domAct = if (!hasDom || domAgrees) JsmaKeepCommon else JsmaHavocApprox;", "let domAct = if (!hasDom || memAgrees) JsmaKeepCommon else JsmaHavocApprox;"),
     ]:
-        assert entry_block.count(old) == 1, f"anchor count!=1 for {label}"
-        inline_pre_mutants.append((label, entry_block.replace(old, new, 1)))
+        assert _anchor_count(entry_block, old) == 1, f"anchor count!=1 for {label}"
+        inline_pre_mutants.append((label, _replace_anchor_once(entry_block, old, new, label)))
 
     for idx, chunk in enumerate(_chunk_list(inline_pre_mutants, 13), start=1):
         futs.append(pool.submit(_d1_run_inline_mutant_batch, chunk, name=f"d1_inline_muts:pre_{idx}", weight=9))
@@ -4211,8 +4255,8 @@ def _submit_d1_rc_w1_w3(
             ),
             (
                 "p1_global_emit_composed_mismatches_core",
-                "    requires (hasExportsOrCbs ==> coreHasConc)\n        && (hasExportsOrCbs ==> !hasActiveMtMap)",
-                "    requires (hasExportsOrCbs ==> !hasActiveMtMap)",
+                "  requires(hasExportsOrCbs ==> coreHasConc)\n  && (hasExportsOrCbs ==> !hasActiveMtMap)",
+                "  requires(hasExportsOrCbs ==> !hasActiveMtMap)",
                 "rcGlobalEmitShouldPromoteMt",
             ),
             (
@@ -4423,14 +4467,14 @@ def _submit_d1_rc_w1_w3(
             ),
             (
                 "w2a_par_slice_unclamped_hi",
-                "        let hi = if (rawHi > nFns) nFns else rawHi;",
-                "        let hi = rawHi;",
+                "    let hi = if (rawHi > nFns) nFns else rawHi;",
+                "    let hi = rawHi;",
                 "parCodegenChunkSlice",
             ),
             (
                 "w2a_par_slice_resets_nonempty_to_first_chunk",
-                "    else {\n        let rawHi = rawLo + chunkSz;\n        let hi = if (rawHi > nFns) nFns else rawHi;\n        (rawLo, hi)\n    }",
-                "    else {\n        let hi = if (chunkSz > nFns) nFns else chunkSz;\n        (0, hi)\n    }",
+                "  else {\n    let rawHi = rawLo + chunkSz;\n    let hi = if (rawHi > nFns) nFns else rawHi;\n    (rawLo, hi)\n  }",
+                "  else {\n    let hi = if (chunkSz > nFns) nFns else chunkSz;\n    (0, hi)\n  }",
                 "parCodegenChunkSlice",
             ),
             (
@@ -4441,13 +4485,13 @@ def _submit_d1_rc_w1_w3(
             ),
             (
                 "w2a_par_plan_always_sequential",
-                "          (true, effW0, chunkSz)",
-                "          (false, 1, 64)",
+                "      (true, effW0, chunkSz)",
+                "      (false, 1, 64)",
                 "parCodegenPlan",
             ),
         ]
         for mname, old_s, _new_s, _fn_nm in par_k_mutants:
-            assert par_k_base.count(old_s) == 1, f"Wave 2A par_kernel mutant anchor not unique ({par_k_base.count(old_s)}): {mname}"
+            assert _anchor_count(par_k_base, old_s) == 1, f"Wave 2A par_kernel mutant anchor not unique ({_anchor_count(par_k_base, old_s)}): {mname}"
         track_a_all = (
             [(purity_k_path, purity_k_base, m, o, n, f) for m, o, n, f in purity_k_mutants]
             + [(fusion_k_path, fusion_k_base, m, o, n, f) for m, o, n, f in fusion_k_mutants]
@@ -5084,43 +5128,43 @@ def _submit_d1_rc_w1_w3(
         w2b_ground_mutants = [
             (
                 "w2b_fixed_leaf_accepts_fresh",
-                "    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
-                "    TyFresh(_) -> true,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "  TyFresh(_) -> false,\n  TyVar(_) -> false,\n  TyComp(_, _) -> false,",
+                "  TyFresh(_) -> true,\n  TyVar(_) -> false,\n  TyComp(_, _) -> false,",
                 "tyIsZonkFixedLeaf",
             ),
             (
                 "w2b_fixed_leaf_accepts_mode",
-                "    TyVoid -> true,\n    TyCon(c) -> c != \"$Mode\",\n    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
-                "    TyVoid -> true,\n    TyCon(_) -> true,\n    TyFresh(_) -> false,\n    TyVar(_) -> false,\n    TyComp(_, _) -> false,",
+                "  TyVoid -> true,\n  TyCon(c) -> c != \"$Mode\",\n  TyFresh(_) -> false,\n  TyVar(_) -> false,\n  TyComp(_, _) -> false,",
+                "  TyVoid -> true,\n  TyCon(_) -> true,\n  TyFresh(_) -> false,\n  TyVar(_) -> false,\n  TyComp(_, _) -> false,",
                 "tyIsZonkFixedLeaf",
             ),
             (
                 "w2b_fixed_point_skips_comp_arg",
-                "    TyComp(f, a) ->\n        tyIsZonkFixedLeaf(f) && tyIsZonkFixedC1(a),",
-                "    TyComp(f, _) ->\n        tyIsZonkFixedLeaf(f),",
+                "  TyComp(f, a) ->\n    tyIsZonkFixedLeaf(f) && tyIsZonkFixedC1(a),",
+                "  TyComp(f, _) ->\n    tyIsZonkFixedLeaf(f),",
                 "tyIsZonkFixedPoint",
             ),
             (
                 "w2b_ground_unbind_leaves_ground_true",
-                "    TgaUnbind -> (false, false),",
-                "    TgaUnbind -> (false, true),",
+                "  TgaUnbind -> (false, false),",
+                "  TgaUnbind -> (false, true),",
                 "tySubstGroundSlotStep",
             ),
             (
                 "w2b_ground_bind_ignores_val_ground",
-                "    TgaBind(vg) -> (true, vg),",
-                "    TgaBind(_) -> (true, true),",
+                "  TgaBind(vg) -> (true, vg),",
+                "  TgaBind(_) -> (true, true),",
                 "tySubstGroundSlotStep",
             ),
             (
                 "w2b_ground_restore_keeps_stale_ground",
-                "        if (hp) (true, pvg)",
-                "        if (hp) (true, curGround)",
+                "    if (hp) (true, pvg)",
+                "    if (hp) (true, curGround)",
                 "tySubstGroundSlotStep",
             ),
         ]
         for mname, old_s, _new_s, _fn_nm in w2b_ground_mutants:
-            assert unify_base.count(old_s) == 1, f"Wave 2B unify mutant anchor not unique ({unify_base.count(old_s)}): {mname}"
+            assert _anchor_count(unify_base, old_s) == 1, f"Wave 2B unify mutant anchor not unique ({_anchor_count(unify_base, old_s)}): {mname}"
         pool.submit(
             _run_track_a_kernel_mutant_batch,
             [(unify_path, unify_base, m, o, n, f) for m, o, n, f in w2b_ground_mutants],
@@ -5880,7 +5924,7 @@ def _run_d1_rc_w6(sidra: str, repo_root: Path, z3_bin: str) -> None:
     old_quiesce_line = "= if (dropDraining) WqsDeferReentry"
     assert old_quiesce_line in rt_src, "missing rcWorkerQuiesceStep body in runtime/src/rc_types/kernel.sdr"
     old_nonheap_line = "= cls >= rcClassImmortal()"
-    assert rt_src.count(old_nonheap_line) == 1, "missing unique rcClassIsNonHeap body in runtime/src/rc_types/kernel.sdr"
+    assert _anchor_count(rt_src, old_nonheap_line) == 1, "missing unique rcClassIsNonHeap body in runtime/src/rc_types/kernel.sdr"
 
     simple_muts = [
         ("prepub_mt", "rcStepMarkImmortalPrePublish", old_line, "= if (rc != 0) (0, true) else (0, false)", False),
@@ -6112,7 +6156,7 @@ def _submit_d1_rc_region_v2(
         def _run_region_kernel_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
             jobs = []
             for mname, old_s, new_s, fn_nm in items:
-                assert rt_src.count(old_s) == 1, f"RcRegionV2 kernel mutant anchor count!=1 for {mname}"
+                assert _anchor_count(rt_src, old_s) == 1, f"RcRegionV2 kernel mutant anchor count!=1 for {mname}"
                 jobs.append({
                     "id": mname,
                     "file": str(rt_kernel_path),
@@ -6120,7 +6164,7 @@ def _submit_d1_rc_region_v2(
                     "no_project": True,
                     "no_cache": True,
                     "fn": [fn_nm],
-                    "replacements": [{"path": str(rt_kernel_path), "old": old_s, "new": new_s}],
+                    **_make_batch_mutation(rt_kernel_path, rt_src, old_s, new_s, mname),
                 })
             res = _run_verify_batch(sidra, z3_bin, jobs)
             for mname, _old_s, _new_s, fn_nm in items:
@@ -6204,7 +6248,7 @@ def _submit_d1_rc_region_v2(
         def _run_region_proto_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
             jobs = []
             for mname, old_s, new_s, expected_action in items:
-                assert proto_base.count(old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
+                assert _anchor_count(proto_base, old_s) == 1, f"RcRegionV2 protocol mutant anchor count!=1 for {mname}"
                 jobs.append({
                     "id": mname,
                     "file": str(proto_path),
@@ -6215,7 +6259,7 @@ def _submit_d1_rc_region_v2(
                     "induction": True,
                     "no_vacuity": True,
                     "fn": [expected_action],
-                    "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+                    **_make_batch_mutation(proto_path, proto_base, old_s, new_s, mname),
                 })
             res = _run_verify_batch(sidra, z3_bin, jobs)
             for mname, _old_s, _new_s, expected_action in items:
@@ -6370,7 +6414,7 @@ def _submit_d1_rc_scope_demote(
         if run_mutants:
             pf_base = pf_proto_path.read_text(encoding="utf-8")
             for mname, old_s, new_s in pf_proto_mutants:
-                assert pf_base.count(old_s) == 1, f"rc_prog_flags proto mutant anchor count!=1 for {mname}"
+                assert _anchor_count(pf_base, old_s) == 1, f"rc_prog_flags proto mutant anchor count!=1 for {mname}"
                 jobs.append({
                     "id": f"pm:{mname}",
                     "file": str(pf_proto_path),
@@ -6381,7 +6425,7 @@ def _submit_d1_rc_scope_demote(
                     "induction": True,
                     "no_vacuity": True,
                     **_proto_priority_fn_field(pf_base, old_s),
-                    "replacements": [{"path": str(pf_proto_path), "old": old_s, "new": new_s}],
+                    **_make_batch_mutation(pf_proto_path, pf_base, old_s, new_s, mname),
                 })
         res = _run_verify_batch(sidra, z3_bin, jobs)
         for jid, expect_vac in (("no_vac", False), ("vac", True)):
@@ -6855,7 +6899,7 @@ def _submit_d1_rc_scope_demote(
         def _run_sd_k_mut_batch(items: list[tuple[str, str, str, str]]) -> None:
             jobs = []
             for mname, old_s, new_s, target_fn in items:
-                assert k_base.count(old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
+                assert _anchor_count(k_base, old_s) == 1, f"rc_scope_demote kernel mutant anchor count!=1 for {mname}"
                 jobs.append({
                     "id": mname,
                     "file": str(rc_kernel_path),
@@ -6863,7 +6907,7 @@ def _submit_d1_rc_scope_demote(
                     "no_cache": True,
                     "src_root": str(repo_root / "src"),
                     "fn": [target_fn],
-                    "replacements": [{"path": str(rc_kernel_path), "old": old_s, "new": new_s}],
+                    **_make_batch_mutation(rc_kernel_path, k_base, old_s, new_s, mname),
                 })
             res = _run_verify_batch(sidra, z3_bin, jobs)
             for mname, _old_s, _new_s, _target_fn in items:
@@ -7042,7 +7086,7 @@ def _submit_d1_rc_scope_demote(
             ]
             if run_mutants:
                 for mname, old_s, new_s in pp_muts:
-                    assert post_perceus_adt_src.count(old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
+                    assert _anchor_count(post_perceus_adt_src, old_s) == 1, f"pp_adt mutant anchor count!=1 for {mname}"
                     mp = str(td_p / f"pp_{mname}.sdr")
                     jobs.append({
                         "id": f"pp:{mname}",
@@ -7054,7 +7098,7 @@ def _submit_d1_rc_scope_demote(
                         "overlays": [{"path": mp, "content": post_perceus_adt_src.replace(old_s, new_s, 1)}],
                     })
                 for mname, old_s, new_s in dup_muts:
-                    assert dup_param_rel_src.count(old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
+                    assert _anchor_count(dup_param_rel_src, old_s) == 1, f"dup_rel mutant anchor count!=1 for {mname}"
                     mp = str(td_p / f"dup_{mname}.sdr")
                     jobs.append({
                         "id": f"dup:{mname}",
@@ -10624,8 +10668,8 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
 
         _add_ov("control_seeded", "control_seeded.sdr", control_src + seed_tail, {"all": True, "check_wired": True})
         for label, old_snip, new_snip, _fn_pred, _want_kinds in mutants:
-            assert old_snip in control_src, f"mutant {label} target snippet missing from control.sdr"
-            _add_ov(f"cm:{label}", f"control_{label}.sdr", control_src.replace(old_snip, new_snip, 1) + seed_tail, {"all": True})
+            assert _anchor_count(control_src, old_snip) >= 1, f"mutant {label} target snippet missing from control.sdr"
+            _add_ov(f"cm:{label}", f"control_{label}.sdr", _replace_anchor_once(control_src, old_snip, new_snip, label) + seed_tail, {"all": True})
 
         _add_ov(
             "while_inv",
@@ -10778,11 +10822,11 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
                 "equiv": [pair],
             })
         for mname, old_snip, new_snip in append_mutants:
-            assert list_src.count(old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
+            assert _anchor_count(list_src, old_snip) == 1, f"listAppend mutant anchor count!=1 for {mname}"
             _add_ov(
                 f"eq_mut:{mname}",
                 f"list_append_{mname}.sdr",
-                list_src.replace(old_snip, new_snip, 1) + equiv_harness,
+                _replace_anchor_once(list_src, old_snip, new_snip, mname) + equiv_harness,
                 {"bound_adt": 3, "equiv": ["app=spec"]},
             )
 
@@ -19815,8 +19859,8 @@ def test_verify_simd_and_oz_kernels(sidra: str, z3_bin: str, repo_root: Path) ->
             eq_idx = m_eq.start()
             contract_hdr = block[:eq_idx]
             body_part = block[eq_idx:]
-            assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
-            mutated_body = body_part.replace(old_body, new_body, 1)
+            assert _anchor_count(body_part, old_body) >= 1, f"old body not found in {fn_name} body:\n{body_part}"
+            mutated_body = _replace_anchor_once(body_part, old_body, new_body, fn_name)
             assert mutated_body != body_part, f"body mutation was a no-op in {fn_name}"
             mutated = contract_hdr + mutated_body
             assert mutated[:eq_idx] == contract_hdr, f"contract header unexpectedly modified in {fn_name}"
@@ -20448,7 +20492,7 @@ def main(): Void = printLn(f"{probe(0)}")
             }
         ]
         for mname, old_s, new_s, expected_action in proto_mutants:
-            assert proto_base.count(old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
+            assert _anchor_count(proto_base, old_s) == 1, f"protocol mutant anchor count!=1 for {mname}"
             assert old_s != new_s, f"protocol mutant {mname} was a no-op"
             le_jobs.append({
                 "id": f"pm:{mname}",
@@ -20461,7 +20505,7 @@ def main(): Void = printLn(f"{probe(0)}")
                 "induction": True,
                 "no_vacuity": True,
                 "fn": [expected_action],
-                "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+                **_make_batch_mutation(proto_path, proto_base, old_s, new_s, mname),
             })
         le_res = _run_verify_batch(sidra, z3_bin, le_jobs)
         ec_pp, dp_pos = le_res["proto_pos"]
@@ -20495,11 +20539,13 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
 
     def make_mutant(prod_src: str, fn_name: str, old_body: str, new_body: str, prefix: str = "") -> str:
         block = extract_prod_fn(prod_src, fn_name)
-        eq_idx = block.index("\n= ")
+        m_eq = re.search(r"\n[ \t]*= ", block)
+        assert m_eq is not None, f"body separator not found in {fn_name}:\n{block}"
+        eq_idx = m_eq.start()
         contract_hdr = block[:eq_idx]
         body_part = block[eq_idx:]
-        assert old_body in body_part, f"old body not found in {fn_name} body:\n{body_part}"
-        mutated_body = body_part.replace(old_body, new_body, 1)
+        assert _anchor_count(body_part, old_body) >= 1, f"old body not found in {fn_name} body:\n{body_part}"
+        mutated_body = _replace_anchor_once(body_part, old_body, new_body, fn_name)
         assert mutated_body != body_part, f"body mutation was a no-op in {fn_name}"
         mutated = contract_hdr + mutated_body
         assert mutated[:eq_idx] == contract_hdr, f"contract header unexpectedly modified in {fn_name}"
@@ -20633,7 +20679,7 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
             }
         ]
         for pm_name, old_s, new_s, expected_action in proto_mutants:
-            assert proto_src.count(old_s) == 1, f"anchor count != 1 for {pm_name}"
+            assert _anchor_count(proto_src, old_s) == 1, f"anchor count != 1 for {pm_name}"
             fw_p_jobs.append({
                 "id": f"pm:{pm_name}",
                 "file": str(proto_path),
@@ -20644,7 +20690,7 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
                 "no_vacuity": True,
                 "timeout": 30000,
                 "fn": [expected_action],
-                "replacements": [{"path": str(proto_path), "old": old_s, "new": new_s}],
+                **_make_batch_mutation(proto_path, proto_src, old_s, new_s, pm_name),
             })
         fw_p_res = _run_verify_batch(sidra, z3_bin, fw_p_jobs)
         ec_pr, d_proto = fw_p_res["proto_pos"]
@@ -21123,7 +21169,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
                 "overlays": [{"path": bp, "content": base_src}],
             })
             for mname, fn_name, old_s, new_s in muts:
-                cnt = base_src.count(old_s)
+                cnt = _anchor_count(base_src, old_s)
                 assert cnt == 1, f"Wave 4 mutant anchor {mname!r} matched {cnt} times in {gname}"
                 mp = str(tmp / f"{gname}_mut_{mname}.sdr")
                 jobs.append({
@@ -21132,7 +21178,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
                     "no_project": True,
                     "no_cache": True,
                     "fn": [fn_name],
-                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
                 })
                 expected_muts.append((f"mut:{gname}:{mname}", fn_name))
 

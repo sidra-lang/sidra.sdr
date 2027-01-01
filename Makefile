@@ -115,7 +115,7 @@ endif
 HOST_SIDRA  ?= $(shell if [ -x "$(PREFIX)/bin/sidra$(EXE_EXT)" ]; then echo "$(PREFIX)/bin/sidra$(EXE_EXT)"; elif command -v sidra >/dev/null 2>&1; then command -v sidra; else echo "$(STAGE0)"; fi)
 DEV_RUNTIME ?= $(if $(wildcard $(RUNTIME_LIB)),$(RUNTIME_LIB),$(if $(wildcard $(PREFIX)/lib/libsidra_runtime.a),$(PREFIX)/lib/libsidra_runtime.a,$(STAGE0_RUNTIME)))
 
-.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install install-fast test test-compiletest test-sanitizers verify-core clean
+.PHONY: all dev runtime runtime-ios runtime-ios-sim stdlib-bundle stdlib-sdri-bundle check-docs fmt fmt-check stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install install-fast test test-compiletest test-sanitizers verify-core clean
 
 all: stage2
 
@@ -229,6 +229,12 @@ stdlib-sdri-bundle:
 
 check-docs:
 	$(PYTHON) scripts/check_agent_docs.py
+
+fmt: dev
+	$(PYTHON) scripts/check_fmt.py --write --sidra $(BUILD_DIR)/sidra$(EXE_EXT)
+
+fmt-check:
+	$(PYTHON) scripts/check_fmt.py
 
 stage0: | $(BUILD_DIR)
 	$(STAGE0_CHECK_CMD)
