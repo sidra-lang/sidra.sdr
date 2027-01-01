@@ -1437,13 +1437,20 @@ cat > "$TMP_DIR/w3_stdin_timeout/hang.sdr" <<'EOF'
 // @expect-stdout: never
 def main(): Void = ()
 EOF
+T_TIMEOUT_START="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
 if run_ct --dir "$TMP_DIR/w3_stdin_timeout" --timeout 1 --compiler "$TMP_DIR/fake_eval_hold_pipe.sh" --runtime "$ABS_RT" > "$TMP_DIR/w3_stdin_timeout.out" 2>&1; then
     echo "FAIL [w3_stdin_timeout]: expected timeout when descendant holds stdout/stderr pipe open" >&2
     cat "$TMP_DIR/w3_stdin_timeout.out" >&2
     exit 1
 fi
-grep -Fq "timeout" "$TMP_DIR/w3_stdin_timeout.out"
-echo "PASS [w3_stdin_timeout]: shared deadline kills & times out when descendant inherits pipes"
+T_TIMEOUT_END="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
+T_TIMEOUT_MS=$((T_TIMEOUT_END - T_TIMEOUT_START))
+grep -Fq "FAIL [eval:timeout]" "$TMP_DIR/w3_stdin_timeout.out"
+if [ "$T_TIMEOUT_MS" -ge 15000 ]; then
+    echo "FAIL [w3_stdin_timeout]: took ${T_TIMEOUT_MS}ms (expected < 15000ms vs descendant sleep 30)" >&2
+    exit 1
+fi
+echo "PASS [w3_stdin_timeout]: shared deadline killed descendant pipes in ${T_TIMEOUT_MS}ms with FAIL [eval:timeout]"
 
 cat > "$TMP_DIR/fake_eval_close_stdin.sh" <<'EOF'
 #!/bin/sh
@@ -1463,3 +1470,60 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
     f.write("def main(): Void = ()\n")
 PY
 expect_fail_case w3_stdin_werr "spawn-error" "$TMP_DIR/fake_eval_close_stdin.sh"
+
+# --- 19. R2 regressions: eval @flags validation & eval-fail stderr-only matching ---
+mkdir -p "$TMP_DIR/w3_eval_pos_flag"
+cat > "$TMP_DIR/w3_eval_pos_flag/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: 42
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_pos_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_bad_flag"
+cat > "$TMP_DIR/w3_eval_bad_flag/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @flags: --bogus-flag
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_bad_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_ddash_flag"
+cat > "$TMP_DIR/w3_eval_ddash_flag/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @flags: --
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_ddash_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_missing_arg"
+cat > "$TMP_DIR/w3_eval_missing_arg/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: --runtime
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_missing_arg "missing path argument for '--runtime'"
+
+mkdir -p "$TMP_DIR/w3_eval_missing_opt"
+cat > "$TMP_DIR/w3_eval_missing_opt/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: --opt
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_missing_opt "missing argument for '--opt'"
+
+cat > "$TMP_DIR/fake_eval_stdout_only.sh" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+echo "only_in_stdout_marker"
+echo "unrelated_stderr" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_eval_stdout_only.sh"
+mkdir -p "$TMP_DIR/w3_eval_fail_stdout_only"
+cat > "$TMP_DIR/w3_eval_fail_stdout_only/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @expect-stderr: only_in_stdout_marker
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_fail_stdout_only "missing-expected-stderr" "$TMP_DIR/fake_eval_stdout_only.sh"

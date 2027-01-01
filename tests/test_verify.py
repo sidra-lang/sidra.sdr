@@ -21165,6 +21165,13 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("stdin_drop_in_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdoutReadErr || stderrReadErr) ExSpawnErr"),
             ("stdin_drop_out_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdinWriteErr || stderrReadErr) ExSpawnErr"),
             ("stdin_drop_err_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdinWriteErr || stdoutReadErr) ExSpawnErr"),
+            ("stdin_loop_drop_deadline", "stepStdinExecLoop", "= if (deadlineExpired) SelaTimedOut", "= if (false) SelaTimedOut"),
+            ("stdin_loop_drop_wait", "stepStdinExecLoop", "else if (waitDone && !inOpen && !outOpen && !errOpen) SelaDone", "else if (!inOpen && !outOpen && !errOpen) SelaDone"),
+            ("stdin_loop_drop_in", "stepStdinExecLoop", "else if (waitDone && !inOpen && !outOpen && !errOpen) SelaDone", "else if (waitDone && !outOpen && !errOpen) SelaDone"),
+            ("stdin_loop_drop_out", "stepStdinExecLoop", "else if (waitDone && !inOpen && !outOpen && !errOpen) SelaDone", "else if (waitDone && !inOpen && !errOpen) SelaDone"),
+            ("stdin_loop_drop_err", "stepStdinExecLoop", "else if (waitDone && !inOpen && !outOpen && !errOpen) SelaDone", "else if (waitDone && !inOpen && !outOpen) SelaDone"),
+            ("eval_flag_allow_pos", "classifyEvalFlag", "else EfkInvalid", "else EfkNullary"),
+            ("eval_flag_drop_takes_arg", "classifyEvalFlag", "else if (\n    tok == \"--opt\" || tok == \"--cpu\" || tok == \"--runtime\" || tok == \"--contracts\"", "else if (\n    tok == \"--opt\" || tok == \"--cpu\" || tok == \"--contracts\""),
         ]),
         ("stdlib_sdri_kernel", sk_slice, [
             ("infer_drop_for_verify", "inferNeedsBodyLowering", "= isFreestanding || forVerify || (if (hasOrigCache) requireCachedForm else !forCheck)", "= isFreestanding || (if (hasOrigCache) requireCachedForm else !forCheck)"),
