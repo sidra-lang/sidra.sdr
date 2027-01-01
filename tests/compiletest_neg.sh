@@ -1527,3 +1527,295 @@ cat > "$TMP_DIR/w3_eval_fail_stdout_only/bad.sdr" <<'EOF'
 def main(): Void = ()
 EOF
 expect_fail_case w3_eval_fail_stdout_only "missing-expected-stderr" "$TMP_DIR/fake_eval_stdout_only.sh"
+
+# --- 20. Wave 5A regressions: @file path safety, ir-run/@ir-fn-has/@ir-fn-not/@ir-verify, @expect-exact-stdout, cli-check-ok/fail, @expect-max-bytes, @expect-deterministic, run-fail ---
+# 20a. @file multi-file fixture path traversal, invalid segments, duplicates, and unsupported modes
+for bad_pair in \
+    "file_dotdot:../outside.sdr" \
+    "file_abs:/abs/outside.sdr" \
+    "file_drive:C:win.sdr" \
+    "file_backslash:src\\main.sdr" \
+    "file_empty_seg:src//main.sdr" \
+    "file_dot_seg:src/./main.sdr" \
+    "file_trail_slash:src/"
+do
+    cname="${bad_pair%%:*}"
+    cpath="${bad_pair#*:}"
+    mkdir -p "$TMP_DIR/w5a_${cname}"
+    printf '// @mode: check\n// @file: %s\ndef main(): Void = ()\n' "$cpath" > "$TMP_DIR/w5a_${cname}/bad.sdr"
+    expect_fail_case "w5a_${cname}" "clean relative POSIX path"
+done
+
+mkdir -p "$TMP_DIR/w5a_file_dup"
+cat > "$TMP_DIR/w5a_file_dup/bad.sdr" <<'EOF'
+// @mode: check
+// @file: src/main.sdr
+def main(): Void = ()
+// @file: src/main.sdr
+def main(): Void = ()
+EOF
+expect_fail_case w5a_file_dup "duplicate @file fixture path"
+
+mkdir -p "$TMP_DIR/w5a_file_eval_mode"
+cat > "$TMP_DIR/w5a_file_eval_mode/bad.sdr" <<'EOF'
+// @mode: eval
+// @file: main.sdr
+def main(): Void = ()
+EOF
+expect_fail_case w5a_file_eval_mode "not supported in eval/eval-fail/fmt modes"
+
+# 20b. @mode: ir-run, @ir-fn-has, @ir-fn-not (fail-closed on 0 matched functions), regex validation, @ir-verify
+mkdir -p "$TMP_DIR/w5a_ir_fn_missing_has"
+cat > "$TMP_DIR/w5a_ir_fn_missing_has/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @ir-fn-has: nonexistentFnXYZ add i64
+// @expect-stdout: 1
+def main(): Void = printLn("1")
+EOF
+expect_fail_case w5a_ir_fn_missing_has "ir-fn-missing"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_missing_not"
+cat > "$TMP_DIR/w5a_ir_fn_missing_not/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @ir-fn-not: nonexistentFnXYZ sdr_div_zero_fail
+// @expect-stdout: 1
+def main(): Void = printLn("1")
+EOF
+expect_fail_case w5a_ir_fn_missing_not "ir-fn-missing"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_has_miss"
+cat > "$TMP_DIR/w5a_ir_fn_has_miss/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @flags: -O2
+// @ir-fn-has: addOne sdr_div_zero_fail
+// @expect-stdout: 2
+use std.str.intToStr
+pub def addOne(x: Int): Int = x + 1
+def main(): Void = printLn(intToStr(addOne(1)))
+EOF
+expect_fail_case w5a_ir_fn_has_miss "missing-expected-ir"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_has_re_miss"
+cat > "$TMP_DIR/w5a_ir_fn_has_re_miss/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @flags: -O2
+// @ir-fn-has: addOne /mul i64 .* 999/
+// @expect-stdout: 2
+use std.str.intToStr
+pub def addOne(x: Int): Int = x + 1
+def main(): Void = printLn(intToStr(addOne(1)))
+EOF
+expect_fail_case w5a_ir_fn_has_re_miss "missing-expected-ir"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_not_hit"
+cat > "$TMP_DIR/w5a_ir_fn_not_hit/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @flags: -O2
+// @ir-fn-not: addOne add i64
+// @expect-stdout: 2
+use std.str.intToStr
+pub def addOne(x: Int): Int = x + 1
+def main(): Void = printLn(intToStr(addOne(1)))
+EOF
+expect_fail_case w5a_ir_fn_not_hit "forbidden-ir-present"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_not_re_hit"
+cat > "$TMP_DIR/w5a_ir_fn_not_re_hit/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @flags: -O2
+// @ir-fn-not: addOne /add\s+(nsw\s+)?i64/
+// @expect-stdout: 2
+use std.str.intToStr
+pub def addOne(x: Int): Int = x + 1
+def main(): Void = printLn(intToStr(addOne(1)))
+EOF
+expect_fail_case w5a_ir_fn_not_re_hit "forbidden-ir-present"
+
+mkdir -p "$TMP_DIR/w5a_ir_fn_bad_regex"
+cat > "$TMP_DIR/w5a_ir_fn_bad_regex/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @ir-fn-has: main /[unclosed/
+def main(): Void = ()
+EOF
+expect_fail_case w5a_ir_fn_bad_regex "invalid regex pattern"
+
+cat > "$TMP_DIR/fake_opt_fail.sh" <<'EOF'
+#!/bin/sh
+echo "simulated llvm opt verify error" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_opt_fail.sh"
+mkdir -p "$TMP_DIR/w5a_ir_verify_fail"
+cat > "$TMP_DIR/w5a_ir_verify_fail/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @ir-verify
+// @expect-stdout: ok
+def main(): Void = printLn("ok")
+EOF
+if OPT_BIN="$TMP_DIR/fake_opt_fail.sh" run_ct --dir "$TMP_DIR/w5a_ir_verify_fail" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_ir_verify_fail.out" 2>&1; then
+    echo "FAIL [neg_w5a_ir_verify_fail]: expected ir-verify-failed when OPT_BIN fails" >&2
+    cat "$TMP_DIR/w5a_ir_verify_fail.out" >&2
+    exit 1
+fi
+grep -Fq "ir-verify-failed" "$TMP_DIR/w5a_ir_verify_fail.out"
+echo "PASS [neg_w5a_ir_verify_fail]: rejected with 'ir-verify-failed'"
+
+mkdir -p "$TMP_DIR/w5a_ir_run_stdout_bad"
+cat > "$TMP_DIR/w5a_ir_run_stdout_bad/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @expect-stdout: wrong-output
+def main(): Void = printLn("actual-output")
+EOF
+expect_fail_case w5a_ir_run_stdout_bad "stdout-mismatch"
+
+# 20c. @expect-exact-stdout (trailing newline, CRLF vs LF, missing expect, duplicate)
+mkdir -p "$TMP_DIR/w5a_exact_nl_mismatch"
+cat > "$TMP_DIR/w5a_exact_nl_mismatch/bad.sdr" <<'EOF'
+// @mode: run
+// @expect-exact-stdout
+// @expect-stdout: hi
+def main(): Void = printLn("hi")
+EOF
+expect_fail_case w5a_exact_nl_mismatch "stdout-mismatch"
+
+mkdir -p "$TMP_DIR/w5a_exact_crlf_mismatch"
+printf 'a\r\nb\r\n' > "$TMP_DIR/w5a_exact_crlf_mismatch/crlf.expected"
+cat > "$TMP_DIR/w5a_exact_crlf_mismatch/bad.sdr" <<'EOF'
+// @mode: run
+// @expect-exact-stdout
+// @expect-stdout-file: crlf.expected
+use sys.io.print
+def main(): Void = print("a\nb\n")
+EOF
+expect_fail_case w5a_exact_crlf_mismatch "stdout-mismatch"
+
+mkdir -p "$TMP_DIR/w5a_exact_no_expect"
+cat > "$TMP_DIR/w5a_exact_no_expect/bad.sdr" <<'EOF'
+// @mode: run
+// @expect-exact-stdout
+use sys.io.print
+def main(): Void = print("hi")
+EOF
+expect_fail_case w5a_exact_no_expect "@expect-exact-stdout requires @expect-stdout or @expect-stdout-file"
+
+mkdir -p "$TMP_DIR/w5a_exact_dup"
+cat > "$TMP_DIR/w5a_exact_dup/bad.sdr" <<'EOF'
+// @mode: run
+// @expect-exact-stdout
+// @expect-exact-stdout
+// @expect-stdout: hi
+use sys.io.print
+def main(): Void = print("hi")
+EOF
+expect_fail_case w5a_exact_dup "duplicate @expect-exact-stdout directive"
+
+# 20d. @mode: cli-check-ok / @mode: cli-check-fail
+mkdir -p "$TMP_DIR/w5a_cli_cfail_ok"
+cat > "$TMP_DIR/w5a_cli_cfail_ok/bad.sdr" <<'EOF'
+// @mode: cli-check-fail
+def main(): Void = ()
+EOF
+expect_fail_case w5a_cli_cfail_ok "unexpected-success"
+
+mkdir -p "$TMP_DIR/w5a_cli_cfail_miss"
+cat > "$TMP_DIR/w5a_cli_cfail_miss/bad.sdr" <<'EOF'
+// @mode: cli-check-fail
+// @expect-stderr: nonexistent_diag_xyz
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+expect_fail_case w5a_cli_cfail_miss "missing-expected-stderr"
+
+mkdir -p "$TMP_DIR/w5a_cli_cok_err"
+cat > "$TMP_DIR/w5a_cli_cok_err/bad.sdr" <<'EOF'
+// @mode: cli-check-ok
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+expect_fail_case w5a_cli_cok_err "non-zero-exit"
+
+mkdir -p "$TMP_DIR/w5a_cli_cok_stdout"
+cat > "$TMP_DIR/w5a_cli_cok_stdout/bad.sdr" <<'EOF'
+// @mode: cli-check-ok
+// @expect-stdout: WRONG_CLI_OK_LINE
+def main(): Void = ()
+EOF
+expect_fail_case w5a_cli_cok_stdout "stdout-mismatch"
+
+# 20e. @expect-max-bytes
+mkdir -p "$TMP_DIR/w5a_max_bytes_hit"
+cat > "$TMP_DIR/w5a_max_bytes_hit/bad.sdr" <<'EOF'
+// @mode: ir-run
+// @expect-max-bytes: 1
+// @expect-stdout: ok
+def main(): Void = printLn("ok")
+EOF
+expect_fail_case w5a_max_bytes_hit "artifact-too-large"
+
+mkdir -p "$TMP_DIR/w5a_max_bytes_neg"
+cat > "$TMP_DIR/w5a_max_bytes_neg/bad.sdr" <<'EOF'
+// @mode: ir
+// @expect-max-bytes: -5
+def main(): Void = ()
+EOF
+expect_fail_case w5a_max_bytes_neg "non-negative integer byte limit"
+
+mkdir -p "$TMP_DIR/w5a_max_bytes_mode"
+cat > "$TMP_DIR/w5a_max_bytes_mode/bad.sdr" <<'EOF'
+// @mode: check
+// @expect-max-bytes: 100
+def main(): Void = ()
+EOF
+expect_fail_case w5a_max_bytes_mode "@expect-max-bytes requires @mode:"
+
+# 20f. @expect-deterministic
+mkdir -p "$TMP_DIR/w5a_det_eq"
+cat > "$TMP_DIR/w5a_det_eq/bad.sdr" <<'EOF'
+// @mode: ir
+// @expect-deterministic: jobs=1,1
+def main(): Void = ()
+EOF
+expect_fail_case w5a_det_eq "distinct integers in 1..64"
+
+mkdir -p "$TMP_DIR/w5a_det_zero"
+cat > "$TMP_DIR/w5a_det_zero/bad.sdr" <<'EOF'
+// @mode: ir
+// @expect-deterministic: jobs=0,4
+def main(): Void = ()
+EOF
+expect_fail_case w5a_det_zero "distinct integers in 1..64"
+
+cat > "$TMP_DIR/fake_nondet_ir.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+printf '; emitted with SIDRA_JOBS=%s\ndefine void @main() { ret void }\n' "${SIDRA_JOBS:-0}" > "$out"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_nondet_ir.sh"
+mkdir -p "$TMP_DIR/w5a_det_nondet"
+cat > "$TMP_DIR/w5a_det_nondet/bad.sdr" <<'EOF'
+// @mode: ir
+// @expect-deterministic: jobs=1,4
+def main(): Void = ()
+EOF
+expect_fail_case w5a_det_nondet "non-deterministic" "$TMP_DIR/fake_nondet_ir.sh"
+
+# 20g. @mode: run-fail
+mkdir -p "$TMP_DIR/w5a_run_fail_ok"
+cat > "$TMP_DIR/w5a_run_fail_ok/bad.sdr" <<'EOF'
+// @mode: run-fail
+// @expect-stderr: panic
+def main(): Void = printLn("no-trap")
+EOF
+expect_fail_case w5a_run_fail_ok "unexpected-success"
+
+mkdir -p "$TMP_DIR/w5a_run_fail_wrong_err"
+cat > "$TMP_DIR/w5a_run_fail_wrong_err/bad.sdr" <<'EOF'
+// @mode: run-fail
+// @expect-stderr: wrong_trap_marker_xyz
+def main(): Void = panic("actual_trap_marker")
+EOF
+expect_fail_case w5a_run_fail_wrong_err "missing-expected-stderr"
