@@ -859,8 +859,8 @@ def lspFindLastResponseById(frames: List String, wantId: Int, acc: Option String
 }
 
 /// Run `sidra lsp --stdio` once with a batch of JSON-RPC request strings (30s timeout),
-/// require `rc == 0`, parse every returned frame as strict JSON, reject duplicate integer `id`s,
-/// and return frame bodies.
+/// require `rc == 0`, reject truncated/trailing short frames, parse every returned frame as
+/// strict JSON, reject duplicate integer `id`s, and return frame bodies.
 pub def lspRunBatch(sidra: String, cwdOpt: Option String, payloads: List String): List String / TestFail = {
   let buf = bytesNew();
   for p in payloads {
@@ -878,7 +878,35 @@ pub def lspRunBatch(sidra: String, cwdOpt: Option String, payloads: List String)
     Err(e) -> failTest("lspRunBatch failed or timed out after 30000ms for " + sidra + ": " + e),
   };
   if (r.rc != 0) failTest(f"lspRunBatch exited with rc={r.rc}:\nstderr:\n{r.stderr}");
-  let frames = lspParseFrames(r.stdout);
+  let raw = r.stdout;
+  let n = strLen(raw);
+  let framesRev: Cell (List String) = cell Nil;
+  for (i = 0) {
+    if (i < n) {
+      let rest = strSlice(raw, i, n);
+      let sep = findSubstr(rest, "\r\n\r\n");
+      if (sep < 0) failTest(f"lspRunBatch: truncated frame header at offset {i} of {n}");
+      let hdr = strSlice(rest, 0, sep);
+      let contentLen: Cell Int = cell -1;
+      for rawLine in strSplitChar(hdr, '\n') {
+        let line = strTrim(rawLine);
+        let lo = asciiLower(line);
+        if (strStartsWith(lo, "content-length:")) {
+          match parseInt(strTrim(strSlice(line, 15, strLen(line)))) {
+            Ok(k) if (k >= 0) -> contentLen <- k,
+            _ -> failTest("lspRunBatch: invalid Content-Length header: " + line),
+          }
+        }
+      };
+      let cl = @contentLen;
+      let bodyStart = i + sep + 4;
+      if (cl < 0) failTest("lspRunBatch: missing Content-Length header: " + hdr);
+      if (bodyStart + cl > n) failTest(f"lspRunBatch: truncated frame body (expected {cl} bytes at offset {bodyStart}, only {n - bodyStart} left)");
+      framesRev <- Cons(strSlice(raw, bodyStart, bodyStart + cl), @framesRev);
+      continue(bodyStart + cl)
+    }
+  };
+  let frames = listRev(@framesRev);
   let seenIds: Cell (List Int) = cell Nil;
   for body in frames {
     match parseJson(body) {
@@ -956,29 +984,34 @@ def withLspSessionMode(
           v -> Ok(v),
           effect TestFail.fail(msg) -> Err(msg),
         };
-        pipeClose(pin);
-        pipeClose(pout);
         let exitErr: Option String = match (res, expectExitMs) {
-          (Ok(_), Some(ms)) -> match childWaitTimeout(child, ms) {
-            Ok(Some(_)) -> None,
-            Ok(None) -> {
-              let _ = childSignal(child, SigTerm);
-              match childWaitTimeout(child, 2000) {
-                Ok(Some(_)) -> (),
-                _ -> {
-                  let _ = childSignal(child, SigKill);
-                  let _ = childWait(child);
-                },
-              };
-              Some(f"withLspSession: LSP did not exit naturally within {ms}ms")
-            },
-            Err(e) -> {
-              let _ = childSignal(child, SigKill);
-              let _ = childWait(child);
-              Some("withLspSession: error waiting for LSP exit: " + e)
-            },
+          (Ok(_), Some(ms)) -> {
+            let wRes = childWaitTimeout(child, ms);
+            pipeClose(pin);
+            pipeClose(pout);
+            match wRes {
+              Ok(Some(_)) -> None,
+              Ok(None) -> {
+                let _ = childSignal(child, SigTerm);
+                match childWaitTimeout(child, 2000) {
+                  Ok(Some(_)) -> (),
+                  _ -> {
+                    let _ = childSignal(child, SigKill);
+                    let _ = childWait(child);
+                  },
+                };
+                Some(f"withLspSession: LSP did not exit naturally within {ms}ms")
+              },
+              Err(e) -> {
+                let _ = childSignal(child, SigKill);
+                let _ = childWait(child);
+                Some("withLspSession: error waiting for LSP exit: " + e)
+              },
+            }
           },
           _ -> {
+            pipeClose(pin);
+            pipeClose(pout);
             match childWaitTimeout(child, 2000) {
               Ok(Some(_)) -> (),
               _ -> {
@@ -1120,59 +1153,79 @@ pub def runCmdMerged(
 
 def probeIrVerifier(): IrVerifier = {
   let forceClang = match getEnv("SIDRA_VERIFY_IR_FORCE_CLANG") { Some("1") -> true, _ -> false };
-  let optCand = if (forceClang) None
+  let explicitOpt = if (forceClang) None
     else match getEnv("OPT_BIN") {
-      Some(p) if (strLen(p) > 0) -> if (isExecutableFile(p)) Some(absDirKeepLeaf(p)) else findTool(p),
-      _ -> findTool("opt"),
+      Some(p) if (strLen(p) > 0) -> Some(p),
+      _ -> None,
     };
-  match optCand {
-    Some(p) -> IvOpt(p),
+  let explicitAs = if (forceClang) None
+    else match getEnv("LLVM_AS_BIN") {
+      Some(p) if (strLen(p) > 0) -> Some(p),
+      _ -> None,
+    };
+  let explicitRes: Option IrVerifier = match explicitOpt {
+    Some(p) -> match (if (isExecutableFile(p)) Some(absDirKeepLeaf(p)) else findTool(p)) {
+      Some(rp) -> Some(IvOpt(rp)),
+      None -> Some(IvUnavailable("OPT_BIN is set to non-existent or non-executable path: " + p)),
+    },
+    None -> match explicitAs {
+      Some(p) -> match (if (isExecutableFile(p)) Some(absDirKeepLeaf(p)) else findTool(p)) {
+        Some(rp) -> Some(IvLlvmAs(rp)),
+        None -> Some(IvUnavailable("LLVM_AS_BIN is set to non-existent or non-executable path: " + p)),
+      },
+      None -> None,
+    },
+  };
+  match explicitRes {
+    Some(v) -> v,
     None -> {
-      let asCand = if (forceClang) None
-        else match getEnv("LLVM_AS_BIN") {
-          Some(p) if (strLen(p) > 0) -> if (isExecutableFile(p)) Some(absDirKeepLeaf(p)) else findTool(p),
-          _ -> findTool("llvm-as"),
-        };
-      match asCand {
-        Some(p) -> IvLlvmAs(p),
+      let optCand = if (forceClang) None else findTool("opt");
+      match optCand {
+        Some(p) -> IvOpt(p),
         None -> {
-          let cc = resolveCc();
-          withTempDir("verify_ir_probe", tmp -> {
-            let probeLl = pathJoin(tmp, "probe.ll");
-            let probeObj = pathJoin(tmp, "probe.o");
-            writeFileOrFail(
-              probeLl,
-              "define i32 @__sidra_verifier_dominance_probe(i1 %flag) {\n"
-              + "entry:\n  br i1 %flag, label %a, label %b\n"
-              + "a:\n  %value = add i32 7, 8\n  br label %b\n"
-              + "b:\n  ret i32 %value\n}\n"
-            );
-            let modes = [["-Xclang", "-llvm-verify-each"], Nil];
-            let found: Cell (Option (List String)) = cell None;
-            for flags in modes {
-              if (match @found { None -> true, Some(_) -> false }) {
-                let args = listAppend(
-                  hostCcTargetFlags(),
-                  listAppend(["-x", "ir", "-c", "-O0"], listAppend(flags, ["-Wno-override-module", "-o", probeObj, probeLl]))
+          let asCand = if (forceClang) None else findTool("llvm-as");
+          match asCand {
+            Some(p) -> IvLlvmAs(p),
+            None -> {
+              let cc = resolveCc();
+              withTempDir("verify_ir_probe", tmp -> {
+                let probeLl = pathJoin(tmp, "probe.ll");
+                let probeObj = pathJoin(tmp, "probe.o");
+                writeFileOrFail(
+                  probeLl,
+                  "define i32 @__sidra_verifier_dominance_probe(i1 %flag) {\n"
+                  + "entry:\n  br i1 %flag, label %a, label %b\n"
+                  + "a:\n  %value = add i32 7, 8\n  br label %b\n"
+                  + "b:\n  ret i32 %value\n}\n"
                 );
-                let res = tryRunCmd(cc, args, None, InheritEnv);
-                let _ = removeFile(probeObj);
-                match res {
-                  Ok(out) if (out.rc != 0) -> {
-                    let comb = out.stdout + out.stderr;
-                    if (strContains(comb, "dominat") || strContains(comb, "Dominat") || strContains(comb, "invalid LLVM IR")) {
-                      found <- Some(flags)
+                let modes = [["-Xclang", "-llvm-verify-each"], Nil];
+                let found: Cell (Option (List String)) = cell None;
+                for flags in modes {
+                  if (match @found { None -> true, Some(_) -> false }) {
+                    let args = listAppend(
+                      hostCcTargetFlags(),
+                      listAppend(["-x", "ir", "-c", "-O0"], listAppend(flags, ["-Wno-override-module", "-o", probeObj, probeLl]))
+                    );
+                    let res = tryRunCmd(cc, args, None, InheritEnv);
+                    let _ = removeFile(probeObj);
+                    match res {
+                      Ok(out) if (out.rc != 0) -> {
+                        let comb = out.stdout + out.stderr;
+                        if (strContains(comb, "dominat") || strContains(comb, "Dominat") || strContains(comb, "invalid LLVM IR")) {
+                          found <- Some(flags)
+                        }
+                      },
+                      _ -> (),
                     }
-                  },
-                  _ -> (),
+                  }
+                };
+                match @found {
+                  Some(flags) -> IvClang(cc, flags),
+                  None -> IvUnavailable("no working LLVM IR verifier found (opt/llvm-as missing, and '" + cc + "' did not reject dominance violation)"),
                 }
-              }
-            };
-            match @found {
-              Some(flags) -> IvClang(cc, flags),
-              None -> IvUnavailable("no working LLVM IR verifier found (opt/llvm-as missing, and '" + cc + "' did not reject dominance violation)"),
-            }
-          })
+              })
+            },
+          }
         },
       }
     },
