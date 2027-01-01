@@ -11010,6 +11010,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n2_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n2_kernels", weight=12)
     sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
     sched.submit(test_verify_wave4_cold_perf_kernels, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave4_cold_perf_kernels", weight=6)
+    sched.submit(test_verify_native_wave_n3_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n3_kernels", weight=16)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -21542,6 +21543,189 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         assert "[compiletest-trace] inproc_check=jobs1_check.sdr" in r_ct_env.stderr, f"expected SIDRA_JOBS=1 check to run in-process:\n{r_ct_env.stderr}"
 
     print(f"PASS [verify_wave4_cold_perf_kernels]: 14 kernels + {len(expected_muts)} cold Z3 mutants + overlay/priv/dunder/scope/poly/ctor/ret/no-retry/env/cache E2E verified")
+
+
+
+def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N3 kernels:
+      - N3.1 `backend.roast.opt` LIR/SSA optimization soundness & range kernels
+      - N3.2 `backend.arm64_enc`, `backend.x86_64_enc`, and `backend.regalloc` kernels
+      - N3.3 `backend.roast.rc` inline RC fast-path & fixed small-alloc kernels
+      - N3.4 `backend.cgu` `CCC_OVERRIDE_OPTIONS` fail-closed & deterministic min `pncrIdx` kernels
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    opt_types_prefix = (
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
+        "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
+    )
+    opt_src = slice_between(
+        "src/backend/roast/opt.sdr",
+        "/// Verified global SSA copy-propagation soundness gate:",
+        "// ============================================================================\n// 2. Closed Internal IR Analysis ADTs",
+        prefix=opt_types_prefix,
+    )
+    arm64_n3_src = (
+        slice_between("src/backend/arm64_enc.sdr", "/// Exact check whether a signed byte offset `off` fits in a 7-bit 8-byte-scaled `LDP`/`STP` immediate.", "/// Exact check whether `imm` fits in an unshifted 12-bit")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "/// Exact check whether `[Xn, Xm, LSL #scaleLog2]`", "// ============================================================================\n// 3. Verified ARM64 Instruction")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "/// Encode `ADD`/`SUB`/`ADDS`/`SUBS (shifted register)`", "/// Encode `ADD`/`SUB`/`ADDS`/`SUBS (shifted register, shift=0")
+    )
+    x64_n3_src = (
+        "pub data X64MemModPlan { xmmpMod: Int, xmmpNeedsSib: Bool, xmmpDispBytes: Int } : Eq\n"
+        + slice_between("src/backend/x86_64_enc.sdr", "/// Verified signed 32-bit immediate range check", "/// Verified SysV AMD64 GP argument index")
+    )
+    ra_n3_src = (
+        slice_between("src/backend/regalloc.sdr", "/// Verified monotonic loop-depth weighting", "/// Place a `CallArgKind`")
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "/// Verified stack-address rematerialization", "// ============================================================================\n// 2. Allocation Result Types")
+    )
+    reuse_txt = (repo_root / "src/core/rc/reuse_kernel.sdr").read_text(encoding="utf-8")
+    r_slot_i = reuse_txt.index("pub def rcReuseSlotBytes(")
+    r_cls_i = reuse_txt.index("pub verified def rcReusePayloadClass(")
+    r_cls_j = reuse_txt.index("\n\n", reuse_txt.index("else 31\n    }", r_cls_i))
+    rc_layout_txt = (repo_root / "src/codegen/rc_layout.sdr").read_text(encoding="utf-8")
+    p_cls_i = rc_layout_txt.index("pub verified def rcCodegenPayloadClass(")
+    p_cls_j = rc_layout_txt.index("\n\n", p_cls_i)
+    rc_types_prefix = (
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
+        "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
+    )
+    rc_n3_src = (
+        rc_types_prefix
+        + reuse_txt[r_slot_i:r_cls_j] + "\n\n"
+        + rc_layout_txt[p_cls_i:p_cls_j] + "\n\n"
+        + slice_between("src/backend/roast/rc.sdr", "/// Complete SSOT lowering plan for inline acyclic Perceus RC fast path.", "def emitRcPtrDupOrDrop(")
+    )
+    cgu_n3_src = slice_between(
+        "src/backend/cgu.sdr",
+        "/// Verified fail-closed external linker configuration gate:",
+        "/// Verified driver whole-project skip",
+    )
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("opt_n3", opt_src, [
+            ("copy_prop_allow_multi_def", "optCanCopyProp", "= srcDefCount == 1 && dstDefCount == 1 && sameRegClass", "= srcDefCount >= 1 && dstDefCount == 1 && sameRegClass"),
+            ("retarget_allow_two_uses", "optCanRetargetDefToMov", "= tmpDefCount == 1 && tmpUseCount == 1 && !tmpEqDst && sameRegClass", "= tmpDefCount == 1 && tmpUseCount <= 2 && !tmpEqDst && sameRegClass"),
+            ("slide_ignore_inter_read_dst", "optCanSlideRetarget", "= optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)\n  && !interReadsDst && !interWritesDst && !interReadsTmp", "= optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)\n  && !interWritesDst && !interReadsTmp"),
+            ("slide_ignore_inter_write_dst", "optCanSlideRetarget", "= optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)\n  && !interReadsDst && !interWritesDst && !interReadsTmp", "= optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)\n  && !interReadsDst && !interReadsTmp"),
+            ("stack_disjoint_off_by_one", "optStackRangesDisjoint", "= offA + sizeA <= offB || offB + sizeB <= offA", "= offA + sizeA < offB || offB + sizeB <= offA"),
+            ("pow2_accept_one", "optExactPow2Shift", "if (v <= 1 || (v & (v - 1)) != 0", "if (v < 1 || (v & (v - 1)) != 0"),
+            ("signed_pow2_drop_bias", "optSignedPow2DivRemModel", "let adj = evalSignedPow2Op(plan.sppBiasAdjOp, x, bias);", "let adj = x;"),
+            ("signed_pow2_bias_sub_model", "optSignedPow2DivRemModel", "let adj = evalSignedPow2Op(plan.sppBiasAdjOp, x, bias);", "let adj = evalSignedPow2Op(IbSub, x, bias);"),
+            ("signed_pow2_wrap_min_q", "optSignedPow2DivRemModel", "(q, r)\n}", "if (x == 0) ((-9223372036854775807 - 1), 0) else (q, r)\n}"),
+            ("signed_pow2_plan_bad_shift", "optPlanSignedPow2", "sppBiasShift: 64 - k,", "sppBiasShift: 63 - k,"),
+            ("signed_pow2_plan_bias_sub", "optPlanSignedPow2", "sppBiasAdjOp: IbAdd,", "sppBiasAdjOp: IbSub,"),
+            ("signed_pow2_plan_rem_add", "optPlanSignedPow2", "sppRemSubOp: IbSub,", "sppRemSubOp: IbAdd,"),
+            ("flip_cmp_wrong_slt", "optFlipIntCmpCond", "IcSLt -> IcSGt,", "IcSLt -> IcSGe,"),
+            ("invert_cmp_wrong_eq", "optInvertIntCmpCond", "IcEq -> IcNe,", "IcEq -> IcEq,"),
+            ("addr_off_overflow_hi", "optAddrOffsetFits", "= baseOff >= -536870912 && baseOff <= 536870911\n  && addOff >= -536870912 && addOff <= 536870911\n  && (baseOff + addOff) >= -1073741824 && (baseOff + addOff) <= 1073741823", "= baseOff >= -536870912 && baseOff <= 536870912\n  && addOff >= -536870912 && addOff <= 536870911\n  && (baseOff + addOff) >= -1073741824 && (baseOff + addOff) <= 1073741823"),
+            ("stride_scale_wrong_8", "optScaleLog2ForStride", "8 -> 3,", "8 -> 2,"),
+            ("fwd_store_narrow_to_wide", "optCanForwardStoreToLoad", "Lw8S -> false,", "Lw8S -> loadW == Lw8S,"),
+            ("zext_redundant_strict_lt", "optZextRedundant", "= srcBits <= dstBits", "= srcBits < dstBits"),
+            ("imm_addsub_4096", "optImmFitsAddSub", "= -4095 <= imm && imm <= 4095", "= -4095 <= imm && imm <= 4096"),
+            ("imm_cmp_allow_neg", "optImmFitsCmp", "= 0 <= imm && imm <= 4095", "= -1 <= imm && imm <= 4095"),
+            ("bitmask_allow_zero", "optImmFitsBitmaskLowOnes", "= imm >= 1 && imm <= 2147483647 && ((imm + 1) & imm) == 0", "= imm >= 0 && imm <= 2147483647 && ((imm + 1) & imm) == 0"),
+            ("shift_allow_width", "optImmFitsShift", "= 0 <= imm && imm < (if (is32) 32 else 64)", "= 0 <= imm && imm <= (if (is32) 32 else 64)"),
+            ("mul_imm_allow_overflow", "optImmFitsMul", "= -2147483648 <= imm && imm <= 2147483647", "= -2147483648 <= imm && imm <= 2147483648"),
+            ("xor1_always_flip_nonbool", "optXor1BranchPlan", "= if (isBool01) X1FlipBool else X1CmpNeOne", "= X1FlipBool"),
+            ("thread_non_empty_merge", "optCanThreadCondJump", "= mergeInstCount == 0 && condUseCount == 1 && sameCondVReg", "= mergeInstCount <= 1 && condUseCount == 1 && sameCondVReg"),
+        ]),
+        ("arm64_n3", arm64_n3_src, [
+            ("regoff_accept_mismatch", "arm64RegOffScaleMatches", "= scaleLog2 == 0 || scaleLog2 == sizeLog2", "= scaleLog2 <= sizeLog2"),
+            ("idx_addr_clobber_x8", "arm64PlanIdxAddr", "ArmIdxShiftedBase(16, 17, 8, 17, isFpStore)", "ArmIdxShiftedBase(16, 17, 8, 8, isFpStore)"),
+            ("idx_addr_fp_store_late_load", "arm64PlanIdxAddr", "ArmIdxDirectRegOff(16, 17, isFpStore, sc > 0)", "ArmIdxDirectRegOff(16, 17, false, sc > 0)"),
+            ("idx_addr_same_base_idx_scratch", "arm64PlanIdxAddr", "ArmIdxDirectRegOff(16, 17, isFpStore, sc > 0)", "ArmIdxDirectRegOff(16, 16, isFpStore, sc > 0)"),
+            ("ldp_allow_dup_dest_reg", "arm64PlanLdpStpPair", "&& (!isLoad || (rt1 != rt2 && !d1EqD2 && !d1EqBaseVReg && (isFp || baseIsSp || rt1 != baseReg)))\n) {\n  ArmPairEmit(", "&& (!isLoad || (!d1EqD2 && !d1EqBaseVReg && (isFp || baseIsSp || rt1 != baseReg)))\n) {\n  ArmPairEmit("),
+            ("ldp_allow_base_clobber", "arm64PlanLdpStpPair", "&& (!isLoad || (rt1 != rt2 && !d1EqD2 && !d1EqBaseVReg && (isFp || baseIsSp || rt1 != baseReg)))\n) {\n  ArmPairEmit(", "&& (!isLoad || (rt1 != rt2 && !d1EqD2 && !d1EqBaseVReg))\n) {\n  ArmPairEmit("),
+            ("ldp_allow_non_adjacent", "arm64PlanLdpStpPair", "&& off2 == off1 + 8\n  && arm64LdpOffFits(effOff)\n  && (!isLoad || (rt1 != rt2 && !d1EqD2 && !d1EqBaseVReg && (isFp || baseIsSp || rt1 != baseReg)))\n) {", "&& off2 == off1 + 16\n  && arm64LdpOffFits(effOff)\n  && (!isLoad || (rt1 != rt2 && !d1EqD2 && !d1EqBaseVReg && (isFp || baseIsSp || rt1 != baseReg)))\n) {"),
+            ("low_ones_off_by_one", "arm64LowOnesWidth", "s0 + s1 + s2 + s3 + s4", "s0 + s1 + s2 + s3 + s4 - 1"),
+            ("shifted_reg_bad_opc", "arm64EncAddSubShiftedReg", "| (11 << 24)", "| (10 << 24)"),
+            ("bitfield_drop_n_bit", "arm64EncBitfield", "| (38 << 23)\n  | ((if (is64) 1 else 0) << 22)", "| (38 << 23)\n  | (0 << 22)"),
+            ("logical_imm_bad_opc", "arm64EncLogicalImm", "| (36 << 23)", "| (38 << 23)"),
+            ("ldrstr_regoff_bad_opt", "arm64EncLdrStrRegOff", "| (3 << 13)", "| (2 << 13)"),
+        ]),
+        ("x64_n3", x64_n3_src, [
+            ("imm32_allow_overflow", "x64Imm32Fits", "= -2147483648 <= imm && imm <= 2147483647", "= -2147483648 <= imm && imm <= 2147483648"),
+            ("sib_allow_rbp_mod0", "x64PlanSibMemMod", "= if (disp == 0 && baseLow3 != 5) {\n    X64MemModPlan { xmmpMod: 0, xmmpNeedsSib: true, xmmpDispBytes: 0 }", "= if (disp == 0) {\n    X64MemModPlan { xmmpMod: 0, xmmpNeedsSib: true, xmmpDispBytes: 0 }"),
+        ]),
+        ("regalloc_n3", ra_n3_src, [
+            ("loop_weight_d2_wrong", "raLoopWeight", "2 -> 100,", "2 -> 50,"),
+            ("evict_drop_tiebreak", "raShouldEvictVictim", "lhs < rhs || (lhs == rhs && vicEnd > curEnd)", "lhs < rhs"),
+            ("coalesce_allow_diff_pos", "raCanCoalesceAtDef", "= srcEnd == dstStart && sameClass && isMovFromSrc", "= srcEnd <= dstStart && sameClass && isMovFromSrc"),
+            ("remat_allow_param", "raCanRematStackAddr", "= defCount == 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576", "= defCount == 1 && !isSret && slotOff >= 0 && slotOff <= 1048576"),
+            ("remat_allow_multi_def", "raCanRematStackAddr", "= defCount == 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576", "= defCount >= 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576"),
+        ]),
+        ("rc_n3", rc_n3_src, [
+            ("rc_fast_drop_allows_rc1", "planNativeRcFastPath", "nrfpSubBias: 2,\n    nrfpRangeLimit: 2147483645,", "nrfpSubBias: 1,\n    nrfpRangeLimit: 2147483646,"),
+            ("rc_fast_drop_slow_slt_misses_rc1", "planNativeRcFastPath", "nrfpSlowCmpCond: IcSLe,", "nrfpSlowCmpCond: IcSLt,"),
+            ("rc_fast_drop_wrong_op_add", "planNativeRcFastPath", "nrfpFastOp: IbSub,", "nrfpFastOp: IbAdd,"),
+            ("rc_fast_drop_clobbers_immortal", "planNativeRcFastPath", "nrfpSkipZeroOnSlow: true,", "nrfpSkipZeroOnSlow: false,"),
+            ("rc_fast_dup_allows_saturated", "planNativeRcFastPath", "nrfpRangeLimit: 2147483646,", "nrfpRangeLimit: 2147483647,"),
+            ("fixed_alloc_small_on_zeroed", "planNativeFixedAlloc", "if (!zeroInit && effBytes <= 4088)", "if (effBytes <= 4088)"),
+            ("fixed_alloc_small_over_4088", "planNativeFixedAlloc", "if (!zeroInit && effBytes <= 4088)", "if (!zeroInit && effBytes <= 4096)"),
+        ]),
+        ("cgu_n3", cgu_n3_src, [
+            ("drop_ccc_override_options", "hasExternalLinkEnvOrFlags", "= hasLinkFlags || hasLibraryPath || hasCccOverrideOptions", "= hasLinkFlags || hasLibraryPath"),
+            ("par_err_overwrite_lower_idx", "parErrShouldReplace", "= !hasBest || candIdx < bestIdx", "= !hasBest || candIdx <= bestIdx"),
+            ("par_err_ignore_smaller_idx", "parErrShouldReplace", "= !hasBest || candIdx < bestIdx", "= !hasBest"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n3_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave N3 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N3 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N3 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n3_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+    # Also verify universal theorems directly over production Wave N3 kernels (`verify/roast_wave_n3_theorems.sdr`)
+    r_univ = run([sidra, "verify", "--no-cache", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n3_theorems.sdr")], cwd=str(repo_root))
+    assert r_univ.returncode == 0 and "0 failed" not in r_univ.stderr and "VERIFIED:" in r_univ.stdout, (
+        f"verify/roast_wave_n3_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
+    )
+    print("PASS [verify_roast_wave_n3_theorems]: 5 universal Int32/Int64/ARM64 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":
