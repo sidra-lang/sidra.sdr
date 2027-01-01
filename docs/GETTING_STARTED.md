@@ -1,6 +1,6 @@
 # Getting Started with Sidra
 
-This guide walks you through installing Sidra **`v0.11.0`**, running scripts, creating projects, formatting and verifying code, and exploring the standard library.
+This guide walks you through installing Sidra **`v0.12.0`**, running scripts, creating projects, formatting and verifying code, and exploring the standard library.
 
 ---
 
@@ -8,7 +8,7 @@ This guide walks you through installing Sidra **`v0.11.0`**, running scripts, cr
 
 ### Prebuilt Release Archive (Recommended)
 
-Download the matching `v0.11.0` archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest) (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`), verify the SHA-256 checksum, extract `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to your `PATH`.
+Download the matching `v0.12.0` archive and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest) (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`), verify the SHA-256 checksum, extract `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to your `PATH`.
 
 ### Build from Source
 
@@ -23,7 +23,7 @@ make install
 Verify your installation:
 
 ```sh
-sidra --version   # sidra 0.11.0
+sidra --version   # sidra 0.12.0
 sidra --help
 sidra guide
 ```

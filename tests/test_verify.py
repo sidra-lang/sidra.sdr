@@ -21658,7 +21658,7 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
     reuse_txt = (repo_root / "src/core/rc/reuse_kernel.sdr").read_text(encoding="utf-8")
     r_slot_i = reuse_txt.index("pub def rcReuseSlotBytes(")
     r_cls_i = reuse_txt.index("pub verified def rcReusePayloadClass(")
-    r_cls_j = reuse_txt.index("\n\n", reuse_txt.index("else 31\n    }", r_cls_i))
+    r_cls_j = reuse_txt.index("\n\n", reuse_txt.index("else 31", r_cls_i))
     rc_layout_txt = (repo_root / "src/codegen/rc_layout.sdr").read_text(encoding="utf-8")
     p_cls_i = rc_layout_txt.index("pub verified def rcCodegenPayloadClass(")
     p_cls_j = rc_layout_txt.index("\n\n", p_cls_i)
@@ -21761,7 +21761,7 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
                 "overlays": [{"path": bp, "content": base_src}],
             })
             for mname, fn_name, old_s, new_s in muts:
-                cnt = base_src.count(old_s)
+                cnt = _anchor_count(base_src, old_s)
                 assert cnt == 1, f"Wave N3 mutant anchor {mname!r} matched {cnt} times in {gname}"
                 mp = str(tmp / f"{gname}_mut_{mname}.sdr")
                 jobs.append({
@@ -21770,7 +21770,7 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
                     "no_project": True,
                     "no_cache": True,
                     "fn": [fn_name],
-                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
                 })
                 expected_muts.append((f"mut:{gname}:{mname}", fn_name))
 

@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-    <img alt="Sidra v0.11.0 — Clarity, all the way down." src="docs/assets/hero-light.svg" width="100%">
+    <img alt="Sidra v0.12.0 — Clarity, all the way down." src="docs/assets/hero-light.svg" width="100%">
   </picture>
 </p>
 
 <p align="center">
   <a href="https://sidra-lang.github.io/">Website &amp; Playground</a> ·
-  <a href="https://github.com/sidra-lang/sidra.sdr/releases/tag/v0.11.0">Release v0.11.0</a> ·
+  <a href="https://github.com/sidra-lang/sidra.sdr/releases/tag/v0.12.0">Release v0.12.0</a> ·
   <a href="docs/GETTING_STARTED.md">Getting Started</a> ·
   <a href="docs/SPEC.md">Language Spec</a> ·
   <a href="docs/PACKAGES_AND_TARGETS.md">Packages &amp; Targets</a> ·
@@ -18,7 +18,7 @@
 
 ---
 
-**Sidra** (`.sdr`) is a self-hosting functional-systems language with Hindley-Milner inference, direct-style algebraic effects, **Perceus reference counting** (zero STW pauses), built-in **Z3 contract proofs** (`sidra verify`), and a **Lean 4**–verified core. It compiles via **LLVM 20** (default) or the **pure Sidra ARM64 Mach-O backend** (`--backend=native`) to native binaries, Apple app bundles, WebAssembly GC, and zero-dependency ES Module JavaScript.
+**Sidra** (`.sdr`) is a self-hosting functional-systems language with Hindley-Milner inference, direct-style algebraic effects, **Perceus reference counting** (zero STW pauses), built-in **Z3 contract proofs** (`sidra verify`), and a **Lean 4**–verified core. It compiles via **LLVM 20** (default) or the **pure Sidra Roast native backend** (`--backend=native`: macOS/iOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF) to native binaries, Apple app bundles, WebAssembly GC, and zero-dependency ES Module JavaScript.
 
 <sub>Named after the Bourbon Sidra coffee varietal — prized for transparency and a clean finish, with nothing muddy between origin and cup.</sub>
 
@@ -26,7 +26,7 @@
 
 ## Install & Try
 
-Download a prebuilt **`v0.11.0`** archive (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) from [Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest), unpack `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to `PATH`.
+Download a prebuilt **`v0.12.0`** archive (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) from [Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest), unpack `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to `PATH`.
 
 Or build from source (requires `clang`, `llvm`, and `python3`; auto-fetches the SHA-256-verified Stage-0 binary locked in `bootstrap/stage0.json`, or pass `STAGE0=/path/to/sidra` with a sibling `../lib/libsidra_runtime.a` or explicit `STAGE0_RUNTIME=/path/to/libsidra_runtime.a` for offline builds):
 
@@ -86,7 +86,7 @@ total 50g
 - **Perceus RC, Zero STW Pauses**: Pure-Sidra 4 MiB TLS slab allocator (`RcPage`), borrow inference, FBIP in-place reuse, static no-evacuation `RcRegionV2` 16 KiB bump slabs with O(1) reset, bounded remote slab sweep, and two-phase multi-threaded cycle collection.
 - **Direct-Style Algebraic Effects**: Declare `effect` interfaces and handle them inline with `match ... { effect Op(...) -> ... }` or `reify { ... }` — no `async`/`await` coloring. L1 tail-resumptive handlers compile to direct calls with zero handler allocation; L2 aborts unwind with LIFO `defer`; L3 lowers to M:N Fibers and Selective CPS.
 - **Clean ML + Systems Ergonomics**: Hindley-Milner inference, ADTs with exhaustive matching, open Concepts & zero-keyword deriving (`: Eq, Ord`), dot-syntax UFCS (`xs.map(f).filter(p).len()`, `42.toStr()`), `for (i = 0, acc = 0)` state loops, `f"..."` interpolation, orthogonal `ToStr` / Debug `Show`, and polymorphic `ByteScan` SIMD (`String`, `Bytes`, `ImmBytes`, `Mmap`).
-- **Compile-Time Safety & Proofs**: Coinductive `Send` checks across `Task`/`Actor`/`FiberScope`, erased `local` zero-copy regions (`ForeignPtr`, `withStack`), `sidra verify --check-wired .` (**608 verified functions / 1,271 Z3 proofs, 0 orphans** as of `v0.11.0`), and **22 zero-sorry Lean 4** `CoreSidra` modules (`formal/`).
+- **Compile-Time Safety & Proofs**: Coinductive `Send` checks across `Task`/`Actor`/`FiberScope`, erased `local` zero-copy regions (`ForeignPtr`, `withStack`), `sidra verify --check-wired .` (**907 verified functions / 1,832 Z3 proofs, 0 orphans** as of `v0.12.0`), and **22 zero-sorry Lean 4** `CoreSidra` modules (`formal/`).
 - **Batteries-Included, Agent-Native Tooling**: Built-in `sidra fmt` (canonical 2-space K&R `{`), `sidra lsp`, `sidra doc` (text/JSON/HTML), `sidra check --json`, `sidra test --doc`, `sidra bench`, `sidra guide`, and decentralized Git/MVS package management (`sidra.toml` + `sidra.lock`).
 
 ---
@@ -128,5 +128,5 @@ make check-docs       # Verify AGENT_GUIDE.md, bundles, and CLI docs
 make test             # End-to-end language & package manager test suite
 make test-sanitizers  # ASan + UBSan & TSan runtime + IR stress suite
 make verify-core      # Lean 4 proofs + self-hosted translation validation
-make dist VERSION=v0.11.0  # Build relocatable release archive
+make dist VERSION=v0.12.0  # Build relocatable release archive
 ```

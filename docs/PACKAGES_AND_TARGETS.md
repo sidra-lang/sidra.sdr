@@ -1,6 +1,6 @@
 # Packages, Targets & FFI Interop
 
-This document covers Sidra **`v0.11.0`**'s decentralized Git/MVS package manager (`sidra.toml`), local overrides (`sidra.local.toml`), native compilation (`--backend=llvm` default and pure Sidra ARM64 `--backend=native` Phases 1–2, plus `--cpu`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
+This document covers Sidra **`v0.12.0`**'s decentralized Git/MVS package manager (`sidra.toml`), local overrides (`sidra.local.toml`), native compilation (`--backend=llvm` default and pure Sidra Roast `--backend=native` targeting macOS/iOS arm64 Mach-O, Linux arm64/x86_64 ELF64, and Windows x86_64 PE/COFF, plus `--cpu`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
 
 ---
 

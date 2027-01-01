@@ -1,6 +1,6 @@
 # Sidra Language — Agent Quick Reference (`sidra guide`)
 
-Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, GC + `local` stack/region modes, `Send`-checked concurrency, and a decentralized Git/MVS package manager (`sidra.toml`), compiling to LLVM 20 IR (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
+Sidra **`v0.12.0`** (`.sdr`) is a statically typed, Hindley-Milner functional-systems language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, Perceus RC + `local` stack/region modes, `Send`-checked concurrency, direct-style algebraic effects, and a decentralized Git/MVS package manager (`sidra.toml`), compiling via LLVM 20 IR (`--backend llvm` default: `native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), the pure Sidra Roast native backend (`--backend native`: macOS/iOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
 
 ## 1. Agent Workflow (Use These First!)
 
@@ -115,6 +115,10 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
    - Focus verification on invariant-bearing pure cores rather than forcing vacuous contracts onto thin IO/FFI/glue layers; reserve comments for *why*. Once a project has any `verified def`, keep `sidra verify` alongside `sidra check` and `sidra test` as part of the standard verification loop. If a contract is awkward to state, the abstraction boundary is usually wrong.
 6. **Surface restraint**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Point { x: Float, y: Float }`), no ceremony or `@attribute` clutter, use trailing Generic deriving (`data User { ... } : Eq, Ord`), and simplify by removing structural duplication rather than cramming lines.
+7. **Zero Non-Essential Host Code (Strict FFI Layering)**:
+   - Never re-implement protocols or application logic expressible in pure Sidra (HTTP, WebSocket, SSE, retry/backoff, caching, state machines, error-code mapping) in application-level or platform host code (`.c`/`.java`/`.m`/`.mm`/`.kt`/`.swift`/`.js`).
+   - Keep host code strictly to thin, irreplaceable OS SDK boundaries (window surfaces, IME, keystore, system share sheets / file pickers), bound through explicit cross-platform contracts rather than ad-hoc weak-symbol shims.
+   - When a shared system capability is missing, sink it into the shared foundation layer (`sidra.sdr`, `net.sdr`, or `carafe`) instead of duplicating host glue per app.
 
 | ❌ Foreign Habit | ✅ Sidra Taste |
 | --- | --- |
