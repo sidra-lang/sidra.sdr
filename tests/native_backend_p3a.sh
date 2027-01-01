@@ -910,13 +910,13 @@ EOF
 MCGU_OK=0
 if (
     cd "$PROJ_DIR" \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >"$TMPDIR_P3A/mcgu_b1.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >"$TMPDIR_P3A/mcgu_b1.log" 2>&1 \
     && O1="$("$PROJ_DIR/app1")" && [ "$O1" = "83" ] \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >"$TMPDIR_P3A/mcgu_b2.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >"$TMPDIR_P3A/mcgu_b2.log" 2>&1 \
     && O2="$("$PROJ_DIR/app2")" && [ "$O2" = "83" ] \
     && grep -qE "project_hit=1|cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b2.log" \
     && printf 'pub def valA(x: Int): Int = x * 4 + 1\n' > "$PROJ_DIR/src/mod_a.sdr" \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >"$TMPDIR_P3A/mcgu_b3.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >"$TMPDIR_P3A/mcgu_b3.log" 2>&1 \
     && O3="$("$PROJ_DIR/app3")" && [ "$O3" = "93" ] \
     && grep -qE "cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b3.log"
 ); then
@@ -928,6 +928,124 @@ if [ "$MCGU_OK" -eq 1 ]; then
 else
     echo "[FAIL] 11_multi_cgu_native_incremental"
     cat "$TMPDIR_P3A/mcgu_b1.log" "$TMPDIR_P3A/mcgu_b2.log" "$TMPDIR_P3A/mcgu_b3.log" 2>/dev/null || true
+    FAIL=$((FAIL + 1))
+fi
+
+# 12. R2 fail-closed whole-project cache gate: pure Sidra hits `project_hit=1`, any external
+#     `link_flags` (`libfoo.a`, `-L/-l`, `-Wl,-T`, or `LIBRARY_PATH`) fails closed (never skips link),
+#     and flag-list boundaries (`["-DX=1,-DY=2"]` vs `["-DX=1", "-DY=2"]`) produce distinct project keys.
+if python3 - "$SIDRA" "$RUNTIME" "$CC" "$TMPDIR_P3A" <<'PY'
+import os, subprocess, sys
+
+sidra, runtime, cc, root = [os.path.abspath(x) if i != 2 else x for i, x in enumerate(sys.argv[1:5])]
+
+def make_archive(work_dir, lib_path, val):
+    c_path = os.path.join(work_dir, f"foo_{val}.c")
+    o_path = os.path.join(work_dir, f"foo_{val}.o")
+    with open(c_path, "w") as f:
+        f.write(f"#include <stdint.h>\nint64_t r1_foo_val(void) {{ return {val}; }}\n")
+    subprocess.check_call([cc, "-c", c_path, "-o", o_path])
+    if os.path.exists(lib_path):
+        os.remove(lib_path)
+    subprocess.check_call(["ar", "rcs", lib_path, o_path])
+
+def build_and_run(proj_dir, cache_dir, out_bin, extra_env=None):
+    env = dict(os.environ, SIDRA_CACHE_DIR=cache_dir, SIDRA_CACHE_STATS="1")
+    env.pop("LIBRARY_PATH", None)
+    if extra_env:
+        env.update(extra_env)
+    p = subprocess.run(
+        [sidra, "build", "--backend=native", "--runtime", runtime, "-o", out_bin],
+        cwd=proj_dir, env=env, capture_output=True, text=True,
+    )
+    assert p.returncode == 0, f"build failed:\n{p.stdout}\n{p.stderr}"
+    out = subprocess.check_output([out_bin], text=True).strip()
+    return out, p.stdout + p.stderr
+
+# 12a. Pure Sidra project (empty `link_flags` and empty `LIBRARY_PATH`) hits `project_hit=1`,
+#      while non-empty `LIBRARY_PATH` fails closed without skipping link.
+d_pure = os.path.join(root, "r2_pure_proj")
+os.makedirs(os.path.join(d_pure, "src"))
+cache_pure = os.path.join(root, "r2_pure_cache")
+out_pure = os.path.join(d_pure, "app")
+with open(os.path.join(d_pure, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r2_pure"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+with open(os.path.join(d_pure, "src", "main.sdr"), "w") as f:
+    f.write('def main(): Void = printLn("PURE_OK")\n')
+
+p1, pl1 = build_and_run(d_pure, cache_pure, out_pure)
+assert p1 == "PURE_OK" and "project_hit=1" not in pl1, (p1, pl1)
+p2, pl2 = build_and_run(d_pure, cache_pure, out_pure)
+assert p2 == "PURE_OK" and "project_hit=1" in pl2, (p2, pl2)
+p3, pl3 = build_and_run(d_pure, cache_pure, out_pure, extra_env={"LIBRARY_PATH": d_pure})
+assert p3 == "PURE_OK" and "project_hit=1" not in pl3, (p3, pl3)
+
+# 12b. Any external `link_flags` (direct `libfoo.a`, symlinked archive, or `-L/-l`) fails closed
+#      (no `project_hit=1`) and immediately picks up replaced archives while reusing cached CGUs.
+d_arc = os.path.join(root, "r1_arc_proj")
+os.makedirs(os.path.join(d_arc, "src"))
+lib_foo = os.path.join(d_arc, "libfoo.a")
+cache_arc = os.path.join(root, "r1_arc_cache")
+out_arc = os.path.join(d_arc, "app")
+make_archive(d_arc, lib_foo, 111)
+with open(os.path.join(d_arc, "sidra.toml"), "w") as f:
+    f.write(f'[package]\nname = "r1_arc"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nlink_flags = ["{lib_foo}"]\n')
+with open(os.path.join(d_arc, "src", "main.sdr"), "w") as f:
+    f.write('use std.str.intToStr\nextern "r1_foo_val" def fooVal(): Int\ndef main(): Void = printLn(intToStr(fooVal()))\n')
+
+o1, l1 = build_and_run(d_arc, cache_arc, out_arc)
+assert o1 == "111" and "project_hit=1" not in l1, (o1, l1)
+o2, l2 = build_and_run(d_arc, cache_arc, out_arc)
+assert o2 == "111" and "project_hit=1" not in l2 and "cgu_hit=1" in l2, (o2, l2)
+make_archive(d_arc, lib_foo, 222)
+o3, l3 = build_and_run(d_arc, cache_arc, out_arc)
+assert o3 == "222" and "project_hit=1" not in l3, (o3, l3)
+
+make_archive(d_arc, lib_foo, 333)
+with open(os.path.join(d_arc, "sidra.toml"), "w") as f:
+    f.write(f'[package]\nname = "r1_arc"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nlink_flags = ["-L", "{d_arc}", "-lfoo"]\n')
+o5, l5 = build_and_run(d_arc, cache_arc, out_arc)
+assert o5 == "333" and "project_hit=1" not in l5, (o5, l5)
+make_archive(d_arc, lib_foo, 444)
+o6, l6 = build_and_run(d_arc, cache_arc, out_arc)
+assert o6 == "444" and "project_hit=1" not in l6, (o6, l6)
+
+# 12c. Flag-list boundary preservation: `["-DX=1,-DY=2"]` vs `["-DX=1", "-DY=2"]` must produce distinct project keys
+d_flg = os.path.join(root, "r1_flag_proj")
+os.makedirs(os.path.join(d_flg, "src"))
+cache_flg = os.path.join(root, "r1_flag_cache")
+out_flg = os.path.join(d_flg, "app")
+with open(os.path.join(d_flg, "helper.c"), "w") as f:
+    f.write("#include <stdint.h>\n#ifdef Y\nint64_t r1_flag_val(void) { return 200; }\n#else\nint64_t r1_flag_val(void) { return 100; }\n#endif\n")
+with open(os.path.join(d_flg, "src", "main.sdr"), "w") as f:
+    f.write('use std.str.intToStr\nextern "r1_flag_val" def flagVal(): Int\ndef main(): Void = printLn(intToStr(flagVal()))\n')
+
+def write_flags_toml(flags_toml):
+    with open(os.path.join(d_flg, "sidra.toml"), "w") as f:
+        f.write(f'[package]\nname = "r1_flag"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nc_sources = ["helper.c"]\nc_flags = {flags_toml}\n')
+
+write_flags_toml('["-DX=1,-DY=2"]')
+f1, fl1 = build_and_run(d_flg, cache_flg, out_flg)
+assert f1 == "100" and "project_hit=1" not in fl1, (f1, fl1)
+write_flags_toml('["-DX=1", "-DY=2"]')
+f2, fl2 = build_and_run(d_flg, cache_flg, out_flg)
+assert f2 == "200" and "project_hit=1" not in fl2, (f2, fl2)
+write_flags_toml('["-DX=1,-DY=2"]')
+f3, fl3 = build_and_run(d_flg, cache_flg, out_flg)
+assert f3 == "100" and "project_hit=1" not in fl3, (f3, fl3)
+
+deps_files = []
+for dirpath, _dirs, fns in os.walk(cache_flg):
+    for fn in fns:
+        if fn.startswith("p_") and fn.endswith(".deps"):
+            deps_files.append(fn)
+assert len(set(deps_files)) >= 2, f"expected distinct project cache keys for distinct flag boundaries, got {deps_files}"
+PY
+then
+    echo "[PASS] 12_r1_proj_cache_link_inputs_and_flag_boundaries (pure project_hit, ext link_flags/LIBRARY_PATH fail-closed, flag boundary keys)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 12_r1_proj_cache_link_inputs_and_flag_boundaries"
     FAIL=$((FAIL + 1))
 fi
 
