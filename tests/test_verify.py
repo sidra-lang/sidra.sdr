@@ -11001,6 +11001,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n0_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n0_kernels", weight=18)
     sched.submit(test_verify_taste_lint_kernels, sidra_abs, z3_bin, repo_root, name="verify_taste_lint_kernels", weight=8)
     sched.submit(test_verify_native_wave_n2_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n2_kernels", weight=12)
+    sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -20831,6 +20832,108 @@ def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> 
             assert refuted and dm.get("unknown", 0) == 0, f"taste_lint mutant {mname} did not refute ensures on {fn_name}: {dm}"
 
     print(f"PASS [verify_taste_lint_kernels]: 8 kernels + {len(muts)} cold Z3 mutants verified")
+
+
+def test_verify_wave3c2_stdlib_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Wave 3C-2 stdlib kernels
+    in `stdlib/std/bigint.sdr` and `stdlib/std/regex.sdr`."""
+    bigint_txt = (repo_root / "stdlib" / "std" / "bigint.sdr").read_text(encoding="utf-8")
+    bi_s = bigint_txt.index("// Spec-First Verified 64-bit Unsigned Arithmetic & Decision Kernels")
+    bi_e = bigint_txt.index("// Internal Canonical Limb Constructors & Low-Level Magnitude Primitives", bi_s)
+    bigint_src = "use std.bits.leadingZeros\n\n" + bigint_txt[bi_s:bi_e]
+
+    regex_txt = (repo_root / "stdlib" / "std" / "regex.sdr").read_text(encoding="utf-8")
+    re_s = regex_txt.index("// Spec-First Verified Kernels (Indexing, Budgets, Flags & Search Progress)")
+    re_e = regex_txt.index("// Public Types (Immutable & Send)", re_s)
+    regex_src = "use std.option.{Option, Some, None}\n\n" + regex_txt[re_s:re_e]
+
+    bigint_muts: list[tuple[str, str, str, str]] = [
+        ("ult_signed", "uLt", "(a ^ signBit) < (b ^ signBit)", "a < b"),
+        ("uadd_drop_c2", "uAddCarry", "(s2, c1 + c2)", "(s2, c1)"),
+        ("usub_flip_cmp", "uSubBorrow", "let b1 = if (uLt(a, b)) 1 else 0;", "let b1 = if (uLt(b, a)) 1 else 0;"),
+        ("umul_drop_mid_carry", "uMulCombineParts", "let hi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);", "let hi = p11 + (p01 >>> 32) + (p10 >>> 32);"),
+        ("umul_drop_p01_hi", "uMulCombineParts", "let hi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);", "let hi = p11 + (p10 >>> 32) + (mid >>> 32);"),
+        ("umul_halves_drop_p11", "uMulWideHalves", "uMulCombineParts(aLo * bLo, aLo * bHi, aHi * bLo, aHi * bHi)", "uMulCombineParts(aLo * bLo, aLo * bHi, aHi * bLo, 0)"),
+        ("umul_wide_drop_ahi", "uMulWide", "= uMulWideHalves(a & 4294967295, a >>> 32, b)", "= uMulWideHalves(a & 4294967295, 0, b)"),
+        ("uaccum_drop_c2", "uAccum128", "(s2, pHi + c1 + c2)", "(s2, pHi + c1)"),
+        ("umuladd_halves_zero_acc", "uMulAddCarryHalves", "uAccum128(pLo, pHi, acc, cin)", "uAccum128(pLo, pHi, 0, cin)"),
+        ("umuladd_zero_cin", "uMulAddCarry", "= uMulAddCarryHalves(a & 4294967295, a >>> 32, b, acc, cin)", "= uMulAddCarryHalves(a & 4294967295, a >>> 32, b, acc, 0)"),
+        ("div2by1_wrong_q1init", "div2by1Correct", "let q1 = q1Init + 1;", "let q1 = 1;"),
+        ("div2by1_drop_reduce", "div2by1Correct", "if (r2 < 0 && r2 >= d) (q2 + 1, r2 - d) else (q2, r2)", "(q2, r2)"),
+        ("div2by1_drop_plus2_inc", "div2by1Correct", "if (r2 < 0 && r2 >= d) (q2 + 1, r2 - d) else (q2, r2)", "if (r2 < 0 && r2 >= d) (q2, r2 - d) else (q2, r2)"),
+        ("div2by1_flip_cmp", "div2by1Correct", "let q2 = if (lt) q1 - 1 else q1;", "let q2 = if (!lt) q1 - 1 else q1;"),
+        ("knuth_d3_drop_ov", "knuthD3Step", "= if (!rhOv && (uLt(rh, pHi) || (pHi == rh && uLt(u0, pLo)))) {", "= if (uLt(rh, pHi) || (pHi == rh && uLt(u0, pLo))) {"),
+        ("knuth_d3_no_dec", "knuthD3Step", "(true, qh - 1, nrh, c != 0)", "(true, qh, nrh, c != 0)"),
+        ("knuth_d6_no_dec", "knuthD6Finalize", "= if (underflow != 0) (qhat - 1, true) else (qhat, false)", "= if (underflow != 0) (qhat, true) else (qhat, false)"),
+        ("shift_plan_min_flip", "bigShiftPlan", "if (isRight) ShiftOverflow else ShiftRightFloor(neg)", "if (isRight) ShiftRightFloor(neg) else ShiftOverflow"),
+        ("shift_plan_drop_cap", "bigShiftPlan", "if (w > maxLimbs - nLimbs - extra) ShiftOverflow else ShiftLeft(w, b)", "ShiftLeft(w, b)"),
+        ("div_sign_neg_zero", "bigDivSign", "(!qZero && (aNeg != bNeg), !rZero && aNeg)", "(aNeg != bNeg, !rZero && aNeg)"),
+        ("addsub_flip_neg", "bigAddSubPlan", "else if (magCmp > 0) PlanSubAB(aNeg)", "else if (magCmp > 0) PlanSubAB(bNeg)"),
+        ("chunk19_signed_cmp", "bigSplitChunk19", "else if (uLe(nine18, v)) (9, v - nine18)", "else if (v >= nine18) (9, v - nine18)"),
+        ("decode_digit_oob", "bigDecodeDigit", "if (raw >= 0 && raw < radix) raw else -1", "if (raw >= 0 && raw <= radix) raw else -1"),
+        ("decode_digit_upper_off1", "bigDecodeDigit", "else if (b >= 65 && b <= 90) b - 55", "else if (b >= 65 && b <= 90) b - 56"),
+        ("karatsuba_split_noop", "bigKaratsubaSplit", "mx >>> 1", "mx"),
+    ]
+    regex_muts: list[tuple[str, str, str, str]] = [
+        ("class_word_mask", "regexClassWord", "= (b & 255) >>> 5", "= (b & 511) >>> 5"),
+        ("dfa_trans_off1", "dfaTransIndex", "&& idx < 10000 * stride\n  = stateId * stride + cls", "&& idx < 10000 * stride\n  = stateId * stride + cls + 1"),
+        ("dfa_budget_le", "dfaBudgetAllows", "= stateCount < maxStates && (stateCount + 1) * stride <= maxCells", "= stateCount <= maxStates && (stateCount + 1) * stride <= maxCells"),
+        ("dfa_decode_uncomp", "dfaDecodeStep", "else if (raw == -2) DfaUncomputed", "else if (raw == -1) DfaUncomputed"),
+        ("dfa_flags_drop_eoi", "dfaPackFlags", "let b1 = if (matchNormal || matchEoi) 2 else 0;", "let b1 = if (matchEoi) 2 else 0;"),
+        ("utf8_width_c0_overlong", "regexUtf8Width", "else if (194 <= b && b <= 223) 2", "else if (192 <= b && b <= 223) 2"),
+        ("utf8_width_3byte", "regexUtf8Width", "else if (224 <= b && b <= 239) 3", "else if (224 <= b && b <= 239) 2"),
+        ("utf8_width_f5_oob", "regexUtf8Width", "else if (240 <= b && b <= 244) 4", "else if (240 <= b && b <= 247) 4"),
+        ("next_search_stall", "regexNextSearchPos", "if (mEnd > inputLen - step) inputLen else mEnd + step", "mEnd"),
+        ("prefilter_adv_stall", "regexPrefilterAdvance", "ensures nxt -> curPos < nxt && nxt <= inputLen && nxt == litPos + 1\n= litPos + 1", "ensures nxt -> curPos < nxt && nxt <= inputLen && nxt == litPos + 1\n= litPos"),
+        ("group_slot_oob", "regexGroupSlotRange", "= if (groupIdx < 0 || groupIdx > groupCount) None", "= if (groupIdx < 0 || groupIdx > groupCount + 1) None"),
+        ("budget_add_no_sat", "regexBudgetAdd", "= if (a > limit - b) limit + 1 else a + b", "= a + b"),
+        ("budget_mul_no_sat", "regexBudgetMul", "else if (perItem > limit / count) limit + 1", "else if (perItem > limit) limit + 1"),
+        ("program_budget_lt", "regexProgramBudgetOk", "ensures ok -> ok <==> cost <= limit\n= cost <= limit", "ensures ok -> ok <==> cost <= limit\n= cost < limit"),
+        ("prefilter_budget_off1", "regexPrefilterBudgetOk", "let limit = inputLen * 2 + 256;\n  (nextUsed <= limit, nextUsed)", "let limit = inputLen * 2 + 257;\n  (nextUsed <= limit, nextUsed)"),
+        ("closure_prune_drop_flag", "dfaClosurePruneAction", "= if (matchedNormal && pruneOnMatch && hasMoreWork) CpaPruneAndRecord else CpaContinue", "= if (pruneOnMatch && hasMoreWork) CpaPruneAndRecord else CpaContinue"),
+        ("fullmatch_ignore_pruned", "dfaFullMatchRoute", "= if (hasCompiledDfa && !prunedAny) FmrUseCompiledDfa else FmrFallbackPikeVm", "= if (hasCompiledDfa) FmrUseCompiledDfa else FmrFallbackPikeVm"),
+        ("idle_jump_ignore_best", "dfaCanIdleJump", "= hasPrefilter && bestMatch < 0 && curState == startUnanchored", "= hasPrefilter && curState == startUnanchored"),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_w3c2_") as td:
+        tmp = Path(td)
+        bi_path = str(tmp / "bigint_kernels.sdr")
+        re_path = str(tmp / "regex_kernels.sdr")
+        jobs: list[dict] = [
+            {"id": "pos:bigint", "file": bi_path, "no_project": True, "no_cache": True, "overlays": [{"path": bi_path, "content": bigint_src}]},
+            {"id": "pos:regex", "file": re_path, "no_project": True, "no_cache": True, "overlays": [{"path": re_path, "content": regex_src}]},
+        ]
+        expected: list[tuple[str, str]] = []
+        for prefix, base_src, muts in (("bigint", bigint_src, bigint_muts), ("regex", regex_src, regex_muts)):
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave 3C-2 mutant anchor {prefix}:{mname!r} matched {cnt} times"
+                mp = str(tmp / f"{prefix}_mut_{mname}.sdr")
+                jid = f"mut:{prefix}:{mname}"
+                jobs.append({
+                    "id": jid,
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected.append((jid, fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for pos_id in ("pos:bigint", "pos:regex"):
+            ec, data = results[pos_id]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (pos_id, data)
+        for jid, fn_name in expected:
+            ec_m, dm = results[jid]
+            assert ec_m != 0, f"Wave 3C-2 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave 3C-2 mutant {jid} did not refute {fn_name}: {dm}"
+
+    print(f"PASS [verify_wave3c2_stdlib_kernels]: std.bigint + std.regex kernels + {len(expected)} cold Z3 mutants verified")
 
 
 def test_verify_native_wave_n2_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
