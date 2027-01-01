@@ -178,6 +178,20 @@ def isImmutableLenContainerTy(env: LayoutEnv, ty: Type): Bool = {
   }
 }
 
+/// Returns `true` iff `ty` is a `MutArray` or `ImmArray` with flat no-pointer element data.
+/// Used to recover `nocapture` across `arrayGet` (which `core.escape` marks as escaping),
+/// without overriding `core.escape`'s `address_is_null` / capture tracking on `String` or `Cell`.
+def arrayElemIsFlatNoPtr(env: LayoutEnv, ty: Type): Bool = {
+  let eff = unwrapTransparentTypeIn(env, ty);
+  match eff {
+    TyComp(_, elemTy) -> {
+      let base = inlineTyHeadName(eff);
+      (base == "MutArray" || base == "ImmArray") && isFlatNoPtrValueTy(env, elemTy)
+    },
+    _ -> false,
+  }
+}
+
 /// Returns `true` iff `ty` is a `MutArray`/`ImmArray`/`Vec`/`Cell` with flat no-pointer
 /// element data, or `String` / `Bytes` (zero reachable heap-pointer sub-objects).
 def containerElemIsFlatNoPtr(env: LayoutEnv, ty: Type): Bool = {
@@ -431,9 +445,21 @@ def scanParamEffectsInTerm(
           scanParamEffectsInTerm(body, nextTracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, inReturnPos, foundBad)
         }
       },
+      TmBin(_, l, r) ->
+        if (!checkWrites && (isTrackedVar(l) || isTrackedVar(r))) foundBad <- true
+        else {
+          scanParamEffectsInTerm(l, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad);
+          if (!@foundBad) scanParamEffectsInTerm(r, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
+        },
       TmMatch(scrut, arms) -> {
         scanParamEffectsInTerm(scrut, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad);
         let scrutTracked = isTrackedVar(scrut);
+        let isTrackedContainerUnpack = scrutTracked && all(arms, (arm: CoreArm) -> match arm.caPat {
+          PatCtor("std.vec.Vec", _) -> true,
+          PatCtor("std.bytes.Bytes", _) -> true,
+          _ -> false,
+        });
+        if (!checkWrites && scrutTracked && !isTrackedContainerUnpack) foundBad <- true;
         if (!@foundBad) {
           forEach(arms, (arm: CoreArm) -> if (!@foundBad) {
             let pNames = patBoundNames(arm.caPat, Nil);
@@ -730,7 +756,7 @@ def detectSwapJoinPair(
   match (entryJumps, backJumps) {
     (Cons(eArgs, Nil), Cons(_, _)) -> {
       let nParams = len(js.jsParams);
-      if (len(eArgs) != nParams || !all(backJumps, ba -> len(ba) == nParams)) None
+      if (nParams > 32 || len(eArgs) != nParams || !all(backJumps, ba -> len(ba) == nParams)) None
       else {
         let pNames: MutArray String = arrayNew(nParams, "");
         let pi = cell 0;
@@ -790,7 +816,7 @@ def detectSwapJoinPair(
 /// marking the swapped fresh allocations as aliased).
 def collectCandidateSwapJoins(tm: TaggedTerm, out: Map String Bool): Void = match tm.tnode {
   TmJoin(js, entry) -> {
-    if (js.jsIsRec && len(js.jsParams) >= 2) {
+    if (js.jsIsRec && len(js.jsParams) >= 2 && len(js.jsParams) <= 32) {
       let eJumps: Cell (List (List TaggedTerm)) = cell Nil;
       let bJumps: Cell (List (List TaggedTerm)) = cell Nil;
       collectSimpleJumps(entry, js.jsName, eJumps);
@@ -1181,7 +1207,7 @@ def walkCallerBody(
       // 1b. Even if origins are not fresh, any 2-way permutation of two arrays sharing
       //     the same immutable length variable/constant preserves that length across the loop.
       match (@eJumps, @bJumps) {
-        (Cons(eArgs, Nil), Cons(_, _)) if (len(eArgs) == len(js.jsParams) && all(@bJumps, ba -> len(ba) == len(js.jsParams))) -> {
+        (Cons(eArgs, Nil), Cons(_, _)) if (len(js.jsParams) <= 32 && len(eArgs) == len(js.jsParams) && all(@bJumps, ba -> len(ba) == len(js.jsParams))) -> {
           let nP = len(js.jsParams);
           let pArr: MutArray String = arrayNew(nP, "");
           let pi = cell 0;
@@ -1428,14 +1454,14 @@ pub def computeInterprocSummary(
     let closedFns: Map String Bool = mapNew();
     let accums: Map String CalleeSiteAccum = mapNew();
     forEach(prog.coreFnNames, fnm -> forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
-      let isExp = mapContains(exportedFns, fnm) || mapContains(cExportFns, fnm);
+      let isExp = mapContains(exportedFns, fnm) || mapContains(cExportFns, fnm) || mapContains(prog.corePubFns, fnm);
       let isMain = fnm == "main";
       let isCb = mapContains(callbackFns, fnm);
       let callCnt = mapGet(directCalls, fnm) ?? 0;
       let isAt = mapContains(addrTaken, fnm);
-      if (interprocClosedCallSetEligible(isDebug, isLayoutOnly, isExp, isMain, isCb, false, callCnt, isAt)) {
+      let nP = len(fd.fnParams);
+      if (nP <= 64 && interprocClosedCallSetEligible(isDebug, isLayoutOnly, isExp, isMain, isCb, false, callCnt, isAt)) {
         mapInsert(closedFns, fnm, true);
-        let nP = len(fd.fnParams);
         mapInsert(accums, fnm, CalleeSiteAccum {
           csaSites: cell 0,
           csaParamDisjointFresh: arrayNew(nP, true),
@@ -1450,22 +1476,28 @@ pub def computeInterprocSummary(
     let paramWrites: Map String (MutArray Bool) = mapNew();
     forEach(prog.coreFnNames, fnm -> forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
       let nP = len(fd.fnParams);
-      let ncArr = arrayNew(nP, false);
-      let pi = cell 0;
-      forEach(fd.fnParams, (vd: VarDecl) -> {
-        let i = @pi;
-        pi <- i + 1;
-        let pTy = schemeBody(vd.vscm);
-        let rcKey = fnm + "\n" + intToStr(i);
-        // Optimistically seed flat-value non-reuse ptr params as nocapture, then refine monotonically.
-        if (isPtrParamFn(pTy)
-          && !mapContains(rcReuseMutatedParams, rcKey)
-          && (lookupParamEscapeRank(paramEscapes, fnm, i) == 0 || containerElemIsFlatNoPtr(layoutEnv, pTy))) {
-          arraySet(ncArr, i, true)
-        }
-      });
-      mapInsert(paramNoCap, fnm, ncArr);
-      mapInsert(paramWrites, fnm, arrayNew(nP, false))
+      if (nP > 64) {
+        // Wide-parameter functions stay conservative in O(P) time (avoiding O(P * |body|)).
+        mapInsert(paramNoCap, fnm, arrayNew(nP, false));
+        mapInsert(paramWrites, fnm, arrayNew(nP, true))
+      } else {
+        let ncArr = arrayNew(nP, false);
+        let pi = cell 0;
+        forEach(fd.fnParams, (vd: VarDecl) -> {
+          let i = @pi;
+          pi <- i + 1;
+          let pTy = schemeBody(vd.vscm);
+          let rcKey = fnm + "\n" + intToStr(i);
+          // Optimistically seed flat-value array non-reuse ptr params as nocapture, then refine monotonically.
+          if (isPtrParamFn(pTy)
+            && !mapContains(rcReuseMutatedParams, rcKey)
+            && (lookupParamEscapeRank(paramEscapes, fnm, i) == 0 || arrayElemIsFlatNoPtr(layoutEnv, pTy))) {
+            arraySet(ncArr, i, true)
+          }
+        });
+        mapInsert(paramNoCap, fnm, ncArr);
+        mapInsert(paramWrites, fnm, arrayNew(nP, false))
+      }
     }));
     let changed = cell true;
     let iter = cell 0;
@@ -1474,7 +1506,7 @@ pub def computeInterprocSummary(
         changed <- false;
         iter <- @iter + 1;
         forEach(prog.coreFnNames, fnm -> forEach(mapGet(prog.coreFns, fnm), (fd: FunDef) -> {
-          match (mapGet(paramNoCap, fnm), mapGet(paramWrites, fnm)) {
+          if (len(fd.fnParams) <= 64) match (mapGet(paramNoCap, fnm), mapGet(paramWrites, fnm)) {
             (Some(ncArr), Some(pwArr)) -> {
               let pi = cell 0;
               forEach(fd.fnParams, (vd: VarDecl) -> {
@@ -1580,7 +1612,7 @@ pub def computeInterprocSummary(
         let escNoCap = lookupParamEscapeRank(paramEscapes, fnm, i) == 0;
         let flatNoCap =
           !isDebug && !isLayoutOnly && !isFreestanding && isPtr && !rcReuse
-          && containerElemIsFlatNoPtr(layoutEnv, pTy)
+          && arrayElemIsFlatNoPtr(layoutEnv, pTy)
           && match ncOpt { Some(arr) if (i < arrayLen(arr)) -> arrayGet(arr, i), _ -> false };
         let isNoCap = escNoCap || flatNoCap;
         let bodyWrites = match pwOpt {
@@ -1613,14 +1645,29 @@ pub def computeInterprocSummary(
           let pTys: MutArray Type = arrayNew(len(fd.fnParams), ast.TyVoid);
           let ti = cell 0;
           forEach(fd.fnParams, (vd: VarDecl) -> { arraySet(pTys, @ti, schemeBody(vd.vscm)); ti <- @ti + 1 });
-          forEach(@acc.csaBounds, (rel: InterprocParamRel) -> {
+          let rawBounds = @acc.csaBounds;
+          let hasLenBound = (idx: Int) -> any(rawBounds, (r: InterprocParamRel) -> match r {
+            IprLeParamLen(k, _) -> k == idx,
+            _ -> false,
+          });
+          let linkedToLenBound = (idx: Int) ->
+            hasLenBound(idx) || any(rawBounds, (r: InterprocParamRel) -> match r {
+              IprParamLt(k, b) -> k == idx && hasLenBound(b),
+              IprParamLe(k, b) -> k == idx && hasLenBound(b),
+              _ -> false,
+            });
+          forEach(rawBounds, (rel: InterprocParamRel) -> {
+            let isRelevant = match rel {
+              IprParamMin(vi, _) -> linkedToLenBound(vi),
+              _ -> true,
+            };
             let isImmOrScalar = match rel {
               IprLeParamLen(_, arrIdx) ->
                 arrIdx >= 0 && arrIdx < arrayLen(pTys) && isImmutableLenContainerTy(layoutEnv, arrayGet(pTys, arrIdx)),
               _ -> true,
             };
             let selfOk = selfCallsPreserveRel(fd, rel);
-            if (interprocEntryBoundEligible(isClosed, isImmOrScalar, true, selfOk)) {
+            if (isRelevant && interprocEntryBoundEligible(isClosed, isImmOrScalar, true, selfOk)) {
               boundsRev <- Cons(rel, @boundsRev)
             }
           })
