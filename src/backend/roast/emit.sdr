@@ -22,11 +22,11 @@ use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, callArgFromRegClass,
   RetKind, RetVoid, RetScalar, RetCSret, retKindFromOpt,
-  LoadWidth, Lw64,
-  IntBinOp, IbAdd, IntCmpCond,
+  LoadWidth, Lw64, MemKind, MemImm, MemAny,
+  IntBinOp, IbAdd, IntCmpCond, IcEq,
   Inst, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
   Load, Store, IntBin, IntCmp, CallDir,
-  Term, Ret, Unreachable,
+  Term, Jump, BranchIntCmpImm, Ret, Unreachable,
   Block, Fn, ConstBlob, DataItem, ZeroData, ZeroGlobal, StaticClosure,
   LowerModCtx, LowerFnCtx, InlineCellBinding,
   sanitizeIdent, pushU64LeBytes
@@ -576,34 +576,40 @@ pub def emitCall(sym: String, args: List (Int, RegClass), retRc: RegClass): Int 
   r
 }
 
-pub def emitCopyWords(dstPtr: Int, srcPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
+pub def emitCopyWordsKind(dstPtr: Int, srcPtr: Int, nWords: Int, dstMk: MemKind, srcMk: MemKind): Void / { RoastFn, Emit Inst } =
   for (i = 0) {
     if (i + 1 < nWords) {
       let t0 = freshVReg(RcGp);
       let t1 = freshVReg(RcGp);
-      emit(Load(t0, srcPtr, i * 8, Lw64));
-      emit(Load(t1, srcPtr, (i + 1) * 8, Lw64));
-      emit(Store(t0, dstPtr, i * 8, Lw64));
-      emit(Store(t1, dstPtr, (i + 1) * 8, Lw64));
+      emit(Load(t0, srcPtr, i * 8, Lw64, srcMk));
+      emit(Load(t1, srcPtr, (i + 1) * 8, Lw64, srcMk));
+      emit(Store(t0, dstPtr, i * 8, Lw64, dstMk));
+      emit(Store(t1, dstPtr, (i + 1) * 8, Lw64, dstMk));
       continue(i + 2)
     } else if (i < nWords) {
       let tmp = freshVReg(RcGp);
-      emit(Load(tmp, srcPtr, i * 8, Lw64));
-      emit(Store(tmp, dstPtr, i * 8, Lw64));
+      emit(Load(tmp, srcPtr, i * 8, Lw64, srcMk));
+      emit(Store(tmp, dstPtr, i * 8, Lw64, dstMk));
       continue(i + 1)
     }
   }
 
-pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
+pub def emitCopyWords(dstPtr: Int, srcPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
+  emitCopyWordsKind(dstPtr, srcPtr, nWords, MemAny, MemAny)
+
+pub def emitZeroWordsKind(dstPtr: Int, nWords: Int, dstMk: MemKind): Void / { RoastFn, Emit Inst } =
   if (nWords > 0) {
     let z = emitConstI64(0);
     for (i = 0) {
       if (i < nWords) {
-        emit(Store(z, dstPtr, i * 8, Lw64));
+        emit(Store(z, dstPtr, i * 8, Lw64, dstMk));
         continue(i + 1)
       }
     }
   }
+
+pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
+  emitZeroWordsKind(dstPtr, nWords, MemAny)
 
 /// Allocate a function-entry-initialized stack slot above the historical peak watermark
 /// so neither earlier temporary scopes nor subsequent rewinds can overlap it.
@@ -643,6 +649,41 @@ pub def ensureDynAllocaHeadSlot(): Int / RoastFn = {
   }
 }
 
+/// Verified byte offset of `RcForeignPtrBox.raw_ptr` (`runtime/src/rc_types.sdr`):
+/// `raw_ptr` is the first field (offset 0, 8 bytes), and a null `ForeignPtr` (`fp == 0`)
+/// yields null (`0`) without dereferencing.
+pub verified def roastForeignPtrRawOff(): Int
+  ensures off -> off == 0
+= 0
+
+/// Inline null-checked lowering of `rc_foreign_ptr_get(fp)`:
+/// avoids out-of-line runtime calls and caller-saved register clobbers on hot `Bytes`/`ImmBytes` loops.
+pub def emitForeignPtrRawInline(fp: Int): Int / { RoastFn, Emit Inst } = {
+  let res = freshVReg(RcGp);
+  let nullBlk = newBlock();
+  let loadBlk = newBlock();
+  let doneBlk = newBlock();
+  emitTerm(BranchIntCmpImm(IcEq, fp, 0, false, nullBlk, loadBlk));
+  setBlock(nullBlk);
+  emit(ConstI64(res, 0));
+  emitTerm(Jump(doneBlk));
+  setBlock(loadBlk);
+  emit(Load(res, fp, roastForeignPtrRawOff(), Lw64, MemImm));
+  emitTerm(Jump(doneBlk));
+  setBlock(doneBlk);
+  res
+}
+
+/// Direct single-load lowering of `rc_foreign_ptr_get(fp)` for guaranteed non-null
+/// Sidra `ForeignPtr` values (`BiGsForeignPtrRaw`, `BiWithForeignPtr`), eliminating
+/// per-iteration null-check diamonds inside `Bytes`/`ImmBytes` loops so LICM hoists
+/// the raw pointer load and `LoadIdx`/`StoreIdx` fuses indexed byte accesses.
+pub def emitForeignPtrRawNonNull(fp: Int): Int / { RoastFn, Emit Inst } = {
+  let res = freshVReg(RcGp);
+  emit(Load(res, fp, roastForeignPtrRawOff(), Lw64, MemImm));
+  res
+}
+
 pub def finishFnCAbi(
   isGlobal: Bool,
   params: List (Int, CallArgKind, Option Int),
@@ -678,7 +719,7 @@ pub def finishFnCAbi(
       let newInsts: Vec Inst = vecNew();
       newInsts.push(StackAddr(addrV, headOff));
       newInsts.push(ConstI64(zeroV, 0));
-      newInsts.push(Store(zeroV, addrV, 0, Lw64));
+      newInsts.push(Store(zeroV, addrV, 0, Lw64, MemAny));
       let nOld = blk0.lbInsts.len();
       for (i = 0) {
         if (i < nOld) {
@@ -698,6 +739,7 @@ pub def finishFnCAbi(
   Fn {
     lfName: fc.lfcName,
     lfGlobal: isGlobal,
+    lfInlineOnly: false,
     lfParams: params,
     lfIsCAbi: isCAbi,
     lfSretVReg: sretVReg,

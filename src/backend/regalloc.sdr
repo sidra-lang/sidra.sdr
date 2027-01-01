@@ -10,7 +10,9 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
+use std.str.{strContains}
 use backend.arm64_enc.{arm64Align16}
+use backend.roast.opt.passes.{computeDomTree, dtDominates}
 use backend.x86_64_enc.{x64Win64GpArgReg}
 use backend.target.{
   TargetArch, TaArm64, TaX86_64, TargetAbi, TabiWin64, NativeTarget, NtDarwinArm64,
@@ -25,7 +27,7 @@ use backend.roast.{
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
-  FpBin, FpUn, FpCmp,
+  FpBin, FpUn, FpCmp, FpDot4Step,
   Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
@@ -334,6 +336,34 @@ pub verified def raLoopWeight(depth: Int): Int
     2 -> 100,
     3 -> 1000,
     _ -> 10000,
+  }
+
+/// Verified loop-depth & cold-block spill weight kernel (Wave N5):
+/// cold slow-path blocks (`isColdBlock == true`, e.g., growth/trap stubs) always receive
+/// weight `1` regardless of enclosing loop depth so slow-path temporaries never evict hot
+/// loop-resident values; hot blocks amplify `raLoopWeight(loopDepth)` by `2^min(depth, 4)`
+/// (`1, 20, 400, 8000, 160000`) so inner-loop values strictly dominate outer-loop values.
+pub verified def raBlockSpillWeight(loopDepth: Int, isColdBlock: Bool): Int
+  requires 0 <= loopDepth
+  ensures w ->
+  1 <= w && w <= 160000
+  && (isColdBlock ==> (w == 1))
+  && ((!isColdBlock && loopDepth == 0) ==> (w == 1))
+  && ((!isColdBlock && loopDepth == 1) ==> (w == 20))
+  && ((!isColdBlock && loopDepth == 2) ==> (w == 400))
+  && ((!isColdBlock && loopDepth == 3) ==> (w == 8000))
+  && ((!isColdBlock && loopDepth >= 4) ==> (w == 160000))
+  = if (isColdBlock) 1
+  else {
+    let base = raLoopWeight(loopDepth);
+    let scale = match loopDepth {
+      0 -> 1,
+      1 -> 2,
+      2 -> 4,
+      3 -> 8,
+      _ -> 16,
+    };
+    base * scale
   }
 
 /// Verified loop-weighted spill-density victim comparator:
@@ -864,6 +894,27 @@ pub verified def raIsColdSinkBlock(bid: Int, termIsUnreachable: Bool, hasAnyDef:
   && (hasAnyDef ==> !sink)
   = bid != 0 && termIsUnreachable && !hasAnyDef
 
+/// Verified generalized cold-sink block gate (Wave N5):
+/// extends `raIsColdSinkBlock` to also sink `Unreachable`-terminated trap stubs that define
+/// local-only values (such as `vecOobFail(0)` loading `ConstI64(tmp, 0)`) whenever the block
+/// has zero live-in virtual registers (`!hasAnyLiveIn`). Because `blkIn` and `blkOut` are both
+/// empty and `Unreachable` never returns to hot code, sinking such traps keeps hot loops
+/// compact without extending any hot live interval.
+pub verified def raIsColdSinkBlockEx(
+  bid: Int,
+  termIsUnreachable: Bool,
+  hasAnyDef: Bool,
+  hasAnyLiveIn: Bool
+): Bool
+  requires bid >= 0
+  ensures sink ->
+  (sink <==> (bid != 0 && termIsUnreachable && (!hasAnyDef || !hasAnyLiveIn)))
+  && (raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) ==> sink)
+  && ((bid == 0) ==> !sink)
+  && (!termIsUnreachable ==> !sink)
+  && ((hasAnyDef && hasAnyLiveIn) ==> !sink)
+  = raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) || (bid != 0 && termIsUnreachable && !hasAnyLiveIn)
+
 /// Verified bitset word index & in-word bit offset decomposition (`idx == (w << 6) | b`).
 pub verified def raBitWordIdx(idx: Int): Int
   requires 0 <= idx && idx <= 1073741824
@@ -965,8 +1016,71 @@ pub data RegAllocResult {
 // 3. RPO Block Ordering & Instruction Def/Use Extraction
 // ============================================================================
 
+def isColdSlowPathSym(sym: String): Bool =
+  strContains(sym, "Grow")
+  || strContains(sym, "OobFail")
+  || strContains(sym, "Slow")
+  || strContains(sym, "_sdr_panic")
+  || strContains(sym, "_sdr_match_fail")
+  || strContains(sym, "Panic")
+
+def blockIsColdSlowPath(blk: Block): Bool = {
+  let isUnreach = match @blk.lbTerm {
+    Unreachable -> true,
+    Jump(_) -> false,
+    Branch(_, _, _) -> false,
+    BranchIntCmp(_, _, _, _, _, _) -> false,
+    BranchIntCmpImm(_, _, _, _, _, _) -> false,
+    BranchFpCmp(_, _, _, _, _, _) -> false,
+    Switch(_, _, _, _) -> false,
+    Ret(_) -> false,
+  };
+  if (isUnreach) true
+  else {
+    let nI = blk.lbInsts.len();
+    let cold = cell false;
+    for (k = 0) {
+      if (k < nI && !@cold) {
+        match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+          CallDir(_, sym, _, _, _, _) if (isColdSlowPathSym(sym)) -> cold <- true,
+          _ -> (),
+        };
+        continue(k + 1)
+      }
+    };
+    @cold
+  }
+}
+
+def blockHasExternalUseLocal(blk: Block): Bool = {
+  let localDefs: Map Int Bool = mapNew();
+  let hasExt = cell false;
+  let nI = blk.lbInsts.len();
+  for (k = 0) {
+    if (k < nI && !@hasExt) {
+      let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+      instForEachUse(inst, u -> if (!localDefs.has(u)) hasExt <- true);
+      match instDefOpt(inst) {
+        Some(d) -> localDefs.insert(d, true),
+        None -> (),
+      };
+      continue(k + 1)
+    }
+  };
+  if (!@hasExt) termForEachUse(@blk.lbTerm, u -> if (!localDefs.has(u)) hasExt <- true);
+  @hasExt
+}
+
 def computeRpoBlocks(fn: Fn): List Int = {
   let nBlocks = fn.lfBlocks.len();
+  let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  let isColdBlk: Vec Bool = vecNew();
+  for (i = 0) {
+    if (i < nBlocks) {
+      isColdBlk.push(blockIsColdSlowPath(fn.lfBlocks.getOr(i, dummy)));
+      continue(i + 1)
+    }
+  };
   let visited: Vec Bool = vecNew();
   for (i = 0) {
     if (i < nBlocks) { visited.push(false); continue(i + 1) }
@@ -975,13 +1089,19 @@ def computeRpoBlocks(fn: Fn): List Int = {
   let dfs = (bid: Int) -> {
     if (bid >= 0 && bid < nBlocks && !visited.getOr(bid, true)) {
       visited.set(bid, true);
-      let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      let blk = fn.lfBlocks.getOr(bid, dummy);
+      let visitPair = (t: Int, f: Int) -> {
+        let tCold = t >= 0 && t < nBlocks && isColdBlk.getOr(t, false);
+        let fCold = f >= 0 && f < nBlocks && isColdBlk.getOr(f, false);
+        if (tCold && !fCold) { dfs(t); dfs(f) }
+        else { dfs(f); dfs(t) }
+      };
       match @blk.lbTerm {
         Jump(t) -> dfs(t),
-        Branch(_, t, f) -> { dfs(f); dfs(t) },
-        BranchIntCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
-        BranchIntCmpImm(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
-        BranchFpCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        Branch(_, t, f) -> visitPair(t, f),
+        BranchIntCmp(_, _, _, _, t, f) -> visitPair(t, f),
+        BranchIntCmpImm(_, _, _, _, t, f) -> visitPair(t, f),
+        BranchFpCmp(_, _, _, _, t, f) -> visitPair(t, f),
         Switch(_, _, targets, defBid) -> {
           dfs(defBid);
           targets.forEach(t -> dfs(t))
@@ -993,13 +1113,13 @@ def computeRpoBlocks(fn: Fn): List Int = {
     }
   };
   if (nBlocks > 0) dfs(0);
-  // Sink `Unreachable`-terminated def-free trap blocks after all hot blocks to keep hot loops
-  // tightly packed in L1 I-cache and make hot bounds-check branches fall through without
-  // stretching live intervals.
+  // Sink `Unreachable`-terminated trap blocks (both def-free and live-in-free stubs like
+  // `vecOobFail(0)`) after all hot blocks to keep hot loops tightly packed in L1 I-cache and
+  // make hot bounds-check branches fall through without stretching live intervals.
   let hotRev: Cell (List Int) = cell Nil;
   let coldRev: Cell (List Int) = cell Nil;
   (@postRev).forEach(bid -> {
-    let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+    let blk = fn.lfBlocks.getOr(bid, dummy);
     let isUnreach = match @blk.lbTerm {
       Unreachable -> true,
       Jump(_) -> false,
@@ -1021,7 +1141,8 @@ def computeRpoBlocks(fn: Fn): List Int = {
         continue(k + 1)
       }
     };
-    if (bid >= 0 && raIsColdSinkBlock(bid, isUnreach, @hasDef)) coldRev <- Cons(bid, @coldRev)
+    let hasLiveIn = if (isUnreach && @hasDef) blockHasExternalUseLocal(blk) else true;
+    if (bid >= 0 && raIsColdSinkBlockEx(bid, isUnreach, @hasDef, hasLiveIn)) coldRev <- Cons(bid, @coldRev)
     else hotRev <- Cons(bid, @hotRev)
   });
   listAppend((@hotRev).listRev(), (@coldRev).listRev())
@@ -1034,11 +1155,11 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   ConstF32(_, _) -> (),
   SymAddr(_, _) -> (),
   StackAddr(_, _) -> (),
-  Load(_, base, _, _) -> f(base),
-  LoadIdx(_, base, idx, _, _, _) -> { f(base); f(idx) },
+  Load(_, base, _, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _, _) -> { f(base); f(idx) },
   LoadAcquire(_, base, _) -> f(base),
-  Store(v, base, _, _) -> { f(v); f(base) },
-  StoreIdx(v, base, idx, _, _, _) -> { f(v); f(base); f(idx) },
+  Store(v, base, _, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _, _) -> { f(v); f(base); f(idx) },
   IntBin(_, _, l, r, _) -> { f(l); f(r) },
   IntBinImm(_, _, l, _, _) -> f(l),
   IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
@@ -1048,6 +1169,7 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   FpBin(_, _, l, r, _) -> { f(l); f(r) },
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
   Conv(_, _, s) -> f(s),
   CallDir(_, _, args, _, retBufOpt, _) -> {
     args.forEach(((v, _)) -> f(v));
@@ -1076,11 +1198,11 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   ConstF32(d, _) -> Some(d),
   SymAddr(d, _) -> Some(d),
   StackAddr(d, _) -> Some(d),
-  Load(d, _, _, _) -> Some(d),
-  LoadIdx(d, _, _, _, _, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
   LoadAcquire(d, _, _) -> Some(d),
-  Store(_, _, _, _) -> None,
-  StoreIdx(_, _, _, _, _, _) -> None,
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
   IntBin(d, _, _, _, _) -> Some(d),
   IntBinImm(d, _, _, _, _) -> Some(d),
   IntMadd(d, _, _, _, _, _) -> Some(d),
@@ -1090,6 +1212,7 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   FpBin(d, _, _, _, _) -> Some(d),
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
   Conv(d, _, _) -> Some(d),
   CallDir(dOpt, _, _, _, _, _) -> dOpt,
   CallInd(dOpt, _, _, _, _, _) -> dOpt,
@@ -1377,41 +1500,99 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     }
   };
 
-  // Compute natural loop depths from RPO back-edges (`sRi <= ri`).
+  // Compute exact dominator-based natural loop depths (falling back to RPO range only for
+  // huge functions > 2048 blocks) and identify cold slow-path blocks (`isColdBlk`).
   let blkLoopDepth: Vec Int = vecNew();
-  for (ri = 0) {
-    if (ri < nRpo) { blkLoopDepth.push(0); continue(ri + 1) }
-  };
-  let markBackEdge = (fromRi: Int, toBid: Int) -> {
-    let toRi = blkToRpo.getOr(toBid, -1);
-    if (toRi >= 0 && toRi <= fromRi) {
-      for (k = toRi) {
-        if (k <= fromRi) {
-          let curD = blkLoopDepth.getOr(k, 0);
-          if (curD < 4) blkLoopDepth.set(k, curD + 1);
-          continue(k + 1)
-        }
-      }
-    }
-  };
+  let blkIsCold: Vec Bool = vecNew();
   for (ri = 0) {
     if (ri < nRpo) {
+      blkLoopDepth.push(0);
       let bid = rpoIds.getOr(ri, 0);
       let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
-      match @blk.lbTerm {
-        Jump(t) -> markBackEdge(ri, t),
-        Branch(_, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
-        BranchIntCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
-        BranchIntCmpImm(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
-        BranchFpCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
-        Switch(_, _, targets, defBid) -> {
-          markBackEdge(ri, defBid);
-          targets.forEach(t -> markBackEdge(ri, t))
-        },
-        Ret(_) -> (),
-        Unreachable -> (),
-      };
+      blkIsCold.push(bid != 0 && blockIsColdSlowPath(blk));
       continue(ri + 1)
+    }
+  };
+  if (nBlocks <= 2048) {
+    let dt = computeDomTree(fn.lfBlocks);
+    let nDomRpo = dt.dtRpoVec.len();
+    for (di = 0) {
+      if (di < nDomRpo) {
+        let hBid = dt.dtRpoVec.getOr(di, 0);
+        let preds = dt.dtPreds.getOr(hBid, Nil);
+        let backLatches: Cell (List Int) = cell Nil;
+        preds.forEach(p -> if (dtDominates(dt, hBid, p)) backLatches <- Cons(p, @backLatches));
+        match @backLatches {
+          Nil -> (),
+          Cons(_, _) -> {
+            let inLoop: Map Int Bool = mapNew();
+            inLoop.insert(hBid, true);
+            let work: Vec Int = vecNew();
+            (@backLatches).forEach(lb ->
+              if (!inLoop.has(lb)) { inLoop.insert(lb, true); work.push(lb) }
+            );
+            for (wi = 0) {
+              if (wi < work.len()) {
+                let cur = work.getOr(wi, 0);
+                dt.dtPreds.getOr(cur, Nil).forEach(pr ->
+                  if (!inLoop.has(pr)) { inLoop.insert(pr, true); work.push(pr) }
+                );
+                continue(wi + 1)
+              }
+            };
+            let hRi = blkToRpo.getOr(hBid, -1);
+            if (hRi >= 0) {
+              let curD = blkLoopDepth.getOr(hRi, 0);
+              if (curD < 4) blkLoopDepth.set(hRi, curD + 1)
+            };
+            let nW = work.len();
+            for (wi = 0) {
+              if (wi < nW) {
+                let lRi = blkToRpo.getOr(work.getOr(wi, 0), -1);
+                if (lRi >= 0) {
+                  let curD = blkLoopDepth.getOr(lRi, 0);
+                  if (curD < 4) blkLoopDepth.set(lRi, curD + 1)
+                };
+                continue(wi + 1)
+              }
+            }
+          },
+        };
+        continue(di + 1)
+      }
+    }
+  } else {
+    let markBackEdge = (fromRi: Int, toBid: Int) -> {
+      let toRi = blkToRpo.getOr(toBid, -1);
+      if (toRi >= 0 && toRi <= fromRi) {
+        for (k = toRi) {
+          if (k <= fromRi) {
+            let curD = blkLoopDepth.getOr(k, 0);
+            if (curD < 4) blkLoopDepth.set(k, curD + 1);
+            continue(k + 1)
+          }
+        }
+      }
+    };
+    for (ri = 0) {
+      if (ri < nRpo) {
+        let bid = rpoIds.getOr(ri, 0);
+        let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+        match @blk.lbTerm {
+          Jump(t) -> markBackEdge(ri, t),
+          Branch(_, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+          BranchIntCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+          BranchIntCmpImm(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+          BranchFpCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+          Switch(_, _, targets, defBid) -> {
+            markBackEdge(ri, defBid);
+            targets.forEach(t -> markBackEdge(ri, t))
+          },
+          Ret(_) -> (),
+          Unreachable -> (),
+        };
+        continue(ri + 1)
+      }
     }
   };
 
@@ -1503,12 +1684,14 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       // Sunk def-free `Unreachable` trap blocks have every live-in already covered at every
       // predecessor's `blkOut`, and never return to hot code; skipping interval extension at
       // their sunk RPO position prevents bounds-check temporaries from spanning the function.
+      // Live-in-free sunk traps (e.g. `vecOobFail(0)`) have empty `blkIn`/`blkOut` so normal
+      // extension below allocates only their local defs at the sunk end with weight `1`.
       if (bid >= 0 && raIsColdSinkBlock(bid, isUnreach, @blkHasDef)) {
         continue(ri + 1)
       } else {
         let bStart = rpoStartPos.getOr(ri, 1);
         let bEnd = rpoEndPos.getOr(ri, 1);
-        let bw = raLoopWeight(blkLoopDepth.getOr(ri, 0));
+        let bw = raBlockSpillWeight(blkLoopDepth.getOr(ri, 0), blkIsCold.getOr(ri, false));
         let inBs = blkIn.getOr(ri, newBitset(0));
         let outBs = blkOut.getOr(ri, newBitset(0));
         for (v = 0) {

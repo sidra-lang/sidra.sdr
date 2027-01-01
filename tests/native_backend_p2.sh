@@ -1118,6 +1118,39 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# 17. Wave N5 R1 P1-1 regression: branch-flipped array lengths inside counted loop must panic on OOB at both -O0 and -O2
+cat > "$TMPDIR_P2/17_bound_flip.sdr" <<'EOF'
+use std.str.intToStr
+def main(): Void = {
+    let a = arrayNew(2, 1);
+    let b = arrayNew(5, 2);
+    let s = cell 0;
+    for (i = 0) {
+        if (i < 4) {
+            let v = if ((i & 1) == 0) arrayGet(a, i) else arrayGet(b, i);
+            s <- @s + v;
+            continue(i + 1)
+        }
+    };
+    printLn(intToStr(@s))
+}
+EOF
+"$SIDRA" build --no-project --no-cache -O0 --runtime "$RUNTIME" -o "$TMPDIR_P2/17_llvm_o0" "$TMPDIR_P2/17_bound_flip.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -O0 --runtime "$RUNTIME" -o "$TMPDIR_P2/17_nat_o0" "$TMPDIR_P2/17_bound_flip.sdr"
+"$SIDRA" build --no-project --no-cache --backend=native -O2 --runtime "$RUNTIME" -o "$TMPDIR_P2/17_nat_o2" "$TMPDIR_P2/17_bound_flip.sdr"
+set +e
+"$TMPDIR_P2/17_llvm_o0" > "$TMPDIR_P2/17_llvm_o0.out" 2>&1; EC_L0=$?
+"$TMPDIR_P2/17_nat_o0" > "$TMPDIR_P2/17_nat_o0.out" 2>&1; EC_N0=$?
+"$TMPDIR_P2/17_nat_o2" > "$TMPDIR_P2/17_nat_o2.out" 2>&1; EC_N2=$?
+set -e
+if [ "$EC_L0" -ne 0 ] && [ "$EC_N0" -eq "$EC_L0" ] && [ "$EC_N2" -eq "$EC_L0" ]; then
+    echo "[PASS] 17_n5_bound_flip_oob_trap (O0/O2 parity exit=$EC_L0)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 17_n5_bound_flip_oob_trap (llvm=$EC_L0 nat_o0=$EC_N0 nat_o2=$EC_N2)"
+    FAIL=$((FAIL + 1))
+fi
+
 echo ""
 echo "Native Backend Phase 2 Oracle Summary: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

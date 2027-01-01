@@ -19,9 +19,9 @@ use sys.fs.{fileExists, mkdirAll, writeFileBytes, renameFile, removeFile}
 use std.path.{pathJoin, pathDirname}
 use par_pool.{parMapChunksWithInit, immortalizeParReadOnly}
 use host_ffi.{resolveWorkerMaxJobs}
-use ast.{TyVoid, ScmMono, LitUnit, emptySpan, sortUniqueStrings}
+use ast.{TyVoid, ScmMono, LitUnit, emptySpan, sortUniqueStrings, eachChild}
 use infer.{AdtInfo, VariantInfo}
-use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopeRegion, RegionVariantLayout, TaggedTerm, TmLit}
+use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopeRegion, RegionVariantLayout, TaggedTerm, TmLit, TmApplyDir}
 use core.layout.{LayoutEnv, newLayoutEnv}
 use core.escape.{InlineCellAdtSpec, InlineCellPlan}
 use core.rc.kernel.{BorrowMode, borrowModeRank}
@@ -305,6 +305,75 @@ pub verified def nativeModShardCount(modWeight: Int): Int
   else if (modWeight <= 140000) 4
   else 8
 
+/// Verified per-program eligibility gate for cross-CGU small inline-only templates:
+/// a function may be considered as an `lfInlineOnly` template iff it belongs to a stable
+/// stdlib/sys namespace (`isStdlibOrSys`, preserving strict per-user-module incremental CGU
+/// cache isolation), is not an extern, not `main`/ctor, not noreturn, not a C export,
+/// not a callback target, has zero free variables, is not directly self-recursive, and
+/// its Core body weight is within `maxWeight`.
+pub verified def cguCanCarryInlineCandidate(
+  isStdlibOrSys: Bool,
+  isExtern: Bool,
+  isMainOrCtor: Bool,
+  isNoreturn: Bool,
+  isCExport: Bool,
+  isCallback: Bool,
+  hasFreeVars: Bool,
+  callsSelf: Bool,
+  termWeight: Int,
+  maxWeight: Int
+): Bool
+  requires termWeight >= 0 && maxWeight >= 0
+  ensures ok ->
+  (ok <==> (
+    isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn
+    && !isCExport && !isCallback && !hasFreeVars && !callsSelf
+    && termWeight <= maxWeight
+  ))
+  && ((!isStdlibOrSys || isExtern || isMainOrCtor || isNoreturn) ==> !ok)
+  && ((isCExport || isCallback || hasFreeVars || callsSelf) ==> !ok)
+  && ((termWeight > maxWeight) ==> !ok)
+  = isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn
+  && !isCExport && !isCallback && !hasFreeVars && !callsSelf
+  && termWeight <= maxWeight
+
+/// Verified per-CGU attachment gate for cross-CGU inline-only templates:
+/// attaches `callee` to a unit iff `isEligible`, `!isLocalToUnit`, `!alreadyPicked`,
+/// and `pickedCount < maxPicked`.
+pub verified def cguShouldAttachInlineToUnit(
+  isEligible: Bool,
+  isLocalToUnit: Bool,
+  alreadyPicked: Bool,
+  pickedCount: Int,
+  maxPicked: Int
+): Bool
+  requires pickedCount >= 0 && maxPicked >= 0
+  ensures ok ->
+  (ok <==> (isEligible && !isLocalToUnit && !alreadyPicked && pickedCount < maxPicked))
+  && ((!isEligible || isLocalToUnit || alreadyPicked || pickedCount >= maxPicked) ==> !ok)
+  = isEligible && !isLocalToUnit && !alreadyPicked && pickedCount < maxPicked
+
+/// Verified cache-key summary word for a cross-CGU inline-only template:
+/// injectively packs `(hasOwnedParam, isNoreturn, hasRegionCallee, hasParamModes, modeDigest6)`
+/// into bits `0..9`, guaranteeing that any change to Perceus parameter borrow modes, owned-param
+/// status, noreturn status, or region-callee status strictly changes the caller CGU cache key.
+pub verified def cguInlineTemplateSummaryWord(
+  hasOwnedParam: Bool,
+  isNoreturn: Bool,
+  hasRegionCallee: Bool,
+  hasParamModes: Bool,
+  modeDigest6: Int
+): Int
+  requires 0 <= modeDigest6 && modeDigest6 <= 63
+  ensures w ->
+  0 <= w && w <= 1023
+  && ((w & 7) == cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee))
+  && ((((w >>> 3) & 1) != 0) <==> hasParamModes)
+  && (((w >>> 4) & 63) == modeDigest6)
+  = cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee)
+  | ((if (hasParamModes) 1 else 0) << 3)
+  | (modeDigest6 << 4)
+
 // ============================================================================
 // 2. Program Partitioning (`partitionProgramForNativeCgus`)
 // ============================================================================
@@ -385,17 +454,102 @@ pub def partitionProgramForNativeCgus(
         ncuName: "__boot",
         ncuIsBoot: true,
         ncuFns: sortUniqueStrings(@bootFnsRev),
+        ncuInlineOnlyFns: Nil,
       };
       let workerUnits = sortedNames.map((bName: String) -> {
         let fns = match bucketFnsRev.get(bName) {
           Some(xs) -> sortUniqueStrings(xs),
           None -> Nil,
         };
-        NativeCguUnit { ncuName: bName, ncuIsBoot: false, ncuFns: fns }
+        NativeCguUnit { ncuName: bName, ncuIsBoot: false, ncuFns: fns, ncuInlineOnlyFns: Nil }
       });
       Some(Cons(bootUnit, workerUnits))
     }
   }
+}
+
+def collectDirectCallTargets(tm: TaggedTerm, out: Map String Bool): Void = {
+  match tm.tnode {
+    TmApplyDir(vd, _) -> out.insert(vd.vname, true),
+    _ -> (),
+  };
+  eachChild(tm, c -> collectDirectCallTargets(c, out))
+}
+
+/// Attach transitive (depth <= 3, capped at 48 per CGU) small external inline-only callee
+/// templates to each CGU unit so multi-CGU native builds inline hot stdlib/helper chains
+/// (e.g. `vecPush` -> `vecPushFast` -> `vecPushPlan`, `bytesPushByte` -> `bytesAppendPlan`)
+/// identically to `--single-cgu`.
+def attachCguInlineCandidates(
+  prog: CoreProgram,
+  units: List NativeCguUnit,
+  cbTargetSet: Map String Bool,
+  noreturnFns: Map String Bool
+): List NativeCguUnit = {
+  let ctorSet: Map String Bool = mapNew();
+  prog.coreCtors.forEach(((fnm, _)) -> ctorSet.insert(fnm, true));
+  let cExpSet: Map String Bool = mapNew();
+  prog.coreCExports.forEach(((fnm, _)) -> cExpSet.insert(fnm, true));
+
+  let eligibleBase: Map String Bool = mapNew();
+  let callsByFn: Map String (List String) = mapNew();
+  prog.coreFnNames.forEach((fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> {
+        let cm: Map String Bool = mapNew();
+        collectDirectCallTargets(fd.fnBody, cm);
+        let calls = sortedMapKeys(cm);
+        callsByFn.insert(fnm, calls);
+        let w = estimateTermWeight(fd.fnBody);
+        let hasFvs = match fd.fnFvs { Nil -> false, _ -> true };
+        let ok = cguCanCarryInlineCandidate(
+          strStartsWith(fnm, "std.") || strStartsWith(fnm, "sys."),
+          prog.coreExterns.has(fnm),
+          isMainEntryFnName(fnm) || ctorSet.has(fnm),
+          noreturnFns.has(fnm),
+          cExpSet.has(fnm),
+          cbTargetSet.has(fnm),
+          hasFvs,
+          cm.has(fnm),
+          if (w < 0) 0 else w,
+          128
+        );
+        if (ok) eligibleBase.insert(fnm, true)
+      },
+      None -> (),
+    }
+  );
+
+  units.map((unit: NativeCguUnit) -> {
+    let localSet: Map String Bool = mapNew();
+    unit.ncuFns.forEach(fnm -> localSet.insert(fnm, true));
+    let pickedSet: Map String Bool = mapNew();
+    let pickedRev: Cell (List String) = cell Nil;
+    let pickedCount = cell 0;
+
+    let frontier: Cell (List String) = cell unit.ncuFns;
+    for (depth = 0) {
+      if (depth < 3 && @pickedCount < 48) {
+        let nextRev: Cell (List String) = cell Nil;
+        (@frontier).forEach(caller ->
+          match callsByFn.get(caller) {
+            Some(cs) -> cs.forEach(callee ->
+              if (cguShouldAttachInlineToUnit(eligibleBase.has(callee), localSet.has(callee), pickedSet.has(callee), @pickedCount, 48)) {
+                pickedSet.insert(callee, true);
+                pickedRev <- Cons(callee, @pickedRev);
+                pickedCount <- @pickedCount + 1;
+                nextRev <- Cons(callee, @nextRev)
+              }
+            ),
+            None -> (),
+          }
+        );
+        frontier <- (@nextRev).listRev();
+        continue(depth + 1)
+      }
+    };
+    NativeCguUnit { ..unit, ncuInlineOnlyFns: sortUniqueStrings(@pickedRev) }
+  })
 }
 
 // ============================================================================
@@ -429,7 +583,7 @@ def computeNativeCguBucketKey(
   };
   let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
 
-  fhUpdateStr(b, "ncgu-v7");
+  fhUpdateStr(b, "ncgu-v9");
   fhUpdateStr(b, nativeTargetKey(opts.neoTarget));
   fhUpdateStr(b, machOBuildVersionKey(opts.neoMachOBuildVer));
   fhUpdateInt(b, domId);
@@ -473,6 +627,55 @@ def computeNativeCguBucketKey(
     Nil -> (),
     _ -> fhUpdateBool(b, workerCanRefInitOnce),
   };
+
+  // 1b. Cross-CGU inline-only callee templates (full body + stack/skip + borrow/owned/region summary)
+  hashList(b, unit.ncuInlineOnlyFns, (fnm: String) -> {
+    localDefined.insert(fnm, true);
+    fhUpdateStr(b, fnm);
+    let (hasParamModes, modeDigest6) = match opts.neoRcFnParamModesOpt {
+      Some(pmMap) -> match pmMap.get(fnm) {
+        Some(ms) -> {
+          let dig = cell 0;
+          hashList(b, ms, (m: BorrowMode) -> {
+            let rk = borrowModeRank(m);
+            fhUpdateByte(b, rk);
+            dig <- (@dig * 5 + rk + 1) & 63
+          });
+          (true, @dig)
+        },
+        None -> (false, 0),
+      },
+      None -> (false, 0),
+    };
+    let hasOwnedParam = match opts.neoRcOwnedParamFnsOpt {
+      Some(om) -> om.has(fnm),
+      None -> false,
+    };
+    let isNoreturn = noreturnFns.has(fnm);
+    let hasRegionCallee = prog.coreEscape.escRegionCallees.has(fnm);
+    fhUpdateInt(b, cguInlineTemplateSummaryWord(hasOwnedParam, isNoreturn, hasRegionCallee, hasParamModes, modeDigest6));
+    match prog.coreEscape.escFnStackVars.get(fnm) {
+      Some(sm) if (mapLen(sm) > 0) -> {
+        fhUpdateByte(b, 1);
+        hashStrList(b, sortedMapKeys(sm))
+      },
+      _ -> fhUpdateByte(b, 0),
+    };
+    match skipClsFvsByFn.get(fnm) {
+      Some(sks) -> {
+        fhUpdateByte(b, 1);
+        hashStrList(b, sks)
+      },
+      None -> fhUpdateByte(b, 0),
+    };
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> {
+        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
+        hashTaggedTermCollecting(b, fd.fnBody, prog, false, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
+      },
+      None -> fhUpdateByte(b, 255),
+    }
+  });
 
   // 2. Boot-only metadata: shared `NativeBootDepSummary` digest word, global defs + initializers, ctors, exports, boot symbol
   if (unit.ncuIsBoot) {
@@ -623,7 +826,7 @@ def computeNativeCguBucketKey(
       fhUpdateInt(b, l.rvlOutbound)
     })
   };
-  unit.ncuFns.forEach((fnm: String) -> {
+  let hashUnitRegionAndCallee = (fnm: String) -> {
     match esc.escRegionScopes.get(fnm) {
       Some(scopes) -> {
         fhUpdateByte(b, 1);
@@ -638,7 +841,9 @@ def computeNativeCguBucketKey(
       Some(sr) -> { fhUpdateByte(b, 1); hashScopeRegion(sr) },
       None -> fhUpdateByte(b, 0),
     }
-  });
+  };
+  unit.ncuFns.forEach(hashUnitRegionAndCallee);
+  unit.ncuInlineOnlyFns.forEach(hashUnitRegionAndCallee);
   let bootGlobalScopes =
     if (unit.ncuIsBoot) prog.coreGlobals.map((g: GlobalValDef) -> globalInitScopeKey(g.gvName))
     else Nil;
@@ -675,15 +880,16 @@ def computeNativeCguBucketKey(
           _ -> (),
         }
       );
-      unit.ncuFns.forEach((fnm: String) ->
+      let hashDeferredFor = (fnm: String) ->
         match icp.icpDeferredCells.get(fnm) {
           Some(dm) -> {
             fhUpdateByte(b, 1);
             hashStrList(b, sortedMapKeys(dm))
           },
           None -> fhUpdateByte(b, 0),
-        }
-      );
+        };
+      unit.ncuFns.forEach(hashDeferredFor);
+      unit.ncuInlineOnlyFns.forEach(hashDeferredFor);
       bootGlobalScopes.forEach((gScope: String) ->
         match icp.icpDeferredCells.get(gScope) {
           Some(dm) -> {
@@ -1045,7 +1251,7 @@ pub def compileNativeCgusCached(
         let bootDep = buildNativeBootDepSummary(prog, opts, false, hasAnyCb);
         let bootPlan = planNativeModInitVisibility(bootDep, false);
         let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
-        let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: sortUniqueStrings(prog.coreFnNames) };
+        let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: sortUniqueStrings(prog.coreFnNames), ncuInlineOnlyFns: Nil };
         let h = computeNativeCguBucketKey(
           prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, noreturnFns, bootDep,
           bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
@@ -1077,8 +1283,7 @@ pub def compileNativeCgusCached(
         }
       }
     },
-    Some(units) -> {
-      let nUnits = units.len();
+    Some(rawUnits) -> {
       let globalByName: Map String GlobalValDef = mapNew();
       prog.coreGlobals.forEach((g: GlobalValDef) -> globalByName.insert(g.gvName, g));
       let cbTargets = collectNativeCallbackTargets(prog);
@@ -1086,6 +1291,8 @@ pub def compileNativeCgusCached(
       cbTargets.forEach(t -> cbTargetSet.insert(t, true));
       let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
       let noreturnFns = computeNativeNoreturnFns(prog);
+      let units = attachCguInlineCandidates(prog, rawUnits, cbTargetSet, noreturnFns);
+      let nUnits = units.len();
       let bootDep = buildNativeBootDepSummary(prog, opts, true, hasAnyCb);
       let bootPlan = planNativeModInitVisibility(bootDep, false);
       let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
@@ -1178,7 +1385,7 @@ pub def compileNativeCgusCached(
           let regsRev: Cell (List (String, List (String, ScopeRegion))) = cell Nil;
           let defsRev: Cell (List (String, List String)) = cell Nil;
           let skipsRev: Cell (List String) = cell Nil;
-          unit.ncuFns.forEach((fnm: String) -> {
+          let packFnMeta = (fnm: String) -> {
             match prog.coreFns.get(fnm) {
               Some(fd) -> fnsRev <- Cons((fnm, fd), @fnsRev),
               None -> (),
@@ -1202,7 +1409,9 @@ pub def compileNativeCgusCached(
               Some(sks) -> sks.forEach(k -> skipsRev <- Cons(k, @skipsRev)),
               None -> (),
             }
-          });
+          };
+          unit.ncuFns.forEach(packFnMeta);
+          unit.ncuInlineOnlyFns.forEach(packFnMeta);
           if (unit.ncuIsBoot) {
             prog.coreGlobals.forEach((g: GlobalValDef) -> {
               let gScope = globalInitScopeKey(g.gvName);
@@ -1245,7 +1454,7 @@ pub def compileNativeCgusCached(
         let taskVec: Vec (Int, ParNativeCguTask) = vecNew();
         parTasks.forEach((t: ParNativeCguTask) -> vecPush(taskVec, (t.pnctUnit.ncuFns.len(), t)));
         let nTv = vecLen(taskVec);
-        let dummyTask = match parTasks { Cons(h, _) -> h, Nil -> ParNativeCguTask { pnctIdx: 0, pnctUnit: NativeCguUnit { ncuName: "", ncuIsBoot: false, ncuFns: Nil }, pnctDstPath: "", pnctIsTemp: false, pnctPidStr: "", pnctUnitFns: Nil, pnctUnitStackVars: Nil, pnctUnitRegionScopes: Nil, pnctUnitDeferredCells: Nil, pnctUnitSkipClsFvs: Nil } };
+        let dummyTask = match parTasks { Cons(h, _) -> h, Nil -> ParNativeCguTask { pnctIdx: 0, pnctUnit: NativeCguUnit { ncuName: "", ncuIsBoot: false, ncuFns: Nil, ncuInlineOnlyFns: Nil }, pnctDstPath: "", pnctIsTemp: false, pnctPidStr: "", pnctUnitFns: Nil, pnctUnitStackVars: Nil, pnctUnitRegionScopes: Nil, pnctUnitDeferredCells: Nil, pnctUnitSkipClsFvs: Nil } };
         for (i = 1) {
           if (i < nTv) {
             let key = vecGetOr(taskVec, i, (0, dummyTask));
