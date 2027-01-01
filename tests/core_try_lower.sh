@@ -164,7 +164,30 @@ assert_reject_try_barrier() {
 echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
 
 # 1a. Direct `?` in effect operation guard (mixed implicit/explicit arm) rejected
-# Migrated 1 case(s) to tests/cases/migrated/core_try_lower/ (t1a_eff_guard_try_{check,build})
+# 1a. Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+_CTL_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/core_try_lower"
+assert_reject_eval_and_verify() {
+    name="$1"
+    src="$2"
+    needle="$3"
+    set +e
+    evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
+    evl_rc=$?
+    vfy_out="$("$SIDRA_BIN" verify --no-project "$src" 2>&1)"
+    vfy_rc=$?
+    set -e
+    if [ "$evl_rc" -eq 0 ]; then
+        echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
+        exit 1
+    fi
+    if [ "$vfy_rc" -eq 0 ]; then
+        echo "FAIL [${name}_verify_reject]: expected sidra verify to fail, but it succeeded" >&2
+        exit 1
+    fi
+    assert_contains "${name}_eval_msg" "$needle" "$evl_out"
+    assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
+}
+assert_reject_eval_and_verify "t1a_eff_guard_try" "$_CTL_MIG/t1a_eff_guard_try_check.sdr" "operation guard"
 
 # 1b. Guarded handler + defer + outer Fail + Option `?` before handler,
 #     plus nested lambda `?` inside an operation guard (no outer `?` crossing `ExHandle`)
@@ -224,7 +247,24 @@ run_all_backends "t1b_eff_guard_reify_and_nested_lam_ok" "$TMP_DIR/t1b_eff_guard
 
 echo "--- [core_try_lower] 2. Rule 1 '?' across ExHandle rejection & Direct-Style reify parity ---"
 
-# Migrated 28 case(s) to tests/cases/migrated/core_try_lower/ (t2a..t2f check+build, t2g, t2g2)
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep full eval/verify & 4-mode barrier assertions here
+assert_reject_eval_and_verify "t2a_rule1_nontail_handle_opt_msg" "$_CTL_MIG/t2a_rule1_nontail_handle_opt_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2a_rule1_nontail_handle_opt_hint" "$_CTL_MIG/t2a_rule1_nontail_handle_opt_check.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
+assert_reject_eval_and_verify "t2b_rule1_nontail_handle_res" "$_CTL_MIG/t2b_rule1_nontail_handle_res_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2c_rule1_tail_handle_scrut" "$_CTL_MIG/t2c_rule1_tail_handle_scrut_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2d_rule1_handle_val_arm" "$_CTL_MIG/t2d_rule1_handle_val_arm_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2e_rule1_handle_eff_arm" "$_CTL_MIG/t2e_rule1_handle_eff_arm_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2f_rule1_tier_b_boundary_msg" "$_CTL_MIG/t2f_rule1_tier_b_boundary_check.sdr" "closure-capturing 'boundary'"
+assert_reject_eval_and_verify "t2f_rule1_tier_b_boundary_hint" "$_CTL_MIG/t2f_rule1_tier_b_boundary_check.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
+assert_reject_try_barrier "t2g_order_indep_a" "$_CTL_MIG/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g_order_indep_b" "$_CTL_MIG/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g2_after_exit_handle" "$_CTL_MIG/t2g2_after_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":13:23:"
+assert_reject_try_barrier "t2g2_if_true_exit_handle" "$_CTL_MIG/t2g2_if_true_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":13:23:"
+assert_reject_try_barrier "t2g2_ctrl_handle" "$_CTL_MIG/t2g2_ctrl_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":12:23:"
+assert_reject_try_barrier "t2g2_after_exit_tier_b" "$_CTL_MIG/t2g2_after_exit_tier_b.sdr" "closure-capturing 'boundary'" ":15:7:"
+assert_reject_try_barrier "t2g2_if_true_exit_tier_b" "$_CTL_MIG/t2g2_if_true_exit_tier_b.sdr" "closure-capturing 'boundary'" ":15:7:"
+assert_reject_try_barrier "t2g2_ctrl_tier_b" "$_CTL_MIG/t2g2_ctrl_tier_b.sdr" "closure-capturing 'boundary'" ":14:7:"
+assert_reject_try_barrier "t2g2_after_exit_nested_lam" "$_CTL_MIG/t2g2_after_exit_nested_lam.sdr" "cannot propagate across a 'match ... effect' handler" ":12:48:"
 
 # 2h. (Removed `reify { ... }` crossing `ExHandle` in Wave C1a)
 
@@ -578,10 +618,14 @@ printLn(intToStr(a + b))
 EOF
 assert_eq "t4b_script_res_eval" "42" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t4b_script_res.sdr")"
 
-# Migrated 2 case(s) to tests/cases/migrated/core_try_lower/ (t4b_script_mismatch_{check,build})
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+assert_reject_eval_and_verify "t4b_script_mismatch" "$_CTL_MIG/t4b_script_mismatch_check.sdr" "cannot return Option"
 
 # 4c. Negative: `?` inside defer, assert, assume, requires; Positive: lambda inside defer
-# Migrated 6 case(s) to tests/cases/migrated/core_try_lower/ (t4c_{defer,assert,contract}_try_bad_{check,build})
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+assert_reject_eval_and_verify "t4c_defer_try_bad" "$_CTL_MIG/t4c_defer_try_bad_check.sdr" "defer"
+assert_reject_eval_and_verify "t4c_assert_try_bad" "$_CTL_MIG/t4c_assert_try_bad_check.sdr" "assert"
+assert_reject_eval_and_verify "t4c_contract_try_bad" "$_CTL_MIG/t4c_contract_try_bad_check.sdr" "contract"
 
 cat > "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -598,7 +642,14 @@ def main(): Void = match f(Some(4)) { Some(v) -> printLn(intToStr(v)), None -> p
 EOF
 run_all_backends "t4c_defer_nested_lam_ok" "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" "40"
 
-# Migrated 2 case(s) to tests/cases/migrated/core_try_lower/ (t4d_verify_try, t4e_freestanding_try_zero_effres)
+# Standalone check + verify-ok migrated to tests/cases/migrated/core_try_lower/; keep exact VERIFIED: check + freestanding ir check here
+if command -v z3 >/dev/null 2>&1; then
+    ver_out="$("$SIDRA_BIN" verify --no-project "$_CTL_MIG/t4d_verify_try.sdr" 2>&1)"
+    assert_contains "t4d_verify_try" "VERIFIED:" "$ver_out"
+    echo "  [verify-z3] t4d_verify_try verified via Z3"
+else
+    echo "  [verify-z3] skipped (z3 not on PATH)"
+fi
 
 cat > "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" << 'EOF'
 use std.str.intToStr

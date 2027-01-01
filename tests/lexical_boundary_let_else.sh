@@ -544,7 +544,19 @@ PASS=$((PASS + 1))
 # ============================================================================
 # 7. `sidra verify` compatibility on Tier A `boundary`/`exit` + `let ... else` + `??`
 # ============================================================================
-# Migrated 14 case(s) to tests/cases/migrated/lexical_boundary_let_else/ (t07_verify_tier_a, 13 neg_* cases)
+# 13 neg_* cases migrated to tests/cases/migrated/lexical_boundary_let_else/; keep exact VERIFIED: assertion here
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ] && command -v z3 >/dev/null 2>&1; then
+    _LEX_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/lexical_boundary_let_else"
+    vout="$("$ABS_SIDRA_BIN" verify --no-project --no-cache "$_LEX_MIG/t07_verify_tier_a.sdr")"
+    printf '%s\n' "$vout" | grep -q "VERIFIED:" || {
+        echo "FAIL [t07_verify_tier_a]: expected VERIFIED, got: $vout" >&2
+        exit 1
+    }
+    echo "PASS [t07_verify_tier_a]"
+    PASS=$((PASS + 1))
+else
+    echo "SKIP [t07_verify_tier_a]: SIDRA_SKIP_VERIFY=1 or z3 not found"
+fi
 
 # ============================================================================
 # 9. Invariant #4: Multi-module SIDRA_JOBS=1 vs SIDRA_JOBS=4 + .sdri cache consistency

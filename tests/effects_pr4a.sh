@@ -1212,7 +1212,17 @@ fi
 echo "PASS [t08e_verify_reject]"
 PASS=$((PASS + 1))
 
-# Migrated 1 case(s) to tests/cases/migrated/effects_pr4a/ (t08e_verify_pure_ensures)
+# Keep exact proved=1/failed=0 assertion here (compiletest verify-ok allows 0 obligations)
+if command -v z3 >/dev/null 2>&1; then
+    _PR4A_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/effects_pr4a"
+    ver_ok_out="$("$ABS_SIDRA_BIN" verify --no-project --no-cache --json "$_PR4A_MIG/t08e_verify_pure_ensures.sdr" 2>&1)"
+    if ! printf '%s\n' "$ver_ok_out" | grep -Fq '"proved":1' || ! printf '%s\n' "$ver_ok_out" | grep -Fq '"failed":0'; then
+        echo "FAIL [t08e_verify_pure_ensures]: expected pure ensures proved in effectful module (out=$ver_ok_out)" >&2
+        exit 1
+    fi
+    echo "PASS [t08e_verify_pure_ensures]"
+    PASS=$((PASS + 1))
+fi
 
 # ============================================================================
 # 6. S0 Runtime Parity Tests (S0-4 multi-arm patterns + `, _k` auto-discontinue,

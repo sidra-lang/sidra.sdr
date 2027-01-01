@@ -568,15 +568,19 @@ expect_cross_mode_ok() {
     PASS=$((PASS + 1))
 }
 
-# Migrated 4 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06a_eff_param_pair_pos_first, t06b_eff_param_pair_neg_first x check,verify)
-# Keep build -e check for t06a/t06b/t06d/t06i here
+# Migrated 4 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06a_eff_param_pair_pos_first, t06b_eff_param_pair_neg_first, t06d_eff_param_pair_only_neg_pass, t06i_var_pair_disjoint_ok x check,verify)
+# Keep build -e and unconditional verify checks here (compiletest skips verify when SIDRA_SKIP_VERIFY=1)
+_IEFE_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/infer_eff_fundep_ergonomics"
 for _cm_pair in \
     t06a_eff_param_pair_pos_first \
     t06b_eff_param_pair_neg_first \
     t06d_eff_param_pair_only_neg_pass \
     t06i_var_pair_disjoint_ok; do
-    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "tests/cases/migrated/infer_eff_fundep_ergonomics/${_cm_pair}_check.sdr" -o "$TMP_DIR/${_cm_pair}.ll"
+    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$_IEFE_MIG/${_cm_pair}_check.sdr" -o "$TMP_DIR/${_cm_pair}.ll"
     echo "PASS [${_cm_pair}_build_e]"
+    PASS=$((PASS + 1))
+    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$_IEFE_MIG/${_cm_pair}_check.sdr" >/dev/null
+    echo "PASS [${_cm_pair}_verify]"
     PASS=$((PASS + 1))
 done
 

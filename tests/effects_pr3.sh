@@ -728,10 +728,17 @@ def main(): Int = match {
     effect Fail.fail() -> 0,
 }
 EOF
-# IR call/ev$heap absence check migrated to tests/cases/migrated/effects_pr3/t06a_pure_l1_l2_zero_sdr_eff.sdr; keep verify_ir.sh here
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e -O2 "$TMP_DIR/t06a_pure_l1_l2.sdr" -o "$TMP_DIR/t06a.ll"
 CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t06a.ll"
-echo "PASS [t06a_pure_l1_l2_verify_ir]"
+if grep -Eq "call .*@sdr_eff_" "$TMP_DIR/t06a.ll"; then
+    echo "FAIL [t06a_pure_l1_l2_zero_sdr_eff]: unexpected call to @sdr_eff_* in pure L1/L2 IR" >&2
+    exit 1
+fi
+if grep -q 'ev\$heap' "$TMP_DIR/t06a.ll"; then
+    echo "FAIL [t06a_pure_l1_l2_zero_ev_heap]: unexpected \$ev\$heap\$ in pure L1/L2 IR" >&2
+    exit 1
+fi
+echo "PASS [t06a_pure_l1_l2_zero_sdr_eff]"
 PASS=$((PASS + 1))
 
 "$ABS_SIDRA_BIN" build --no-project --no-cache -e -O2 "$TMP_DIR/t01_core_l3.sdr" -o "$TMP_DIR/t06b.ll"
@@ -753,13 +760,6 @@ PASS=$((PASS + 1))
 # ============================================================================
 # 7. Target Boundary Diagnostics (`--freestanding`, `verify`; wasm-gc & js covered in PR 4)
 # ============================================================================
-
-cat > "$TMP_DIR/t07_target_l3.sdr" << 'EOF'
-effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 42 } {
-    effect Yield.yield(_), k -> resumeWith(k, ()),
-}
-EOF
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr3/ (t07c_freestanding_rejects_l3)
 

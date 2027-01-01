@@ -539,10 +539,11 @@ if _lt_want_part 3; then
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_comp4_valid_send_ok_j1, r4_p1_4_grow_comp4_valid_send_ok_j4)
 
 # IR-emission (`-e`) and fast-exit (< 3.0s wall-clock ceiling for shared parallel CI runners) guardrail for all Round 4 rejections/overflows
-python3 - "$SIDRA_BIN" "$TMP_DIR" << 'PY'
+_AC2_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/auto_concept_step2"
+python3 - "$SIDRA_BIN" "$TMP_DIR" "$_AC2_MIG" << 'PY'
 import subprocess, sys, time
 from pathlib import Path
-bin_path, d = sys.argv[1], Path(sys.argv[2])
+bin_path, d, mig_dir = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 checks = [
     ("r4_p1_1_a_pair_bad", "excluded by 'instance !Pod'"),
     ("r4_p1_1_a_quad_bad", "excluded by 'instance !Pod'"),
@@ -555,7 +556,7 @@ checks = [
 for name, msg in checks:
     f = d / f"{name}.sdr"
     if not f.exists():
-        f = Path("tests/cases/migrated/auto_concept_step2") / f"{name}_j1.sdr"
+        f = mig_dir / f"{name}_j1.sdr"
     t0 = time.perf_counter()
     r = subprocess.run([bin_path, "--no-project", "--no-cache", "-e", "-o", str(d / f"{name}.ll"), str(f)],
                        capture_output=True, text=True, timeout=10)
@@ -662,7 +663,8 @@ done
 # Migrated 22 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_2_order{31,32}_{0,1}_{pure,cell}_j{1,4}, r5_p1_2_order32_{0,1}_pure_run, r5_p1_2_pad1_32_{0,1}_cell_j{1,4})
 
 # 11.3 P2-1: Overflow diagnostic reports exact budget item/counts and omits illegal positive-instance hint for builtin Send
-python3 - "$SIDRA_BIN" "tests/cases/migrated/auto_concept_step2/r4_p1_4_grow_lift_h_overflow_j1.sdr" "tests/cases/migrated/auto_concept_step2/r4_p1_4_grow_lift_f_nl_overflow_j1.sdr" << 'PY'
+_AC2_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/auto_concept_step2"
+python3 - "$SIDRA_BIN" "$_AC2_MIG/r4_p1_4_grow_lift_h_overflow_j1.sdr" "$_AC2_MIG/r4_p1_4_grow_lift_f_nl_overflow_j1.sdr" << 'PY'
 import subprocess, sys
 bin_path, send_f, pod_f = sys.argv[1], sys.argv[2], sys.argv[3]
 r_send = subprocess.run([bin_path, "check", "--no-project", "--no-cache", send_f], capture_output=True, text=True)
