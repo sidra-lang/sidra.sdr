@@ -1,13 +1,14 @@
 // Production-Wired Wave N5 Universal Soundness Theorems (`verify/roast_wave_n5_theorems.sdr`)
 //
 // Directly imports and proves universal algebraic, memory-alias, loop-bound, SIMD trip-count,
+// parallel-copy state-equivalence, 4x-unroll exit-state-equivalence, ARM64 FpDot4Step stage-order,
 // register-allocation, and ARM64 NEON encoding theorems over production Roast Wave N5 kernels
 // — zero shadow models and zero orphan `verified def`s under `sidra verify --check-wired .`.
 
 use backend.roast.types.{
   LoadWidth, Lw64, LwF64,
   MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny,
-  IntCmpCond, IcEq, IcNe, IcULe,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULe,
   ConvOp, CvBitsToF64, CvF64ToBits
 }
 use backend.roast.emit.{roastForeignPtrRawOff}
@@ -20,7 +21,9 @@ use backend.roast.opt.inline.{
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId
 }
 use backend.roast.opt.passes.{
-  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit, optParallelCopySeqSafe,
+  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit, optCanForwardStoreToLoad,
+  ParCopyMode, PcmSequential, PcmStagedTemps,
+  optParCopyPairConflicts, optParCopyAccumCollision, optPlanParallelCopyMode, optParCopyCommitSrc,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
   optCanHoistLoopLoadSemantic, optCanSplitLoopInvVReg
 }
@@ -29,13 +32,15 @@ use backend.roast.opt.gvn.{
   optStridedFieldDisjoint, optCanInheritDomLoad
 }
 use backend.roast.opt.loops.{
-  optLoopSafeMaxLimit, optCanHoistLoopBoundsCheck, optPlanVecLoopTrip,
-  optCanVectorizeF64DotLoop, optUnroll4SafeLimit, optCanUnrollCountedLoop4
+  optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
+  VecDot4Plan, optPlanF64DotVectorize, optUnroll4SafeLimit,
+  Unroll4DefMode, U4KeepOrig, U4FreshTemp, optPlanUnroll4DefTarget,
+  Unroll4Plan, optPlanCountedUnroll4
 }
 use backend.regalloc.{
   raLoopWeight, raBlockSpillWeight, raIsColdSinkBlock, raIsColdSinkBlockEx
 }
-use backend.arm64_enc.{arm64EncNeonDupD1}
+use backend.arm64_enc.{arm64EncNeonDupD1, Arm64FpDot4Plan, arm64PlanFpDot4Step}
 
 /// Universal `MemKind` alias symmetry, semantic disjointness, and write-mask soundness theorem:
 /// proves `optMemMayAlias` is symmetric for all `(a, b)`, `MemImm` never aliases mutable
@@ -94,6 +99,63 @@ pub verified def inlineRemapDisjointAndInjectiveUniversal(
   stkOk && inj && budgetOk
 }
 
+/// Universal 3-copy parallel-assignment state-equivalence theorem over `optParCopyAccumCollision`,
+/// `optPlanParallelCopyMode`, and `optParCopyCommitSrc`:
+/// for any 3 distinct destination registers `(d0, d1, d2)` in `0..3`, any sources `(s0, s1, s2)` in `0..3`,
+/// and any initial register file `(v0, v1, v2, v3)`, executing the schedule produced by
+/// `optPlanParallelCopyMode` yields the exact simultaneous parallel-assignment final state.
+pub verified def parallelCopy3StateEquivalenceUniversal(
+  d0: Int, d1: Int, d2: Int,
+  s0: Int, s1: Int, s2: Int,
+  v0: Int, v1: Int, v2: Int, v3: Int
+): Bool
+  requires 0 <= d0 && d0 <= 3 && 0 <= d1 && d1 <= 3 && 0 <= d2 && d2 <= 3
+  requires d0 != d1 && d0 != d2 && d1 != d2
+  requires 0 <= s0 && s0 <= 3 && 0 <= s1 && s1 <= 3 && 0 <= s2 && s2 <= 3
+  ensures ok -> ok
+= {
+  let read4 = (r: Int, a0: Int, a1: Int, a2: Int, a3: Int) ->
+    if (r == 0) a0 else if (r == 1) a1 else if (r == 2) a2 else a3;
+  // Ideal simultaneous parallel assignment values
+  let want0 = read4(s0, v0, v1, v2, v3);
+  let want1 = read4(s1, v0, v1, v2, v3);
+  let want2 = read4(s2, v0, v1, v2, v3);
+
+  // Compute collision flag via production `optParCopyAccumCollision` across all pairs i < j
+  let c01 = optParCopyAccumCollision(false, d0, s1, 0, 1);
+  let c02 = optParCopyAccumCollision(c01, d0, s2, 0, 2);
+  let c12 = optParCopyAccumCollision(c02, d1, s2, 1, 2);
+  let mode = optPlanParallelCopyMode(3, c12);
+
+  // Snapshot temps are index 4, 5, 6 holding original `want0, want1, want2`
+  let src0 = optParCopyCommitSrc(mode, s0, 4);
+  let val0 = if (src0 == 4) want0 else read4(src0, v0, v1, v2, v3);
+  let r1_0 = if (d0 == 0) val0 else v0;
+  let r1_1 = if (d0 == 1) val0 else v1;
+  let r1_2 = if (d0 == 2) val0 else v2;
+  let r1_3 = if (d0 == 3) val0 else v3;
+
+  // Step 1: write `d1 := read(optParCopyCommitSrc(mode, s1, 5))`
+  let src1 = optParCopyCommitSrc(mode, s1, 5);
+  let val1 = if (src1 == 5) want1 else read4(src1, r1_0, r1_1, r1_2, r1_3);
+  let r2_0 = if (d1 == 0) val1 else r1_0;
+  let r2_1 = if (d1 == 1) val1 else r1_1;
+  let r2_2 = if (d1 == 2) val1 else r1_2;
+  let r2_3 = if (d1 == 3) val1 else r1_3;
+
+  // Step 2: write `d2 := read(optParCopyCommitSrc(mode, s2, 6))`
+  let src2 = optParCopyCommitSrc(mode, s2, 6);
+  let val2 = if (src2 == 6) want2 else read4(src2, r2_0, r2_1, r2_2, r2_3);
+  let f0 = if (d2 == 0) val2 else r2_0;
+  let f1 = if (d2 == 1) val2 else r2_1;
+  let f2 = if (d2 == 2) val2 else r2_2;
+  let f3 = if (d2 == 3) val2 else r2_3;
+
+  read4(d0, f0, f1, f2, f3) == want0
+    && read4(d1, f0, f1, f2, f3) == want1
+    && read4(d2, f0, f1, f2, f3) == want2
+}
+
 /// Universal counted-loop bounds-check hoisting soundness theorem:
 /// for any `init >= 0`, `1 <= step <= 2^30`, `limit <= optLoopSafeMaxLimit(step)`, `bound >= 0`,
 /// and `if inclusive then limit < bound else limit <= bound`, EVERY visited loop index `i`
@@ -129,14 +191,19 @@ pub verified def vecLoopTripConservationUniversal(init: Int, limit: Int, laneWid
     && ((vecEnd - init) & (laneWidth - 1)) == 0
 }
 
-/// Universal 4x counted-loop unrolling safety theorem over `optUnroll4SafeLimit`:
-/// for every `i` passing the unrolled guard (`i <= uLim` or `i < uLim`), all four unrolled
-/// indices `i, i + step, i + 2*step, i + 3*step` satisfy the original bound without signed overflow.
-pub verified def unroll4SafeLimitUniversal(
+/// Universal 4x counted-loop unrolling safety & exit-state equivalence theorem over
+/// `optUnroll4SafeLimit`, `optPlanCountedUnroll4`, and `optPlanUnroll4DefTarget`:
+/// proves both (a) all 4 unrolled indices stay strictly within `[i, limit]` without overflow,
+/// and (b) for any live-out register overwritten each iteration with `(x0, x1, x2, x3)`,
+/// executing 4 unrolled copies under `optPlanUnroll4DefTarget` produces the exact same final
+/// exit register value (`x3`) as 4 scalar iterations.
+pub verified def unroll4SafeAndExitStateUniversal(
   limit: Int,
   step: Int,
   inclusive: Bool,
-  i: Int
+  i: Int,
+  initOut: Int,
+  x0: Int, x1: Int, x2: Int, x3: Int
 ): Bool
   requires 1 <= step && step <= 1073741824
   requires -4611686018427387903 + 3 * step <= limit && limit <= optLoopSafeMaxLimit(step)
@@ -151,13 +218,24 @@ pub verified def unroll4SafeLimitUniversal(
     i < limit && i + step < limit && i + 2 * step < limit && i + 3 * step < limit
     && i + 4 * step > i
   );
-  (uLim + 3 * step == limit) && incOk && excOk
+  // Simulate 4 unrolled copies updating a live-out register (`isIv=false, isLoopCarried=false, isLiveOut=true`)
+  let m0 = optPlanUnroll4DefTarget(0, false, false, true);
+  let m1 = optPlanUnroll4DefTarget(1, false, false, true);
+  let m2 = optPlanUnroll4DefTarget(2, false, false, true);
+  let m3 = optPlanUnroll4DefTarget(3, false, false, true);
+  let s0 = if (m0 == U4KeepOrig) x0 else initOut;
+  let s1 = if (m1 == U4KeepOrig) x1 else s0;
+  let s2 = if (m2 == U4KeepOrig) x2 else s1;
+  let s3 = if (m3 == U4KeepOrig) x3 else s2;
+  let plan = optPlanCountedUnroll4(2, true, false, false, true, 4, true, step, inclusive, true, limit);
+  let dynMultOk = ((step << plan.u4pDynStepShift) + step) == plan.u4pStepMultiplier * step;
+  (uLim + 3 * step == limit) && incOk && excOk && (s3 == x3) && dynMultOk && plan.u4pCanUnroll
 }
 
 /// Universal strided struct-array field non-aliasing theorem over `optStridedFieldDisjoint`:
 /// proves symmetry and overflow-free containment for arbitrary `1 <= stride <= 4096`, plus
 /// exact byte-range disjointness across ANY element indices `idxA, idxB` for representative
-/// struct strides `{16, 24, 56, 64}` (covering `Pair`, `Node`, `nbody.Body`, 64B cachelines).
+/// struct strides `{16, 24, 56, 64}` (covering `Pair`, 24B triples, `nbody.Body`, 64B cachelines).
 pub verified def stridedFieldDisjointUniversal(
   stride: Int,
   off1: Int,
@@ -176,15 +254,23 @@ pub verified def stridedFieldDisjointUniversal(
   let d12 = optStridedFieldDisjoint(stride, off1, sz1, off2, sz2);
   let d21 = optStridedFieldDisjoint(stride, off2, sz2, off1, sz1);
   let symOk = d12 == d21;
-  let d56 = optStridedFieldDisjoint(56, off1, sz1, off2, sz2);
-  let a56S = idxA * 56 + off1;
-  let b56S = idxB * 56 + off2;
-  let disj56 = d56 ==> (a56S + sz1 <= b56S || b56S + sz2 <= a56S);
   let d16 = optStridedFieldDisjoint(16, off1, sz1, off2, sz2);
   let a16S = idxA * 16 + off1;
   let b16S = idxB * 16 + off2;
   let disj16 = d16 ==> (a16S + sz1 <= b16S || b16S + sz2 <= a16S);
-  symOk && disj56 && disj16
+  let d24 = optStridedFieldDisjoint(24, off1, sz1, off2, sz2);
+  let a24S = idxA * 24 + off1;
+  let b24S = idxB * 24 + off2;
+  let disj24 = d24 ==> (a24S + sz1 <= b24S || b24S + sz2 <= a24S);
+  let d56 = optStridedFieldDisjoint(56, off1, sz1, off2, sz2);
+  let a56S = idxA * 56 + off1;
+  let b56S = idxB * 56 + off2;
+  let disj56 = d56 ==> (a56S + sz1 <= b56S || b56S + sz2 <= a56S);
+  let d64 = optStridedFieldDisjoint(64, off1, sz1, off2, sz2);
+  let a64S = idxA * 64 + off1;
+  let b64S = idxB * 64 + off2;
+  let disj64 = d64 ==> (a64S + sz1 <= b64S || b64S + sz2 <= a64S);
+  symOk && disj16 && disj24 && disj56 && disj64
 }
 
 /// Universal register-allocation cold-sink extension, cold-block weight override,
@@ -207,9 +293,12 @@ pub verified def regallocWaveN5MonotonicUniversal(
   sinkExt && entrySafe && coldOverride && hotMono
 }
 
-/// Universal Wave N5 gate & ARM64 NEON `DUP Dd, Vn.D[1]` encoding consistency theorem.
-pub verified def waveN5GatesAndNeonDupUniversal(rn: Int, rd: Int): Bool
+/// Universal ARM64 NEON `DUP Dd, Vn.D[1]` encoding, `FpDot4Step` stage-order & scratch-disjointness
+/// theorem (quantified over all valid registers `rn`, `rd`, `dstFpReg`), paired with concrete
+/// boundary sanity checks across the remaining Wave N5 decision gates.
+pub verified def waveN5NeonAndPlannerConsistencyUniversal(rn: Int, rd: Int, dstFpReg: Int): Bool
   requires 0 <= rn && rn <= 31 && 0 <= rd && rd <= 31
+  requires 0 <= dstFpReg && dstFpReg <= 31 && dstFpReg != 16 && dstFpReg != 17
   ensures ok -> ok
 = {
   let w = arm64EncNeonDupD1(rn, rd);
@@ -218,6 +307,15 @@ pub verified def waveN5GatesAndNeonDupUniversal(rn: Int, rd: Int): Bool
     && (((w >>> 5) & 31) == rn)
     && ((w & 31) == rd)
     && ((w & 4294966272) == 1578632192);
+  let dotP = arm64PlanFpDot4Step(dstFpReg);
+  let dotStageOk =
+    dotP.afdReloadStage < dotP.afdAddrStage
+    && dotP.afdAddrStage < dotP.afdLoadStage
+    && dotP.afdLoadStage < dotP.afdCommitStage
+    && dotP.afdAddrAReg != dotP.afdAddrBReg
+    && dotP.afdAddrBReg != dotP.afdIdxScratchReg
+    && dstFpReg != dotP.afdFpScratch0
+    && dstFpReg != dotP.afdFpScratch1;
   let fpOffOk = roastForeignPtrRawOff() == 0;
   let zeroArrOk = roastCanZeroInitArrayAlloc(true, true) && !roastCanZeroInitArrayAlloc(false, true);
   let gvnOk =
@@ -227,25 +325,27 @@ pub verified def waveN5GatesAndNeonDupUniversal(rn: Int, rd: Int): Bool
     && !optCanDropFusedGpLoad(true, 2)
     && optCanElideRedundantStoreBack(true, true, 1, 1)
     && optCanInheritDomLoad(true, 1)
+    && optCanForwardStoreToLoad(Lw64, Lw64)
     && optCanElideDeadSameBaseLoad(0, 1, true, 16, 0)
     && !optCanElideDeadSameBaseLoad(1, 1, true, 16, 0);
+  let bceOk =
+    (optPlanLoopBoundsCheckHoist(true, true, 1, false, false, true, true, true, true, true, true, true, true, true, 4, false)).lbpCanHoist
+    && !(optPlanLoopBoundsCheckHoist(true, true, 1, false, false, false, true, true, true, true, true, true, true, true, 4, false)).lbpCanHoist;
+  let vecOk =
+    (optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, 0, 16)).vdpCanVectorize
+    && !(optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, 0, 16)).vdpCanVectorize;
   let ssaOk =
     optFoldStackAddrCmpImm(IcEq, 0, false) == 0
     && optFoldStackAddrCmpImm(IcNe, 0, false) == 1
     && optFoldStackAddrCmpImm(IcULe, 15, false) == 0
     && optPhiEdgeNeedsSplit(2)
     && !optPhiEdgeNeedsSplit(1)
-    && optParallelCopySeqSafe(false)
-    && !optParallelCopySeqSafe(true)
     && optCanThreadConstPredJump(0, true)
     && optCanThreadSmallMovBlock(3, true, true)
     && !optCanThreadSmallMovBlock(4, true, true)
     && optCanSplitLoopInvVReg(true, true, 1, false, false, true, 1)
     && optCanHoistLoopLoadSemantic(true, false, true, 1, true, true, true, true)
-    && optCanHoistLoopBoundsCheck(true, true, true, true, true, 4)
-    && optCanVectorizeF64DotLoop(true, true, true, true, true, true)
-    && optCanUnrollCountedLoop4(true, true, true, 4, false)
     && cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, false, 64, 128)
     && !cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, false, 64, 128);
-  encOk && fpOffOk && zeroArrOk && gvnOk && ssaOk
+  encOk && dotStageOk && fpOffOk && zeroArrOk && gvnOk && bceOk && vecOk && ssaOk
 }

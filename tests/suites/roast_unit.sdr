@@ -8,7 +8,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.vec.{Vec, vecGet, vecLen}
+use std.vec.{Vec, vecNew, vecPush as push, vecGet, vecGetOr as getOr, vecLen}
 use std.map.{Map, mapNew, mapInsert, mapLen}
 use std.bytes.{Bytes, bytesLen, bytesGet}
 use std.str.{strContains}
@@ -30,7 +30,7 @@ use backend.target.{
 use backend.roast.{
   RegClass, RcGp, RcFp64,
   Lw64, MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny, Lw32S, LwF64, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbAnd, IbXor, IbShl, IbSDiv, IbSRem,
-  IuZext32, IuPopCnt, IuSext32, IcEq, IcNe, IcSLt, IcUGe, IcUGt,
+  IuZext32, IuPopCnt, IuSext32, IcEq, IcNe, IcSLt, IcSGe, IcUGe, IcUGt,
   FbAdd, FbMul, CvF64ToBits, CvBitsToF64,
   SwitchDispatchPlan, planSwitchTableDispatch, computeSwitchRel32Entry,
   MatchFailFactAction, MffaKeepEntry, MffaInvalidateCellsOnly, MffaInvalidateContainersOnly, MffaInvalidateBoth,
@@ -49,14 +49,19 @@ use backend.roast.opt.{
   MfpReject, MfpFuseRight, MfpFuseLeft, optPlanMaddFusion,
   SsaStop, SsaContinue, SsaRewrite, optSlideScanStep,
   optCanUseSignedConstDiv, optCanInheritPredMem, optCanHoistLoopInst,
-  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit, optParallelCopySeqSafe,
+  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit,
+  ParCopyMode, PcmSequential, PcmStagedTemps,
+  optParCopyPairConflicts, optParCopyAccumCollision, optPlanParallelCopyMode, optParCopyCommitSrc,
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
   optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optCanElideRedundantStoreBack, optStridedFieldDisjoint,
   optCanInheritDomLoad, optCanHoistLoopLoadSemantic, optCanSplitLoopInvVReg,
   optCanElideDeadSameBaseLoad, optCanThreadSmallMovBlock,
-  optLoopSafeMaxLimit, optCanHoistLoopBoundsCheck, optPlanVecLoopTrip,
-  optCanVectorizeF64DotLoop, optUnroll4SafeLimit, optCanUnrollCountedLoop4,
+  optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
+  VecDot4Plan, optPlanF64DotVectorize, optUnroll4SafeLimit,
+  Unroll4DefMode, U4KeepOrig, U4FreshTemp, optPlanUnroll4DefTarget,
+  Unroll4Plan, optPlanCountedUnroll4,
+  hoistLoopBoundsChecks,
   StackAddrUseRole, SaurLoadBase, SaurStoreBase, SaurStoreValue, SaurTrackedCopyOrAdd, SaurOtherUse,
   optStackUseEscapesRoot,
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, computeSignedDivMagic64
@@ -65,7 +70,7 @@ use backend.arm64_enc.{
   ArmIdxDirectRegOff, ArmIdxShiftedBase, arm64PlanIdxAddr,
   ArmPairReject, ArmPairEmit, arm64PlanLdpStpPair,
   AsmMulImm, AsmAddLsl, AsmLslSub, AsmAddLslShl,
-  arm64PlanSmallMul, arm64NeedSext32AfterOp, arm64EncNeonDupD1
+  arm64PlanSmallMul, arm64NeedSext32AfterOp, arm64EncNeonDupD1, Arm64FpDot4Plan, arm64PlanFpDot4Step
 }
 use backend.arm64_codegen.{
   arm64IntCmpToCc, arm64StoreValueReadsAs64, arm64IntUnReadsAs64,
@@ -1212,8 +1217,15 @@ def test_wave_n5_roast_opt(): Void = {
   if (!optPhiEdgeNeedsSplit(2) || optPhiEdgeNeedsSplit(1)) {
     panic("optPhiEdgeNeedsSplit critical edge check mismatch")
   };
-  if (!optParallelCopySeqSafe(false) || optParallelCopySeqSafe(true)) {
-    panic("optParallelCopySeqSafe cycle check mismatch")
+  if (optParCopyPairConflicts(5, 5, 1, 0) || !optParCopyPairConflicts(5, 5, 0, 1)) {
+    panic("optParCopyPairConflicts order mismatch")
+  };
+  let pcCol = optParCopyAccumCollision(false, 5, 5, 0, 1);
+  if (!pcCol || optPlanParallelCopyMode(2, pcCol) != PcmStagedTemps || optPlanParallelCopyMode(2, false) != PcmSequential) {
+    panic("optPlanParallelCopyMode schedule mismatch")
+  };
+  if (optParCopyCommitSrc(PcmSequential, 9, 20) != 9 || optParCopyCommitSrc(PcmStagedTemps, 9, 20) != 20) {
+    panic("optParCopyCommitSrc mismatch")
   };
 
   // 2. N5.2 MemKind alias matrix + GVN store-back / strided field disjointness / dead sibling load
@@ -1256,19 +1268,169 @@ def test_wave_n5_roast_opt(): Void = {
     panic("optCanSplitLoopInvVReg gate mismatch")
   };
 
-  // 4. N5.4 Counted-loop BCE / SIMD / unroll kernels + ARM64 NEON & x86_64 SSE2 `FpDot4Step` emission
+  // 4. N5.4 Counted-loop BCE / SIMD / unroll planners + ARM64 NEON & x86_64 SSE2 `FpDot4Step` emission
   if (optLoopSafeMaxLimit(1073741824) != 4611686018427387903 - 1073741824) {
     panic("optLoopSafeMaxLimit mismatch")
   };
   let (ve, rem) = optPlanVecLoopTrip(1, 14, 4);
   if (ve != 13 || rem != 1) panic("optPlanVecLoopTrip partition mismatch");
   if (optUnroll4SafeLimit(100, 3) != 91) panic("optUnroll4SafeLimit mismatch");
-  if (!optCanHoistLoopBoundsCheck(true, true, true, true, true, 4)) panic("optCanHoistLoopBoundsCheck mismatch");
-  if (!optCanVectorizeF64DotLoop(true, true, true, true, true, true)) panic("optCanVectorizeF64DotLoop mismatch");
-  if (!optCanUnrollCountedLoop4(true, true, true, 4, false)) panic("optCanUnrollCountedLoop4 mismatch");
+  let bceOkPlan = optPlanLoopBoundsCheckHoist(true, true, 1, false, false, true, true, true, true, true, true, true, true, true, 4, false);
+  let bceBadMultiDef = optPlanLoopBoundsCheckHoist(true, true, 1, false, false, false, true, true, true, true, true, true, true, true, 4, false);
+  if (!bceOkPlan.lbpCanHoist || bceBadMultiDef.lbpCanHoist) panic("optPlanLoopBoundsCheckHoist mismatch");
+  let vecOkPlan = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, 0, 16);
+  let vecBadOrder = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, 0, 16);
+  if (!vecOkPlan.vdpCanVectorize || vecOkPlan.vdpConstVecEnd != 16 || vecBadOrder.vdpCanVectorize) {
+    panic("optPlanF64DotVectorize mismatch")
+  };
+  let u4OkPlan = optPlanCountedUnroll4(2, true, false, false, true, 4, true, 3, false, true, 100);
+  if (!u4OkPlan.u4pCanUnroll || !u4OkPlan.u4pUseConstULim || u4OkPlan.u4pConstULim != 91) {
+    panic("optPlanCountedUnroll4 mismatch")
+  };
+  if (optPlanUnroll4DefTarget(0, false, false, true) != U4FreshTemp || optPlanUnroll4DefTarget(3, false, false, true) != U4KeepOrig) {
+    panic("optPlanUnroll4DefTarget live-out exit mismatch")
+  };
+  let armDotPlan = arm64PlanFpDot4Step(0);
+  if (!(armDotPlan.afdReloadStage < armDotPlan.afdAddrStage)) {
+    panic("arm64PlanFpDot4Step reload must precede addr materialization")
+  };
 
   // Verify ARM64 NEON `DUP D17, V16.D[1]` encoding (`0x5E180611 = 1578632721`)
   if (arm64EncNeonDupD1(16, 17) != 1578632721) panic("arm64EncNeonDupD1(16, 17) encoding mismatch");
+
+  // Regression test (P1-1): `hoistLoopBoundsChecks` must reject a loop where two branches
+  // load distinct `MemImm` lengths into the same bound vreg (`bound_flip` multi-def).
+  let boundFlipFn = withRoastFn(newLowerFnCtx("n5_bound_flip_reject"), () -> {
+    let arrEven = freshVReg(RcGp);
+    let arrOdd = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let bv = freshVReg(RcGp);
+    let parity = freshVReg(RcGp);
+    let hdr = newBlock();
+    let body = newBlock();
+    let bEven = newBlock();
+    let bOdd = newBlock();
+    let bChk = newBlock();
+    let bLatch = newBlock();
+    let bTrap = newBlock();
+    let bExit = newBlock();
+    emit(ConstI64(iv, 0));
+    emitTerm(Jump(hdr));
+    setBlock(hdr);
+    emitTerm(BranchIntCmpImm(IcSLt, iv, 4, false, body, bExit));
+    setBlock(body);
+    emit(IntBinImm(parity, IbAnd, iv, 1, false));
+    emitTerm(BranchIntCmpImm(IcEq, parity, 0, false, bEven, bOdd));
+    setBlock(bEven);
+    emit(Load(bv, arrEven, 0, Lw64, MemImm));
+    emitTerm(Jump(bChk));
+    setBlock(bOdd);
+    emit(Load(bv, arrOdd, 0, Lw64, MemImm));
+    emitTerm(Jump(bChk));
+    setBlock(bChk);
+    emitTerm(BranchIntCmp(IcSGe, iv, bv, false, bTrap, bLatch));
+    setBlock(bTrap);
+    emitTerm(Unreachable);
+    setBlock(bLatch);
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(hdr));
+    setBlock(bExit);
+    emitTerm(Ret(Some((iv, RetScalar(RcGp)))));
+    finishFn(false, [(arrEven, RcGp), (arrOdd, RcGp)], Some(RcGp))
+  });
+  let bfDefCnt: Vec Int = vecNew();
+  for (vi = 0) {
+    if (vi < boundFlipFn.lfNextVReg) { bfDefCnt.push(if (vi == 3) 2 else 1); continue(vi + 1) }
+  };
+  let bfNext = cell boundFlipFn.lfNextVReg;
+  if (hoistLoopBoundsChecks(boundFlipFn.lfBlocks, bfDefCnt, bfNext, boundFlipFn.lfVRegClasses)) {
+    panic("hoistLoopBoundsChecks must not hoist branch-merged multi-def MemImm bound")
+  };
+
+  // Regression test (P1-5): large-frame (`>= 32768` bytes) spilled-accumulator `FpDot4Step`
+  // must reload `accIn` (`ldr d0, [x16, ...]`) strictly BEFORE materializing `&baseB[idx]` into `x16`
+  // (`add x16, x?, x?, lsl #3`), so the spill address computation never clobbers `x16`.
+  let bigSpillDotFn = withRoastFn(newLowerFnCtx("n5_big_frame_spill_dot4"), () -> {
+    let _ = allocStackSlot(32768);
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let idx = freshVReg(RcGp);
+    let acc0 = freshVReg(RcFp64);
+    let acc1 = freshVReg(RcFp64);
+    // Create 20 simultaneously live F64 temporaries across `FpDot4Step` to force spilling.
+    let liveFps: Vec Int = vecNew();
+    for (fi = 0) {
+      if (fi < 20) {
+        let fv = freshVReg(RcFp64);
+        emit(ConstF64(fv, 4607182418800017408));
+        liveFps.push(fv);
+        continue(fi + 1)
+      }
+    };
+    emit(FpDot4Step(acc1, acc0, baseA, baseB, idx));
+    let sumV = cell acc1;
+    for (fi = 0) {
+      if (fi < 20) {
+        let nxt = freshVReg(RcFp64);
+        emit(FpBin(nxt, FbAdd, @sumV, liveFps.getOr(fi, acc1), true));
+        sumV <- nxt;
+        continue(fi + 1)
+      }
+    };
+    emitTerm(Ret(Some((@sumV, RetScalar(RcFp64)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (idx, RcGp), (acc0, RcFp64)], Some(RcFp64))
+  });
+  let bigArmObj = codegenArm64Module(Module {
+    lmTarget: NtDarwinArm64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [bigSpillDotFn],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  });
+  let bigArmBytes = bigArmObj.omiTextBytes;
+  let bigArmWords = bytesLen(bigArmBytes) / 4;
+  let readU32Big = (bs: Bytes, off: Int) ->
+    bytesGet(bs, off)
+    | (bytesGet(bs, off + 1) << 8)
+    | (bytesGet(bs, off + 2) << 16)
+    | (bytesGet(bs, off + 3) << 24);
+  // Locate the first `ldr q17, [x16]` (`0x3dc00211 = 1035993617`) and verify the preceding
+  // `add x16, x?, x?, lsl #3` (bits 31..21 == `0b10001011000` == 1112, shift=0, imm6=3, rd=16)
+  // has NO intervening `x16` write (`movz`/`movk`/`add x16, sp` or `ldr d?, [x16]`) before `ldr q17, [x16]`.
+  let ldrQ17Pos = cell -1;
+  let addX16Pos = cell -1;
+  let badClobberAfterAdd = cell false;
+  for (wi = 0) {
+    if (wi < bigArmWords && @ldrQ17Pos < 0) {
+      let w = readU32Big(bigArmBytes, wi * 4);
+      let isAddX16Lsl3 = (((w >>> 21) & 2047) == 1112) && (((w >>> 10) & 63) == 3) && ((w & 31) == 16);
+      if (isAddX16Lsl3) addX16Pos <- wi
+      else if (w == 1035993617) ldrQ17Pos <- wi // `ldr q17, [x16, #0]`
+      else if (@addX16Pos >= 0) {
+        // Between `add x16, br, ir, lsl #3` and `ldr q17, [x16]`, only `ldr q16, [x8, #0]` (0x3dc00110) is expected;
+        // any instruction writing GP rd=16 (e.g. `add x16, sp, ...` / `movz x16` / `movk x16`) would clobber `x16`!
+        let isLdrQ16X8 = w == 1035993360;
+        if (!isLdrQ16X8) badClobberAfterAdd <- true
+      };
+      continue(wi + 1)
+    }
+  };
+  if (@addX16Pos < 0 || @ldrQ17Pos < 0 || @badClobberAfterAdd) {
+    panic("large-frame FpDot4Step must not clobber x16 between B-address add and ldr q17, [x16]")
+  };
+
+  // Also verify x86_64 SSE2 spilled-accumulator `FpDot4Step` emits ordered scalar `mulsd`/`addsd` cleanly.
+  let bigX64Obj = codegenX86_64Module(Module {
+    lmTarget: NtLinuxX86_64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [bigSpillDotFn],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  });
+  let bigX64Bytes = bigX64Obj.omiTextBytes;
+  if (bytesLen(bigX64Bytes) < 32) panic("expected non-empty x86_64 codegen for large-frame spilled FpDot4Step");
 
   // Build a Roast function containing `FpDot4Step` + paired `LoadIdx`/`StoreIdx` and codegen for ARM64 & x86_64.
   let dotFn = withRoastFn(newLowerFnCtx("n5_dot4_and_pair"), () -> {

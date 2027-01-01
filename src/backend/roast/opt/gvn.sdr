@@ -39,6 +39,7 @@ use backend.roast.types.{
 }
 use backend.roast.opt.passes.{
   DomTree, computeDomTree, dtDominates,
+  optCanForwardStoreToLoad,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad, optRangeDisjointWide,
   isKnownNoFreeCallSym, instWriteMemMask, allPathsCleanFromIdom
 }
@@ -510,13 +511,13 @@ pub def runDomTreeGvn(
 
         let curLoads: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
         inLoads.forEach(entry -> {
-          let (_, _, _, _, mk) = entry;
-          if (optCanInheritDomLoad(regionClean(mk), 1)) curLoads <- Cons(entry, @curLoads)
+          let (_, _, _, ed, mk) = entry;
+          if (optCanInheritDomLoad(regionClean(mk), defCount.getOr(ed, 0))) curLoads <- Cons(entry, @curLoads)
         });
         let curIdxLoads: Cell (List (Int, Int, Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
         inIdxLoads.forEach(entry -> {
-          let (_, _, _, _, _, _, mk) = entry;
-          if (optCanInheritDomLoad(regionClean(mk), 1)) curIdxLoads <- Cons(entry, @curIdxLoads)
+          let (_, _, _, _, _, ed, mk) = entry;
+          if (optCanInheritDomLoad(regionClean(mk), defCount.getOr(ed, 0))) curIdxLoads <- Cons(entry, @curIdxLoads)
         });
 
         let undoPure: Cell (List (String, Option Int)) = cell Nil;
@@ -531,9 +532,9 @@ pub def runDomTreeGvn(
             gvnAlias.insert(d, prevV)
           };
 
-        // Track local `Load(tmp, base, off, Lw64, mk)` inside this block for GP->FP load fusion.
-        // Entry: `(loadInstIdx, tmpV, baseV, off, mk)`
-        let localLoad64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+        // Track local `Load(tmp, base, off, w, mk)` inside this block for GP->FP load fusion.
+        // Entry: `(loadInstIdx, tmpV, baseV, off, lw, mk, noClobber)`
+        let localLoad64: Cell (List (Int, Int, Int, Int, LoadWidth, MemKind, Bool)) = cell Nil;
 
         let loadSurvivesStore = (
           loadBase: Int,
@@ -573,12 +574,10 @@ pub def runDomTreeGvn(
             if (!optMemMayAlias(lmk, storeMk)) keptI <- Cons(entry, @keptI)
           });
           curIdxLoads <- @keptI;
-          let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
-          (@localLoad64).forEach(entry -> {
-            let (_, _, lb, lo, lmk) = entry;
-            if (loadSurvivesStore(lb, lo, 8, lmk, storeBaseOpt, storeOff, storeSz, storeMk)) {
-              kept64 <- Cons(entry, @kept64)
-            }
+          let kept64: Cell (List (Int, Int, Int, Int, LoadWidth, MemKind, Bool)) = cell Nil;
+          (@localLoad64).forEach(((li, lv, lb, lo, lw, lmk, nc)) -> {
+            let stillClean = nc && loadSurvivesStore(lb, lo, bytesOfLw(lw), lmk, storeBaseOpt, storeOff, storeSz, storeMk);
+            kept64 <- Cons((li, lv, lb, lo, lw, lmk, stillClean), @kept64)
           });
           localLoad64 <- @kept64
         };
@@ -599,19 +598,19 @@ pub def runDomTreeGvn(
             if (!optCallMayInvalidateLoad(lmk, isNoFree)) keptI <- Cons(entry, @keptI)
           });
           curIdxLoads <- @keptI;
-          let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
-          (@localLoad64).forEach(entry -> {
-            let (_, _, _, _, lmk) = entry;
-            if (!optCallMayInvalidateLoad(lmk, isNoFree)) kept64 <- Cons(entry, @kept64)
+          let kept64: Cell (List (Int, Int, Int, Int, LoadWidth, MemKind, Bool)) = cell Nil;
+          (@localLoad64).forEach(((li, lv, lb, lo, lw, lmk, nc)) -> {
+            let stillClean = nc && !optCallMayInvalidateLoad(lmk, isNoFree);
+            kept64 <- Cons((li, lv, lb, lo, lw, lmk, stillClean), @kept64)
           });
           localLoad64 <- @kept64
         };
 
         let lookupLoad = (base: Int, off: Int, w: LoadWidth) -> {
-          let hit: Cell (Option Int) = cell None;
+          let hit: Cell (Option (Int, LoadWidth)) = cell None;
           (@curLoads).forEach(((eb, eo, ew, ed, _)) ->
             match @hit {
-              None if (eb == base && eo == off && ew == w) -> hit <- Some(ed),
+              None if (eb == base && eo == off && ew == w) -> hit <- Some((ed, ew)),
               _ -> (),
             }
           );
@@ -619,10 +618,10 @@ pub def runDomTreeGvn(
         };
 
         let lookupIdxLoad = (base: Int, idx: Int, sc: Int, off: Int, w: LoadWidth) -> {
-          let hit: Cell (Option Int) = cell None;
+          let hit: Cell (Option (Int, LoadWidth)) = cell None;
           (@curIdxLoads).forEach(((eb, ei, es, eo, ew, ed, _)) ->
             match @hit {
-              None if (eb == base && ei == idx && es == sc && eo == off && ew == w) -> hit <- Some(ed),
+              None if (eb == base && ei == idx && es == sc && eo == off && ew == w) -> hit <- Some((ed, ew)),
               _ -> (),
             }
           );
@@ -676,7 +675,7 @@ pub def runDomTreeGvn(
                 let base = resolveAlias(base0);
                 if (isSingleDef(base)) {
                   match lookupLoad(base, off, w) {
-                    Some(prevV) if (prevV != d) -> {
+                    Some((prevV, _)) if (prevV != d) -> {
                       blk.lbInsts.set(k, Mov(d, prevV, rcOfLw(w)));
                       bindAlias(d, prevV);
                       incUse(prevV)
@@ -685,7 +684,7 @@ pub def runDomTreeGvn(
                       if (base != base0) blk.lbInsts.set(k, Load(d, base, off, w, mk));
                       if (isSingleDef(d)) {
                         curLoads <- Cons((base, off, w, d, mk), @curLoads);
-                        if (w == Lw64) localLoad64 <- Cons((k, d, base, off, mk), @localLoad64)
+                        if (w == Lw64) localLoad64 <- Cons((k, d, base, off, w, mk, true), @localLoad64)
                       }
                     },
                   }
@@ -696,7 +695,7 @@ pub def runDomTreeGvn(
                 let idx = resolveAlias(idx0);
                 if (isSingleDef(base) && isSingleDef(idx)) {
                   match lookupIdxLoad(base, idx, sc, off, w) {
-                    Some(prevV) if (prevV != d) -> {
+                    Some((prevV, _)) if (prevV != d) -> {
                       blk.lbInsts.set(k, Mov(d, prevV, rcOfLw(w)));
                       bindAlias(d, prevV);
                       incUse(prevV)
@@ -711,19 +710,18 @@ pub def runDomTreeGvn(
               Store(sv0, base0, off, w, mk) -> {
                 let sv = resolveAlias(sv0);
                 let base = resolveAlias(base0);
-                let isRedundant =
-                  if (isSingleDef(base) && isSingleDef(sv)) {
-                    match lookupLoad(base, off, w) {
-                      Some(prevV) if (prevV == sv && optCanElideRedundantStoreBack(true, true, defCount.getOr(base, 0), defCount.getOr(sv, 0))) -> true,
-                      _ -> false,
-                    }
-                  } else false;
+                let hitOpt = lookupLoad(base, off, w);
+                let (hasMatch, sameW) = match hitOpt {
+                  Some((prevV, prevW)) -> (prevV == sv, prevW == w),
+                  None -> (false, false),
+                };
+                let isRedundant = optCanElideRedundantStoreBack(hasMatch, sameW, defCount.getOr(base, 0), defCount.getOr(sv, 0));
                 if (isRedundant) {
                   blk.lbInsts.set(k, Mov(sv, sv, rcOfLw(w)))
                 } else {
                   if (sv != sv0 || base != base0) blk.lbInsts.set(k, Store(sv, base, off, w, mk));
                   clobberLoadsByStoreAt(Some(base), off, bytesOfLw(w), mk);
-                  if (isSingleDef(base) && isSingleDef(sv)) {
+                  if (isSingleDef(base) && isSingleDef(sv) && optCanForwardStoreToLoad(w, w)) {
                     curLoads <- Cons((base, off, w, sv, mk), @curLoads)
                   }
                 }
@@ -732,19 +730,20 @@ pub def runDomTreeGvn(
                 let sv = resolveAlias(sv0);
                 let base = resolveAlias(base0);
                 let idx = resolveAlias(idx0);
+                let hitOpt = lookupIdxLoad(base, idx, sc, off, w);
+                let (hasMatch, sameW) = match hitOpt {
+                  Some((prevV, prevW)) -> (prevV == sv, prevW == w),
+                  None -> (false, false),
+                };
                 let isRedundant =
-                  if (isSingleDef(base) && isSingleDef(idx) && isSingleDef(sv)) {
-                    match lookupIdxLoad(base, idx, sc, off, w) {
-                      Some(prevV) if (prevV == sv && optCanElideRedundantStoreBack(true, true, defCount.getOr(base, 0), defCount.getOr(sv, 0))) -> true,
-                      _ -> false,
-                    }
-                  } else false;
+                  isSingleDef(idx)
+                  && optCanElideRedundantStoreBack(hasMatch, sameW, defCount.getOr(base, 0), defCount.getOr(sv, 0));
                 if (isRedundant) {
                   blk.lbInsts.set(k, Mov(sv, sv, rcOfLw(w)))
                 } else {
                   if (sv != sv0 || base != base0 || idx != idx0) blk.lbInsts.set(k, StoreIdx(sv, base, idx, sc, off, w, mk));
                   clobberLoadsByStore(mk);
-                  if (isSingleDef(base) && isSingleDef(idx) && isSingleDef(sv)) {
+                  if (isSingleDef(base) && isSingleDef(idx) && isSingleDef(sv) && optCanForwardStoreToLoad(w, w)) {
                     curIdxLoads <- Cons((base, idx, sc, off, w, sv, mk), @curIdxLoads)
                   }
                 }
@@ -762,18 +761,20 @@ pub def runDomTreeGvn(
                 // First try GP-to-FP load fusion (`Load(Lw64) + CvBitsToF64 -> Load(LwF64)`).
                 let fused = cell false;
                 if (op == CvBitsToF64 && isSingleDef(s)) {
-                  let hit64: Cell (Option (Int, Int, Int, Int, MemKind)) = cell None;
-                  (@localLoad64).forEach(((lIdx, lv, lb, lo, lmk)) ->
+                  let hit64: Cell (Option (Int, Int, Int, Int, MemKind, Bool)) = cell None;
+                  (@localLoad64).forEach(((lIdx, lv, lb, lo, lw, lmk, noClob)) ->
                     match @hit64 {
-                      None if (lv == s && optCanFuseLoadBitsToF64(Lw64, op, defCount.getOr(lv, 0), true)) ->
-                        hit64 <- Some((lIdx, lv, lb, lo, lmk)),
+                      None if (lv == s) -> {
+                        let fuseOk = optCanFuseLoadBitsToF64(lw, op, defCount.getOr(lv, 0), noClob);
+                        if (fuseOk) hit64 <- Some((lIdx, lv, lb, lo, lmk, fuseOk))
+                      },
                       _ -> (),
                     }
                   );
                   match @hit64 {
-                    Some((lIdx, lv, lb, lo, lmk)) -> {
+                    Some((lIdx, lv, lb, lo, lmk, fuseOk)) -> {
                       blk.lbInsts.set(k, Load(d, lb, lo, LwF64, lmk));
-                      if (optCanDropFusedGpLoad(true, useCount.getOr(lv, 0))) {
+                      if (optCanDropFusedGpLoad(fuseOk, useCount.getOr(lv, 0))) {
                         blk.lbInsts.set(lIdx, Mov(lv, lv, RcGp));
                         // Remove superseded `lv` from load caches so no later instruction aliases it.
                         let keptL: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
@@ -782,9 +783,9 @@ pub def runDomTreeGvn(
                           if (ed != lv) keptL <- Cons(entry, @keptL)
                         });
                         curLoads <- @keptL;
-                        let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+                        let kept64: Cell (List (Int, Int, Int, Int, LoadWidth, MemKind, Bool)) = cell Nil;
                         (@localLoad64).forEach(entry -> {
-                          let (_, elv, _, _, _) = entry;
+                          let (_, elv, _, _, _, _, _) = entry;
                           if (elv != lv) kept64 <- Cons(entry, @kept64)
                         });
                         localLoad64 <- @kept64

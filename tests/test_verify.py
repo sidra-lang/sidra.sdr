@@ -21672,11 +21672,19 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
         "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
         "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n"
     )
-    opt_src = slice_between(
-        "src/backend/roast/opt.sdr",
-        "/// Verified global SSA copy-propagation soundness gate:",
-        "// ============================================================================\n// 2. Closed Internal IR Analysis ADTs",
-        prefix=opt_types_prefix,
+    opt_src = (
+        slice_between(
+            "src/backend/roast/opt.sdr",
+            "/// Verified global SSA copy-propagation soundness gate:",
+            "// ============================================================================\n// 2. Closed Internal IR Analysis ADTs",
+            prefix=opt_types_prefix,
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/opt/passes.sdr",
+            "/// Verified store-to-load value forwarding gate",
+            "/// Emission schedule selected by `optPlanParallelCopyMode`",
+        )
     )
     arm64_n3_src = (
         slice_between("src/backend/arm64_enc.sdr", "/// Exact check whether a signed byte offset `off` fits in a 7-bit 8-byte-scaled `LDP`/`STP` immediate.", "/// Exact check whether `imm` fits in an unshifted 12-bit")
@@ -22091,10 +22099,13 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
         + slice_between("src/backend/roast/opt/gvn.sdr", "pub verified def optCanFuseLoadBitsToF64(", "// ============================================================================\n// 2. Helper Value-Numbering Keys")
         + "\n"
         + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanThreadSmallMovBlock(", "\n/// Verified global SSA copy-propagation")
+        + "\n"
+        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanThreadConstPredJump(", "// ============================================================================\n// 2. Closed Internal IR Analysis ADTs")
     )
 
     loops_n5_src = (
-        slice_between("src/backend/roast/opt/loops.sdr", "pub verified def optLoopSafeMaxLimit(", "// ============================================================================\n// 2. Local IR Helpers")
+        mem_types_prefix
+        + slice_between("src/backend/roast/opt/loops.sdr", "pub verified def optLoopSafeMaxLimit(", "// ============================================================================\n// 2. Local Exhaustive IR Helpers")
     )
 
     ra_neon_n5_src = (
@@ -22120,30 +22131,45 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ("ssa_memkind_n5", ssa_memkind_n5_src, [
             ("stack_addr_cmp_allow_32", "optFoldStackAddrCmpImm", "if (is32) -1", "if (false) -1"),
             ("phi_edge_split_single_succ", "optPhiEdgeNeedsSplit", "= predSuccCount > 1", "= predSuccCount >= 1"),
-            ("par_copy_ignore_collision", "optParallelCopySeqSafe", "= !hasDstReadCollision", "= true"),
+            ("par_copy_pair_ignore_order", "optParCopyPairConflicts", "= i < j && dstI >= 0 && srcJ == dstI", "= dstI >= 0 && srcJ == dstI"),
+            ("par_copy_accum_drop_conflict", "optParCopyAccumCollision", "= prevCollision || optParCopyPairConflicts(dstI, srcJ, i, j)", "= prevCollision"),
+            ("par_copy_mode_always_seq", "optPlanParallelCopyMode", "= if (copyCount <= 1 || !hasWriteBeforeLaterRead) PcmSequential else PcmStagedTemps", "= PcmSequential"),
+            ("par_copy_commit_wrong_src", "optParCopyCommitSrc", "    PcmStagedTemps -> snapTmp,", "    PcmStagedTemps -> origSrc,"),
             ("memkind_bit_collide", "optMemKindBit", "  MemCell -> 4,\n  MemRcHdr -> 8,", "  MemCell -> 2,\n  MemRcHdr -> 8,"),
             ("mem_alias_drop_any", "optMemMayAlias", "  = match loadKind {\n    MemAny -> true,", "  = match loadKind {\n    MemAny -> false,"),
+            ("mem_write_mask_drop_any", "optMemAliasedByWriteMask", "    MemImm -> (writeMask & 17) != 0,", "    MemImm -> (writeMask & 1) != 0,"),
             ("call_inv_allow_free_imm", "optCallMayInvalidateLoad", "\n  = !(loadKind == MemImm && isNoFreeCall)", "\n  = loadKind != MemImm"),
+            ("licm_semantic_ignore_alias", "optCanHoistLoopLoadSemantic", "  = isLoad\n  && !loadAliasedByLoop\n  && baseLoopInv", "  = isLoad\n  && true\n  && baseLoopInv"),
             ("fuse_f64_allow_non_lw64", "optCanFuseLoadBitsToF64", "\n  = loadWidth == Lw64 && convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber", "\n  = convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber"),
             ("drop_fused_allow_multi_use", "optCanDropFusedGpLoad", "\n  = fusedOk && tmpUseCount == 1", "\n  = fusedOk && tmpUseCount >= 1"),
             ("store_back_allow_multi_def", "optCanElideRedundantStoreBack", "\n  = hasMatchingLoad && sameWidth && baseDefCount == 1 && valDefCount == 1", "\n  = hasMatchingLoad && sameWidth && baseDefCount == 1"),
             ("strided_disj_allow_oob", "optStridedFieldDisjoint", "  = off1 >= 0 && off1 <= stride - sz1\n  && off2 >= 0 && off2 <= stride - sz2", "  = off1 >= 0 && off1 <= stride - sz1\n  && off2 >= 0"),
+            ("inherit_dom_ignore_clean", "optCanInheritDomLoad", "= domAllPathsClean && baseDefCount == 1", "= baseDefCount == 1"),
             ("split_inv_allow_call_loop", "optCanSplitLoopInvVReg", "\n  = loopCallFree && hasUniquePreheader && vDefCount == 1 && !vDefinedInLoop", "\n  = hasUniquePreheader && vDefCount == 1 && !vDefinedInLoop"),
+            ("const_pred_allow_nonempty", "optCanThreadConstPredJump", "= mergeInstCount == 0 && predDefinesConst", "= mergeInstCount <= 1 && predDefinesConst"),
             ("small_mov_allow_4", "optCanThreadSmallMovBlock", "\n  = mergeInstCount <= 3 && allPureMovs && condResolvedConst", "\n  = mergeInstCount <= 4 && allPureMovs && condResolvedConst"),
             ("dead_sib_allow_used", "optCanElideDeadSameBaseLoad", "  useCount == 0 && baseDefCount == 1 && hasLiveSibling && off >= 0 && liveOff >= 0 && diff <= 64\n}", "  baseDefCount == 1 && hasLiveSibling && off >= 0 && liveOff >= 0 && diff <= 64\n}"),
         ]),
         ("loops_n5", loops_n5_src, [
             ("safe_max_lim_plus", "optLoopSafeMaxLimit", "\n  = 4611686018427387903 - stepUpper", "\n  = 4611686018427387903"),
-            ("bce_allow_non_unreach", "optCanHoistLoopBoundsCheck", "  = hasDedicatedPreheader && stepKnownOrGuardedPos && stepUpperOk\n  && boundIsInv && trapEndsUnreachable && loopBlockCount >= 1 && loopBlockCount <= 12", "  = hasDedicatedPreheader && stepKnownOrGuardedPos && stepUpperOk\n  && boundIsInv && loopBlockCount >= 1 && loopBlockCount <= 12"),
+            ("bce_allow_multi_def", "optPlanLoopBoundsCheckHoist", "  let memImmInvOk =\n    boundSingleDefTotal\n    && boundLoadDomCheck", "  let memImmInvOk =\n    true\n    && boundLoadDomCheck"),
+            ("bce_allow_non_must_exec", "optPlanLoopBoundsCheckHoist", "    && boundLoadDomCheck\n    && boundLoadMustExecIter0\n    && boundLoadBaseInv", "    && boundLoadDomCheck\n    && true\n    && boundLoadBaseInv"),
+            ("bce_allow_non_unreach", "optPlanLoopBoundsCheckHoist", "    && trapIsUnreachable\n    && trapOutsideLoop", "    && true\n    && trapOutsideLoop"),
             ("vec_trip_wrong_mask", "optPlanVecLoopTrip", "let vecTrip = trip & (0 - laneWidth);", "let vecTrip = trip;"),
-            ("vec_dot_allow_stores", "optCanVectorizeF64DotLoop", "\n  = isSingleBlock && stepIsOne && isSignedLt && noCallsOrStores && basesLoopInv && accRecurrenceOk", "\n  = isSingleBlock && stepIsOne && isSignedLt && basesLoopInv && accRecurrenceOk"),
+            ("vec_dot_allow_writes", "optPlanF64DotVectorize", "    && !hasCall\n    && writeMask == 0\n    && bodyInstCount >= 5", "    && !hasCall\n    && true\n    && bodyInstCount >= 5"),
+            ("vec_dot_allow_prod_left", "optPlanF64DotVectorize", "    && basesLoopInv\n    && addAccIsLeft\n    && accRecurrenceClosed;", "    && basesLoopInv\n    && true\n    && accRecurrenceClosed;"),
+            ("vec_dot_wrong_shift", "optPlanF64DotVectorize", "    vdpLaneWidth: 4,\n    vdpShiftLog2: 2,", "    vdpLaneWidth: 4,\n    vdpShiftLog2: 1,"),
             ("unroll4_wrong_stride", "optUnroll4SafeLimit", "\n  = limit - 3 * step", "\n  = limit - 2 * step"),
-            ("unroll4_allow_bce", "optCanUnrollCountedLoop4", "\n  = isSingleBlock && stepPositive && noCalls && !hasBoundsCheck", "\n  = isSingleBlock && stepPositive && noCalls"),
+            ("unroll4_def_liveout_copy0", "optPlanUnroll4DefTarget", "  else if (isLiveOut) (if (copyIdx == 3) U4KeepOrig else U4FreshTemp)", "  else if (isLiveOut) (if (copyIdx == 0) U4KeepOrig else U4FreshTemp)"),
+            ("unroll4_plan_wrong_dyn_shift", "optPlanCountedUnroll4", "    u4pStepMultiplier: 3,\n    u4pDynStepShift: 1,", "    u4pStepMultiplier: 3,\n    u4pDynStepShift: 2,"),
+            ("unroll4_plan_allow_call", "optPlanCountedUnroll4", "    && bodyIsLatch\n    && !hasCall\n    && !hasFpDot", "    && bodyIsLatch\n    && true\n    && !hasFpDot"),
         ]),
         ("ra_neon_n5", ra_neon_n5_src, [
             ("block_weight_ignore_cold", "raBlockSpillWeight", "= if (isColdBlock) 1", "= if (false) 1"),
             ("cold_sink_ex_allow_live_in_def", "raIsColdSinkBlockEx", "= raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) || (bid != 0 && termIsUnreachable && !hasAnyLiveIn)", "= raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) || (bid != 0 && termIsUnreachable)"),
             ("neon_dup_d1_wrong_imm5", "arm64EncNeonDupD1", "= 1578632192 // 0x5E180400", "= 1578107904 // 0x5E100400"),
+            ("fpdot4_reload_after_addr", "arm64PlanFpDot4Step", "    afdReloadStage: 0,\n    afdAddrStage: 1,", "    afdReloadStage: 2,\n    afdAddrStage: 1,"),
+            ("fpdot4_addr_reg_collide", "arm64PlanFpDot4Step", "    afdAddrAReg: 8,\n    afdAddrBReg: 16,", "    afdAddrAReg: 16,\n    afdAddrBReg: 16,"),
         ]),
     ]
 
@@ -22193,7 +22219,7 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
     assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
         f"verify/roast_wave_n5_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
-    print("PASS [verify_roast_wave_n5_theorems]: 8 universal Wave N5 soundness theorems proved over production kernels")
+    print("PASS [verify_roast_wave_n5_theorems]: 10 universal Wave N5 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":

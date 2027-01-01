@@ -250,13 +250,87 @@ pub verified def optPhiEdgeNeedsSplit(predSuccCount: Int): Bool
   && ((predSuccCount >= 2) ==> split)
   = predSuccCount > 1
 
-/// Verified sequential parallel-copy safety gate:
-/// a batch of edge phi copies can be emitted directly in sequence iff no copy's destination
-/// is read as a source by another copy in the batch (`!hasDstReadCollision`); otherwise
-/// all colliding sources must be staged into fresh temporaries first.
-pub verified def optParallelCopySeqSafe(hasDstReadCollision: Bool): Bool
-  ensures safe -> (safe <==> !hasDstReadCollision)
-= !hasDstReadCollision
+/// Verified store-to-load value forwarding gate (shared SSOT between `opt` and `gvn`):
+/// forwarding a stored register directly to a subsequent load at identical address is
+/// sound iff the widths match and the store writes the full register value (`Lw64`/`LwF64`/`LwF32`),
+/// preventing unmasked upper-bit leakage from truncating narrow integer stores.
+pub verified def optCanForwardStoreToLoad(storeW: LoadWidth, loadW: LoadWidth): Bool
+  ensures ok ->
+  (ok <==> (storeW == loadW && (storeW == Lw64 || storeW == LwF64 || storeW == LwF32)))
+  && ((storeW != loadW) ==> !ok)
+  && ((storeW == Lw8U || storeW == Lw8S || storeW == Lw16U || storeW == Lw16S || storeW == Lw32U || storeW == Lw32S) ==> !ok)
+  = storeW == loadW && match storeW {
+    Lw64 -> true,
+    LwF64 -> true,
+    LwF32 -> true,
+    Lw8S -> false,
+    Lw8U -> false,
+    Lw16S -> false,
+    Lw16U -> false,
+    Lw32S -> false,
+    Lw32U -> false,
+  }
+
+/// Emission schedule selected by `optPlanParallelCopyMode` for a batch of edge phi copies.
+pub data ParCopyMode {
+  PcmSequential,
+  PcmStagedTemps,
+} : Eq
+
+/// Verified pairwise write-before-later-read conflict predicate for ordered parallel copies:
+/// emitting copy `i` (`dstI := srcI`) before copy `j` (`dstJ := srcJ`) clobbers copy `j`'s
+/// source iff `i < j`, `dstI >= 0`, and `srcJ == dstI`.
+pub verified def optParCopyPairConflicts(dstI: Int, srcJ: Int, i: Int, j: Int): Bool
+  requires i >= 0 && j >= 0
+  ensures c ->
+  (c <==> (i < j && dstI >= 0 && srcJ == dstI))
+  && ((i >= j) ==> !c)
+  && ((dstI < 0 || srcJ < 0) ==> !c)
+  && ((i < j && dstI >= 0 && srcJ == dstI) ==> c)
+  = i < j && dstI >= 0 && srcJ == dstI
+
+/// Verified monotonic collision accumulator for scanning all ordered pairs `(i, j)` in a
+/// parallel-copy batch: once any earlier destination collides with a later source, the batch
+/// collision flag stays `true`.
+pub verified def optParCopyAccumCollision(
+  prevCollision: Bool,
+  dstI: Int,
+  srcJ: Int,
+  i: Int,
+  j: Int
+): Bool
+  requires i >= 0 && j >= 0
+  ensures col ->
+  (col <==> (prevCollision || optParCopyPairConflicts(dstI, srcJ, i, j)))
+  && (prevCollision ==> col)
+  && (optParCopyPairConflicts(dstI, srcJ, i, j) ==> col)
+  = prevCollision || optParCopyPairConflicts(dstI, srcJ, i, j)
+
+/// Verified parallel-copy schedule selector:
+/// chooses `PcmSequential` iff `copyCount <= 1` or no write-before-later-read conflict exists;
+/// otherwise mandates `PcmStagedTemps` (snapshot all original sources before committing).
+pub verified def optPlanParallelCopyMode(
+  copyCount: Int,
+  hasWriteBeforeLaterRead: Bool
+): ParCopyMode
+  requires copyCount >= 0
+  ensures m ->
+  ((copyCount <= 1 || !hasWriteBeforeLaterRead) <==> (m == PcmSequential))
+  && ((copyCount >= 2 && hasWriteBeforeLaterRead) <==> (m == PcmStagedTemps))
+  && ((copyCount >= 2 && hasWriteBeforeLaterRead) ==> (m == PcmStagedTemps))
+  = if (copyCount <= 1 || !hasWriteBeforeLaterRead) PcmSequential else PcmStagedTemps
+
+/// Verified commit-source selector driven by `ParCopyMode`:
+/// reads directly from `origSrc` under `PcmSequential` and strictly from `snapTmp` under `PcmStagedTemps`.
+pub verified def optParCopyCommitSrc(mode: ParCopyMode, origSrc: Int, snapTmp: Int): Int
+  requires snapTmp >= 0
+  ensures src ->
+  ((mode == PcmSequential) ==> (src == origSrc))
+  && ((mode == PcmStagedTemps) ==> (src == snapTmp))
+  = match mode {
+    PcmSequential -> origSrc,
+    PcmStagedTemps -> snapTmp,
+  }
 
 /// Verified injective bitmask encoding for the 5 `MemKind` heap/memory regions.
 pub verified def optMemKindBit(mk: MemKind): Int
@@ -1822,12 +1896,12 @@ pub def promoteStackSlots(
             let nC = copyArr.len();
             let hasCollision = cell false;
             for (i = 0) {
-              if (i < nC && !@hasCollision) {
+              if (i < nC) {
                 let (di, _, _) = copyArr.getOr(i, (0, 0, RcGp));
                 for (j = i + 1) {
-                  if (j < nC && !@hasCollision) {
+                  if (j < nC) {
                     let (_, sj, _) = copyArr.getOr(j, (0, 0, RcGp));
-                    if (sj == di) hasCollision <- true;
+                    hasCollision <- optParCopyAccumCollision(@hasCollision, di, sj, i, j);
                     continue(j + 1)
                   }
                 };
@@ -1843,39 +1917,36 @@ pub def promoteStackSlots(
                 RcGp -> dstVec.push(ConstI64(d, 0)),
               }
             };
-            if (optParallelCopySeqSafe(@hasCollision)) {
-              for (i = 0) {
-                if (i < nC) {
-                  let (d, s, rc) = copyArr.getOr(i, (0, 0, RcGp));
-                  emitOne(d, s, rc);
-                  continue(i + 1)
-                }
-              }
-            } else {
-              let tmps: Vec Int = vecNew();
-              for (i = 0) {
-                if (i < nC) {
-                  let (_, s, rc) = copyArr.getOr(i, (0, 0, RcGp));
-                  let tv = @nextVReg;
-                  nextVReg <- tv + 1;
-                  vregClasses.push(rc);
-                  defCount.push(1);
-                  if (s >= 0) dstVec.push(Mov(tv, s, rc))
-                  else match rc {
-                    RcFp64 -> dstVec.push(ConstF64(tv, 0)),
-                    RcFp32 -> dstVec.push(ConstF32(tv, 0)),
-                    RcGp -> dstVec.push(ConstI64(tv, 0)),
-                  };
-                  tmps.push(tv);
-                  continue(i + 1)
-                }
-              };
-              for (i = 0) {
-                if (i < nC) {
-                  let (d, _, rc) = copyArr.getOr(i, (0, 0, RcGp));
-                  emitOne(d, tmps.getOr(i, 0), rc);
-                  continue(i + 1)
-                }
+            let copyMode = optPlanParallelCopyMode(nC, @hasCollision);
+            let tmps: Vec Int = vecNew();
+            match copyMode {
+              PcmSequential -> (),
+              PcmStagedTemps ->
+                for (i = 0) {
+                  if (i < nC) {
+                    let (_, s, rc) = copyArr.getOr(i, (0, 0, RcGp));
+                    let tv = @nextVReg;
+                    nextVReg <- tv + 1;
+                    vregClasses.push(rc);
+                    defCount.push(1);
+                    if (s >= 0) dstVec.push(Mov(tv, s, rc))
+                    else match rc {
+                      RcFp64 -> dstVec.push(ConstF64(tv, 0)),
+                      RcFp32 -> dstVec.push(ConstF32(tv, 0)),
+                      RcGp -> dstVec.push(ConstI64(tv, 0)),
+                    };
+                    tmps.push(tv);
+                    continue(i + 1)
+                  }
+                },
+            };
+            for (i = 0) {
+              if (i < nC) {
+                let (d, s, rc) = copyArr.getOr(i, (0, 0, RcGp));
+                let snapTmp = if (i < tmps.len()) tmps.getOr(i, 0) else 0;
+                let commitSrc = optParCopyCommitSrc(copyMode, s, snapTmp);
+                emitOne(d, commitSrc, rc);
+                continue(i + 1)
               }
             }
           };
