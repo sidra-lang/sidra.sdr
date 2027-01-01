@@ -1,0 +1,627 @@
+// Migrated from tests/wave3a_rc_stdlib_perf.sh (Wave 5F).
+// Wave 3A: cycle-RC inline buffered/PURPLE fast path + tail-call rc_possible_root,
+// std.map zero-copy borrowed lookup + single-probe mapGetOrInsertWith/mapUpdate/mapModify/intern
+// + re-entrant mutation safety, std.sha256 stack-state one-shot dispatch + NIST vectors,
+// std.sort/std.vec adaptive stable driftsort + OOB trap, cross-target parity (Native/Eval/JS/WasmGC),
+// concurrent threshold reconfiguration drain, and cold Z3 proofs + 26 JSON-refuted body-only mutants.
+// Note: Original .sh honors SIDRA_SKIP_VERIFY=1 to skip Z3 verification.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{Value, VBool, VInt, VStr, VArr}
+use std.list.{listAppend}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar}
+use std.path.{pathJoin}
+use sys.env.{hostOs}
+use sys.proc.{InheritEnv, OverrideEnv, EnvMode}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, findTool, exePath, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runCmdStdin, runOkStdout,
+  runWgc, requireLlvmFn, findSubstr, stripCr,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def w3aEnv(extra: List (String, String)): EnvMode = {
+  let base = if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
+  match listAppend(base, extra) {
+    Nil -> InheritEnv,
+    xs -> OverrideEnv(xs),
+  }
+}
+
+def isIdentChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def extractTopBlock(path: String, prefixes: List String, name: String): String / TestFail = {
+  let txt = stripCrBytes(readFileOrFail(path));
+  let n = strLen(txt);
+  let lineStart = cell 0;
+  let foundStart = cell -1;
+  for (pos = 0) {
+    if (pos <= n && @foundStart < 0) {
+      if (pos == n || strByteAt(txt, pos) == 10) {
+        let ls = @lineStart;
+        let line = strSlice(txt, ls, pos);
+        for pfx in prefixes {
+          if (@foundStart < 0) {
+            let full = pfx + name;
+            if (strStartsWith(line, full)) {
+              let k = strLen(full);
+              if (k >= strLen(line) || !isIdentChar(strByteAt(line, k))) {
+                foundStart <- ls
+              }
+            }
+          }
+        };
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  let start = @foundStart;
+  if (start < 0) failTest("Could not extract '" + name + "' from " + path);
+  let endOff = for (i = start) {
+    if (i + 1 >= n) n
+    else if (strByteAt(txt, i) == 10 && strByteAt(txt, i + 1) == 10) i
+    else continue(i + 1)
+  };
+  strSlice(txt, start, endOff) + "\n"
+}
+
+def extractDef(path: String, fnName: String): String / TestFail =
+  extractTopBlock(path, ["pub verified def ", "verified def ", "pub def ", "def "], fnName)
+
+def extractData(path: String, dataName: String): String / TestFail =
+  extractTopBlock(path, ["pub data ", "data "], dataName)
+
+def replaceExactlyOnce(src: String, old: String, repl: String, name: String): String / TestFail = {
+  let pos1 = findSubstr(src, old);
+  if (pos1 < 0) failTest("[" + name + "] anchor not found: " + old);
+  let rest = strSlice(src, pos1 + strLen(old), strLen(src));
+  if (findSubstr(rest, old) >= 0) failTest("[" + name + "] expected exactly 1 match for: " + old);
+  strSlice(src, 0, pos1) + repl + rest
+}
+
+def checkMutantJson(
+  sidra: String,
+  tmp: String,
+  env: EnvMode,
+  name: String,
+  src: String,
+  old: String,
+  repl: String,
+  fnName: String,
+  freestanding: Bool
+): Void / TestFail = {
+  let mutated = replaceExactlyOnce(src, old, repl, name);
+  assertTrue("mut_changed_" + name, mutated != src, "mutation was a no-op");
+  let mfile = pathJoin(tmp, "mut_" + name + ".sdr");
+  writeFileOrFail(mfile, mutated);
+  let base = ["verify", "--no-cache", "--no-project", "--json"];
+  let args = listAppend(
+    if (freestanding) listAppend(base, ["--freestanding"]) else base,
+    ["--fn", fnName, mfile]
+  );
+  let res = runCmd(sidra, args, None, env);
+  assertTrue("mut_fails_" + name, res.rc != 0, "Mutant " + name + " unexpectedly succeeded!\nstdout=" + res.stdout + "\nstderr=" + res.stderr);
+  let jData = match parseJson(res.stdout) {
+    Ok(v) -> v,
+    Err(e) -> failTest("Mutant " + name + " invalid JSON (" + e + "):\n" + res.stdout),
+  };
+  let okVal = match jsonObjGet(jData, "ok") {
+    Some(VBool(b)) -> b,
+    _ -> failTest("Mutant " + name + " missing boolean 'ok':\n" + res.stdout),
+  };
+  let unkVal = match jsonObjGet(jData, "unknown") {
+    Some(VInt(k)) -> k,
+    _ -> 0,
+  };
+  let obs = match jsonObjGet(jData, "obligations") {
+    Some(VArr(xs)) -> xs,
+    _ -> failTest("Mutant " + name + " missing array 'obligations':\n" + res.stdout),
+  };
+  let hasRefuted = cell false;
+  for o in obs {
+    match jsonObjGet(o, "verdict") {
+      Some(VStr("refuted")) -> hasRefuted <- true,
+      _ -> (),
+    }
+  };
+  assertTrue(
+    "mut_refuted_" + name,
+    !okVal && unkVal == 0 && @hasRefuted,
+    "Mutant " + name + " did not produce clean Z3 refutation (unknown must be 0):\n" + res.stdout
+  )
+}
+
+def test_wave3a_rc_map_sha_and_ir(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("wave3a_rms", tmp -> {
+    let env = w3aEnv(Nil);
+    let src = pathJoin(tmp, "w3a_rc_map_sha.sdr");
+    let ll = pathJoin(tmp, "w3a_rc_map_sha.ll");
+    let bin = exePath(tmp, "w3a_rc_map_sha");
+    writeFileOrFail(
+      src,
+      "use std.option.{Option, Some, None}\n"
+      + "use std.map.{\n"
+      + "    Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapRemove, mapClear, mapLen,\n"
+      + "    mapGetOrInsert, mapGetOrInsertWith, mapUpdate, mapModify, mapForEach, mapKeys, mapValues,\n"
+      + "    internerNew, intern, internerResolve, internerCount\n}\n"
+      + "use std.hash.{Hash, hash}\n"
+      + "use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesSet, bytesGet, bytesLen, bytesPushStr, bytesFreeze}\n"
+      + "use std.sha256.{\n"
+      + "    sha256New, sha256Update, sha256UpdateBytes, sha256FinishBytes, sha256FinishHex,\n"
+      + "    sha256Hex, sha256HexBytes, sha256HexImmBytes, sha256DigestBytes, sha256DigestImmBytes\n}\n"
+      + "use std.str.intToStr\nuse std.vec.vecLen\nuse sys.ffi.foreignAlloc\nuse sys.rc\nuse sys.proc.exit\n\n"
+      + "def fail(code: Int): Void = exit(code)\n\n"
+      + "data Entry { key: Int, val: Int, prev: Cell (Option Entry), next: Cell (Option Entry), ext: Option ForeignPtr }\n\n"
+      + "pub def probeMapStr(m: Map String Int, k: String): Option Int = mapGet(m, k)\n"
+      + "pub def probeMapCyc(m: Map Int Entry, k: Int): Bool = mapRemove(m, k)\n"
+      + "pub def probeShaBytes(b: Bytes): Bytes = sha256DigestBytes(b)\n"
+      + "pub def probeShaHex(s: String): String = sha256Hex(s)\n\n"
+      + "def hashCalls: Cell Int = cell 0\n"
+      + "data CountKey { id: Int, tag: String }\n"
+      + "instance Eq CountKey { def (==)(a: CountKey, b: CountKey): Bool = a.id == b.id }\n"
+      + "instance Hash CountKey { def hash(k: CountKey): Int = { hashCalls <- @hashCalls + 1; hash(k.id) } }\n\n"
+      + "def runLruCycleWorkload(): Void = {\n"
+      + "    let m: Map Int Entry = mapNew();\n"
+      + "    let head: Cell (Option Entry) = cell None;\n"
+      + "    let tail: Cell (Option Entry) = cell None;\n"
+      + "    let detach = (e: Entry) -> {\n"
+      + "        let (p, n) = (@e.prev, @e.next);\n"
+      + "        match p { Some(pe) -> pe.next <- n, None -> head <- n };\n"
+      + "        match n { Some(ne) -> ne.prev <- p, None -> tail <- p };\n"
+      + "        e.prev <- None; e.next <- None\n    };\n"
+      + "    let pushBack = (e: Entry) -> {\n"
+      + "        let t = @tail; e.prev <- t; e.next <- None;\n"
+      + "        match t { Some(te) -> te.next <- Some(e), None -> head <- Some(e) };\n"
+      + "        tail <- Some(e)\n    };\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 64) {\n"
+      + "            let e = Entry { key: i, val: i * 3, prev: cell None, next: cell None, ext: Some(foreignAlloc(128)) };\n"
+      + "            mapInsert(m, i, e); pushBack(e); continue(i + 1)\n        }\n    };\n"
+      + "    let sum = cell 0;\n"
+      + "    for (step = 0) {\n"
+      + "        if (step < 5000) {\n"
+      + "            let k = (step * 17 + 5) & 63;\n"
+      + "            match mapGet(m, k) { Some(e) -> { detach(e); pushBack(e); sum <- @sum + e.val }, None -> fail(10) };\n"
+      + "            continue(step + 1)\n        }\n    };\n"
+      + "    if (@sum <= 0) fail(11);\n"
+      + "    for (i = 0) { if (i < 64) { if (!probeMapCyc(m, i)) fail(12); continue(i + 1) } };\n"
+      + "    head <- None; tail <- None; mapClear(m)\n}\n\n"
+      + "def checkCycleFastPath(): Void = {\n"
+      + "    sys.rc.trim();\n"
+      + "    let baseLive = sys.rc.liveBytes();\n"
+      + "    let baseExt = sys.rc.externalLiveBytes();\n"
+      + "    runLruCycleWorkload();\n"
+      + "    let _ = sys.rc.collectCycles();\n"
+      + "    sys.rc.trim();\n"
+      + "    if (sys.rc.externalLiveBytes() != baseExt) fail(13);\n"
+      + "    if (sys.rc.liveBytes() != baseLive) fail(14)\n}\n\n"
+      + "def checkMapSingleProbe(): Void = {\n"
+      + "    let ms: Map String Int = mapNew();\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 400) {\n"
+      + "            let k = \"w_\" + intToStr(i % 80);\n"
+      + "            let nextV = mapUpdate(ms, k, opt -> match opt { Some(v) -> v + 1, None -> 1 });\n"
+      + "            if (nextV <= 0) fail(20); continue(i + 1)\n        }\n    };\n"
+      + "    if (mapLen(ms) != 80) fail(21);\n"
+      + "    match probeMapStr(ms, \"w_0\") { Some(5) -> (), _ -> fail(22) };\n"
+      + "    let mc: Map CountKey Int = mapWithCapacity(16);\n"
+      + "    hashCalls <- 0;\n"
+      + "    let v1 = mapGetOrInsertWith(mc, CountKey { id: 7, tag: \"orig\" }, () -> 100);\n"
+      + "    if (v1 != 100 || @hashCalls != 1) fail(23);\n"
+      + "    let v2 = mapGetOrInsertWith(mc, CountKey { id: 7, tag: \"dup\" }, () -> 999);\n"
+      + "    if (v2 != 100 || @hashCalls != 2) fail(24);\n"
+      + "    let v3 = mapUpdate(mc, CountKey { id: 7, tag: \"upd\" }, opt -> match opt { Some(x) -> x + 23, None -> 0 });\n"
+      + "    if (v3 != 123 || @hashCalls != 3) fail(25);\n"
+      + "    let seenTag = cell \"\"; mapForEach(mc, (k, _) -> seenTag <- k.tag);\n"
+      + "    if (@seenTag != \"orig\") fail(26);\n"
+      + "    mapModify(mc, CountKey { id: 7, tag: \"rm\" }, opt -> match opt { Some(123) -> None, _ -> Some(0) });\n"
+      + "    if (mapLen(mc) != 0 || @hashCalls != 4) fail(27);\n"
+      + "    mapModify(mc, CountKey { id: 99, tag: \"absent\" }, opt -> match opt { None -> None, Some(x) -> Some(x) });\n"
+      + "    if (mapLen(mc) != 0 || @hashCalls != 5) fail(28);\n"
+      + "    let mr: Map Int String = mapWithCapacity(8);\n"
+      + "    mapInsert(mr, 1, \"one\");\n"
+      + "    let r1 = mapUpdate(mr, 1, opt -> {\n"
+      + "        for (i = 10) { if (i < 40) { mapInsert(mr, i, \"v\" + intToStr(i)); continue(i + 1) } };\n"
+      + "        match opt { Some(s) -> s + \"!\", None -> \"bad\" }\n    });\n"
+      + "    if (r1 != \"one!\" || mapLen(mr) != 31) fail(29);\n"
+      + "    match mapGet(mr, 1) { Some(s) if (s == \"one!\") -> (), _ -> fail(30) };\n"
+      + "    let r2 = mapGetOrInsertWith(mr, 2, () -> { mapClear(mr); \"after_clear\" });\n"
+      + "    if (r2 != \"after_clear\" || mapLen(mr) != 1) fail(31);\n"
+      + "    match mapGet(mr, 2) { Some(s) if (s == \"after_clear\") -> (), _ -> fail(32) };\n"
+      + "    mapModify(mr, 2, _ -> { mapInsert(mr, 3, \"three\"); None });\n"
+      + "    if (mapLen(mr) != 1) fail(33);\n"
+      + "    match mapGet(mr, 2) { None -> (), Some(_) -> fail(34) };\n"
+      + "    let r3 = mapUpdate(mr, 3, opt -> {\n"
+      + "        let _ = mapUpdate(mr, 100, _ -> \"hundred\");\n"
+      + "        let _ = mapUpdate(mr, 100, o -> match o { Some(x) -> x + \"!\", None -> \"\" });\n"
+      + "        match opt { Some(s) -> s + \"_ok\", None -> \"bad\" }\n    });\n"
+      + "    if (r3 != \"three_ok\" || mapLen(mr) != 2) fail(38);\n"
+      + "    match mapGet(mr, 100) { Some(s) if (s == \"hundred!\") -> (), _ -> fail(39) };\n"
+      + "    let _ = mapRemove(mr, 100);\n"
+      + "    let checkModifyNoneParity = (mt: Map Int Int, baseCode: Int) -> {\n"
+      + "        mapModify(mt, 7, _ -> { mapInsert(mt, 7, 99); None });\n"
+      + "        if (mapLen(mt) != 0) fail(baseCode);\n"
+      + "        match mapGet(mt, 7) { None -> (), Some(_) -> fail(baseCode + 1) };\n"
+      + "        mapModify(mt, 8, _ -> { mapModify(mt, 8, _ -> Some(123)); None });\n"
+      + "        if (mapLen(mt) != 0) fail(baseCode + 2)\n    };\n"
+      + "    checkModifyNoneParity(mapNew(), 70);\n"
+      + "    let mClr: Map Int Int = mapWithCapacity(8); mapInsert(mClr, 1, 1); mapClear(mClr);\n"
+      + "    checkModifyNoneParity(mClr, 73);\n"
+      + "    checkModifyNoneParity(mapWithCapacity(8), 76);\n"
+      + "    let pool = internerNew();\n"
+      + "    let idA = intern(pool, \"alpha\"); let idB = intern(pool, \"beta\"); let idA2 = intern(pool, \"alpha\");\n"
+      + "    if (idA != 0 || idB != 1 || idA2 != 0 || internerCount(pool) != 2) fail(35);\n"
+      + "    if (internerResolve(pool, idB) != \"beta\") fail(36);\n"
+      + "    if (vecLen(mapKeys(mr)) != 1 || vecLen(mapValues(mr)) != 1) fail(37)\n}\n\n"
+      + "def checkSha256(): Void = {\n"
+      + "    if (probeShaHex(\"\") != \"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\") fail(40);\n"
+      + "    if (probeShaHex(\"abc\") != \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") fail(41);\n"
+      + "    if (probeShaHex(\"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq\") != \"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1\") fail(42);\n"
+      + "    let lens: List Int = [0, 1, 3, 31, 32, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000];\n"
+      + "    let cur = cell lens;\n"
+      + "    for () {\n"
+      + "        match @cur {\n"
+      + "            Nil -> (),\n"
+      + "            Cons(n, rest) -> {\n"
+      + "                cur <- rest;\n"
+      + "                let buf = bytesZeroed(n);\n"
+      + "                for (i = 0) { if (i < n) { bytesSet(buf, i, (i * 73 + 19) & 255); continue(i + 1) } };\n"
+      + "                let dOne = probeShaBytes(buf); let hOne = sha256HexBytes(buf);\n"
+      + "                let imm = bytesFreeze(buf); let dImm = sha256DigestImmBytes(imm); let hImm = sha256HexImmBytes(imm);\n"
+      + "                let buf2 = bytesZeroed(n);\n"
+      + "                for (i = 0) { if (i < n) { bytesSet(buf2, i, (i * 73 + 19) & 255); continue(i + 1) } };\n"
+      + "                let ctx1 = sha256New(); sha256UpdateBytes(ctx1, buf2); let dStream = sha256FinishBytes(ctx1);\n"
+      + "                let ctx2 = sha256New(); sha256UpdateBytes(ctx2, buf2); let hStream = sha256FinishHex(ctx2);\n"
+      + "                if (bytesLen(dOne) != 32 || dOne != dStream || dOne != dImm) fail(43);\n"
+      + "                if (hOne != hStream || hOne != hImm) fail(44);\n"
+      + "                continue()\n            },\n        }\n    }\n}\n\n"
+      + "data PaceNode { pTag: Int, pPeer: Cell (Option PaceNode) }\n"
+      + "def paceDead(k: Int): Void = { let a = PaceNode { pTag: k, pPeer: cell None }; a.pPeer <- Some(a) }\n"
+      + "def paceTouch(n: PaceNode): Void = { n.pPeer <- Some(n) }\n\n"
+      + "def checkBufferedTouchAutoDrain(): Void = {\n"
+      + "    sys.rc.trim();\n"
+      + "    let prevTh = sys.rc.cycleThreshold(); let prevBg = sys.rc.cycleBudget();\n"
+      + "    let baseCollected = sys.rc.cyclesCollectedCount();\n"
+      + "    sys.rc.setCycleThreshold(64); sys.rc.setCycleBudget(1);\n"
+      + "    for (i = 0) { if (i < 12) { paceDead(i); continue(i + 1) } };\n"
+      + "    let n = PaceNode { pTag: 99, pPeer: cell None }; paceTouch(n); paceTouch(n);\n"
+      + "    if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseCollected != 0) fail(80);\n"
+      + "    sys.rc.setCycleThreshold(2); paceDead(13);\n"
+      + "    if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseCollected != 1) fail(81);\n"
+      + "    for (i = 0) { if (i < 11) { paceTouch(n); continue(i + 1) } };\n"
+      + "    if (sys.rc.purpleCount() != 2 || sys.rc.cyclesCollectedCount() - baseCollected != 12) fail(82);\n"
+      + "    if (n.pTag != 99) fail(83);\n"
+      + "    n.pPeer <- None; sys.rc.setCycleThreshold(prevTh); sys.rc.setCycleBudget(prevBg); sys.rc.trim()\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    checkCycleFastPath(); checkBufferedTouchAutoDrain(); checkMapSingleProbe(); checkSha256();\n"
+      + "    printLn(\"W3A_RC_MAP_SHA_OK\")\n}\n"
+    );
+    let _ = runOkStdout("w3a_rms_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--emit-llvm", "-o", ll, src], None, env);
+    let _ = runOkStdout("w3a_rms_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", bin, src], None, env);
+    assertEqCmdSubst("wave3a_rc_map_sha", "W3A_RC_MAP_SHA_OK", runOkStdout("w3a_rms_run", bin, Nil, None, env));
+
+    let ir = readFileOrFail(ll);
+    let cycFn = requireLlvmFn(ir, "__sdr_rc_drop_cyc_st");
+    assertContains("cyc_and_i32", cycFn, "and i32 ");
+    assertContains("cyc_may_cycle_512", cycFn, ", 512");
+    assertContains("cyc_buffered_256", cycFn, ", 256");
+    assertContains("cyc_drain_pending", cycFn, "@__sdr_rc_cycle_drain_pending");
+    assertContains("cyc_purple_192", cycFn, ", 192");
+    assertContains("cyc_purple_64", cycFn, ", 64");
+    assertContains("cyc_tail_possible_root", cycFn, "tail call void @rc_possible_root(");
+
+    for pat in ["lookupVal_String_Int", "lookupSlot_Int_Entry", "findSlot_String_Int"] {
+      let fnIr = requireLlvmFn(ir, pat);
+      assertNotContains(pat + "_no_dup", fnIr, "__sdr_rc_dup");
+      assertNotContains(pat + "_no_drop", fnIr, "__sdr_rc_drop");
+      assertNotContains(pat + "_no_oob", fnIr, "arr.oob_trap");
+      assertNotContains(pat + "_no_bfail", fnIr, "sdr_bounds_fail64")
+    };
+
+    for pat in ["__sdr_fn_probeShaBytes", "__sdr_fn_probeShaHex"] {
+      let fnIr = requireLlvmFn(ir, pat);
+      assertContains(pat + "_oneshot", fnIr, "call void @sdr_sha256_oneshot(");
+      assertNotContains(pat + "_no_new", fnIr, "sha256New");
+      assertNotContains(pat + "_no_fin", fnIr, "sha256FinalizeBlocks")
+    }
+  })
+}
+
+def test_wave3a_sort_cross_and_conc_thresh(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("wave3a_sort", tmp -> {
+    let env = w3aEnv(Nil);
+    let sortSrc = pathJoin(tmp, "w3a_sort.sdr");
+    let sortBin = exePath(tmp, "w3a_sort");
+    writeFileOrFail(
+      sortSrc,
+      "use std.sort.{sortArray, sortArrayRange, sortArrayBy, sortArrayRangeBy, sortArrayByKey, isSortedArray, isSortedArrayBy}\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecAt, vecLen, vecSort, vecSortBy, vecSortByKey, vecIsSorted, vecIsSortedBy}\n"
+      + "use std.str.intToStr\nuse sys.proc.exit\n\n"
+      + "def fail(code: Int): Void = exit(code)\n"
+      + "data Rec { key: Int, id: Int, label: String }\n\n"
+      + "def checkStableRecs(arr: MutArray Rec): Void = {\n"
+      + "    let n = arrayLen(arr);\n"
+      + "    for (i = 1) {\n"
+      + "        if (i < n) {\n"
+      + "            let a = arrayGet(arr, i - 1); let b = arrayGet(arr, i);\n"
+      + "            if (a.key > b.key) fail(60);\n"
+      + "            if (a.key == b.key && a.id >= b.id) fail(61);\n"
+      + "            continue(i + 1)\n        }\n    }\n}\n\n"
+      + "def makeRecs(n: Int, mode: Int): MutArray Rec = {\n"
+      + "    let arr = arrayNew(n, Rec { key: 0, id: 0, label: \"\" });\n"
+      + "    for (i = 0, st = 123456789) {\n"
+      + "        if (i < n) {\n"
+      + "            let st2 = (st * 1103515245 + 12345) & 2147483647;\n"
+      + "            let k =\n"
+      + "                if (mode == 0) i else if (mode == 1) n - i else if (mode == 2) 42\n"
+      + "                else if (mode == 3) i & 1 else if (mode == 4) st2 % 5\n"
+      + "                else if (mode == 5) (if (i < n / 2) i else n - i)\n"
+      + "                else if (mode == 6) (if (i < (n * 3) / 4) i else (st2 % 100))\n"
+      + "                else (st2 >>> 11) % 1000;\n"
+      + "            arraySet(arr, i, Rec { key: k, id: i, label: \"r\" + intToStr(i & 15) });\n"
+      + "            continue(i + 1, st2)\n        }\n    };\n    arr\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let sizes: List Int = [0, 1, 2, 3, 7, 16, 24, 25, 32, 64, 127, 128, 129, 300, 1024];\n"
+      + "    let cur = cell sizes;\n"
+      + "    for () {\n"
+      + "        match @cur {\n"
+      + "            Nil -> (),\n"
+      + "            Cons(n, rest) -> {\n"
+      + "                cur <- rest;\n"
+      + "                for (mode = 0) {\n"
+      + "                    if (mode < 8) {\n"
+      + "                        let a = makeRecs(n, mode); sortArrayByKey(a, r -> r.key); checkStableRecs(a);\n"
+      + "                        if (!isSortedArrayBy(a, (x, y) -> compare(x.key, y.key))) fail(62);\n"
+      + "                        continue(mode + 1)\n                    }\n                };\n"
+      + "                continue()\n            },\n        }\n    };\n"
+      + "    let sub: MutArray Int = arrayNew(10, 0);\n"
+      + "    arraySet(sub, 0, 99); arraySet(sub, 1, 88); arraySet(sub, 2, 5); arraySet(sub, 3, 1); arraySet(sub, 4, 4);\n"
+      + "    arraySet(sub, 5, 2); arraySet(sub, 6, 3); arraySet(sub, 7, 77); arraySet(sub, 8, 66); arraySet(sub, 9, 55);\n"
+      + "    sortArrayRange(sub, 2, 7);\n"
+      + "    if (arrayGet(sub, 0) != 99 || arrayGet(sub, 1) != 88 || arrayGet(sub, 7) != 77 || arrayGet(sub, 9) != 55) fail(63);\n"
+      + "    if (arrayGet(sub, 2) != 1 || arrayGet(sub, 3) != 2 || arrayGet(sub, 6) != 5) fail(64);\n"
+      + "    let v: Vec Int = vecNew();\n"
+      + "    for (i = 0) { if (i < 200) { vecPush(v, (i * 97 + 13) % 53); continue(i + 1) } };\n"
+      + "    vecSort(v); if (!vecIsSorted(v) || vecLen(v) != 200) fail(65);\n"
+      + "    vecSortBy(v, (a, b) -> compare(b, a)); if (!vecIsSortedBy(v, (a, b) -> compare(b, a))) fail(66);\n"
+      + "    let vs: Vec String = vecNew();\n"
+      + "    vecPush(vs, \"delta\"); vecPush(vs, \"alpha\"); vecPush(vs, \"charlie\"); vecPush(vs, \"bravo\"); vecPush(vs, \"alpha\");\n"
+      + "    vecSort(vs);\n"
+      + "    if (!vecIsSorted(vs) || vecAt(vs, 0) != \"alpha\" || vecAt(vs, 1) != \"alpha\" || vecAt(vs, 4) != \"delta\") fail(67);\n"
+      + "    let vr: Vec Rec = vecNew();\n"
+      + "    for (i = 0) { if (i < 120) { vecPush(vr, Rec { key: (120 - i) % 11, id: i, label: \"s\" + intToStr(i) }); continue(i + 1) } };\n"
+      + "    vecSortByKey(vr, r -> r.key);\n"
+      + "    for (i = 1) {\n"
+      + "        if (i < 120) {\n"
+      + "            let a = vecAt(vr, i - 1); let b = vecAt(vr, i);\n"
+      + "            if (a.key > b.key || (a.key == b.key && a.id >= b.id)) fail(68);\n"
+      + "            continue(i + 1)\n        }\n    };\n"
+      + "    printLn(\"W3A_SORT_OK\")\n}\n"
+    );
+    let _ = runOkStdout("w3a_sort_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", sortBin, sortSrc], None, env);
+    assertEqCmdSubst("wave3a_sort", "W3A_SORT_OK", runOkStdout("w3a_sort_run", sortBin, Nil, None, env));
+
+    // Cross-target parity (Native, Eval, JS, WasmGC)
+    let crossSrc = pathJoin(tmp, "w3a_cross.sdr");
+    let crossBin = exePath(tmp, "w3a_cross");
+    let crossCode = "use std.option.{Option, Some, None}\n"
+      + "use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapUpdate, mapModify, mapGetOrInsertWith, mapClear, mapLen}\n"
+      + "use std.bytes.{bytesZeroed, bytesSet}\n"
+      + "use std.sha256.{sha256Hex, sha256HexBytes}\n"
+      + "use std.sort.{sortArrayByKey, isSortedArrayBy}\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecAt, vecSort}\n"
+      + "use std.str.intToStr\n\n"
+      + "data Pair { k: Int, id: Int }\n\n"
+      + "def main(): Void = {\n"
+      + "    let m: Map String Int = mapNew();\n"
+      + "    let _ = mapUpdate(m, \"x\", o -> match o { Some(v) -> v + 1, None -> 10 });\n"
+      + "    let _ = mapUpdate(m, \"x\", o -> { mapInsert(m, \"y\", 20); match o { Some(v) -> v + 5, None -> 0 } });\n"
+      + "    let z = mapGetOrInsertWith(m, \"z\", () -> 30);\n"
+      + "    mapModify(m, \"y\", _ -> None);\n"
+      + "    let mEmpty: Map Int Int = mapNew();\n"
+      + "    mapModify(mEmpty, 7, _ -> { mapInsert(mEmpty, 7, 99); None });\n"
+      + "    let mClr: Map Int Int = mapWithCapacity(8);\n"
+      + "    mapInsert(mClr, 1, 1); mapClear(mClr);\n"
+      + "    mapModify(mClr, 7, _ -> { mapInsert(mClr, 7, 99); None });\n"
+      + "    let mCap: Map Int Int = mapWithCapacity(8);\n"
+      + "    mapModify(mCap, 7, _ -> { mapInsert(mCap, 7, 99); None });\n"
+      + "    let mRes = intToStr((mapGet(m, \"x\") ?? 0) + z + mapLen(m) + mapLen(mEmpty) * 100 + mapLen(mClr) * 1000 + mapLen(mCap) * 10000);\n"
+      + "    let b = bytesZeroed(64);\n"
+      + "    for (i = 0) { if (i < 64) { bytesSet(b, i, (i * 17 + 3) & 255); continue(i + 1) } };\n"
+      + "    let h1 = sha256Hex(\"abc\"); let h2 = sha256HexBytes(b);\n"
+      + "    let arr = arrayNew(40, Pair { k: 0, id: 0 });\n"
+      + "    for (i = 0) { if (i < 40) { arraySet(arr, i, Pair { k: (i * 7 + 3) % 9, id: i }); continue(i + 1) } };\n"
+      + "    sortArrayByKey(arr, p -> p.k);\n"
+      + "    let ok = cell true;\n"
+      + "    for (i = 1) {\n"
+      + "        if (i < 40) {\n"
+      + "            let p1 = arrayGet(arr, i - 1); let p2 = arrayGet(arr, i);\n"
+      + "            if (p1.k > p2.k || (p1.k == p2.k && p1.id >= p2.id)) ok <- false;\n"
+      + "            continue(i + 1)\n        }\n    };\n"
+      + "    let v: Vec Int = vecNew();\n"
+      + "    vecPush(v, 9); vecPush(v, 2); vecPush(v, 7); vecPush(v, 2); vecPush(v, 5); vecSort(v);\n"
+      + "    printLn(mRes + \":\" + h1 + \":\" + h2 + \":\" + (if (@ok) \"1\" else \"0\") + \":\" + intToStr(vecAt(v, 0) * 10 + vecAt(v, 4)))\n}\n";
+    writeFileOrFail(crossSrc, crossCode);
+    let _ = runOkStdout("cross_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", crossBin, crossSrc], None, env);
+    let crossNat = stripCr(runOkStdout("cross_nat", crossBin, Nil, None, env));
+    let evalRes = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, crossCode);
+    assertEqInt("cross_eval_rc", 0, evalRes.rc);
+    assertEqCmdSubst("wave3a_cross_eval", crossNat, stripCr(evalRes.stdout));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jsOut = pathJoin(tmp, "w3a_cross.mjs");
+        let wgcWasm = pathJoin(tmp, "w3a_cross_wgc.wasm");
+        let wgcMjs = pathJoin(tmp, "w3a_cross_wgc.mjs");
+        let _ = runOkStdout("cross_js_build", sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-o", jsOut, crossSrc], None, env);
+        assertEqCmdSubst("wave3a_cross_js", crossNat, stripCr(runOkStdout("cross_js_run", nodeBin, [jsOut], None, env)));
+        let _ = runOkStdout("cross_wgc_build", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O2", "-o", wgcWasm, crossSrc], None, env);
+        let wRes = runWgc(nodeBin, wgcWasm, wgcMjs);
+        assertEqInt("cross_wgc_rc", 0, wRes.rc);
+        assertEqCmdSubst("wave3a_cross_wasmgc", crossNat, stripCr(wRes.stdout))
+      },
+      None -> (),
+    };
+
+    // Invalid sort range trap test
+    let soobSrc = pathJoin(tmp, "sort_oob.sdr");
+    let soobBin = exePath(tmp, "sort_oob");
+    writeFileOrFail(
+      soobSrc,
+      "use std.sort.sortArrayRange\n"
+      + "def main(): Void = { let a: MutArray Int = arrayNew(4, 0); sortArrayRange(a, 2, 5); printLn(\"SHOULD_NOT_REACH\") }\n"
+    );
+    let _ = runOkStdout("soob_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", soobBin, soobSrc], None, env);
+    let soobRes = runCmdMerged(soobBin, Nil, None, env);
+    assertTrue("wave3a_sort_oob_rc", soobRes.rc != 0, "expected non-zero trap on invalid range, got rc=0 out=" + soobRes.output);
+    assertNotContains("wave3a_sort_oob_no_reach", soobRes.output, "SHOULD_NOT_REACH");
+
+    // Concurrent threshold reconfiguration + buffered-touch drain regression (R2)
+    let ctSrc = pathJoin(tmp, "w3a_conc_thresh.sdr");
+    let ctBin = exePath(tmp, "w3a_conc_thresh");
+    writeFileOrFail(
+      ctSrc,
+      "use std.option.{Option, Some, None}\nuse std.conc.{spawn, await}\nuse sys.rc\nuse sys.env.{argCount, argAt}\nuse sys.proc.exit\n\n"
+      + "def fail(code: Int): Void = exit(code)\n"
+      + "data Node { tag: Int, peer: Cell (Option Node) }\n"
+      + "def dead(k: Int): Void = { let a = Node { tag: k, peer: cell None }; a.peer <- Some(a) }\n"
+      + "def touch(n: Node): Void = { n.peer <- Some(n) }\n\n"
+      + "def main(): Void = {\n"
+      + "    let mode = if (argCount() > 1) argAt(1) else \"serial\";\n"
+      + "    let baseC = sys.rc.cyclesCollectedCount();\n"
+      + "    if (mode == \"interleave\") {\n"
+      + "        let tHi = spawn(() -> { for (i = 0) { if (i < 64) { sys.rc.setCycleThreshold(64); continue(i + 1) } }; 0 });\n"
+      + "        let tLo = spawn(() -> { for (i = 0) { if (i < 64) { sys.rc.setCycleThreshold(8); continue(i + 1) } }; 0 });\n"
+      + "        let _ = await(tHi); let _ = await(tLo);\n"
+      + "        let tSetHi = spawn(() -> { sys.rc.setCycleThreshold(64); 0 }); let _ = await(tSetHi); ()\n"
+      + "    } else {\n"
+      + "        let tSetHi = spawn(() -> { sys.rc.setCycleThreshold(64); 0 }); let _ = await(tSetHi); ()\n"
+      + "    };\n"
+      + "    for (i = 0) { if (i < 12) { dead(i); continue(i + 1) } };\n"
+      + "    let n = Node { tag: 99, peer: cell None }; touch(n); touch(n);\n"
+      + "    if (sys.rc.purpleCount() != 13 || sys.rc.cyclesCollectedCount() - baseC != 0) fail(90);\n"
+      + "    if (mode == \"compete\") {\n"
+      + "        let tA = spawn(() -> { sys.rc.setCycleThreshold(9); 0 });\n"
+      + "        let tB = spawn(() -> { sys.rc.setCycleThreshold(8); 0 });\n"
+      + "        let _ = await(tA); let _ = await(tB);\n"
+      + "        let finalTh = sys.rc.cycleThreshold();\n"
+      + "        if (finalTh != 8 && finalTh != 9) fail(93);\n"
+      + "        for (i = 0) { if (i < 11) { touch(n); continue(i + 1) } };\n"
+      + "        if (sys.rc.purpleCount() != finalTh - 1 || sys.rc.cyclesCollectedCount() - baseC != 14 - finalTh) fail(94); ()\n"
+      + "    } else {\n"
+      + "        let tDrop = spawn(() -> { sys.rc.setCycleThreshold(8); 0 }); let _ = await(tDrop);\n"
+      + "        for (i = 0) { if (i < 11) { touch(n); continue(i + 1) } };\n"
+      + "        if (sys.rc.purpleCount() != 7 || sys.rc.cyclesCollectedCount() - baseC != 6) fail(91); ()\n"
+      + "    };\n"
+      + "    if (n.tag != 99) fail(92); n.peer <- None; printLn(\"W3A_CONC_THRESH_OK\")\n}\n"
+    );
+    let _ = runOkStdout("ct_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", ctBin, ctSrc], None, env);
+    let ctEnv = w3aEnv([("SIDRA_RC_CC_THRESHOLD", "2"), ("SIDRA_RC_CC_BUDGET", "1")]);
+    for mode in ["serial", "interleave", "compete"] {
+      assertEqCmdSubst("wave3a_conc_thresh_" + mode, "W3A_CONC_THRESH_OK", stripCr(runOkStdout("ct_" + mode, ctBin, [mode], None, ctEnv)))
+    }
+  })
+}
+
+def test_wave3a_verify_mutants(): Void = {
+  if (!skipVerify()) {
+    let sidra = resolveSidraBin();
+    withTempDir("wave3a_z3", tmp -> {
+      let env = w3aEnv(Nil);
+      let _ = runOkStdout("z3_map", sidra, ["verify", "--no-cache", "std.map"], None, env);
+      let _ = runOkStdout("z3_sha", sidra, ["verify", "--no-cache", "std.sha256"], None, env);
+      let _ = runOkStdout("z3_sort", sidra, ["verify", "--no-cache", "std.sort"], None, env);
+      let _ = runOkStdout("z3_rc_cyc", sidra, [
+        "verify", "--freestanding", "--no-cache",
+        "--fn", "rcCycleDropFastAction", "--fn", "rcCycleFastDrainArmed", "--fn", "rcCycleDrainArmedDelta",
+        "--fn", "rcCycleThreshShouldLatchMt", "--fn", "rcCycleDrainPendingSetMtLatch",
+        "runtime/src/rc_cycle_kernel.sdr",
+      ], None, env);
+      let _ = runOkStdout("z3_pacing_proto", sidra, [
+        "verify", "--protocol", "--induction", "--no-cache", "--timeout", "20000", "--src-root", ".",
+        "verify/rc_cycle_pacing_protocol.sdr",
+      ], None, env);
+
+      let rcPath = "runtime/src/rc_cycle_kernel.sdr";
+      let mapPath = "stdlib/std/map.sdr";
+      let shaPath = "stdlib/std/sha256.sdr";
+      let sortPath = "stdlib/std/sort.sdr";
+
+      let rcDropFastSrc = extractDef(rcPath, "rcMetaUnpackSizeClassK")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackColor")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackBufferedK")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackMayCycle")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackHasDtor")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackDeferred")
+        + "\n" + extractDef(rcPath, "rcMetaUnpackDescIdK")
+        + "\n" + extractDef(rcPath, "rcMetaSetColor")
+        + "\n" + extractDef(rcPath, "rcCycleDropFastAction");
+      checkMutantJson(sidra, tmp, env, "rc_drop_fast_skip_unbuffered", rcDropFastSrc, "else if ((meta & 256) == 0 || drainPending) 2", "else if ((meta & 256) == 0 || drainPending) 0", "rcCycleDropFastAction", true);
+      checkMutantJson(sidra, tmp, env, "rc_drop_fast_ignore_drain_pending", rcDropFastSrc, "else if ((meta & 256) == 0 || drainPending) 2", "else if ((meta & 256) == 0) 2", "rcCycleDropFastAction", true);
+      checkMutantJson(sidra, tmp, env, "rc_drop_fast_skip_mark_purple", rcDropFastSrc, "else if ((meta & 192) != 64) 1", "else if ((meta & 192) != 64) 0", "rcCycleDropFastAction", true);
+      checkMutantJson(sidra, tmp, env, "rc_drop_fast_wrong_purple_bits", rcDropFastSrc, "else if ((meta & 192) != 64) 1", "else if ((meta & 192) != 128) 1", "rcCycleDropFastAction", true);
+
+      let rcDrainArmSrc = extractDef(rcPath, "rcCycleShouldTriggerOnBufferedTouch")
+        + "\n" + extractDef(rcPath, "rcCycleFastDrainArmed")
+        + "\n" + extractDef(rcPath, "rcCycleDrainArmedDelta")
+        + "\n" + extractDef(rcPath, "rcCycleThreshShouldLatchMt")
+        + "\n" + extractDef(rcPath, "rcCycleDrainPendingSetMtLatch");
+      checkMutantJson(sidra, tmp, env, "rc_fast_drain_armed_wrong_wait", rcDrainArmSrc, "= curLen >= baseThreshold && nextWait == 0", "= curLen >= baseThreshold && nextWait == 1", "rcCycleFastDrainArmed", true);
+      checkMutantJson(sidra, tmp, env, "rc_drain_delta_wrong_dec", rcDrainArmSrc, "  else -1", "  else 0", "rcCycleDrainArmedDelta", true);
+      checkMutantJson(sidra, tmp, env, "rc_thresh_latch_ignore_mt", rcDrainArmSrc, "= mtActive && newThresh < actualPrevThresh", "= newThresh < actualPrevThresh", "rcCycleThreshShouldLatchMt", true);
+      checkMutantJson(sidra, tmp, env, "rc_thresh_latch_wrong_cmp", rcDrainArmSrc, "= mtActive && newThresh < actualPrevThresh", "= mtActive && newThresh > actualPrevThresh", "rcCycleThreshShouldLatchMt", true);
+      checkMutantJson(sidra, tmp, env, "rc_drain_set_mt_latch_noop", rcDrainArmSrc, "= cur | 4611686018427387904", "= cur", "rcCycleDrainPendingSetMtLatch", true);
+      checkMutantJson(sidra, tmp, env, "rc_drain_set_mt_latch_clobber_count", rcDrainArmSrc, "= cur | 4611686018427387904", "= 4611686018427387904", "rcCycleDrainPendingSetMtLatch", true);
+
+      let mapModSrc = extractData(mapPath, "MapInsertAction")
+        + "\n" + extractDef(mapPath, "mapInsertFastPlan")
+        + "\n" + extractData(mapPath, "MapModifyAction")
+        + "\n" + extractDef(mapPath, "mapModifyFastPlan");
+      checkMutantJson(sidra, tmp, env, "map_mod_ignore_epoch_change", mapModSrc, "= if (!hasTable || !epochUnchanged) {", "= if (!hasTable) {", "mapModifyFastPlan", false);
+      checkMutantJson(sidra, tmp, env, "map_mod_remove_forgets_dec_len", mapModSrc, "else (MmaRemoveSlot, len - 1, if (groupHasEmpty) used - 1 else used)", "else (MmaRemoveSlot, len, if (groupHasEmpty) used - 1 else used)", "mapModifyFastPlan", false);
+      checkMutantJson(sidra, tmp, env, "map_mod_remove_dec_used_tombstone", mapModSrc, "else (MmaRemoveSlot, len - 1, if (groupHasEmpty) used - 1 else used)", "else (MmaRemoveSlot, len - 1, used - 1)", "mapModifyFastPlan", false);
+
+      let mapWatchSrc = extractDef(mapPath, "liveCount")
+        + "\n" + extractDef(mapPath, "usedCount")
+        + "\n" + extractDef(mapPath, "mapCountsHasWatch")
+        + "\n" + extractDef(mapPath, "mapCountsSetWatch")
+        + "\n" + extractDef(mapPath, "mapCountsClearWatch");
+      checkMutantJson(sidra, tmp, env, "map_watch_set_wrong_bit", mapWatchSrc, "= counts | 4611686018427387904", "= counts | 1", "mapCountsSetWatch", false);
+      checkMutantJson(sidra, tmp, env, "map_watch_clear_noop", mapWatchSrc, "= counts & (-4611686018427387905)", "= counts", "mapCountsClearWatch", false);
+
+      let shaPadSrc = extractDef(shaPath, "sha256FullBlocks")
+        + "\n" + extractDef(shaPath, "sha256PadNeedsTwoBlocks")
+        + "\n" + extractDef(shaPath, "sha256OneShotPadPlan");
+      checkMutantJson(sidra, tmp, env, "sha_pad_always_one_block", shaPadSrc, "let padBlocks = if (sha256PadNeedsTwoBlocks(tailLen)) 2 else 1;", "let padBlocks = 1;", "sha256OneShotPadPlan", false);
+      checkMutantJson(sidra, tmp, env, "sha_pad_off_by_one_tail", shaPadSrc, "let tailLen = len - tailOff;", "let tailLen = len - tailOff + 1;", "sha256OneShotPadPlan", false);
+
+      let sortRangeSrc = extractDef(sortPath, "sortRangeValid");
+      checkMutantJson(sidra, tmp, env, "sort_range_allow_reversed", sortRangeSrc, "= arrLen >= 0 && 0 <= lo && lo <= hi && hi <= arrLen", "= arrLen >= 0 && 0 <= lo && hi <= arrLen", "sortRangeValid", false);
+
+      let sortMidSrc = extractDef(sortPath, "sortMidpoint");
+      checkMutantJson(sidra, tmp, env, "sort_mid_off_by_one", sortMidSrc, "\n  = lo + ((hi - lo) >>> 1)", "\n  = lo + ((hi - lo) >>> 1) + 1", "sortMidpoint", false);
+
+      let sortLogSrc = extractDef(sortPath, "sortFloorLog2");
+      checkMutantJson(sidra, tmp, env, "sort_log_zero_for_two", sortLogSrc, "if (v > 1 && lg < 62) continue(v >>> 1, lg + 1)", "if (v > 2 && lg < 62) continue(v >>> 1, lg + 1)", "sortFloorLog2", false);
+      checkMutantJson(sidra, tmp, env, "sort_log_cap_lg_at_one", sortLogSrc, "if (v > 1 && lg < 62) continue(v >>> 1, lg + 1)", "if (v > 1 && lg < 1) continue(v >>> 1, lg + 1)", "sortFloorLog2", false);
+
+      let sortUnbalSrc = extractDef(sortPath, "sortIsUnbalanced");
+      checkMutantJson(sidra, tmp, env, "sort_unbal_miss_empty_side", sortUnbalSrc, "leftLen == 0 || rightLen == 0 || leftLen < thresh || rightLen < thresh", "leftLen < thresh || rightLen < thresh", "sortIsUnbalanced", false);
+      checkMutantJson(sidra, tmp, env, "sort_unbal_wrong_shift", sortUnbalSrc, "let thresh = len >>> 3;", "let thresh = len >>> 4;", "sortIsUnbalanced", false);
+
+      let sortStratSrc = extractData(sortPath, "SortStepAction")
+        + "\n" + extractDef(sortPath, "sortSelectStrategy");
+      checkMutantJson(sidra, tmp, env, "sort_strat_skip_fallback", sortStratSrc, "else if (badRemaining == 0) SsaMergeFallback", "else if (badRemaining < 0) SsaMergeFallback", "sortSelectStrategy", false);
+      checkMutantJson(sidra, tmp, env, "sort_strat_wrong_ins_cutoff", sortStratSrc, "else if (len <= 24) SsaInsertion", "else if (len <= 25) SsaInsertion", "sortSelectStrategy", false);
+      checkMutantJson(sidra, tmp, env, "sort_strat_skip_done", sortStratSrc, "= if (len <= 1) SsaDone", "= if (len == 0) SsaDone", "sortSelectStrategy", false)
+    })
+  }
+}

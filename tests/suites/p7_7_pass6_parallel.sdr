@@ -1,0 +1,990 @@
+// Migrated from tests/p7_7_pass6_parallel.sh (Wave 5F).
+// P7.7 Pass 6 FrozenMap/FrozenSet snapshots & relaxed parallel inference:
+//   (a) FrozenMap/FrozenSet unit test (empty, collisions, overlay, 2048 keys, Send across spawn, diag norm);
+//   (b) Self-recursive & mutually-recursive closed-sig parallel Pass 6 + J=1/4/8 parity;
+//   (c) Mixed unannotated/annotated multi-error & warning & ParDefNamedLeak J=1/4/8 parity;
+//   (d) .sdri incremental cache hit vs --no-cache equivalence (incl. body-only mutation);
+//   (e) Intervening forward-placeholder regression + warm .sdri check=sdri_err parity;
+//   (f) LSP cross-file Pass 5+6 chained fallback + mode-var contract error parity;
+//   (g) ExFor binder shadowing & recheckAnnotatedDefInCleanCtx order/job parity;
+//   (h) Diagnostic type/effect/rigid variable normalization (P1-1, P1-2, R2) across J=1/4/8;
+//   (i) Prebaked stdlib stubs --no-cache J=8 refUnann=0 & byte-identical LLVM IR vs J=1.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{Value, VBool, VInt, VStr, VArr}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.path.{pathJoin, pathBasename}
+use sys.env.{hostOs}
+use sys.fs.{mkdirAll, readFileBytes, writeFileBytes}
+use sys.proc.{
+  Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, Pipe, Child,
+  Exited, Signaled, SigTerm, SigKill, spawn as procSpawn, childStdin, childStdout, childWait, childWaitTimeout,
+  childSignal, pipeWrite, pipeClose,
+}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsInt}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, fileUriOf,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  lspEncodeFrame, lspReadFrame, findSubstr, strReplaceAll,
+  assertEqExact, assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def p77Env(homeDir: String, cacheDir: String, extra: List (String, String)): EnvMode = {
+  let _ = mkdirAll(homeDir);
+  let _ = mkdirAll(cacheDir);
+  let base = [
+    ("HOME", homeDir),
+    ("SIDRA_HOME", homeDir),
+    ("SIDRA_CACHE_DIR", cacheDir),
+    ("SIDRA_NO_COLOR", "1"),
+  ];
+  let mac = if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
+  OverrideEnv(listAppend(mac, listAppend(base, extra)))
+}
+
+def copyFileOrFail(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest("copyFile read failed for " + src + ": " + e),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Ok(()) -> (),
+      Err(e) -> failTest("copyFile write failed for " + dst + ": " + e),
+    },
+  }
+
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+def isIdentByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def asciiLower(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def jsonEscape(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34 || c == 92) {
+        bytesPushByte(b, 92);
+        bytesPushByte(b, c)
+      } else if (c == 10) {
+        bytesPushByte(b, 92);
+        bytesPushByte(b, 110)
+      } else if (c == 13) {
+        bytesPushByte(b, 92);
+        bytesPushByte(b, 114)
+      } else if (c == 9) {
+        bytesPushByte(b, 92);
+        bytesPushByte(b, 116)
+      } else {
+        bytesPushByte(b, c)
+      };
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def findHitsInt(text: String): Option Int = {
+  let n = strLen(text);
+  let found: Cell (Option Int) = cell None;
+  for (i = 0) {
+    if (i + 5 < n && match @found { None -> true, Some(_) -> false }) {
+      if (strSlice(text, i, i + 5) == "hits=") {
+        let leftOk = if (i == 0) true else !isIdentByte(strByteAt(text, i - 1));
+        if (leftOk) {
+          let e = for (j = i + 5) {
+            if (j < n && isDigitByte(strByteAt(text, j))) continue(j + 1) else j
+          };
+          let rightOk = if (e >= n) true else !isIdentByte(strByteAt(text, e));
+          if (e > i + 5 && rightOk) {
+            match parseInt(strSlice(text, i + 5, e)) {
+              Ok(k) -> found <- Some(k),
+              Err(_) -> (),
+            }
+          }
+        }
+      };
+      continue(i + 1)
+    }
+  };
+  @found
+}
+
+def jsonErrorsList(stdout: String, label: String): List String / TestFail = {
+  let v = match parseJson(stdout) {
+    Ok(x) -> x,
+    Err(e) -> failTest(label + ": invalid JSON (" + e + "):\n" + stdout),
+  };
+  let arr = match jsonObjGet(v, "errors") {
+    Some(VArr(xs)) -> xs,
+    _ -> failTest(label + ": missing 'errors' array:\n" + stdout),
+  };
+  let rev: Cell (List String) = cell Nil;
+  for item in arr {
+    match item {
+      VStr(s) -> rev <- Cons(s, @rev),
+      _ -> rev <- Cons("", @rev),
+    }
+  };
+  listRev(@rev)
+}
+
+def listLenStr(xs: List String): Int = match xs {
+  Nil -> 0,
+  Cons(_, r) -> 1 + listLenStr(r),
+}
+
+def anyStrContains(xs: List String, needle: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, r) -> if (strContains(x, needle)) true else anyStrContains(r, needle),
+}
+
+def padDefLines(prefix: String, count: Int, bodyFn: Int -> String): String = {
+  let b = bytesNew();
+  let push = (s: String) -> {
+    let n = strLen(s);
+    for (k = 0) { if (k < n) { bytesPushByte(b, strByteAt(s, k)); continue(k + 1) } }
+  };
+  for (i = 0) {
+    if (i < count) {
+      push(prefix + bodyFn(i) + "\n");
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def normLoc(text: String, filePath: String): String = {
+  let s1 = strReplaceAll(strReplaceAll(text, filePath, "FILE"), pathBasename(filePath), "FILE");
+  let s2 = bytesToString({
+    let b = bytesNew();
+    let n = strLen(s1);
+    for (i = 0) {
+      if (i < n) {
+        if (i + 5 < n && strSlice(s1, i, i + 5) == "line " && isDigitByte(strByteAt(s1, i + 5))) {
+          let e = for (j = i + 5) { if (j < n && isDigitByte(strByteAt(s1, j))) continue(j + 1) else j };
+          if (e < n && strByteAt(s1, e) == 58) {
+            for c in [108, 105, 110, 101, 32, 76, 58] { bytesPushByte(b, c) };
+            continue(e + 1)
+          } else {
+            bytesPushByte(b, strByteAt(s1, i));
+            continue(i + 1)
+          }
+        } else {
+          bytesPushByte(b, strByteAt(s1, i));
+          continue(i + 1)
+        }
+      }
+    };
+    b
+  });
+  let b = bytesNew();
+  let n = strLen(s2);
+  for (i = 0) {
+    if (i < n) {
+      if (strByteAt(s2, i) == 58 && i + 1 < n && isDigitByte(strByteAt(s2, i + 1))) {
+        let e1 = for (j = i + 1) { if (j < n && isDigitByte(strByteAt(s2, j))) continue(j + 1) else j };
+        if (e1 + 1 < n && strByteAt(s2, e1) == 58 && isDigitByte(strByteAt(s2, e1 + 1))) {
+          let e2 = for (j = e1 + 1) { if (j < n && isDigitByte(strByteAt(s2, j))) continue(j + 1) else j };
+          for c in [58, 76, 58, 67] { bytesPushByte(b, c) };
+          continue(e2)
+        } else {
+          bytesPushByte(b, strByteAt(s2, i));
+          continue(i + 1)
+        }
+      } else {
+        bytesPushByte(b, strByteAt(s2, i));
+        continue(i + 1)
+      }
+    }
+  };
+  bytesToString(b)
+}
+
+def collectLspDiagnostics(
+  sidra: String,
+  rootDir: String,
+  mainPath: String,
+  mainText: String,
+  env: EnvMode
+): String / TestFail = {
+  let cmd = Command {
+    program: sidra,
+    args: ["lsp"],
+    cwd: Some(rootDir),
+    env: env,
+    stdin: Piped,
+    stdout: Piped,
+    stderr: Null,
+    ownGroup: false,
+  };
+  match procSpawn(cmd) {
+    Err(e) -> failTest("lsp spawn failed: " + e),
+    Ok(child) -> match (childStdin(child), childStdout(child)) {
+      (Some(pin), Some(pout)) -> {
+        let res: Result String String = match {
+          let send = (body: String) -> match pipeWrite(pin, lspEncodeFrame(body)) {
+            Ok(()) -> (),
+            Err(e) -> failTest("lsp send failed: " + e),
+          };
+          let diagsRev: Cell (List String) = cell Nil;
+          let waitResp = (wantId: Int) -> {
+            for (step = 0) {
+              if (step > 500) failTest("lsp wait exceeded 500 frames for id " + intToStr(wantId));
+              match lspReadFrame(pout) {
+                Err(e) -> failTest("lsp read failed: " + e),
+                Ok(body) -> match parseJson(body) {
+                  Err(e) -> failTest("lsp invalid JSON: " + e),
+                  Ok(v) -> match jsonObjGet(v, "id") {
+                    Some(idV) -> match jsonAsInt(idV) {
+                      Some(k) if (k == wantId) -> body,
+                      _ -> continue(step + 1),
+                    },
+                    None -> {
+                      match jsonObjGet(v, "method") {
+                        Some(VStr("textDocument/publishDiagnostics")) -> match jsonObjGet(v, "params") {
+                          Some(params) -> match jsonObjGet(params, "diagnostics") {
+                            Some(VArr(dxs)) if (match dxs { Cons(_, _) -> true, Nil -> false }) -> {
+                              let uri = match jsonObjGet(params, "uri") { Some(VStr(u)) -> u, _ -> "" };
+                              let fname = pathBasename(uri);
+                              let itemsRev: Cell (List String) = cell Nil;
+                              for d in dxs {
+                                let (ln, ch) = match jsonObjGet(d, "range") {
+                                  Some(rng) -> match jsonObjGet(rng, "start") {
+                                    Some(st) -> (
+                                      match jsonObjGet(st, "line") { Some(VInt(x)) -> x, _ -> -1 },
+                                      match jsonObjGet(st, "character") { Some(VInt(x)) -> x, _ -> -1 }
+                                    ),
+                                    None -> (-1, -1),
+                                  },
+                                  None -> (-1, -1),
+                                };
+                                let msg = match jsonObjGet(d, "message") {
+                                  Some(VStr(m)) -> match strSplitChar(m, '\n') { Cons(h, _) -> h, Nil -> "" },
+                                  _ -> "",
+                                };
+                                itemsRev <- Cons(f"{ln}:{ch}:{msg}", @itemsRev)
+                              };
+                              let buf = bytesNew();
+                              let pushS = (s: String) -> {
+                                let sn = strLen(s);
+                                for (k = 0) { if (k < sn) { bytesPushByte(buf, strByteAt(s, k)); continue(k + 1) } }
+                              };
+                              pushS(fname + "=>");
+                              for it in listRev(@itemsRev) { pushS(it + ";") };
+                              diagsRev <- Cons(bytesToString(buf), @diagsRev)
+                            },
+                            _ -> (),
+                          },
+                          _ -> (),
+                        },
+                        _ -> (),
+                      };
+                      continue(step + 1)
+                    },
+                  },
+                },
+              }
+            }
+          };
+          let rootUri = fileUriOf(rootDir);
+          let mainUri = fileUriOf(mainPath);
+          send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + jsonEscape(rootUri) + "\"}}");
+          let _ = waitResp(1);
+          send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscape(mainUri) + "\",\"languageId\":\"sidra\",\"version\":1,\"text\":\"" + jsonEscape(mainText) + "\"}}}");
+          send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"__barrier__\"}}");
+          let _ = waitResp(2);
+          send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":{}}");
+          let _ = waitResp(3);
+          send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+          // Combine last published non-empty entry per filename
+          let combined = bytesNew();
+          let pushC = (s: String) -> {
+            let sn = strLen(s);
+            for (k = 0) { if (k < sn) { bytesPushByte(combined, strByteAt(s, k)); continue(k + 1) } }
+          };
+          for entry in listRev(@diagsRev) { pushC(entry + "\n") };
+          bytesToString(combined)
+        } {
+          v -> Ok(v),
+          effect TestFail.fail(m) -> Err(m),
+        };
+        let exitErr: Option String = match res {
+          Ok(_) -> match childWaitTimeout(child, 5000) {
+            Ok(Some(Exited(0))) -> None,
+            Ok(Some(Exited(code))) -> Some("lsp exited with code " + intToStr(code)),
+            Ok(Some(Signaled(sig))) -> Some("lsp terminated by signal " + intToStr(sig)),
+            Ok(None) -> {
+              let _ = childSignal(child, SigKill);
+              let _ = childWait(child);
+              Some("lsp did not exit cleanly within 5000ms")
+            },
+            Err(e) -> {
+              let _ = childSignal(child, SigKill);
+              let _ = childWait(child);
+              Some("lsp wait failed: " + e)
+            },
+          },
+          Err(_) -> {
+            let _ = childSignal(child, SigKill);
+            let _ = childWait(child);
+            None
+          },
+        };
+        pipeClose(pin);
+        pipeClose(pout);
+        match (res, exitErr) {
+          (Ok(s), None) -> s,
+          (Ok(_), Some(e)) -> failTest(e),
+          (Err(e), _) -> failTest(e),
+        }
+      },
+      _ -> {
+        let _ = childSignal(child, SigKill);
+        let _ = childWait(child);
+        failTest("lsp missing stdin/stdout pipe")
+      },
+    },
+  }
+}
+
+def test_p7_7_frozen_map_unit(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p77_fm", tmp -> {
+    let fmUnit = pathJoin(tmp, "frozen_map_unit");
+    let _ = mkdirAll(pathJoin(fmUnit, "src/ast"));
+    let _ = mkdirAll(pathJoin(fmUnit, "src/infer"));
+    for rel in [
+      "src/ast.sdr", "src/ast/walk.sdr", "src/host_ffi.sdr", "src/host_path.sdr",
+      "src/diag.sdr", "src/sym.sdr", "src/builtins.sdr",
+      "src/infer/kernel.sdr", "src/infer/pass6_kernel.sdr", "src/infer/unify.sdr",
+    ] {
+      copyFileOrFail(rel, pathJoin(fmUnit, rel))
+    };
+    writeFileOrFail(pathJoin(fmUnit, "src/parser.sdr"), "use ast.{Scheme, ScmMono, TyVoid}\npub def parseTypeSchemeFromStr(_: String): Scheme = ScmMono(TyVoid)\n");
+    writeFileOrFail(pathJoin(fmUnit, "sidra.toml"), "name = \"p77_frozen_unit\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(fmUnit, "src/main.sdr"),
+      "use std.option.{Option, Some, None}\n"
+      + "use std.map.{Map, mapNew, mapInsert}\n"
+      + "use std.str.intToStr\n"
+      + "use std.conc.{Task, spawn, waitAll}\n"
+      + "use sys.io.print\n"
+      + "use infer.unify.{\n"
+      + "    FrozenMap, FrozenSet,\n"
+      + "    frozenMapEmpty, freezeMap, freezeMapWithOverlay, frozenMapLen, frozenMapGet, frozenMapContains,\n"
+      + "    frozenSetEmpty, freezeSet, frozenSetLen, frozenSetContains,\n"
+      + "    normalizeDiagTypePair, normalizeDiagTypeList\n}\n"
+      + "use ast.{TyVar, TyCon, TyArr, TyVoid, prettyType, typeToString}\n\n"
+      + "def checkOptInt(opt: Option Int, expect: Int): Bool = match opt { Some(v) -> v == expect, None -> false }\n\n"
+      + "def main(): Void = {\n"
+      + "    let emp: FrozenMap Int = frozenMapEmpty();\n"
+      + "    let emp2: FrozenMap Int = freezeMap(mapNew());\n"
+      + "    let es = frozenSetEmpty();\n"
+      + "    let es2 = freezeSet(mapNew());\n"
+      + "    let emptyOk =\n"
+      + "        frozenMapLen(emp) == 0 && frozenMapLen(emp2) == 0 && !frozenMapContains(emp, \"x\")\n"
+      + "        && match frozenMapGet(emp2, \"x\") { None -> true, Some(_) -> false }\n"
+      + "        && frozenSetLen(es) == 0 && frozenSetLen(es2) == 0\n"
+      + "        && !frozenSetContains(es, \"x\") && !frozenSetContains(es2, \"x\");\n"
+      + "    let baseM: Map String Int = mapNew();\n"
+      + "    for (i = 0) { if (i < 2048) { mapInsert(baseM, \"k_\" + intToStr(i), i * 3 + 1); continue(i + 1) } };\n"
+      + "    mapInsert(baseM, \"Aa\", 9001); mapInsert(baseM, \"BB\", 9002);\n"
+      + "    mapInsert(baseM, \".1\", 9003); mapInsert(baseM, \".01\", 9004); mapInsert(baseM, \"\", 9005);\n"
+      + "    let ovM: Map String Int = mapNew();\n"
+      + "    mapInsert(ovM, \"k_0\", -7); mapInsert(ovM, \"k_1023\", -9); mapInsert(ovM, \"ov_only\", 4242);\n"
+      + "    let fm = freezeMap(baseM); let fmOv = freezeMapWithOverlay(baseM, ovM);\n"
+      + "    let setM: Map String Bool = mapNew();\n"
+      + "    mapInsert(setM, \"alpha\", true); mapInsert(setM, \"beta\", true); mapInsert(setM, \"\", true);\n"
+      + "    let fs = freezeSet(setM);\n"
+      + "    let t1 = spawn(() -> {\n"
+      + "        let ok = for (ok = true, j = 0) {\n"
+      + "            if (j < 2048 && ok) {\n"
+      + "                let k = \"k_\" + intToStr(j);\n"
+      + "                let ok = if (!checkOptInt(frozenMapGet(fm, k), j * 3 + 1)) false else ok;\n"
+      + "                let ok = if (frozenMapContains(fm, \"missing_\" + intToStr(j))) false else ok;\n"
+      + "                continue(ok, j + 1)\n            } else ok\n        };\n"
+      + "        ok && checkOptInt(frozenMapGet(fm, \"Aa\"), 9001) && checkOptInt(frozenMapGet(fm, \"BB\"), 9002)\n"
+      + "        && checkOptInt(frozenMapGet(fm, \".1\"), 9003) && checkOptInt(frozenMapGet(fm, \".01\"), 9004)\n"
+      + "        && checkOptInt(frozenMapGet(fm, \"\"), 9005) && frozenMapLen(fm) == 2053\n    });\n"
+      + "    let t2 = spawn(() -> {\n"
+      + "        let ovOk = frozenMapLen(fmOv) == 2054 && checkOptInt(frozenMapGet(fmOv, \"k_0\"), -7)\n"
+      + "            && checkOptInt(frozenMapGet(fmOv, \"k_1023\"), -9) && checkOptInt(frozenMapGet(fmOv, \"k_1024\"), 1024 * 3 + 1)\n"
+      + "            && checkOptInt(frozenMapGet(fmOv, \"ov_only\"), 4242) && !frozenMapContains(fmOv, \"absent\");\n"
+      + "        let fsOk = frozenSetLen(fs) == 3 && frozenSetContains(fs, \"alpha\") && frozenSetContains(fs, \"beta\")\n"
+      + "            && frozenSetContains(fs, \"\") && !frozenSetContains(fs, \"gamma\");\n"
+      + "        ovOk && fsOk\n    });\n"
+      + "    let allOk = match waitAll([t1, t2]) { Cons(a, Cons(b, Nil)) -> emptyOk && a && b, _ -> false };\n"
+      + "    let (rA1, rA2) = normalizeDiagTypePair(TyVar(\"$rig_10_a\"), TyVar(\"$rig_3_a\"));\n"
+      + "    let (rB1, rB2) = normalizeDiagTypePair(TyVar(\"$rig_3_a\"), TyVar(\"$rig_10_a\"));\n"
+      + "    let rigPairOk = typeToString(rA1) == \"a\" && typeToString(rA2) == \"a1\" && typeToString(rB1) == \"a\" && typeToString(rB2) == \"a1\";\n"
+      + "    let (u1, u2) = normalizeDiagTypePair(TyVar(\"a\"), TyVar(\"$rig_2_a\"));\n"
+      + "    let (u3, u4) = normalizeDiagTypePair(TyVar(\"$rig_2_a\"), TyVar(\"a\"));\n"
+      + "    let userProtectOk = typeToString(u1) == \"a\" && typeToString(u2) == \"a1\" && typeToString(u3) == \"a1\" && typeToString(u4) == \"a\";\n"
+      + "    let (e1, e2) = normalizeDiagTypePair(TyArr(TyVoid, TyVar(\".$e71\"), Nil, TyCon(\"Int\")), TyArr(TyVoid, TyVar(\"$rig_chk_9_e0\"), Nil, TyCon(\"Int\")));\n"
+      + "    let effClashOk = prettyType(e1) == \"() -> Int / e1\" && prettyType(e2) == \"() -> Int / e0\";\n"
+      + "    let (f1, f2) = normalizeDiagTypePair(TyArr(TyVoid, TyVar(\".$e71\"), Nil, TyCon(\"Int\")), TyArr(TyVoid, TyVar(\".$e66\"), Nil, TyCon(\"Int\")));\n"
+      + "    let effOrderOk = prettyType(f1) == \"() -> Int / e0\" && prettyType(f2) == \"() -> Int / e1\";\n"
+      + "    let listNormOk = match normalizeDiagTypeList([TyVar(\"$rig_8_t\"), TyVar(\"$rig_2_t\"), TyVar(\"t\")]) {\n"
+      + "        Cons(x, Cons(y, Cons(z, Nil))) -> typeToString(x) == \"t1\" && typeToString(y) == \"t2\" && typeToString(z) == \"t\", _ -> false };\n"
+      + "    if (allOk && rigPairOk && userProtectOk && effClashOk && effOrderOk && listNormOk) print(\"FROZEN_OK\") else print(\"FROZEN_FAIL\")\n}\n"
+    );
+    let fmBin = exePath(tmp, "fm_unit_bin");
+    let env = p77Env(pathJoin(tmp, "fm_home"), pathJoin(tmp, "fm_cache"), Nil);
+    let _ = runOkStdout("fm_build", sidra, ["build", "--no-cache", "--runtime", rt, "-o", fmBin], Some(fmUnit), env);
+    assertEqCmdSubst("p77_frozen_map_unit", "FROZEN_OK", runOkStdout("fm_run", fmBin, Nil, None, env))
+  })
+}
+
+def test_p7_7_rec_mix_inc_parallel(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p77_par", tmp -> {
+    let home = pathJoin(tmp, "home");
+    // (b) Self/mutually recursive closed-sig parallel Pass 6 + J=1/4/8 parity
+    let recProj = pathJoin(tmp, "rec_proj");
+    let _ = mkdirAll(pathJoin(recProj, "src"));
+    writeFileOrFail(pathJoin(recProj, "sidra.toml"), "name = \"p77_rec_par\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let recMain = "use sys.io.print\nuse std.str.intToStr\n\n"
+      + "pub def warnDep1(a: Int, b: Int): Bool = eq(a, b)\n"
+      + "pub def warnDep2(a: Int, b: Int): Bool = eq(a, b)\n"
+      + "pub def sumDown(n: Int): Int = if (n <= 0) 0 else n + sumDown(n - 1)\n"
+      + "pub def isEvenRec(n: Int): Bool = if (n == 0) true else isOddRec(n - 1)\n"
+      + "pub def isOddRec(n: Int): Bool = if (n == 0) false else isEvenRec(n - 1)\n"
+      + "pub def fwdEntry(x: Int): Int = fwdLeafA(x) + fwdLeafB(x)\n"
+      + "pub def fwdLeafA(x: Int): Int = sumDown(x) + 1\n"
+      + "pub def fwdLeafB(x: Int): Int = if (isEvenRec(x)) 10 else 20\n"
+      + "pub def idChain(n: Int, x: a): a = if (n <= 0) x else idChain(n - 1, x)\n"
+      + padDefLines("pub def recWorker", 72, i -> f"{i}(k: Int): Int = if (k <= 0) {i} else k + recWorker{i}(k - 1)")
+      + "\npub def main(): Void = {\n"
+      + "    let a = sumDown(10); let b = if (isEvenRec(12) && !isEvenRec(11)) 1 else 0;\n"
+      + "    let c = fwdEntry(5); let d = idChain(4, 77); let e = recWorker71(3);\n"
+      + "    print(intToStr(a) + \"|\" + intToStr(b) + \"|\" + intToStr(c) + \"|\" + intToStr(d) + \"|\" + intToStr(e))\n}\n";
+    writeFileOrFail(pathJoin(recProj, "src/main.sdr"), recMain);
+
+    let phRes = runCmd(sidra, ["check", "--no-cache"], Some(recProj), p77Env(home, pathJoin(tmp, "c_rec_p"), [("SIDRA_JOBS", "8"), ("SIDRA_TIME_PHASES", "1")]));
+    assertEqInt("phase_j8_rc", 0, phRes.rc);
+    let errLow = asciiLower(phRes.stderr);
+    assertTrue("phase_j8_warn", strContains(errLow, "warning") || strContains(errLow, "redundant"), "expected warning in stderr:\n" + phRes.stderr);
+    let phaseTxt = phRes.stderr + phRes.stdout;
+    assertContains("phase_j8_fwdPh0", phaseTxt, "fwdPh=0");
+    match findHitsInt(phaseTxt) {
+      Some(h) if (h >= 75) -> (),
+      _ -> failTest("expected hits>=75 in phase output:\n" + phaseTxt),
+    };
+
+    let refOut = cell "";
+    let refErr = cell "";
+    let hasRef = cell false;
+    for j in ["1", "4", "8"] {
+      let rChk = runCmd(sidra, ["check", "--no-cache"], Some(recProj), p77Env(home, pathJoin(tmp, "c_rec_" + j), [("SIDRA_JOBS", j)]));
+      assertEqInt("rec_chk_rc_" + j, 0, rChk.rc);
+      let binP = exePath(tmp, "rec_app_" + j);
+      let _ = runOkStdout("rec_bld_" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-o", binP], Some(recProj), p77Env(home, pathJoin(tmp, "b_rec_" + j), [("SIDRA_JOBS", j)]));
+      let runOut = runOkStdout("rec_run_" + j, binP, Nil, None, InheritEnv);
+      assertEqCmdSubst("rec_run_val_" + j, "55|1|36|77|77", runOut);
+      if (!@hasRef) { refOut <- rChk.stdout; refErr <- rChk.stderr; hasRef <- true }
+      else {
+        assertEqExact("rec_chk_out_parity_" + j, @refOut, rChk.stdout);
+        assertEqExact("rec_chk_err_parity_" + j, @refErr, rChk.stderr)
+      }
+    };
+
+    // (c) Mixed unannotated + annotated multi-error parity
+    let mixProj = pathJoin(tmp, "mix_proj");
+    let _ = mkdirAll(pathJoin(mixProj, "src"));
+    writeFileOrFail(pathJoin(mixProj, "sidra.toml"), "name = \"p77_mix_par\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let mixMain = "use std.map.{Map, mapNew}\n"
+      + "pub def callerOfBrokenFwd(x: Int): Int = brokenFwdCallee(x) + 1\n"
+      + "pub def brokenFwdCallee(x: Int): Int = x + true\n"
+      + "pub def badSelfRec(n: Int): Int = if (n <= 0) 0 else badSelfRec(\"oops\")\n"
+      + "pub def unannEven(n) = if (n == 0) true else unannOdd(n - 1)\n"
+      + "pub def unannOdd(n) = if (n == 0) false else unannEven(n - 1)\n"
+      + "pub def leakTrigger(x: a): a = { let _t: a = 42; x }\n"
+      + "pub def sharedBox = cell 0\n"
+      + "pub def touchBox(n: Int): Int = { sharedBox <- n; @sharedBox }\n"
+      + padDefLines("pub def ", 75, i ->
+        if (i == 15) "badLeaf15(z: Int): Int = z + \"bad\""
+        else if (i == 45) "recErr45(z: Int): Int = if (z > 0) recErr45(false) else 0"
+        else f"parOk{i}(x: Int): Int = if (x <= 0) {i} else parOk{i}(x - 1)"
+      )
+      + "pub def main(): Void = ()\n";
+    writeFileOrFail(pathJoin(mixProj, "src/main.sdr"), mixMain);
+    let mtOut = cell ""; let mtErr = cell ""; let mtRc = cell 0;
+    let mjOut = cell ""; let mjErr = cell ""; let mjRc = cell 0;
+    let hasMix = cell false;
+    for j in ["1", "4", "8"] {
+      let rtTxt = runCmd(sidra, ["check", "--no-cache"], Some(mixProj), p77Env(home, pathJoin(tmp, "c_mix_t_" + j), [("SIDRA_JOBS", j)]));
+      let rtJsn = runCmd(sidra, ["check", "--no-cache", "--json"], Some(mixProj), p77Env(home, pathJoin(tmp, "c_mix_j_" + j), [("SIDRA_JOBS", j)]));
+      assertTrue("mix_txt_fail_" + j, rtTxt.rc != 0, "expected error");
+      assertTrue("mix_json_fail_" + j, rtJsn.rc != 0, "expected error");
+      let errs = jsonErrorsList(rtJsn.stdout, "mix_" + j);
+      assertTrue("mix_err_count_" + j, listLenStr(errs) >= 4, f"expected >=4 errors, got {listLenStr(errs)}");
+      if (!@hasMix) {
+        mtRc <- rtTxt.rc; mtOut <- rtTxt.stdout; mtErr <- rtTxt.stderr;
+        mjRc <- rtJsn.rc; mjOut <- rtJsn.stdout; mjErr <- rtJsn.stderr;
+        hasMix <- true
+      } else {
+        assertEqInt("mix_t_rc_" + j, @mtRc, rtTxt.rc);
+        assertEqExact("mix_t_out_" + j, @mtOut, rtTxt.stdout);
+        assertEqExact("mix_t_err_" + j, @mtErr, rtTxt.stderr);
+        assertEqInt("mix_j_rc_" + j, @mjRc, rtJsn.rc);
+        assertEqExact("mix_j_out_" + j, @mjOut, rtJsn.stdout);
+        assertEqExact("mix_j_err_" + j, @mjErr, rtJsn.stderr)
+      }
+    };
+
+    // (d) .sdri incremental cache hit vs --no-cache equivalence
+    let incProj = pathJoin(tmp, "inc_proj");
+    let _ = mkdirAll(pathJoin(incProj, "src"));
+    writeFileOrFail(pathJoin(incProj, "sidra.toml"), "name = \"p77_inc\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let hHdr = "pub def hPing(n: Int): Int = if (n <= 0) 0 else 1 + hPong(n - 1)\n";
+    let hV1 = "pub def hPong(n: Int): Int = if (n <= 0) 0 else 2 + hPing(n - 1)\n";
+    let hV2 = "pub def hPong(n: Int): Int = if (n <= 0) 0 else 5 + hPing(n - 1)\n";
+    let hLeaves = padDefLines("pub def hLeaf", 70, i -> f"{i}(x: Int): Int = if (x <= 0) {i} else x + hLeaf{i}(x - 1)");
+    writeFileOrFail(pathJoin(incProj, "src/helpers.sdr"), hHdr + hV1 + hLeaves);
+    writeFileOrFail(pathJoin(incProj, "src/main.sdr"), "use sys.io.print\nuse std.str.intToStr\nuse helpers.{hPing, hLeaf69}\ndef localWrap(n: Int): Int = hPing(n) + hLeaf69(3)\npub def main(): Void = print(intToStr(localWrap(4)))\n");
+    let incCache = pathJoin(tmp, "inc_cache");
+    let cold1 = runCmd(sidra, ["check", "--no-cache"], Some(incProj), p77Env(home, pathJoin(tmp, "inc_cold_only"), [("SIDRA_JOBS", "8")]));
+    assertEqInt("inc_cold1_rc", 0, cold1.rc);
+    let prime = runCmd(sidra, ["check"], Some(incProj), p77Env(home, incCache, [("SIDRA_JOBS", "8")]));
+    assertEqInt("inc_prime_rc", 0, prime.rc);
+    assertEqExact("inc_prime_out", cold1.stdout, prime.stdout);
+    assertEqExact("inc_prime_err", cold1.stderr, prime.stderr);
+    for j in ["1", "4", "8"] {
+      let w = runCmd(sidra, ["check"], Some(incProj), p77Env(home, incCache, [("SIDRA_JOBS", j)]));
+      assertEqInt("inc_warm_rc_" + j, cold1.rc, w.rc);
+      assertEqExact("inc_warm_out_" + j, cold1.stdout, w.stdout);
+      assertEqExact("inc_warm_err_" + j, cold1.stderr, w.stderr)
+    };
+    writeFileOrFail(pathJoin(incProj, "src/helpers.sdr"), hHdr + hV2 + hLeaves);
+    let cold2 = runCmd(sidra, ["check", "--no-cache"], Some(incProj), p77Env(home, pathJoin(tmp, "inc_cold_v2"), [("SIDRA_JOBS", "8")]));
+    for j in ["1", "8"] {
+      let w2 = runCmd(sidra, ["check"], Some(incProj), p77Env(home, incCache, [("SIDRA_JOBS", j)]));
+      assertEqInt("inc_v2_rc_" + j, cold2.rc, w2.rc);
+      assertEqExact("inc_v2_out_" + j, cold2.stdout, w2.stdout);
+      assertEqExact("inc_v2_err_" + j, cold2.stderr, w2.stderr)
+    }
+  })
+}
+
+def test_p7_7_edge_and_sdri_err(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p77_edge", tmp -> {
+    let home = pathJoin(tmp, "home");
+    let padDefs = padDefLines("def padEdge", 76, i -> f"{i}(x: Int): Int = x + {i}");
+    let fixtures = [
+      ("single", "def early(): Int = later(1)\ndef middle() = later(\"bad\")\ndef later(x: Int): Int = x\ndef main(): Int = early()\n"),
+      ("multierror", "def early(): Int = later(1)\ndef middle() = later(\"bad\")\ndef unrelated(): Bool = 2\ndef later(x: Int): Int = x\ndef main(): Int = early()\n"),
+    ];
+    for (label, body) in fixtures {
+      let eproj = pathJoin(tmp, "edge_" + label);
+      let _ = mkdirAll(pathJoin(eproj, "src"));
+      writeFileOrFail(pathJoin(eproj, "sidra.toml"), f"name = \"p77_edge_{label}\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      writeFileOrFail(pathJoin(eproj, "src/main.sdr"), body + padDefs);
+      let tRc = cell 0; let tOut = cell ""; let tErr = cell "";
+      let jRc = cell 0; let jOut = cell ""; let jErr = cell "";
+      let hasRef = cell false;
+      for j in ["1", "4", "8"] {
+        let rt = runCmd(sidra, ["check", "--no-cache"], Some(eproj), p77Env(home, pathJoin(tmp, f"c_e_{label}_t_{j}"), [("SIDRA_JOBS", j)]));
+        let rj = runCmd(sidra, ["check", "--no-cache", "--json"], Some(eproj), p77Env(home, pathJoin(tmp, f"c_e_{label}_j_{j}"), [("SIDRA_JOBS", j)]));
+        assertTrue(f"edge_t_fail_{label}_{j}", rt.rc != 0, "expected error");
+        assertTrue(f"edge_j_fail_{label}_{j}", rj.rc != 0, "expected error");
+        let errs = jsonErrorsList(rj.stdout, label + "_" + j);
+        assertTrue(f"edge_blame_bad_{label}_{j}", anyStrContains(errs, "later(\"bad\")"), "missing later(\"bad\")");
+        assertTrue(f"edge_no_blame_later_{label}_{j}", !anyStrContains(errs, "def later(x: Int)"), "must not blame later");
+        if (label == "multierror") {
+          assertTrue(f"edge_multi_{j}", listLenStr(errs) >= 2 && anyStrContains(errs, "unrelated"), "missing unrelated multierror")
+        };
+        if (!@hasRef) {
+          tRc <- rt.rc; tOut <- rt.stdout; tErr <- rt.stderr;
+          jRc <- rj.rc; jOut <- rj.stdout; jErr <- rj.stderr;
+          hasRef <- true
+        } else {
+          assertEqInt(f"edge_t_rc_{label}_{j}", @tRc, rt.rc);
+          assertEqExact(f"edge_t_out_{label}_{j}", @tOut, rt.stdout);
+          assertEqExact(f"edge_t_err_{label}_{j}", @tErr, rt.stderr);
+          assertEqInt(f"edge_j_rc_{label}_{j}", @jRc, rj.rc);
+          assertEqExact(f"edge_j_out_{label}_{j}", @jOut, rj.stdout);
+          assertEqExact(f"edge_j_err_{label}_{j}", @jErr, rj.stderr)
+        }
+      }
+    };
+
+    // Warm .sdri check=sdri_err parity
+    let sProj = pathJoin(tmp, "edge_sdri");
+    let _ = mkdirAll(pathJoin(sProj, "src"));
+    writeFileOrFail(pathJoin(sProj, "sidra.toml"), "name = \"p77_edge_sdri\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(sProj, "src/main.sdr"), "use subject.early\ndef main(): Int = early()\n");
+    let goodSub = "pub def early(): Int = later(1)\ndef middle() = later(2)\ndef later(x: Int): Int = x\n";
+    let badSub = strReplaceAll(goodSub, "later(2)", "later(\"bad\")");
+    for (tag, fmtArgs) in [("txt", Nil), ("json", ["--json"])] {
+      let refRc = cell 0; let refOut = cell ""; let refErr = cell "";
+      let hasRef = cell false;
+      for j in ["1", "4", "8"] {
+        let scache = pathJoin(tmp, f"c_es_{tag}_{j}");
+        writeFileOrFail(pathJoin(sProj, "src/subject.sdr"), goodSub + padDefs);
+        let p0 = runCmd(sidra, listAppend(["check"], fmtArgs), Some(sProj), p77Env(home, scache, [("SIDRA_JOBS", j)]));
+        assertEqInt(f"es_prime_{tag}_{j}", 0, p0.rc);
+        writeFileOrFail(pathJoin(sProj, "src/subject.sdr"), badSub + padDefs);
+        let warmErr = runCmd(sidra, listAppend(["check"], fmtArgs), Some(sProj), p77Env(home, scache, [("SIDRA_JOBS", j)]));
+        let warmStats = runCmd(sidra, listAppend(["check"], fmtArgs), Some(sProj), p77Env(home, scache, [("SIDRA_JOBS", j), ("SIDRA_CACHE_STATS", "1")]));
+        let coldErr = runCmd(sidra, listAppend(["check", "--no-cache"], fmtArgs), Some(sProj), p77Env(home, scache, [("SIDRA_JOBS", j)]));
+        assertTrue(f"es_warm_fail_{tag}_{j}", warmErr.rc != 0, "expected warm error");
+        assertTrue(f"es_cold_fail_{tag}_{j}", coldErr.rc != 0, "expected cold error");
+        assertContains(f"es_sdri_err_{tag}_{j}", warmStats.stderr, "[sidra-cache] check=sdri_err");
+        assertEqInt(f"es_wc_rc_{tag}_{j}", coldErr.rc, warmErr.rc);
+        assertEqExact(f"es_wc_out_{tag}_{j}", coldErr.stdout, warmErr.stdout);
+        assertEqExact(f"es_wc_err_{tag}_{j}", coldErr.stderr, warmErr.stderr);
+        if (!@hasRef) { refRc <- coldErr.rc; refOut <- coldErr.stdout; refErr <- coldErr.stderr; hasRef <- true }
+        else {
+          assertEqInt(f"es_j_rc_{tag}_{j}", @refRc, coldErr.rc);
+          assertEqExact(f"es_j_out_{tag}_{j}", @refOut, coldErr.stdout);
+          assertEqExact(f"es_j_err_{tag}_{j}", @refErr, coldErr.stderr)
+        }
+      }
+    }
+  })
+}
+
+def test_p7_7_lsp_chain_and_mode_err_parity(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p77_lsp", tmp -> {
+    let home = pathJoin(tmp, "home");
+    let padDefs = padDefLines("def padEdge", 76, i -> f"{i}(x: Int): Int = x + {i}");
+    let chainErrSub = "pub def early(): Int = laterU(1)\n"
+      + "def cascade(): Int = laterX(1) + laterT(1)\n"
+      + "def middle() = laterX(\"bad\")\n"
+      + "def laterX(n: Int): Int = n\n"
+      + "def laterT(n: Int): Int = laterU(n)\n"
+      + "def laterU(n: Int): Int = n\n"
+      + "def badAnnot: Int Int = 0\n";
+    let chainGreenSub = strReplaceAll(strReplaceAll(chainErrSub, "laterX(\"bad\")", "laterX(2)"), "def badAnnot: Int Int = 0\n", "");
+    let mainSrc = "use subject.early\ndef main(): Int = early()\n";
+
+    for (modeName, subSrc, expectRc) in [("chain_err", chainErrSub, 1), ("chain_green", chainGreenSub, 0)] {
+      let lRoot = pathJoin(tmp, "lsp_" + modeName);
+      let _ = mkdirAll(pathJoin(lRoot, "src"));
+      writeFileOrFail(pathJoin(lRoot, "sidra.toml"), f"name = \"p77_{modeName}\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      let lMain = pathJoin(lRoot, "src/main.sdr");
+      writeFileOrFail(lMain, mainSrc);
+      writeFileOrFail(pathJoin(lRoot, "src/subject.sdr"), subSrc + padDefs);
+      let refErrs = cell "";
+      let refPub = cell "";
+      let hasRef = cell false;
+      for j in ["1", "4", "8"] {
+        let chk = runCmd(sidra, ["check", "--no-cache", "--json"], Some(lRoot), p77Env(home, pathJoin(tmp, f"c_{modeName}_{j}"), [("SIDRA_JOBS", j), ("SIDRA_TIME_PHASES", "1")]));
+        assertEqInt(f"lsp_chk_rc_{modeName}_{j}", expectRc, chk.rc);
+        if (j == "4" || j == "8") {
+          match findHitsInt(chk.stderr) {
+            Some(h) if (h >= 77) -> (),
+            _ -> failTest(f"expected hits>=77 for {modeName} J={j}, got:\n{chk.stderr}"),
+          }
+        };
+        let published = collectLspDiagnostics(
+          sidra,
+          lRoot,
+          lMain,
+          mainSrc,
+          p77Env(pathJoin(tmp, f"home_{modeName}_{j}"), pathJoin(tmp, f"lsp_c_{modeName}_{j}"), [("SIDRA_JOBS", j)])
+        );
+        if (modeName == "chain_err") {
+          assertContains(f"lsp_subj_{j}", published, "subject.sdr=>");
+          assertNotContains(f"lsp_no_main_{j}", published, "main.sdr=>");
+          assertContains(f"lsp_pos1_{j}", published, "2:22:");
+          assertContains(f"lsp_pos2_{j}", published, "6:0:")
+        } else {
+          assertEqExact(f"lsp_green_empty_{j}", "", published)
+        };
+        if (!@hasRef) { refErrs <- chk.stdout; refPub <- published; hasRef <- true }
+        else {
+          assertEqExact(f"lsp_chk_parity_{modeName}_{j}", @refErrs, chk.stdout);
+          assertEqExact(f"lsp_pub_parity_{modeName}_{j}", @refPub, published)
+        }
+      }
+    };
+
+    // Mode-var contract & non-contract error parity (63 vs 64 pad boundary & !Pod)
+    let buildModeErr = (withContract: Bool, nPads: Int) -> {
+      let req = if (withContract) "\n    requires true" else "";
+      "def (Send c) => bad(x: () ->[c] Int): Int" + req + "\n= x\n"
+        + "def (Send c) => another(x: () ->[c] Int): () ->[c] Int" + req + "\n= x()\n"
+        + "def main(): Void = ()\n"
+        + padDefLines("def p", nPads, i -> f"{i}(x: Int): Int = x")
+    };
+    let diagDir = pathJoin(tmp, "mode_err_diag");
+    let _ = mkdirAll(diagDir);
+    let diagCases = [
+      ("contract_63", buildModeErr(true, 60)),
+      ("contract_64", buildModeErr(true, 64)),
+      ("nocontract_64", buildModeErr(false, 64)),
+      ("neg_pod_contract_64",
+        "auto concept Pod a {}\ninstance !Pod Void\ndef (Pod a) => needPod(x: a): Int = 0\n"
+        + "def (Send c) => badNeg(x: () ->[c] Int): Int\n    requires true\n= {\n    let _ = needPod(());\n    needPod(x)\n}\n"
+        + "def main(): Void = ()\n"
+        + padDefLines("def p", 64, i -> f"{i}(x: Int): Int = x")
+      ),
+    ];
+    for (caseName, srcTxt) in diagCases {
+      let sp = pathJoin(diagDir, caseName + ".sdr");
+      let llOut = pathJoin(diagDir, caseName + ".ll");
+      writeFileOrFail(sp, srcTxt);
+      for (mName, cmdArgs) in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", llOut]), ("verify", ["verify"])] {
+        let refMsg = cell "";
+        let hasRef = cell false;
+        for j in ["1", "4", "8"] {
+          let r = runCmd(sidra, listAppend(cmdArgs, ["--no-project", "--no-cache", sp]), Some(diagDir), p77Env(home, pathJoin(tmp, f"c_merr_{caseName}_{mName}_{j}"), [("SIDRA_JOBS", j)]));
+          assertEqInt(f"merr_rc_{caseName}_{mName}_{j}", 1, r.rc);
+          let comb = r.stdout + r.stderr;
+          if (!@hasRef) { refMsg <- comb; hasRef <- true }
+          else assertEqExact(f"merr_parity_{caseName}_{mName}_{j}", @refMsg, comb)
+        }
+      }
+    }
+  })
+}
+
+def test_p7_7_for_shadow_and_exfor_recheck(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p77_exfor", tmp -> {
+    let home = pathJoin(tmp, "home");
+    let cache = pathJoin(tmp, "cache");
+    let fsDir = pathJoin(tmp, "for_shadow_par");
+    let _ = mkdirAll(pathJoin(fsDir, "src"));
+    writeFileOrFail(pathJoin(fsDir, "sidra.toml"), "[package]\nname = \"for_shadow_par\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let fsMain = pathJoin(fsDir, "src/main.sdr");
+    writeFileOrFail(
+      fsMain,
+      "use std.control.len\nuse std.str.intToStr\ndef item: Cell Int = cell 99\n"
+      + "def sumShadowed(xs: List Int): Int = { let acc = cell 0; for item in xs { acc <- @acc + item }; @acc }\n"
+      + "def main(): Void = { let _ = len([1, 2]); printLn(intToStr(sumShadowed([10, 20, 12])) + \":\" + intToStr(@item)) }\n"
+    );
+    for j in ["1", "4"] {
+      assertEqCmdSubst("p7_7_for_shadow_j" + j, "42:99", runOkStdout("fs_j" + j, sidra, ["run", "--no-cache", "--runtime", rt, fsMain], None, p77Env(home, cache, [("SIDRA_JOBS", j)])))
+    };
+
+    let exDir = pathJoin(tmp, "exfor_recheck_par");
+    let _ = mkdirAll(pathJoin(exDir, "src"));
+    writeFileOrFail(pathJoin(exDir, "sidra.toml"), "[package]\nname = \"exfor_recheck_par\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let exMain = pathJoin(exDir, "src/main.sdr");
+    let exSw = pathJoin(exDir, "src/main_swapped.sdr");
+    writeFileOrFail(
+      exMain,
+      "use std.str.intToStr\ndata PairBox { val: Int }\ndef gAcc: Cell Int = cell 0\n"
+      + "def runTopFor: Void = for x in [10, 20, 12] { gAcc <- @gAcc + bumpFwd(x) }\n"
+      + "def bumpFwd = n -> { let cur = @gAcc; let _ = cur; sccEven(n, PairBox { val: 0 }) }\n"
+      + "def sccEven = (n, b) -> if (n <= 0) b.val else sccOdd(n - 1, PairBox { val: b.val + 1 })\n"
+      + "def sccOdd = (n, b) -> if (n <= 0) b.val else sccEven(n - 1, PairBox { val: b.val + 1 })\n"
+      + "def main(): Void = { let _ = runTopFor; printLn(intToStr(@gAcc)) }\n"
+    );
+    writeFileOrFail(
+      exSw,
+      "use std.str.intToStr\ndata PairBox { val: Int }\ndef gAcc: Cell Int = cell 0\n"
+      + "def sccOdd = (n, b) -> if (n <= 0) b.val else sccEven(n - 1, PairBox { val: b.val + 1 })\n"
+      + "def sccEven = (n, b) -> if (n <= 0) b.val else sccOdd(n - 1, PairBox { val: b.val + 1 })\n"
+      + "def bumpFwd = n -> { let cur = @gAcc; let _ = cur; sccEven(n, PairBox { val: 0 }) }\n"
+      + "def runTopFor: Void = for x in [10, 20, 12] { gAcc <- @gAcc + bumpFwd(x) }\n"
+      + "def main(): Void = { let _ = runTopFor; printLn(intToStr(@gAcc)) }\n"
+    );
+    for (tag, fp) in [("recheck", exMain), ("recheck_swapped", exSw)] {
+      for j in ["1", "4"] {
+        assertEqCmdSubst(f"p7_7_exfor_{tag}_j{j}", "42", runOkStdout(f"ex_{tag}_{j}", sidra, ["run", "--no-cache", "--runtime", rt, fp], None, p77Env(home, cache, [("SIDRA_JOBS", j)])))
+      }
+    }
+  })
+}
+
+def test_p7_7_diag_var_norm_and_stub_par(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p77_norm", tmp -> {
+    let home = pathJoin(tmp, "home");
+    let diagDir = pathJoin(tmp, "diag_var_norm");
+    let cacheDir = pathJoin(diagDir, "cache");
+    let _ = mkdirAll(diagDir);
+    let _ = mkdirAll(cacheDir);
+    let llOut = pathJoin(diagDir, "out.ll");
+    let pad60 = padDefLines("def p", 60, i -> f"{i}(x: Int): Int = x");
+    let pad68 = padDefLines("def pad", 68, i -> f"{i}(q: Int): Int = q");
+    let extraPrefix = "def (Eq z) => extra0(v: z): z\n    requires true\n= v\n"
+      + "def (Send k) => extra1(f: () ->[k] Int): Int\n    requires true\n= f()\n"
+      + "def extra2(x: Int): Int = x + 1\ndef extra3(x: Int): Int = x + 2\n";
+    let normCases = [
+      ("first64", "def first(x: Int): Int\n    requires true\n= x + 1\ndef (Send c) => bad(x: () ->[c] Int): Int\n    requires true\n= x\ndef (Send c) => another(x: () ->[c] Int): () ->[c] Int\n    requires true\n= x()\ndef main(): Void = ()\n" + pad60, "() ->[c] Int / e0"),
+      ("rigid64", "def (Eq a) => first(x: a): a\n    requires true\n= x\ndef (Eq a) => bad(x: a): a\n    requires true\n= [x]\ndef main(): Void = ()\n" + pad60 + "def p60(x: Int): Int = x\n", "Infinite type: 'a' occurs in 'List (a)'"),
+      ("eff_clash", "def (Send c) => bad(x: () ->[c] Int, f: () -> Int / e0): (Int, () -> Int / e0)\n    requires true\n= x\ndef main(): Void = ()\n" + pad60, "`x` has type `() ->[c] Int / e1`, expected `(Int, () -> Int / e0)`"),
+    ];
+    for (name, src, want) in normCases {
+      let fBase = pathJoin(diagDir, name + ".sdr");
+      let fPert = pathJoin(diagDir, name + "_pert.sdr");
+      writeFileOrFail(fBase, src);
+      writeFileOrFail(fPert, extraPrefix + src);
+      for (mName, cmdArgs) in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", llOut]), ("verify", ["verify"])] {
+        let baseNorm = cell "";
+        let pertNorm = cell "";
+        for (idx, fp) in [(0, fBase), (1, fPert)] {
+          let r0Out = cell ""; let r0Err = cell ""; let hasR0 = cell false;
+          for j in ["1", "4", "8"] {
+            let p = runCmd(sidra, listAppend(cmdArgs, ["--no-cache", "--no-project", fp]), None, p77Env(home, cacheDir, [("SIDRA_JOBS", j)]));
+            assertEqInt(f"norm_rc_{name}_{mName}_{idx}_{j}", 1, p.rc);
+            let comb = p.stdout + p.stderr;
+            assertNotContains(f"norm_no_rig_{name}_{mName}_{idx}_{j}", comb, "$rig_");
+            assertContains(f"norm_want_{name}_{mName}_{idx}_{j}", comb, want);
+            if (mName == "check") {
+              let errs = jsonErrorsList(p.stdout, name);
+              assertTrue(f"norm_json_errs_{name}_{j}", listLenStr(errs) >= 1, "expected >=1 error")
+            };
+            if (!@hasR0) { r0Out <- p.stdout; r0Err <- p.stderr; hasR0 <- true }
+            else {
+              assertEqExact(f"norm_j_out_{name}_{mName}_{idx}_{j}", @r0Out, p.stdout);
+              assertEqExact(f"norm_j_err_{name}_{mName}_{idx}_{j}", @r0Err, p.stderr)
+            }
+          };
+          let nTxt = normLoc(@r0Out + @r0Err, fp);
+          if (idx == 0) baseNorm <- nTxt else pertNorm <- nTxt
+        };
+        assertEqExact(f"norm_base_pert_{name}_{mName}", @baseNorm, @pertNorm)
+      }
+    };
+
+    // P1-1 regressions
+    let p11Cases = [
+      ("operand_short", "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Bool = f == (g, 1)\ndef main(): Void = ()\n", "left operand has type `() ->[c] Int / e1`", "expected `() ->[c] Int / e1`", "(() ->[c] Int / e0, _)"),
+      ("list_short", "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = { let _ = [f, (g, 1)]; 1 }\ndef main(): Void = ()\n", "first element has type `() -> Int / e1`", "expected `() -> Int / e1`", "(() ->[c] Int / e0, _)"),
+      ("branch_short", "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = if (true) f else (g, 1)\ndef main(): Void = ()\n", "`then` branch has type `() -> Int / e1`", "expected `() -> Int / e1`", "(() ->[c] Int / e0, _)"),
+      ("match_short", "def (Send c) => bad(f: () ->[c] Int, g: () ->[c] Int / e0): Int = match true { true -> f, false -> (g, 1) }\ndef main(): Void = ()\n", "first arm has type `() -> Int / e1`", "expected `() -> Int / e1`", "(() ->[c] Int / e0, _)"),
+    ];
+    for (name, src, noteN, expN, foundN) in p11Cases {
+      let fp = pathJoin(diagDir, name + ".sdr");
+      writeFileOrFail(fp, src);
+      for (mName, cmdArgs) in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", llOut]), ("verify", ["verify"])] {
+        let r0Out = cell ""; let r0Err = cell ""; let hasR0 = cell false;
+        for j in ["1", "4", "8"] {
+          let p = runCmd(sidra, listAppend(cmdArgs, ["--no-cache", "--no-project", fp]), None, p77Env(home, cacheDir, [("SIDRA_JOBS", j)]));
+          assertEqInt(f"p11_rc_{name}_{mName}_{j}", 1, p.rc);
+          let comb = p.stdout + p.stderr;
+          assertContains(f"p11_note_{name}_{mName}_{j}", comb, noteN);
+          assertContains(f"p11_exp_{name}_{mName}_{j}", comb, expN);
+          assertContains(f"p11_found_{name}_{mName}_{j}", comb, foundN);
+          if (!@hasR0) { r0Out <- p.stdout; r0Err <- p.stderr; hasR0 <- true }
+          else {
+            assertEqExact(f"p11_j_out_{name}_{mName}_{j}", @r0Out, p.stdout);
+            assertEqExact(f"p11_j_err_{name}_{mName}_{j}", @r0Err, p.stderr)
+          }
+        }
+      }
+    };
+
+    // P1-2 & R2 chain normalization regressions
+    let priorPfx = "def (Eq a) => prior(x: a): a\n    requires true\n= x\ndef prior2(x: Int): Int\n    requires true\n= x + 2\n";
+    let blankPfx = "\n\n\n\n\n\n";
+    let podBody = "auto concept Pod a {}\ninstance !Pod Void\ndef (Pod a) => need(x: a): Int = 1\ndef (Send c) => bad(f: () ->[c] Int): Int = {\n    let h = () -> need(((), f));\n    h()\n}\ndef main(): Void = ()\n" + pad68;
+    let pBlank = pathJoin(diagDir, "pod_blank.sdr");
+    let pPrior = pathJoin(diagDir, "pod_prior.sdr");
+    writeFileOrFail(pBlank, blankPfx + podBody);
+    writeFileOrFail(pPrior, priorPfx + podBody);
+    for (mName, cmdArgs) in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", llOut]), ("verify", ["verify"])] {
+      let n0 = cell ""; let n1 = cell "";
+      for (idx, fp) in [(0, pBlank), (1, pPrior)] {
+        let r0Out = cell ""; let r0Err = cell ""; let hasR0 = cell false;
+        for j in ["1", "4", "8"] {
+          let p = runCmd(sidra, listAppend(cmdArgs, ["--no-cache", "--no-project", fp]), None, p77Env(home, cacheDir, [("SIDRA_JOBS", j)]));
+          assertEqInt(f"pod_rc_{mName}_{idx}_{j}", 1, p.rc);
+          assertContains(f"pod_chain_{mName}_{idx}_{j}", p.stdout + p.stderr, "required for `Pod (Void, () -> Int / e0)`");
+          if (!@hasR0) { r0Out <- p.stdout; r0Err <- p.stderr; hasR0 <- true }
+          else {
+            assertEqExact(f"pod_j_out_{mName}_{idx}_{j}", @r0Out, p.stdout);
+            assertEqExact(f"pod_j_err_{mName}_{idx}_{j}", @r0Err, p.stderr)
+          }
+        };
+        let nTxt = normLoc(@r0Out + @r0Err, fp);
+        if (idx == 0) n0 <- nTxt else n1 <- nTxt
+      };
+      assertEqExact("pod_blank_prior_" + mName, @n0, @n1)
+    };
+
+    let r2Cases = [
+      ("target10",
+        "auto concept Pod a {}\ndata Bad a { Bad(a) }\ninstance !Pod (Bad a)\ndata Duo a b { Duo(a, b) }\ninstance (Pod b) => Pod (Duo a b)\ndef (Pod a) => need(x: a): Int = 1\ndef (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n    let h = () -> need(Duo(f, Bad(g)));\n    h()\n}\ndef main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Pod (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`"
+      ),
+      ("target20",
+        "auto concept Pod a {}\ndata Bad a { Bad(a) }\ninstance !Pod (Bad a)\ndata Duo a b { Duo(a, b) }\ndef (Pod a) => need(x: a): Int = 1\ndef (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n    let h = () -> need(Duo(f, Bad(g)));\n    h()\n}\ndef main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Pod (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`"
+      ),
+      ("target00",
+        "auto concept Pod a {}\ndata Bad a { Bad(a) }\ninstance !Pod (Bad a)\ndata Duo a b { Duo(a, b) }\nconcept Need a { def useNeed(x: a): Int }\ninstance (Pod b) => Need (Duo a b) { def useNeed(x: Duo a b): Int = 1 }\ndef (Need a) => need(x: a): Int = useNeed(x)\ndef (Send c) => bad(f: () ->[c] Bool, g: () ->[c] Int): Int = {\n    let h = () -> need(Duo(f, Bad(g)));\n    h()\n}\ndef main(): Void = ()\n",
+        "Type 'Bad (() -> Int / e0)' does not satisfy auto concept 'Pod'",
+        "required for `Need (Duo (() -> Bool / e1) (Bad (() -> Int / e0)))`"
+      ),
+    ];
+    for (name, body, mainN, noteN) in r2Cases {
+      let fpShort = pathJoin(diagDir, name + "_short.sdr");
+      let fpBlank = pathJoin(diagDir, name + "_blank.sdr");
+      let fpPrior = pathJoin(diagDir, name + "_prior.sdr");
+      writeFileOrFail(fpShort, body);
+      writeFileOrFail(fpBlank, blankPfx + body + pad68);
+      writeFileOrFail(fpPrior, priorPfx + body + pad68);
+      for (mName, cmdArgs) in [("check", ["check", "--json"]), ("emit", ["build", "-e", "-o", llOut]), ("verify", ["verify"])] {
+        let nb = cell ""; let np = cell "";
+        for (ptag, fp) in [("short", fpShort), ("blank", fpBlank), ("prior", fpPrior)] {
+          let r0Out = cell ""; let r0Err = cell ""; let hasR0 = cell false;
+          for j in ["1", "4", "8"] {
+            let p = runCmd(sidra, listAppend(cmdArgs, ["--no-cache", "--no-project", fp]), None, p77Env(home, cacheDir, [("SIDRA_JOBS", j)]));
+            assertEqInt(f"r2_rc_{name}_{ptag}_{mName}_{j}", 1, p.rc);
+            let comb = p.stdout + p.stderr;
+            assertContains(f"r2_main_{name}_{ptag}_{mName}_{j}", comb, mainN);
+            assertContains(f"r2_note_{name}_{ptag}_{mName}_{j}", comb, noteN);
+            if (!@hasR0) { r0Out <- p.stdout; r0Err <- p.stderr; hasR0 <- true }
+            else {
+              assertEqExact(f"r2_j_out_{name}_{ptag}_{mName}_{j}", @r0Out, p.stdout);
+              assertEqExact(f"r2_j_err_{name}_{ptag}_{mName}_{j}", @r0Err, p.stderr)
+            }
+          };
+          if (ptag == "blank") nb <- normLoc(@r0Out + @r0Err, fp);
+          if (ptag == "prior") np <- normLoc(@r0Out + @r0Err, fp)
+        };
+        assertEqExact(f"r2_bp_{name}_{mName}", @nb, @np)
+      }
+    };
+
+    // Prebaked stdlib stubs under --no-cache SIDRA_JOBS=8 must have refUnann=0 & byte-identical IR vs J=1
+    let stubProj = pathJoin(tmp, "stub_par_reg");
+    let _ = mkdirAll(pathJoin(stubProj, "src"));
+    writeFileOrFail(pathJoin(stubProj, "sidra.toml"), "name = \"stub_par_reg\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let stubSrc = "use std.control.{map, filter, len}\nuse std.list.{listRev, listAppend}\n"
+      + "use std.str.{intToStr, strJoin}\nuse std.option.{Option, Some, None}\n"
+      + "use std.map.{Map, mapNew, mapInsert, mapGet}\nuse sys.io.print\n"
+      + padDefLines("pub def worker", 72, i ->
+        f"{i}(xs: List Int): Int = {{\n    let ys = map(filter(xs, x -> x > {i % 5}), x -> x + {i});\n    let s = strJoin(map(ys, intToStr), \",\");\n    len(listRev(listAppend(ys, [strLen(s)])))\n}}"
+      )
+      + "def main(): Void = print(intToStr(worker0([1, 2, 3, 4]) + worker71([5, 6, 7])))\n";
+    writeFileOrFail(pathJoin(stubProj, "src/main.sdr"), stubSrc);
+    let ll1 = pathJoin(tmp, "stub_par_j1.ll");
+    let ll8 = pathJoin(tmp, "stub_par_j8.ll");
+    let p1 = runCmd(sidra, ["build", "--no-cache", "-e", "-o", ll1], Some(stubProj), p77Env(home, cacheDir, [("SIDRA_JOBS", "1")]));
+    assertEqInt("stub_par_j1_rc", 0, p1.rc);
+    let p8 = runCmd(sidra, ["build", "--no-cache", "-e", "-o", ll8], Some(stubProj), p77Env(home, cacheDir, [("SIDRA_JOBS", "8"), ("SIDRA_TIME_PHASES", "1")]));
+    assertEqInt("stub_par_j8_rc", 0, p8.rc);
+    assertContains("stub_par_refUnann0", p8.stderr, "refUnann=0");
+    assertEqExact("stub_par_ir_eq", readFileOrFail(ll1), readFileOrFail(ll8))
+  })
+}

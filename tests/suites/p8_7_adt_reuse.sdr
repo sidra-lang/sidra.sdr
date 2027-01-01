@@ -1,0 +1,823 @@
+// Migrated from tests/p8_7_adt_reuse.sh (Wave 5F).
+// Wave R4: Pure Perceus RC Reuse Analysis, FBIP 0-alloc, Drop Specialization,
+// TRMC x Reuse, L2 $EffAbort, Concurrent MT Unique Reuse, Adversarial Matrix,
+// Descriptor Table fixedBytes AB/BA, Nested Tuple Drop Budget & Cyclic Loop Alloc.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.list.{listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, strJoin, parseInt}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, findTool, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  verifyLlvmIrOrFail, linkLlvmIr, requireLlvmFn, requireLlvmFnExact, findSubstr,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def verifyRcIr(tvBin: String, label: String, llPath: String): Void / TestFail = {
+  verifyLlvmIrOrFail(llPath);
+  let r = runCmd(tvBin, [llPath], None, InheritEnv);
+  if (r.rc != 0) failTest(f"FAIL [{label}]: ir_stack_verify failed on {llPath}:\n{r.stdout}{r.stderr}")
+}
+
+def splitBefore(s: String, sep: String): (String, String) = {
+  let pos = findSubstr(s, sep);
+  if (pos < 0) (s, "")
+  else (strSlice(s, 0, pos), strSlice(s, pos + strLen(sep), strLen(s)))
+}
+
+def isWordChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def countStoreOrVoidCall(blockText: String): Int = {
+  let c = cell 0;
+  for raw in strSplitChar(stripCrBytes(blockText), '\n') {
+    let line = strTrim(raw);
+    if (!strStartsWith(line, ";")) {
+      let n = strLen(line);
+      let stores = cell 0;
+      for (i = 0) {
+        if (i + 5 <= n) {
+          if (strSlice(line, i, i + 5) == "store") {
+            let prevOk = if (i == 0) true else !isWordChar(strByteAt(line, i - 1));
+            let nextOk = if (i + 5 == n) true else !isWordChar(strByteAt(line, i + 5));
+            if (prevOk && nextOk) stores <- @stores + 1
+          };
+          continue(i + 1)
+        }
+      };
+      let calls = cell 0;
+      for (i = 0) {
+        if (i + 9 < n) {
+          if (strSlice(line, i, i + 9) == "call void") {
+            let prevOk = if (i == 0) true else !isWordChar(strByteAt(line, i - 1));
+            if (prevOk) {
+              let k = for (j = i + 9) {
+                if (j < n && (strByteAt(line, j) == 32 || strByteAt(line, j) == 9)) continue(j + 1) else j
+              };
+              if (k < n && strByteAt(line, k) == 64) calls <- @calls + 1
+            }
+          };
+          continue(i + 1)
+        }
+      };
+      c <- @c + @stores + @calls
+    }
+  };
+  @c
+}
+
+def extractLlvmLabelBlock(fnIr: String, lbl: String): String = {
+  let target = lbl + ":";
+  let lines = strSplitChar(stripCrBytes(fnIr), '\n');
+  let inBlk = cell false;
+  let outRev: Cell (List String) = cell Nil;
+  for ln in lines {
+    let trimmed = strTrim(ln);
+    if (!@inBlk) {
+      if (ln == target || trimmed == target) inBlk <- true
+    } else {
+      let isNextLabel = strLen(ln) > 0 && strByteAt(ln, 0) != 32 && strByteAt(ln, 0) != 9 && strEndsWith(trimmed, ":");
+      if (trimmed == "}" || isNextLabel) inBlk <- false
+      else outRev <- Cons(ln, @outRev)
+    }
+  };
+  strJoin(listRev(@outRev), "\n")
+}
+
+def readLabelName(s: String, start: Int): String = {
+  let n = strLen(s);
+  let endIdx = for (i = start) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 45)
+        continue(i + 1)
+      else i
+    } else i
+  };
+  strSlice(s, start, endIdx)
+}
+
+def findNextLabelPct(s: String, start: Int): Int = {
+  let n = strLen(s);
+  for (i = start) {
+    if (i + 5 >= n) -1
+    else if (strSlice(s, i, i + 5) == "label") {
+      let j = for (k = i + 5) {
+        if (k < n && (strByteAt(s, k) == 32 || strByteAt(s, k) == 9)) continue(k + 1) else k
+      };
+      if (j < n && strByteAt(s, j) == 37) j + 1 else continue(i + 5)
+    } else continue(i + 1)
+  }
+}
+
+def parseBranchTargets(fnIr: String): Option (String, String) = {
+  let found: Cell (Option (String, String)) = cell None;
+  for raw in strSplitChar(stripCrBytes(fnIr), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      let line = strTrim(raw);
+      if (strStartsWith(line, "br i1 %")) {
+        let p1 = findNextLabelPct(line, 0);
+        if (p1 >= 0) {
+          let hit = readLabelName(line, p1);
+          let p2 = findNextLabelPct(line, p1 + strLen(hit));
+          if (p2 >= 0) {
+            let miss = readLabelName(line, p2);
+            if (strLen(hit) > 0 && strLen(miss) > 0) found <- Some((hit, miss))
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def parseFirstUncondBrTarget(blk: String): Option String = {
+  let found: Cell (Option String) = cell None;
+  for raw in strSplitChar(stripCrBytes(blk), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      let line = strTrim(raw);
+      if (strStartsWith(line, "br ")) {
+        let p = findNextLabelPct(line, 3);
+        if (p >= 0 && !strStartsWith(line, "br i1")) {
+          let lbl = readLabelName(line, p);
+          if (strLen(lbl) > 0) found <- Some(lbl)
+        }
+      }
+    }
+  };
+  @found
+}
+
+def parseLastIntArgBeforeParen(line: String): Option Int = {
+  let needle = "i64 ";
+  let last: Cell (Option Int) = cell None;
+  let n = strLen(line);
+  for (i = 0) {
+    if (i + 4 <= n) {
+      if (strSlice(line, i, i + 4) == needle) {
+        let start = i + 4;
+        let endIdx = for (j = start) {
+          if (j < n) {
+            let b = strByteAt(line, j);
+            if (b >= 48 && b <= 57) continue(j + 1) else j
+          } else j
+        };
+        if (endIdx > start && endIdx < n && strByteAt(line, endIdx) == 41) {
+          match parseInt(strSlice(line, start, endIdx)) {
+            Ok(v) -> last <- Some(v),
+            Err(_) -> (),
+          }
+        }
+      };
+      continue(i + 1)
+    }
+  };
+  @last
+}
+
+def parseDescTableEntries(ir: String): List (String, String, Int) / TestFail = {
+  let startPos = findSubstr(ir, "@__sdr_rc_desc_table =");
+  if (startPos < 0) failTest("missing @__sdr_rc_desc_table");
+  let rest = strSlice(ir, startPos, strLen(ir));
+  let lb = findSubstr(rest, "[");
+  let rb = findSubstr(rest, "], align 8");
+  if (lb < 0 || rb <= lb) failTest("malformed @__sdr_rc_desc_table");
+  let body = strSlice(rest, lb + 1, rb);
+  let outRev: Cell (List (String, String, Int)) = cell Nil;
+  let pos = cell 0;
+  let bn = strLen(body);
+  for () {
+    if (@pos < bn) {
+      let tail = strSlice(body, @pos, bn);
+      let ob = findSubstr(tail, "{ ptr @");
+      if (ob < 0) {
+        pos <- bn
+      } else {
+        let from = ob + 7;
+        let after1 = strSlice(tail, from, strLen(tail));
+        let c1 = findSubstr(after1, ", ptr @");
+        if (c1 <= 0) failTest("malformed desc entry ptr1: " + after1);
+        let dSym = strTrim(strSlice(after1, 0, c1));
+        let after2 = strSlice(after1, c1 + 7, strLen(after1));
+        let c2 = findSubstr(after2, ", i32 0, i32 ");
+        if (c2 <= 0) failTest("malformed desc entry ptr2: " + after2);
+        let vSym = strTrim(strSlice(after2, 0, c2));
+        let after3 = strSlice(after2, c2 + 13, strLen(after2));
+        let sp = findSubstr(after3, " ");
+        let numStr = if (sp >= 0) strSlice(after3, 0, sp) else after3;
+        let fb = match parseInt(strTrim(numStr)) { Ok(v) -> v, Err(_) -> failTest("bad fixedBytes: " + numStr) };
+        outRev <- Cons((dSym, vSym, fb), @outRev);
+        pos <- @pos + from + c1 + 7 + c2 + 13
+      };
+      continue()
+    }
+  };
+  listRev(@outRev)
+}
+
+def descIdOfFn(ir: String, fnName: String): Int / TestFail = {
+  let fnIr = requireLlvmFn(ir, fnName);
+  let found: Cell (Option Int) = cell None;
+  for raw in strSplitChar(stripCrBytes(fnIr), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strContains(raw, "call ptr @__sdr_rc_alloc_fast(") || strContains(raw, "call ptr @rc_alloc_small(")) {
+        match parseLastIntArgBeforeParen(raw) {
+          Some(hdr) -> found <- Some((hdr >> 44) & 1048575),
+          None -> (),
+        }
+      }
+    }
+  };
+  match @found {
+    Some(id) -> id,
+    None -> failTest("missing alloc call in " + fnName),
+  }
+}
+
+def listGetEntry(xs: List (String, String, Int), idx: Int): (String, String, Int) / TestFail = match xs {
+  Nil -> failTest(f"desc table index {idx} out of bounds"),
+  Cons(h, t) -> if (idx == 0) h else listGetEntry(t, idx - 1),
+}
+
+def countInlineChildDrops(body: String): Int = {
+  let c = cell 0;
+  let needle = "__sdr_rc_drop_child_fast_";
+  let n = strLen(body);
+  for (i = 0) {
+    if (i + 25 <= n) {
+      if (strSlice(body, i, i + 25) == needle) {
+        let rest = strSlice(body, i + 25, n);
+        let lp = findSubstr(rest, "(");
+        if (lp >= 4 && strEndsWith(strSlice(rest, 0, lp), "_inl")) c <- @c + 1
+      };
+      continue(i + 1)
+    }
+  };
+  @c
+}
+
+def runPosAndIrChecks(sidra: String, rt: String, tvBin: String, tmp: String): (String, String, String) / TestFail = {
+  let posSrc = pathJoin(tmp, "p87_pos.sdr");
+  writeFileOrFail(
+    posSrc,
+    "use std.str.intToStr\nuse std.option.{Option, Some, None}\nuse sys.gc.trim as rcTrim\n\n"
+    + "extern \"rc_total_alloc_count\" def rcTotalAllocs(): Int64\n"
+    + "extern \"rc_live_bytes\" def rcLiveBytes(): Int64\n\n"
+    + "data BigState { bsA: Int, bsB: Int, bsC: Int, bsD: Int, bsE: Int, bsF: Int, bsG: Int, bsH: Int, bsTag: String }\n"
+    + "data Expr { Lit(Int, Int, Int), Add(Expr, Expr, Int), Mul(Expr, Expr, Int) }\n"
+    + "data CrossA { CrossANil, CrossA(Int, Int, String, CrossA) }\n"
+    + "data CrossB { CrossBNil, CrossB(String, Int, Int, CrossB) }\n"
+    + "data StrPair { StrPairNil, StrPair(String, String, StrPair) }\n"
+    + "data TransparentWrap a { twInner: List a }\n\n"
+    + "def noInlineInt(x: Int): Int = { let c = cell x; @c }\n"
+    + "def mkDynamicStr(prefix: String, n: Int): String = prefix + intToStr(n)\n\n"
+    + "def flipExprOnce(e: Expr): Expr = match e { Add(l, r, k) -> Mul(r, l, k + 1), Mul(l, r, k) -> Add(r, l, k + 2), other -> other }\n"
+    + "def flipExprLoop(e: Expr, n: Int): Expr = if (n <= 0) e else flipExprLoop(flipExprOnce(e), n - 1)\n"
+    + "def testCrossCtorZeroAlloc(seed: Int): (String, Int64) = {\n"
+    + "    let n = noInlineInt(seed); let e0 = Add(Lit(n, n + 1, n + 2), Lit(n + 3, n + 4, n + 5), n + 10);\n"
+    + "    let a0 = rcTotalAllocs(); let e2 = flipExprLoop(e0, 200); let a1 = rcTotalAllocs();\n"
+    + "    let res = match e2 { Add(Lit(a, _, _), Lit(b, _, _), k) -> intToStr(a) + \":\" + intToStr(b) + \":\" + intToStr(k), _ -> \"bad\" };\n"
+    + "    (res, a1 - a0)\n}\n\n"
+    + "def bumpBigStateOnce(s: BigState): BigState = BigState { ..s, bsA: s.bsA + 1, bsB: s.bsB + 2 }\n"
+    + "def bumpBigStateLoop(s: BigState, n: Int): BigState = if (n <= 0) s else bumpBigStateLoop(bumpBigStateOnce(s), n - 1)\n"
+    + "def testRecordUpdateZeroAlloc(seed: Int): (String, Int64) = {\n"
+    + "    let n = noInlineInt(seed);\n"
+    + "    let s0 = BigState { bsA: n, bsB: n + 1, bsC: n + 2, bsD: n + 3, bsE: n + 4, bsF: n + 5, bsG: n + 6, bsH: n + 7, bsTag: \"tag-\" + intToStr(n) };\n"
+    + "    let a0 = rcTotalAllocs(); let s1 = bumpBigStateLoop(s0, 500); let a1 = rcTotalAllocs();\n"
+    + "    (intToStr(s1.bsA) + \":\" + intToStr(s1.bsB) + \":\" + intToStr(s1.bsC) + \":\" + s1.bsTag, a1 - a0)\n}\n\n"
+    + "def convertAtoB(a: CrossA): CrossB = match a { CrossANil -> CrossBNil, CrossA(x, y, s, _) -> CrossB(s, x + 1, y + 2, CrossBNil) }\n"
+    + "def convertBtoA(b: CrossB): CrossA = match b { CrossBNil -> CrossANil, CrossB(s, x, y, _) -> CrossA(x + 3, y + 4, s, CrossANil) }\n"
+    + "def bounceCrossType(a: CrossA, n: Int): CrossA = if (n <= 0) a else bounceCrossType(convertBtoA(convertAtoB(a)), n - 1)\n"
+    + "def runCrossTypeWork(n: Int): (Int, Int64) = {\n"
+    + "    let aInit = CrossA(n, n + 10, mkDynamicStr(\"ct-\", n), CrossANil);\n"
+    + "    let a0 = rcTotalAllocs(); let aFin = bounceCrossType(aInit, 200); let bFin = convertAtoB(aFin); let a1 = rcTotalAllocs();\n"
+    + "    let sum = match bFin { CrossBNil -> -1, CrossB(s, x, y, _) -> x + y + strLen(s) };\n"
+    + "    (sum, a1 - a0)\n}\n"
+    + "def testCrossTypeZeroAllocAndZeroLeak(seed: Int): (String, Int64, Int64) = {\n"
+    + "    let n = noInlineInt(seed); rcTrim(); let live0 = rcLiveBytes();\n"
+    + "    let (sum, delta) = runCrossTypeWork(n); rcTrim(); let live1 = rcLiveBytes();\n"
+    + "    (intToStr(sum), delta, live1 - live0)\n}\n\n"
+    + "def mkStrPair(a: String, b: String, flag: Int): StrPair = if (flag < 0) StrPairNil else StrPair(a, b, StrPairNil)\n"
+    + "def takeFirstFresh(a: String, b: String, flag: Int): String = { let p = mkStrPair(a, b, flag); match p { StrPairNil -> \"\", StrPair(keep, _, _) -> keep } }\n"
+    + "def runDropSpecLoop(n: Int, i: Int, lastLen: Int): Int = if (i >= 200) lastLen else { let kept = takeFirstFresh(mkDynamicStr(\"keep-\", n + i), mkDynamicStr(\"drop-\", n + i), i); runDropSpecLoop(n, i + 1, strLen(kept)) }\n"
+    + "def testDropSpecializationZeroLeak(seed: Int): (String, Int64) = { let n = noInlineInt(seed); rcTrim(); let live0 = rcLiveBytes(); let lastLen = runDropSpecLoop(n, 0, 0); rcTrim(); let live1 = rcLiveBytes(); (intToStr(lastLen), live1 - live0) }\n\n"
+    + "def unwrapAndSum(w: TransparentWrap Int): Int = match w { TransparentWrap { twInner: xs } -> match xs { Nil -> 0, Cons(h, Cons(h2, _)) -> h + h2, Cons(h, Nil) -> h } }\n"
+    + "def testTransparentNewtypeGuard(seed: Int): Int = { let n = noInlineInt(seed); unwrapAndSum(TransparentWrap { twInner: Cons(n, Cons(n + 100, Nil)) }) }\n\n"
+    + "def runCellLoop(iters: Int): (Int, Int) = {\n"
+    + "    let st = cell BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"s\" };\n"
+    + "    let checkSum = for (checkSum = 0, i = 0) {\n"
+    + "        if (i < iters) {\n"
+    + "            let cur = @st;\n"
+    + "            st <- BigState { bsA: cur.bsB + 1, bsB: cur.bsA + 2, bsC: cur.bsC + 1, bsD: cur.bsD + 1, bsE: cur.bsE + 1, bsF: cur.bsF + 1, bsG: cur.bsG + 1, bsH: cur.bsH + 1, bsTag: \"s\" };\n"
+    + "            let after = @st; continue(checkSum + after.bsA + after.bsB, i + 1)\n"
+    + "        } else checkSum\n    };\n"
+    + "    let finalSt = @st; (finalSt.bsA + finalSt.bsC + checkSum, finalSt.bsH)\n}\n\n"
+    + "def runIntMatchCellLoop(iters: Int): (Int, Int, String) = {\n"
+    + "    let st = cell BigState { bsA: 0, bsB: 1, bsC: 2, bsD: 3, bsE: 4, bsF: 5, bsG: 6, bsH: 7, bsTag: \"init\" };\n"
+    + "    for (i = 0) {\n"
+    + "        if (i < iters) {\n"
+    + "            let cur = @st; let k = i & 3;\n"
+    + "            st <- match k {\n"
+    + "                0 -> BigState { bsA: cur.bsA + 1, bsB: cur.bsB + 2, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: \"k0\" },\n"
+    + "                1 -> BigState { bsA: cur.bsA + 3, bsB: cur.bsB ^ 5, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: \"k1\" },\n"
+    + "                2 -> BigState { bsA: cur.bsA + 5, bsB: cur.bsB + 7, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: \"k2\" },\n"
+    + "                _ -> BigState { bsA: cur.bsA + 7, bsB: cur.bsB + 11, bsC: cur.bsC, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: \"k3\" },\n"
+    + "            }; continue(i + 1)\n        }\n    };\n"
+    + "    let fin = @st; (fin.bsA, fin.bsB, fin.bsTag)\n}\n\n"
+    + "def main(): Void = {\n"
+    + "    let (r1, alloc1) = testCrossCtorZeroAlloc(5);\n"
+    + "    let (r2, alloc2) = testRecordUpdateZeroAlloc(7);\n"
+    + "    let (r3, alloc3, leak3) = testCrossTypeZeroAllocAndZeroLeak(11);\n"
+    + "    let (r4, leak4) = testDropSpecializationZeroLeak(13);\n"
+    + "    let r5 = testTransparentNewtypeGuard(21);\n"
+    + "    let (sumVal, hVal) = runCellLoop(10000);\n"
+    + "    let (imA, imB, imT) = runIntMatchCellLoop(1000);\n"
+    + "    printLn(r1 + \"|\" + r2 + \"|\" + r3 + \"|\" + r4 + \"|\" + intToStr(r5) + \"|\" + intToStr(sumVal) + \":\" + intToStr(hVal) + \"|\" + intToStr(imA) + \":\" + intToStr(imB) + \":\" + imT + \"||\" + intToStr(alloc1) + \",\" + intToStr(alloc2) + \",\" + intToStr(alloc3) + \",\" + intToStr(leak3) + \",\" + intToStr(leak4))\n}\n"
+  );
+  let posO0 = exePath(tmp, "p87_pos_o0");
+  let posLl = pathJoin(tmp, "p87_pos.ll");
+  let posO2 = exePath(tmp, "p87_pos_o2");
+  let _ = runOkStdout("p87_pos_build_o0", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", posO0, posSrc], None, InheritEnv);
+  let _ = runOkStdout("p87_pos_emit", sidra, ["-O2", "--no-cache", "-c", "-e", "-o", posLl, posSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_pos_ll", posLl);
+  let _ = runOkStdout("p87_pos_build_o2", sidra, ["-O2", "--no-cache", "--runtime", rt, "-o", posO2, posSrc], None, InheritEnv);
+
+  let rawO0 = runOkStdout("p87_pos_run_o0", posO0, Nil, None, InheritEnv);
+  let rawO2 = runOkStdout("p87_pos_run_o2", posO2, Nil, None, InheritEnv);
+  let (valO0, _) = splitBefore(rawO0, "||");
+  let (valO2, cntO2) = splitBefore(rawO2, "||");
+  assertEqCmdSubst("p87_pos_o0_vs_o2_parity", valO0, valO2);
+  assertEqCmdSubst("p87_pos_values_exact", "5:8:315|507:1008:9:tag-7|2040|8|142|150070004:10008|4000:6001:k3", valO2);
+  assertEqCmdSubst("p87_pos_zero_alloc_and_zero_leak", "0,0,0,0,0", cntO2);
+
+  let ir = readFileOrFail(posLl);
+  assertContains("p87_pos_reset", ir, "@__sdr_rc_reset_");
+  assertContains("p87_pos_reuse_take", ir, "@__sdr_rc_reuse_take");
+  assertContains("p87_pos_free_tok", ir, "@__sdr_rc_free_tok");
+  assertContains("p87_pos_launder", ir, "@llvm.launder.invariant.group.p0");
+
+  let bumpFn = requireLlvmFn(ir, "bumpBigStateOnce");
+  assertContains("bump_reset", bumpFn, "@__sdr_rc_reset_");
+  assertContains("bump_reuse", bumpFn, "@__sdr_rc_reuse_take");
+  match parseBranchTargets(bumpFn) {
+    None -> failTest("missing hit/miss branch in bumpBigStateOnce:\n" + bumpFn),
+    Some((hitLbl, missLbl)) -> {
+      let hitBlk = extractLlvmLabelBlock(bumpFn, hitLbl);
+      let missBlk = extractLlvmLabelBlock(bumpFn, missLbl);
+      let doneStores = match parseFirstUncondBrTarget(hitBlk) {
+        Some(dl) -> countStoreOrVoidCall(extractLlvmLabelBlock(bumpFn, dl)),
+        None -> 0,
+      };
+      let hitStores = countStoreOrVoidCall(hitBlk);
+      let missStores = countStoreOrVoidCall(missBlk);
+      assertTrue(
+        "bump_field_elision",
+        hitStores + doneStores <= 2 && missStores + doneStores >= 9 && hitStores == 0 && doneStores == 2,
+        f"expected unchanged-field elision (hit={hitStores}, miss={missStores}, done={doneStores})"
+      )
+    },
+  };
+
+  let ctFn = requireLlvmFn(ir, "convertAtoB");
+  assertContains("ct_reset", ctFn, "@__sdr_rc_reset_");
+  assertContains("ct_reuse", ctFn, "@__sdr_rc_reuse_take");
+  assertContains("ct_meta32", ctFn, "store atomic i32");
+
+  let dsFn = requireLlvmFn(ir, "takeFirstFresh");
+  assertContains("ds_reset", dsFn, "@__sdr_rc_reset_");
+  assertContains("ds_free_tok", dsFn, "@__sdr_rc_free_tok");
+  assertNotContains("ds_no_dup", dsFn, "@__sdr_rc_dup");
+
+  let twFn = requireLlvmFn(ir, "unwrapAndSum");
+  assertNotContains("tw_no_free_tok", twFn, "@__sdr_rc_free_tok");
+  (posSrc, valO2, rawO2)
+}
+
+def runTrmcEffAbortAndMt(sidra: String, rt: String, tvBin: String, tmp: String): Void / TestFail = {
+  // 2. TRMC x Reuse (FBIP Modulo Cons)
+  let trmcSrc = pathJoin(tmp, "p87_trmc_fbip.sdr");
+  writeFileOrFail(
+    trmcSrc,
+    "use std.str.intToStr\nuse std.control.len\nuse sys.gc.trim as rcTrim\n\n"
+    + "extern \"rc_total_alloc_count\" def rcTotalAllocs(): Int64\n"
+    + "extern \"rc_live_bytes\" def rcLiveBytes(): Int64\n\n"
+    + "data BinTree { Leaf(Int), Node(Int, BinTree, BinTree) }\n"
+    + "def buildIntListGo(n: Int, acc: List Int): List Int = if (n <= 0) acc else buildIntListGo(n - 1, Cons(n, acc))\n"
+    + "def buildIntList(n: Int): List Int = buildIntListGo(n, Nil)\n"
+    + "def sumIntListGo(xs: List Int, acc: Int): Int = match xs { Nil -> acc, Cons(h, t) -> sumIntListGo(t, acc + h) }\n"
+    + "def listMapInc(xs: List Int): List Int = match xs { Nil -> Nil, Cons(h, t) -> Cons(h + 1, listMapInc(t)) }\n"
+    + "def listMapToFloat(xs: List Int): List Float = match xs { Nil -> Nil, Cons(h, t) -> Cons(intToFloat(h) + 0.5, listMapToFloat(t)) }\n"
+    + "def sumFloatListGo(xs: List Float, acc: Float): Float = match xs { Nil -> acc, Cons(h, t) -> sumFloatListGo(t, acc + h) }\n"
+    + "def listFilterEven(xs: List Int): List Int = match xs { Nil -> Nil, Cons(h, t) -> if ((h & 1) == 0) Cons(h, listFilterEven(t)) else listFilterEven(t) }\n"
+    + "def listRevGo(xs: List Int, acc: List Int): List Int = match xs { Nil -> acc, Cons(h, t) -> listRevGo(t, Cons(h, acc)) }\n"
+    + "def listRevInPlace(xs: List Int): List Int = listRevGo(xs, Nil)\n"
+    + "def buildTree(depth: Int, v: Int): BinTree = if (depth <= 0) Leaf(v) else Node(v, buildTree(depth - 1, v * 2), buildTree(depth - 1, v * 2 + 1))\n"
+    + "def treeMapDouble(t: BinTree): BinTree = match t { Leaf(x) -> Leaf(x * 2), Node(v, l, r) -> Node(v * 2, treeMapDouble(l), treeMapDouble(r)) }\n"
+    + "def treeSum(t: BinTree): Int = match t { Leaf(x) -> x, Node(v, l, r) -> v + treeSum(l) + treeSum(r) }\n"
+    + "def gImmortalList: List Int = [10, 20, 30]\n"
+    + "data KindChain { KcLeaf, KcStep(String, KindChain), KcOther(Int) }\n"
+    + "def buildKindChain(xs: List String, tail: KindChain): KindChain = match xs { Nil -> tail, Cons(s, rest) -> KcStep(s, buildKindChain(rest, tail)) }\n"
+    + "def sumKindChain(c: KindChain): Int = match c { KcLeaf -> 0, KcOther(k) -> k, KcStep(s, rest) -> strLen(s) + sumKindChain(rest) }\n"
+    + "def runFilterAlloc(xs: List Int): (Int64, List Int) = { let c0 = rcTotalAllocs(); let ys = listFilterEven(xs); let c1 = rcTotalAllocs(); (c1 - c0, ys) }\n"
+    + "def runFilterWork(): (Int64, Int) = { let xs3 = buildIntList(20000); let (allocDelta, ys3) = runFilterAlloc(xs3); (allocDelta + 0, sumIntListGo(ys3, 0)) }\n\n"
+    + "def main(): Void = {\n"
+    + "    let xs1 = buildIntList(50000); let a0 = rcTotalAllocs(); let ys1 = listMapInc(xs1); let a1 = rcTotalAllocs(); let allocMap = a1 - a0; let sum1 = sumIntListGo(ys1, 0);\n"
+    + "    let xs2 = buildIntList(20000); let b0 = rcTotalAllocs(); let ys2 = listMapToFloat(xs2); let b1 = rcTotalAllocs(); let allocCross = b1 - b0; let sum2 = floatToInt(sumFloatListGo(ys2, 0.0));\n"
+    + "    rcTrim(); let live0 = rcLiveBytes(); let (allocFilter, sumFilter) = runFilterWork(); rcTrim(); let leakFilter = rcLiveBytes() - live0;\n"
+    + "    let xs4 = buildIntList(50000); let d0 = rcTotalAllocs(); let ys4 = listRevInPlace(xs4); let d1 = rcTotalAllocs(); let allocRev = d1 - d0; let head4 = match ys4 { Cons(h, _) -> h, Nil -> -1 };\n"
+    + "    let t0 = buildTree(13, 1); let origTreeSum = treeSum(t0); let e0 = rcTotalAllocs(); let t1 = treeMapDouble(t0); let e1 = rcTotalAllocs(); let allocTree = e1 - e0; let treeExact = if (treeSum(t1) == origTreeSum * 2) 1 else 0;\n"
+    + "    let sharedXs = buildIntList(1000); let f0 = rcTotalAllocs(); let sharedYs = listMapInc(sharedXs); let f1 = rcTotalAllocs(); let allocShared = f1 - f0; let sharedOk = if (sumIntListGo(sharedXs, 0) == 500500 && sumIntListGo(sharedYs, 0) == 501500) 1 else 0;\n"
+    + "    let g0 = rcTotalAllocs(); let imm1 = listMapInc(gImmortalList); let g1 = rcTotalAllocs(); let imm2 = listMapInc(gImmortalList); let allocImm = g1 - g0; let immOk = if (sumIntListGo(gImmortalList, 0) == 60 && sumIntListGo(imm1, 0) == 63 && sumIntListGo(imm2, 0) == 63) 1 else 0;\n"
+    + "    let kcSrc = [\"alpha\", \"beta\", \"gamma\"]; let kc = buildKindChain(kcSrc, KcOther(7)); let kcSum = sumKindChain(kc) + len(kcSrc);\n"
+    + "    printLn(\"vals=\" + intToStr(sum1) + \":\" + intToStr(sum2) + \":\" + intToStr(sumFilter) + \":\" + intToStr(head4) + \":\" + intToStr(treeExact) + \":\" + intToStr(sharedOk) + \":\" + intToStr(immOk) + \":\" + intToStr(kcSum) + \"||map=\" + intToStr(allocMap) + \"|cross=\" + intToStr(allocCross) + \"|filter=\" + intToStr(allocFilter) + \":\" + intToStr(leakFilter) + \"|rev=\" + intToStr(allocRev) + \"|tree=\" + intToStr(allocTree) + \"|shared=\" + intToStr(allocShared) + \"|imm=\" + intToStr(allocImm))\n}\n"
+  );
+  let trmcLl = pathJoin(tmp, "p87_trmc_fbip.ll");
+  let trmcO2 = exePath(tmp, "p87_trmc_fbip_o2");
+  let trmcO0 = exePath(tmp, "p87_trmc_fbip_o0");
+  let _ = runOkStdout("trmc_emit", sidra, ["-O2", "--no-cache", "-e", "-o", trmcLl, trmcSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_trmc_fbip_ll", trmcLl);
+  linkLlvmIr(["-O2"], trmcLl, trmcO2);
+  let _ = runOkStdout("trmc_build_o0", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", trmcO0, trmcSrc], None, InheritEnv);
+  let (trmcValsO0, _) = splitBefore(runOkStdout("trmc_run_o0", trmcO0, Nil, None, InheritEnv), "||");
+  let (trmcValsO2, trmcCntO2) = splitBefore(runOkStdout("trmc_run_o2", trmcO2, Nil, None, InheritEnv), "||");
+  assertEqCmdSubst("p87_trmc_fbip_o0_vs_o2_vals", trmcValsO0, trmcValsO2);
+  assertEqCmdSubst("p87_trmc_fbip_vals_exact", "vals=1250075000:200020000:100010000:50000:1:1:1:24", trmcValsO2);
+  assertEqCmdSubst("p87_trmc_fbip_zero_alloc", "map=0|cross=0|filter=0:0|rev=0|tree=0|shared=1000|imm=3", trmcCntO2);
+
+  let trmcIr = readFileOrFail(trmcLl);
+  for fn in ["listMapInc", "listMapToFloat", "listFilterEven", "treeMapDouble"] {
+    let body = requireLlvmFnExact(trmcIr, "__sdr_fn_" + fn);
+    assertContains("trmc_reset_" + fn, body, "@__sdr_rc_reset_");
+    assertContains("trmc_reuse_" + fn, body, "@__sdr_rc_reuse_take");
+    assertTrue("trmc_lowered_" + fn, strContains(body, "trmc.loop") || strContains(body, "trmc.ret"), fn + " not TRMC-lowered")
+  };
+  assertContains("trmc_filter_free_tok", requireLlvmFnExact(trmcIr, "__sdr_fn_listFilterEven"), "@__sdr_rc_free_tok");
+
+  // 3. L2 $EffAbort Unconsumed $RcReuseTok Cleanup
+  let abortSrc = pathJoin(tmp, "p87_eff_abort.sdr");
+  let abortLl = pathJoin(tmp, "p87_eff_abort.ll");
+  let abortBin = exePath(tmp, "p87_eff_abort");
+  writeFileOrFail(
+    abortSrc,
+    "use std.str.intToStr\nuse sys.gc.trim as rcTrim\n"
+    + "extern \"rc_live_bytes\" def rcLiveBytes(): Int64\n"
+    + "effect Abort { def abortNow(msg: String): Never }\n"
+    + "data Item { ItemNil, Item(Int, String) }\n"
+    + "def buildItemsGo(n: Int, acc: List Item): List Item = if (n <= 0) acc else buildItemsGo(n - 1, Cons(Item(n, \"it-\" + intToStr(n)), acc))\n"
+    + "def mapItemsOrAbort(xs: List Item, bad: Int): List Item / Abort = match xs {\n"
+    + "    Nil -> Nil,\n"
+    + "    Cons(it, rest) -> match it {\n"
+    + "        ItemNil -> mapItemsOrAbort(rest, bad),\n"
+    + "        Item(k, s) -> if (k == bad) Abort.abortNow(\"boom-\" + s) else { let tail2 = mapItemsOrAbort(rest, bad); Cons(Item(k + 1, s + \"!\"), tail2) },\n"
+    + "    },\n}\n"
+    + "def runAbortRounds(i: Int, acc: Int): Int = if (i >= 150) acc else {\n"
+    + "    let res = match { let xs = buildItemsGo(80, Nil); let _ = mapItemsOrAbort(xs, 40); 0 } { v -> v, effect Abort.abortNow(m) -> if (strLen(m) > 0) 1 else 0 };\n"
+    + "    runAbortRounds(i + 1, acc + res)\n}\n"
+    + "def main(): Void = { rcTrim(); let live0 = rcLiveBytes(); let hits = runAbortRounds(0, 0); rcTrim(); let live1 = rcLiveBytes(); printLn(\"hits=\" + intToStr(hits) + \"|leak=\" + intToStr(live1 - live0)) }\n"
+  );
+  let _ = runOkStdout("abort_emit", sidra, ["-O2", "--no-cache", "-e", "-o", abortLl, abortSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_eff_abort_ll", abortLl);
+  linkLlvmIr(["-O2"], abortLl, abortBin);
+  assertEqCmdSubst("p87_eff_abort_zero_leak", "hits=150|leak=0", runOkStdout("abort_run", abortBin, Nil, None, InheritEnv));
+
+  // 4. Concurrent MT Unique Reuse
+  let mtSrc = pathJoin(tmp, "p87_mt_reuse.sdr");
+  let mtLl = pathJoin(tmp, "p87_mt_reuse.ll");
+  let mtBin = exePath(tmp, "p87_mt_reuse");
+  writeFileOrFail(
+    mtSrc,
+    "use std.str.intToStr\nuse std.option.{Option, Some, None}\nuse std.conc.{spawn, await, chanNew, chanSend, chanRecv}\n"
+    + "extern \"rc_thread_alloc_count\" def rcThreadAllocs(): Int64\n"
+    + "def buildIntListGo(n: Int, acc: List Int): List Int = if (n <= 0) acc else buildIntListGo(n - 1, Cons(n, acc))\n"
+    + "def listMapInc(xs: List Int): List Int = match xs { Nil -> Nil, Cons(h, t) -> Cons(h + 1, listMapInc(t)) }\n"
+    + "def sumIntListGo(xs: List Int, acc: Int): Int = match xs { Nil -> acc, Cons(h, t) -> sumIntListGo(t, acc + h) }\n"
+    + "def recvList(ch: Chan (List Int)): List Int = match chanRecv(ch) { Some(xs) -> xs, None -> Nil }\n"
+    + "def main(): Void = {\n"
+    + "    let ch = chanNew(4);\n"
+    + "    let worker = spawn(() -> { let xs = recvList(ch); let a0 = rcThreadAllocs(); let ys = listMapInc(xs); let a1 = rcThreadAllocs(); (a1 - a0, sumIntListGo(ys, 0)) });\n"
+    + "    let _ = chanSend(ch, buildIntListGo(5000, Nil));\n"
+    + "    let (mtAllocDelta, mtSum) = await(worker);\n"
+    + "    let ch1 = chanNew(4); let ch2 = chanNew(4); let shared = buildIntListGo(1000, Nil);\n"
+    + "    let w1 = spawn(() -> sumIntListGo(listMapInc(recvList(ch1)), 0));\n"
+    + "    let w2 = spawn(() -> sumIntListGo(listMapInc(recvList(ch2)), 0));\n"
+    + "    let _ = chanSend(ch1, shared); let _ = chanSend(ch2, shared);\n"
+    + "    let s1 = await(w1); let s2 = await(w2);\n"
+    + "    printLn(\"mt_alloc=\" + intToStr(mtAllocDelta) + \"|mt_sum=\" + intToStr(mtSum) + \"|shared=\" + intToStr(s1) + \":\" + intToStr(s2))\n}\n"
+  );
+  let _ = runOkStdout("mt_emit", sidra, ["-O2", "--no-cache", "-e", "-o", mtLl, mtSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_mt_reuse_ll", mtLl);
+  let mtIr = readFileOrFail(mtLl);
+  let hasReset = cell false;
+  let hasAcq = cell false;
+  for (sym, body) in extractLlvmFnBlocks(mtIr) {
+    if (strStartsWith(sym, "__sdr_rc_reset_")) {
+      hasReset <- true;
+      if (strContains(body, "load atomic i32") && strContains(body, "acquire")) hasAcq <- true
+    }
+  };
+  assertTrue("mt_has_reset", @hasReset, "missing @__sdr_rc_reset_* in p87_mt_reuse.ll");
+  assertTrue("mt_reset_acquire", @hasAcq, "MT reset helper missing `load atomic i32 ... acquire`");
+  linkLlvmIr(["-O2"], mtLl, mtBin);
+  assertEqCmdSubst("p87_mt_unique_reuse_zero_alloc", "mt_alloc=0|mt_sum=12507500|shared=501500:501500", runOkStdout("mt_run", mtBin, Nil, None, OverrideEnv([("SIDRA_THREADS", "4")])))
+}
+
+def runAdversarialAndMatrix(sidra: String, rt: String, tvBin: String, tmp: String, posSrc: String, valO2: String, rawO2: String): Void / TestFail = {
+  // 5. Adversarial Negative Tests
+  let advSrc = pathJoin(tmp, "p87_adv.sdr");
+  let advO0 = exePath(tmp, "p87_adv_o0");
+  let advLl = pathJoin(tmp, "p87_adv.ll");
+  let advO2 = exePath(tmp, "p87_adv_o2");
+  writeFileOrFail(
+    advSrc,
+    "use std.str.intToStr\nuse std.option.{Option, Some, None}\nuse sys.gc.trim as rcTrim\n"
+    + "extern \"rc_total_alloc_count\" def rcTotalAllocs(): Int64\n"
+    + "data BigBox { bbA: Int, bbB: Int, bbC: Int, bbD: Int, bbE: Int, bbF: Int, bbG: Int, bbH: Int, bbTag: String }\n"
+    + "data PolyVar { PvNums(Int, Int, Int, Int, Int, Int), PvStrs(String, String, String, String, String, String), PvMixA(Int, String, Int, String, Int, String), PvMixB(String, Int, String, Int, String, Int), PvZero }\n"
+    + "data BoxedSum { BsA(Int, Int, Int, Int, Int, String), BsB(Int, Int, Int, Int, Int, String) }\n"
+    + "def gBoxCell: Cell (Option BigBox) = cell None\n"
+    + "def mkBox(a: Int, b: Int, tag: String): BigBox = BigBox { bbA: a, bbB: b, bbC: a + b, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: tag }\n"
+    + "def sumBox(b: BigBox): String = intToStr(b.bbA) + \":\" + intToStr(b.bbB) + \":\" + b.bbTag\n"
+    + "def rebuildParam(p: BigBox): BigBox = match p { BigBox { bbA: a, bbB: b, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: t } -> BigBox { bbA: b + 10, bbB: a + 20, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: t } }\n"
+    + "def testParamAlias(): String = { let orig = mkBox(1, 2, \"orig\"); let next = rebuildParam(orig); let uniq = mkBox(3, 4, \"uniq\"); let nextUniq = rebuildParam(uniq); sumBox(orig) + \"/\" + sumBox(next) + \"/\" + sumBox(nextUniq) }\n"
+    + "def testLocalAlias(): String = { let x = BigBox { bbA: 10, bbB: 20, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: \"x\" }; let y = x; let z = match x { BigBox { bbA: a, bbB: b, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: _ } -> BigBox { bbA: b, bbB: a, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: \"z\" } }; sumBox(y) + \"/\" + sumBox(z) }\n"
+    + "def testEscapes(): String = { let x = BigBox { bbA: 3, bbB: 4, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"esc\" }; let cls = () -> sumBox(x); let arr = arrayNew(1, x); gBoxCell <- Some(x); let z = match x { BigBox { bbA: a, bbB: b, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: _ } -> BigBox { bbA: a + 100, bbB: b + 100, bbC: c, bbD: d, bbE: e, bbF: f, bbG: g, bbH: h, bbTag: \"new\" } }; let gStr = match @gBoxCell { Some(gb) -> sumBox(gb), None -> \"none\" }; cls() + \"/\" + sumBox(arrayGet(arr, 0)) + \"/\" + gStr + \"/\" + sumBox(z) }\n"
+    + "def testCellEscapeInLoop(): String = { let st = cell BigBox { bbA: 0, bbB: 10, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"h0\" }; let snaps = arrayNew(3, @st); for (i = 0) { if (i < 3) { let cur = @st; arraySet(snaps, i, cur); st <- BigBox { bbA: cur.bbA + 1, bbB: cur.bbB + 10, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"h\" + intToStr(i + 1) }; continue(i + 1) } }; sumBox(arrayGet(snaps, 0)) + \"/\" + sumBox(arrayGet(snaps, 1)) + \"/\" + sumBox(arrayGet(snaps, 2)) + \"/\" + sumBox(@st) }\n"
+    + "def testCellSnapLiveAcrossSet(): String = { let st = cell BigBox { bbA: 7, bbB: 8, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"old\" }; let oldSnap = @st; st <- BigBox { bbA: 70, bbB: 80, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"new\" }; sumBox(oldSnap) + \"/\" + sumBox(@st) }\n"
+    + "def flipMismatchedVariant(seed: Int): String = { let v0 = if ((seed & 1) == 0) PvNums(seed, seed + 1, seed + 2, seed + 3, seed + 4, seed + 5) else PvMixA(seed, \"a\" + intToStr(seed), seed + 1, \"b\", seed + 2, \"c\"); let v1 = match v0 { PvNums(a, b, c, d, e, f) -> PvStrs(\"s\" + intToStr(a), \"s\" + intToStr(b), \"s\" + intToStr(c), \"s\" + intToStr(d), \"s\" + intToStr(e), \"s\" + intToStr(f)), PvMixA(a, sa, b, sb, c, sc) -> PvMixB(sa + \"!\", a + 10, sb + \"!\", b + 20, sc + \"!\", c + 30), other -> other }; rcTrim(); match v1 { PvStrs(s0, _, _, _, _, s5) -> s0 + \":\" + s5, PvMixB(s0, n0, _, _, s2, n2) -> s0 + \":\" + intToStr(n0) + \":\" + s2 + \":\" + intToStr(n2), _ -> \"bad\" } }\n"
+    + "def testMismatchedLayouts(): String = { let acc = cell \"\"; for (i = 0) { if (i < 50) { if (i == 0 || i == 49) acc <- @acc + (if (i > 0) \",\" else \"\") + flipMismatchedVariant(i) else { let _ = flipMismatchedVariant(i); () }; continue(i + 1) } }; @acc }\n"
+    + "def testSnapCapturedInClosure(): String = { let st = cell BigBox { bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: \"snap0\" }; let snap = @st; let f = () -> sumBox(snap); st <- BigBox { bbA: 9, bbB: 9, bbC: 9, bbD: 9, bbE: 9, bbF: 9, bbG: 9, bbH: 9, bbTag: \"snap9\" }; f() + \"/\" + sumBox(@st) }\n"
+    + "def testGuardedMatchCellSet(): String = { let falseFlag = cell false; let st1 = cell BigBox { bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: \"g1\" }; let r1 = match @st1 { BigBox { bbA: a, bbB: _, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } if ({ st1 <- BigBox { bbA: 99, bbB: 99, bbC: 0, bbD: 0, bbE: 0, bbF: 0, bbG: 0, bbH: 0, bbTag: \"bad1\" }; @falseFlag }) -> t + \":\" + intToStr(a), BigBox { bbA: a, bbB: b, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } -> intToStr(a) + \":\" + intToStr(b) + \":\" + t }; let st2 = cell BsA(3, 4, 5, 6, 7, \"ok2\"); let snap2 = @st2; let r2 = match snap2 { BsA(3, a, _, _, _, _) if ({ st2 <- BsB(88, 88, 88, 88, 88, \"bad2\"); @falseFlag }) -> \"hitA:\" + intToStr(a), BsA(a, b, _, _, _, s) -> \"fallA:\" + intToStr(a) + \":\" + intToStr(b) + \":\" + s, other -> \"other2\" }; r1 + \"/\" + r2 }\n"
+    + "def mkCloneBox(x: Int, y: Int, t: String): BigBox = BigBox { bbA: y + 10, bbB: x + 20, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: t + \"!\" }\n"
+    + "def testInlineCloneCollisionOnce(flag: Int): String = { let b = BigBox { bbA: 1, bbB: 2, bbC: 3, bbD: 4, bbE: 5, bbF: 6, bbG: 7, bbH: 8, bbTag: \"cl\" + intToStr(flag) }; if (flag == 0) { let out = match b { BigBox { bbA: x, bbB: y, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } -> mkCloneBox(x, y, t) }; sumBox(out) } else { let out = match b { BigBox { bbA: x, bbB: y, bbC: _, bbD: _, bbE: _, bbF: _, bbG: _, bbH: _, bbTag: t } -> mkCloneBox(x, y, t) }; sumBox(b) + \"+\" + sumBox(out) } }\n"
+    + "def main(): Void = printLn(testParamAlias() + \"|\" + testLocalAlias() + \"|\" + testEscapes() + \"|\" + testCellEscapeInLoop() + \"|\" + testCellSnapLiveAcrossSet() + \"|\" + testMismatchedLayouts() + \"|\" + testSnapCapturedInClosure() + \"|\" + testGuardedMatchCellSet() + \"|\" + testInlineCloneCollisionOnce(0) + \"/\" + testInlineCloneCollisionOnce(1))\n"
+  );
+  let _ = runOkStdout("adv_build_o0", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", advO0, advSrc], None, InheritEnv);
+  let _ = runOkStdout("adv_emit", sidra, ["-O2", "--no-cache", "-e", "-o", advLl, advSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_adv_ll", advLl);
+  linkLlvmIr(["-O2"], advLl, advO2);
+  let outAdvO0 = runOkStdout("adv_run_o0", advO0, Nil, None, InheritEnv);
+  let outAdvO2 = runOkStdout("adv_run_o2", advO2, Nil, None, InheritEnv);
+  assertEqCmdSubst("p87_adv_o0_vs_o2", outAdvO0, outAdvO2);
+  assertEqCmdSubst(
+    "p87_adv_exact",
+    "1:2:orig/12:21:orig/14:23:uniq|10:20:x/20:10:z|3:4:esc/3:4:esc/3:4:esc/103:104:new|0:10:h0/1:20:h1/2:30:h2/3:40:h3|7:8:old/70:80:new|s0:s5,a49!:59:c!:81|1:2:snap0/9:9:snap9|1:2:g1/fallA:3:4:ok2|12:21:cl0!/1:2:cl1+12:21:cl1!",
+    outAdvO2
+  );
+
+  // 6. Panic Evaluation Order
+  let panicSrc = pathJoin(tmp, "p87_panic.sdr");
+  let panicBin = exePath(tmp, "p87_panic");
+  writeFileOrFail(
+    panicSrc,
+    "use std.str.intToStr\n"
+    + "data BigBox { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, tag: String }\n"
+    + "def boomIfNeg(x: Int): Int = if (x < 0) panic(\"boom\") else x\n"
+    + "def main(): Void = { let st = cell BigBox { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: \"ok\" }; let cur = @st; st <- BigBox { a: cur.b, b: boomIfNeg(cur.a - 10), c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, tag: \"new\" }; printLn(intToStr((@st).a)) }\n"
+  );
+  let _ = runOkStdout("panic_build", sidra, ["-O2", "--no-cache", "--runtime", rt, "-o", panicBin, panicSrc], None, InheritEnv);
+  let pr = runCmd(panicBin, Nil, None, InheritEnv);
+  assertTrue("p87_panic_nonzero", pr.rc != 0, "expected non-zero exit on panic");
+
+  // 7a. -g debug mode
+  let dbgLl = pathJoin(tmp, "p87_pos_dbg.ll");
+  let dbgBin = exePath(tmp, "p87_pos_dbg");
+  let _ = runOkStdout("dbg_emit", sidra, ["-g", "-O2", "--no-cache", "-e", "-o", dbgLl, posSrc], None, InheritEnv);
+  verifyLlvmIrOrFail(dbgLl);
+  linkLlvmIr(["-g", "-O2"], dbgLl, dbgBin);
+  let (dbgVal, _) = splitBefore(runOkStdout("dbg_run", dbgBin, Nil, None, InheritEnv), "||");
+  assertEqCmdSubst("p87_debug_mode", valO2, dbgVal);
+
+  // 7b. SIDRA_JOBS=4 Multi-CGU
+  let mcgu = pathJoin(tmp, "mcgu");
+  let _ = mkdirAll(pathJoin(mcgu, "src"));
+  writeFileOrFail(pathJoin(mcgu, "sidra.toml"), "name = \"p87_mcgu\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+  writeFileOrFail(pathJoin(mcgu, "src/main.sdr"), readFileOrFail(posSrc));
+  let mcguApp = exePath(mcgu, "app");
+  let _ = runOkStdout(
+    "mcgu_build", sidra, ["build", "-O2", "--runtime", rt, "-o", mcguApp], Some(mcgu),
+    OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", pathJoin(mcgu, "cache"))])
+  );
+  assertEqCmdSubst("p87_multicgu_jobs4", rawO2, runOkStdout("mcgu_run", mcguApp, Nil, None, InheritEnv));
+
+  // 7c. Cross-backend parity: JS & WasmGC
+  let crossSrc = pathJoin(tmp, "p87_cross.sdr");
+  let crossBin = exePath(tmp, "p87_cross_native");
+  writeFileOrFail(
+    crossSrc,
+    "use std.str.intToStr\n"
+    + "data BigState { bsA: Int, bsB: Int, bsC: Int, bsD: Int, bsE: Int, bsF: Int, bsG: Int, bsH: Int, bsTag: String }\n"
+    + "data Expr { Lit(Int, Int, Int), Add(Expr, Expr, Int), Mul(Expr, Expr, Int) }\n"
+    + "def listMapInc(xs: List Int): List Int = match xs { Nil -> Nil, Cons(h, t) -> Cons(h + 1, listMapInc(t)) }\n"
+    + "def main(): Void = {\n"
+    + "    let e0 = Add(Lit(1, 2, 3), Lit(4, 5, 6), 10);\n"
+    + "    let e1 = match e0 { Add(l, r, k) -> Mul(r, l, k + 1), other -> other };\n"
+    + "    let e2 = match e1 { Mul(l, r, k) -> Add(r, l, k + 2), other -> other };\n"
+    + "    let s1 = match e2 { Add(Lit(a, _, _), Lit(b, _, _), k) -> intToStr(a) + \":\" + intToStr(b) + \":\" + intToStr(k), _ -> \"bad\" };\n"
+    + "    let mapped = listMapInc([10, 20, 30]);\n"
+    + "    let s2 = match mapped { Cons(a, Cons(b, Cons(c, Nil))) -> intToStr(a) + \",\" + intToStr(b) + \",\" + intToStr(c), _ -> \"bad\" };\n"
+    + "    let st = for (st = BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"x\" }, i = 0) {\n"
+    + "        if (i < 50) { let cur = st; continue(BigState { bsA: cur.bsB + 1, bsB: cur.bsA + 2, bsC: cur.bsC + 1, bsD: cur.bsD, bsE: cur.bsE, bsF: cur.bsF, bsG: cur.bsG, bsH: cur.bsH, bsTag: \"y\" }, i + 1) } else st\n"
+    + "    };\n"
+    + "    printLn(s1 + \"|\" + s2 + \"|\" + intToStr(st.bsA) + \":\" + intToStr(st.bsB) + \":\" + intToStr(st.bsC) + \":\" + st.bsTag)\n}\n"
+  );
+  let _ = runOkStdout("cross_build", sidra, ["-O2", "--no-cache", "--runtime", rt, "-o", crossBin, crossSrc], None, InheritEnv);
+  let crossNat = runOkStdout("cross_run", crossBin, Nil, None, InheritEnv);
+  assertEqCmdSubst("p87_cross_native", "1:4:13|11,21,31|76:77:53:y", crossNat);
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let js = pathJoin(tmp, "p87_cross.mjs");
+      let wgc = pathJoin(tmp, "p87_cross_wgc.wasm");
+      let wgcMjs = pathJoin(tmp, "p87_cross_wgc.mjs");
+      let _ = runOkStdout("cross_js_b", sidra, ["-O2", "--target", "js", "-o", js, crossSrc], None, InheritEnv);
+      assertEqCmdSubst("p87_cross_js", crossNat, runOkStdout("cross_js_r", nodeBin, [js], None, InheritEnv));
+      let _ = runOkStdout("cross_wgc_b", sidra, ["-O2", "--target", "wasm-gc", "-o", wgc, crossSrc], None, InheritEnv);
+      assertEqCmdSubst("p87_cross_wasmgc", crossNat, runOkStdout("cross_wgc_r", nodeBin, [wgcMjs], None, InheritEnv))
+    },
+    None -> (),
+  };
+
+  // 7d. --freestanding
+  let freeSrc = pathJoin(tmp, "p87_free.sdr");
+  let freeLl = pathJoin(tmp, "p87_free.ll");
+  writeFileOrFail(freeSrc, "extern data FsNode { fnA: Int, fnB: Int }\npub def sumNode(p: Ptr): Int = { let c: Cell FsNode = __rtPtrToCell(p); @c.fnA + @c.fnB }\n");
+  let _ = runOkStdout("free_emit", sidra, ["--freestanding", "--no-project", "-e", "-o", freeLl, freeSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_free_ll", freeLl);
+
+  // 7e. Shadowed cellNew/cellGet/cellSet
+  let shSrc = pathJoin(tmp, "p87_shadow.sdr");
+  let shLl = pathJoin(tmp, "p87_shadow.ll");
+  let shBin = exePath(tmp, "p87_shadow");
+  writeFileOrFail(
+    shSrc,
+    "use std.str.intToStr\n"
+    + "data BigBox { a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, tag: String }\n"
+    + "def gLastWrite: Cell (Option BigBox) = cell None\n"
+    + "def cellNew(x: BigBox): Cell BigBox = { gLastWrite <- Some(x); cell x }\n"
+    + "def cellGet(c: Cell BigBox): BigBox = @c\n"
+    + "def cellSet(c: Cell BigBox, v: BigBox): Void = { gLastWrite <- Some(v); c <- v }\n"
+    + "def main(): Void = {\n"
+    + "    let c = cellNew(BigBox { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: \"init\" });\n"
+    + "    let snap = cellGet(c);\n"
+    + "    cellSet(c, BigBox { a: 99, b: 98, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, tag: \"next\" });\n"
+    + "    let saved = match @gLastWrite { Some(v) -> intToStr(v.a) + \":\" + v.tag, None -> \"none\" };\n"
+    + "    let cur = cellGet(c);\n"
+    + "    printLn(intToStr(snap.a) + \":\" + snap.tag + \"|\" + intToStr(cur.a) + \":\" + cur.tag + \"|\" + saved)\n}\n"
+  );
+  let _ = runOkStdout("sh_emit", sidra, ["-O2", "--no-cache", "-e", "-o", shLl, shSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_shadow_ll", shLl);
+  linkLlvmIr(["-O2"], shLl, shBin);
+  assertEqCmdSubst("p87_shadow_cell_builtins", "1:init|99:next|99:next", runOkStdout("sh_run", shBin, Nil, None, InheritEnv));
+
+  // 7g. 128-level deep nested if/match
+  let deepBody = cell "use std.str.intToStr\ndata BigState { bsA: Int, bsB: Int, bsC: Int, bsD: Int, bsE: Int, bsF: Int, bsG: Int, bsH: Int, bsTag: String }\ndef deepIf(k: Int, st0: BigState): Int = {\n";
+  for (i = 0) {
+    if (i < 128) {
+      let si = intToStr(i);
+      deepBody <- @deepBody
+        + f"let x{si} = if (((k + {si}) & 1) == 0) BigState {{ bsA: k + {si}, bsB: st0.bsB, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"a\" }} else BigState {{ bsA: k + {si} + 1, bsB: st0.bsB, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"b\" }};\n"
+        + f"let y{si} = match x{si} {{ BigState {{ bsA: a, bsB: b, bsC: c, bsD: d, bsE: e, bsF: f, bsG: g, bsH: h, bsTag: t }} -> BigState {{ bsA: a + 1, bsB: b, bsC: c, bsD: d, bsE: e, bsF: f, bsG: g, bsH: h, bsTag: t }} }};\n"
+        + f"if (((k ^ {si}) & 1) == 0) {{\n";
+      continue(i + 1)
+    }
+  };
+  deepBody <- @deepBody + "y127.bsA\n";
+  for (j = 127) {
+    if (j >= 0) {
+      let sj = intToStr(j);
+      deepBody <- @deepBody + f"}} else {{ y{sj}.bsA + {sj} }}\n";
+      continue(j - 1)
+    }
+  };
+  deepBody <- @deepBody + "}\ndef main(): Void = { let s = BigState { bsA: 1, bsB: 2, bsC: 3, bsD: 4, bsE: 5, bsF: 6, bsG: 7, bsH: 8, bsTag: \"z\" }; printLn(intToStr(deepIf(0, s)) + \"|\" + intToStr(deepIf(1, s))) }\n";
+  let deepSrc = pathJoin(tmp, "p87_deep_if.sdr");
+  let deepLl = pathJoin(tmp, "p87_deep_if.ll");
+  let deepO2 = exePath(tmp, "p87_deep_if");
+  let deepO0 = exePath(tmp, "p87_deep_if_o0");
+  writeFileOrFail(deepSrc, @deepBody);
+  let _ = runOkStdout("deep_emit", sidra, ["-O2", "--no-cache", "-e", "-o", deepLl, deepSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_deep_if_ll", deepLl);
+  linkLlvmIr(["-O2"], deepLl, deepO2);
+  let _ = runOkStdout("deep_build_o0", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", deepO0, deepSrc], None, InheritEnv);
+  assertEqCmdSubst("p87_deep_if_parity", runOkStdout("deep_run_o0", deepO0, Nil, None, InheritEnv), runOkStdout("deep_run_o2", deepO2, Nil, None, InheritEnv))
+}
+
+def runDescTableAndNestedBudget(sidra: String, tvBin: String, tmp: String): Void / TestFail = {
+  // 7h. Descriptor table fixedBytes AB vs BA
+  let abSrc = pathJoin(tmp, "p87_desc_ab.sdr");
+  let baSrc = pathJoin(tmp, "p87_desc_ba.sdr");
+  writeFileOrFail(
+    abSrc,
+    "use std.str.intToStr\n"
+    + "data AA { AZ, A1(Int), A2(String, Int, Int, Int, Int, Int, Int, Int, Int) }\n"
+    + "data BB { BZ, B1(Int), B2(String, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) }\n"
+    + "pub def mk1(s: String): AA = A2(s, 1, 2, 3, 4, 5, 6, 7, 8)\n"
+    + "pub def mk2(s: String): BB = B2(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\n"
+    + "pub def lenA(x: AA): Int = match x { AZ -> 0, A1(n) -> n, A2(s, _, _, _, _, _, _, _, _) -> strLen(s) }\n"
+    + "pub def lenB(x: BB): Int = match x { BZ -> 0, B1(n) -> n, B2(s, _, _, _, _, _, _, _, _, _, _) -> strLen(s) }\n"
+    + "def main(): Void = { let a = mk1(intToStr(99)); let b = mk2(intToStr(17)); printLn(intToStr(lenA(a) + lenB(b))) }\n"
+  );
+  writeFileOrFail(
+    baSrc,
+    "use std.str.intToStr\n"
+    + "data BB { BZ, B1(Int), B2(String, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int) }\n"
+    + "data AA { AZ, A1(Int), A2(String, Int, Int, Int, Int, Int, Int, Int, Int) }\n"
+    + "pub def mk1(s: String): BB = B2(s, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)\n"
+    + "pub def mk2(s: String): AA = A2(s, 1, 2, 3, 4, 5, 6, 7, 8)\n"
+    + "pub def lenA(x: AA): Int = match x { AZ -> 0, A1(n) -> n, A2(s, _, _, _, _, _, _, _, _) -> strLen(s) }\n"
+    + "pub def lenB(x: BB): Int = match x { BZ -> 0, B1(n) -> n, B2(s, _, _, _, _, _, _, _, _, _, _) -> strLen(s) }\n"
+    + "def main(): Void = { let b = mk1(intToStr(17)); let a = mk2(intToStr(99)); printLn(intToStr(lenA(a) + lenB(b))) }\n"
+  );
+  for (tag, src, fnA, fnB, expectALess) in [("AB", abSrc, "mk1", "mk2", true), ("BA", baSrc, "mk2", "mk1", false)] {
+    let ll = pathJoin(tmp, "p87_desc_" + tag + ".ll");
+    let bin = exePath(tmp, "p87_desc_" + tag);
+    let _ = runOkStdout("desc_emit_" + tag, sidra, ["--no-project", "--no-cache", "-O2", "-e", "-o", ll, src], None, InheritEnv);
+    verifyRcIr(tvBin, "p87_desc_" + tag, ll);
+    linkLlvmIr(["-O2"], ll, bin);
+    assertEqCmdSubst("p87_desc_run_" + tag, "4", runOkStdout("desc_run_" + tag, bin, Nil, None, InheritEnv));
+    let ir = readFileOrFail(ll);
+    let entries = parseDescTableEntries(ir);
+    let idA = descIdOfFn(ir, fnA);
+    let idB = descIdOfFn(ir, fnB);
+    assertTrue("desc_distinct_" + tag, idA != idB, f"{tag}: AA and BB must not share descriptor id ({idA})");
+    if (expectALess) assertTrue("desc_order_AB", idA < idB, f"AB: expected idA < idB ({idA}, {idB})")
+    else assertTrue("desc_order_BA", idB < idA, f"BA: expected idB < idA ({idA}, {idB})");
+    let (da, va, fba) = listGetEntry(entries, idA - 16);
+    let (db, vb, fbb) = listGetEntry(entries, idB - 16);
+    assertEqInt("desc_fixed_AA_" + tag, 80, fba);
+    assertEqInt("desc_fixed_BB_" + tag, 96, fbb);
+    assertEqExact("desc_shared_drop_" + tag, da, db);
+    assertEqExact("desc_shared_visit_" + tag, va, vb)
+  };
+
+  // 7i. Nested tuple child-drop budget & cyclic loop allocation
+  let nbSrc = pathJoin(tmp, "p87_nested_budget.sdr");
+  let nbLl = pathJoin(tmp, "p87_nested_budget.ll");
+  let nbBin = exePath(tmp, "p87_nested_budget");
+  writeFileOrFail(
+    nbSrc,
+    "use std.option.{Option, Some, None}\nuse std.str.intToStr\n"
+    + "data FourTup { F0, F1(Int), F2((String, String, String, String), Int, Int) }\n"
+    + "data FiveTup { V0, V1(Int), V2((String, String, String, String, String), Int, Int) }\n"
+    + "data CycNode { CNil, CLink(Cell (Option CycNode), Int) }\n"
+    + "pub def mkFour(s: String): FourTup = F2((s, s, s, s), 1, 2)\n"
+    + "pub def mkFive(s: String): FiveTup = V2((s, s, s, s, s), 1, 2)\n"
+    + "pub def mkCycLoop(n: Int): Int = {\n"
+    + "    for (i = 0, acc = 0) {\n"
+    + "        if (i < n) { let c = cell None; let nd = CLink(c, i); c <- Some(nd); c <- None; continue(i + 1, acc + 1) } else acc\n"
+    + "    }\n}\n"
+    + "def main(): Void = {\n"
+    + "    let a = mkFour(intToStr(1)); let b = mkFive(intToStr(2)); let c = mkCycLoop(5);\n"
+    + "    let r = match (a, b) { (F2((s1, _, _, _), _, _), V2((s2, _, _, _, _), _, _)) -> strLen(s1) + strLen(s2) + c, _ -> 0 };\n"
+    + "    printLn(intToStr(r))\n}\n"
+  );
+  let _ = runOkStdout("nb_emit", sidra, ["--no-project", "--no-cache", "-O2", "-e", "-o", nbLl, nbSrc], None, InheritEnv);
+  verifyRcIr(tvBin, "p87_nested_budget_ll", nbLl);
+  linkLlvmIr(["-O2"], nbLl, nbBin);
+  assertEqCmdSubst("p87_nested_budget_run", "7", runOkStdout("nb_run", nbBin, Nil, None, InheritEnv));
+
+  let nbIr = readFileOrFail(nbLl);
+  let nbEntries = parseDescTableEntries(nbIr);
+  let (d4, _, _) = listGetEntry(nbEntries, descIdOfFn(nbIr, "mkFour") - 16);
+  let (d5, _, _) = listGetEntry(nbEntries, descIdOfFn(nbIr, "mkFive") - 16);
+  let drop4 = requireLlvmFnExact(nbIr, d4);
+  let drop5 = requireLlvmFnExact(nbIr, d5);
+  assertEqInt("four_tup_inl_drops", 4, countInlineChildDrops(drop4));
+  assertEqInt("five_tup_inl_drops", 0, countInlineChildDrops(drop5));
+
+  let cycFn = requireLlvmFn(nbIr, "mkCycLoop");
+  let cycSites = cell 0;
+  for raw in strSplitChar(stripCrBytes(cycFn), '\n') {
+    if (strContains(raw, "call ptr @__sdr_rc_alloc_fast(")) {
+      match parseLastIntArgBeforeParen(raw) {
+        Some(hdr) if (((hdr >> 41) & 1) == 1) -> {
+          cycSites <- @cycSites + 1;
+          assertTrue("cyc_alloc_noinline", strContains(raw, "noinline") || strContains(raw, "#1"), "cyclic loop alloc must outline via noinline: " + raw)
+        },
+        _ -> (),
+      }
+    }
+  };
+  assertTrue("cyc_alloc_sites", @cycSites >= 1, "expected cyclic alloc site in mkCycLoop")
+}
+
+def test_p8_7_adt_reuse(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p8_7_adt_reuse", tmp -> {
+    let tvBin = exePath(tmp, "ir_stack_verify");
+    let _ = runOkStdout(
+      "build_ir_stack_verify", sidra,
+      ["build", "-O2", "--no-cache", "--src-root", "tools", "--runtime", rt, "-o", tvBin, "tools/ir_stack_verify.sdr"],
+      None, InheritEnv
+    );
+    let (posSrc, valO2, rawO2) = runPosAndIrChecks(sidra, rt, tvBin, tmp);
+    runTrmcEffAbortAndMt(sidra, rt, tvBin, tmp);
+    runAdversarialAndMatrix(sidra, rt, tvBin, tmp, posSrc, valO2, rawO2);
+    runDescTableAndNestedBudget(sidra, tvBin, tmp)
+  })
+}

@@ -1,0 +1,1392 @@
+// Migrated from tests/wasmgc_size_wave3.sh (Wave 5F).
+// End-to-end regression suite for WasmGC Size Optimization Wave 3 + Wave 4:
+//   1. GC reference type erasure & canonical structural heap types (slots 0..6, unique func sigs,
+//      no duplicate local type runs, compact type section, declaration-order independence)
+//   2. Cross-type isomorphic function merging (Dedup v2) across polymorphic containers
+//   3. Host interop with `MutArray String`, user shadowing, `SIDRA_JOBS=1` vs `4`, cache determinism
+//   4. Export identity preservation & O(N) export bucket scaling (`verify_slots == 0`)
+//   5. Wave 4 locals, self-recursive closure env back-patch, >128 ULEB locals, 0 dead local.tee/set
+
+use std.option.{Option, Some, None}
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesGet, bytesPushByte, bytesToString, bytesSliceToString}
+use std.list.{listRev, listAppend}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith, parseInt}
+use sys.fs.{mkdirAll, readFileBytes}
+use sys.proc.{InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, findTool,
+  withTempDir, writeFileOrFail, runCmd, findSubstr, splitWs,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertTrue,
+}
+
+// ===========================================================================
+// Pure-Sidra Wasm Binary Parser (Type, Function, Export, Code sections)
+// ===========================================================================
+
+data ValType {
+  VtSimple(Int),
+  VtRef(Int, Int),
+} : Eq
+
+data FieldType {
+  FieldType(ValType, Int),
+} : Eq
+
+data FuncSig {
+  FuncSig(List ValType, List ValType),
+} : Eq
+
+data TypeDef {
+  TdArray(Bool, List Int, FieldType),
+  TdStruct(Bool, List Int, List FieldType),
+  TdFunc(Bool, List Int, FuncSig),
+} : Eq
+
+data WasmSec {
+  WasmSec(Int, Bytes),
+}
+
+def sliceBytes(buf: Bytes, start: Int, endIdx: Int): Bytes = {
+  let out = bytesNew();
+  for (i = start) {
+    if (i < endIdx) {
+      bytesPushByte(out, bytesGet(buf, i));
+      continue(i + 1)
+    }
+  };
+  out
+}
+
+def bytesEqual(a: Bytes, b: Bytes): Bool = {
+  let na = bytesLen(a);
+  if (na != bytesLen(b)) false
+  else for (i = 0) {
+    if (i >= na) true
+    else if (bytesGet(a, i) != bytesGet(b, i)) false
+    else continue(i + 1)
+  }
+}
+
+def readUleb(buf: Bytes, pos: Int): (Int, Int) / TestFail =
+  for (p = pos, v = 0, sh = 0) {
+    if (p >= bytesLen(buf)) failTest("wasm: truncated ULEB128");
+    let b = bytesGet(buf, p);
+    let nv = v | ((b & 0x7F) << sh);
+    if ((b & 0x80) == 0) (nv, p + 1)
+    else continue(p + 1, nv, sh + 7)
+  }
+
+def readSleb(buf: Bytes, pos: Int): (Int, Int) / TestFail =
+  for (p = pos, v = 0, sh = 0) {
+    if (p >= bytesLen(buf)) failTest("wasm: truncated SLEB128");
+    let b = bytesGet(buf, p);
+    let nv = v | ((b & 0x7F) << sh);
+    let nsh = sh + 7;
+    if ((b & 0x80) == 0) {
+      let signed = if ((b & 0x40) != 0 && nsh < 64) nv | (-(1 << nsh)) else nv;
+      (signed, p + 1)
+    } else continue(p + 1, nv, nsh)
+  }
+
+def readValType(buf: Bytes, pos: Int): (ValType, Int) / TestFail = {
+  if (pos >= bytesLen(buf)) failTest("wasm: truncated valtype");
+  let b = bytesGet(buf, pos);
+  if (b == 0x63 || b == 0x64) {
+    let (idx, np) = readSleb(buf, pos + 1);
+    (VtRef(b, idx), np)
+  } else (VtSimple(b), pos + 1)
+}
+
+def readStorageType(buf: Bytes, pos: Int): (ValType, Int) / TestFail = {
+  if (pos >= bytesLen(buf)) failTest("wasm: truncated storagetype");
+  let b = bytesGet(buf, pos);
+  if (b == 0x78 || b == 0x77) (VtSimple(b), pos + 1)
+  else readValType(buf, pos)
+}
+
+def readTypeDef(buf: Bytes, pos: Int): (TypeDef, Int) / TestFail = {
+  let tag0 = bytesGet(buf, pos);
+  let (isFinal, supers, p1) = if (tag0 == 0x4F || tag0 == 0x50) {
+    let (nsup, pSup0) = readUleb(buf, pos + 1);
+    let (sRev, pSupEnd) = for (k = 0, p = pSup0, acc = Nil) {
+      if (k < nsup) {
+        let (sidx, np) = readUleb(buf, p);
+        continue(k + 1, np, Cons(sidx, acc))
+      } else (acc, p)
+    };
+    (tag0 == 0x4F, listRev(sRev), pSupEnd)
+  } else (true, Nil, pos);
+  let tag = bytesGet(buf, p1);
+  let p2 = p1 + 1;
+  if (tag == 0x5E) {
+    let (st, p3) = readStorageType(buf, p2);
+    let mut = bytesGet(buf, p3);
+    (TdArray(isFinal, supers, FieldType(st, mut)), p3 + 1)
+  } else if (tag == 0x5F) {
+    let (nf, p3) = readUleb(buf, p2);
+    let (fRev, p4) = for (k = 0, p = p3, acc = Nil) {
+      if (k < nf) {
+        let (st, np) = readStorageType(buf, p);
+        let mut = bytesGet(buf, np);
+        continue(k + 1, np + 1, Cons(FieldType(st, mut), acc))
+      } else (acc, p)
+    };
+    (TdStruct(isFinal, supers, listRev(fRev)), p4)
+  } else if (tag == 0x60) {
+    let (np, p3) = readUleb(buf, p2);
+    let (paramsRev, p4) = for (k = 0, p = p3, acc = Nil) {
+      if (k < np) {
+        let (vt, nextP) = readValType(buf, p);
+        continue(k + 1, nextP, Cons(vt, acc))
+      } else (acc, p)
+    };
+    let (nr, p5) = readUleb(buf, p4);
+    let (retsRev, p6) = for (k = 0, p = p5, acc = Nil) {
+      if (k < nr) {
+        let (vt, nextP) = readValType(buf, p);
+        continue(k + 1, nextP, Cons(vt, acc))
+      } else (acc, p)
+    };
+    (TdFunc(isFinal, supers, FuncSig(listRev(paramsRev), listRev(retsRev))), p6)
+  } else failTest(f"wasm: unexpected type tag {tag}")
+}
+
+def skipBlockType(buf: Bytes, pos: Int): Int / TestFail = {
+  let t = bytesGet(buf, pos);
+  if (t == 0x40 || t == 0x7F || t == 0x7E || t == 0x7D || t == 0x7C || t == 0x7B || t == 0x6C || t == 0x6E) {
+    pos + 1
+  } else if (t == 0x63 || t == 0x64) {
+    let (_, np) = readSleb(buf, pos + 1);
+    np
+  } else {
+    let (_, np) = readSleb(buf, pos);
+    np
+  }
+}
+
+def readWasmFile(path: String): Bytes / TestFail =
+  match readFileBytes(path) {
+    Ok(bs) -> bs,
+    Err(e) -> failTest("readFileBytes failed for " + path + ": " + e),
+  }
+
+def parseWasmSections(bytes: Bytes): List WasmSec / TestFail = {
+  let n = bytesLen(bytes);
+  if (n < 8) failTest("wasm: file too short (< 8 bytes)");
+  let outRev: Cell (List WasmSec) = cell Nil;
+  for (pos = 8) {
+    if (pos < n) {
+      let sid = bytesGet(bytes, pos);
+      let (slen, p1) = readUleb(bytes, pos + 1);
+      if (p1 + slen > n) failTest(f"wasm: section {sid} overflows file");
+      outRev <- Cons(WasmSec(sid, sliceBytes(bytes, p1, p1 + slen)), @outRev);
+      continue(p1 + slen)
+    }
+  };
+  listRev(@outRev)
+}
+
+def findWasmSec(secs: List WasmSec, targetId: Int): Option Bytes = match secs {
+  Nil -> None,
+  Cons(WasmSec(sid, bs), rest) -> if (sid == targetId) Some(bs) else findWasmSec(rest, targetId),
+}
+
+def nthType(xs: List TypeDef, idx: Int): Option TypeDef = match xs {
+  Nil -> None,
+  Cons(x, rest) -> if (idx == 0) Some(x) else nthType(rest, idx - 1),
+}
+
+def valTypeIn(xs: List ValType, target: ValType): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else valTypeIn(rest, target),
+}
+
+def funcSigIn(xs: List FuncSig, target: FuncSig): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else funcSigIn(rest, target),
+}
+
+def listLenGeneric(xs: List a): Int =
+  for (cur = xs, n = 0) {
+    match cur { Nil -> n, Cons(_, rest) -> continue(rest, n + 1) }
+  }
+
+def checkWave3WasmInvariants(path: String): (Int, Int) / TestFail = {
+  let secs = parseWasmSections(readWasmFile(path));
+  let ts = match findWasmSec(secs, 1) { Some(b) -> b, None -> failTest(path + ": missing type section") };
+  let (ng, p0) = readUleb(ts, 0);
+  assertEqInt(path + "_rec_groups", 1, ng);
+  assertEqInt(path + "_rec_tag", 0x4E, bytesGet(ts, p0));
+  let (nt, p1) = readUleb(ts, p0 + 1);
+  assertTrue(path + "_core_types_count", nt >= 7, f"expected >= 7 core types, got {nt}");
+  let (typesRev, pEnd) = for (k = 0, p = p1, acc = Nil) {
+    if (k < nt) {
+      let (td, np) = readTypeDef(ts, p);
+      continue(k + 1, np, Cons(td, acc))
+    } else (acc, p)
+  };
+  assertEqInt(path + "_type_sec_end", bytesLen(ts), pEnd);
+  let types = listRev(typesRev);
+  let want0 = TdArray(true, Nil, FieldType(VtSimple(0x78), 1));
+  let want1 = TdStruct(true, Nil, [FieldType(VtRef(0x63, 0), 1), FieldType(VtSimple(0x7F), 1)]);
+  let want2 = TdStruct(true, Nil, [FieldType(VtSimple(0x7E), 1)]);
+  let want3 = TdArray(true, Nil, FieldType(VtSimple(0x7E), 1));
+  let want4 = TdStruct(false, Nil, [FieldType(VtSimple(0x7F), 0)]);
+  let want5 = TdStruct(true, Nil, [FieldType(VtSimple(0x6E), 1)]);
+  let want6 = TdArray(true, Nil, FieldType(VtSimple(0x6E), 1));
+  assertTrue(path + "_slot0", nthType(types, 0) == Some(want0), "slot 0 (String) mismatch");
+  assertTrue(path + "_slot1", nthType(types, 1) == Some(want1), "slot 1 (Ptr) mismatch");
+  assertTrue(path + "_slot2", nthType(types, 2) == Some(want2), "slot 2 (CellI64) mismatch");
+  assertTrue(path + "_slot3", nthType(types, 3) == Some(want3), "slot 3 (ArrI64) mismatch");
+  assertTrue(path + "_slot4", nthType(types, 4) == Some(want4), "slot 4 (AdtBase) mismatch");
+  assertTrue(path + "_slot5", nthType(types, 5) == Some(want5), "slot 5 (CellAny) mismatch");
+  assertTrue(path + "_slot6", nthType(types, 6) == Some(want6), "slot 6 (ArrAny) mismatch");
+  // Ensure func signatures are unique
+  let seenSigs: Cell (List FuncSig) = cell Nil;
+  for td in types {
+    match td {
+      TdFunc(_, _, sig) -> {
+        assertTrue(path + "_uniq_func_sig", !funcSigIn(@seenSigs, sig), "duplicate func signature in type section");
+        seenSigs <- Cons(sig, @seenSigs)
+      },
+      _ -> (),
+    }
+  };
+  // Check code section: no duplicate local type runs
+  let cs = match findWasmSec(secs, 10) { Some(b) -> b, None -> failTest(path + ": missing code section") };
+  let (nf, cp0) = readUleb(cs, 0);
+  for (fi = 0, cp = cp0) {
+    if (fi < nf) {
+      let (blen, bp0) = readUleb(cs, cp);
+      let (nloc, bp1) = readUleb(cs, bp0);
+      let seenVt: Cell (List ValType) = cell Nil;
+      for (li = 0, bp = bp1) {
+        if (li < nloc) {
+          let (_, bpAfterCnt) = readUleb(cs, bp);
+          let (vt, bpNext) = readValType(cs, bpAfterCnt);
+          assertTrue(path + "_dup_local_vt", !valTypeIn(@seenVt, vt), f"fn {fi} duplicate local run");
+          seenVt <- Cons(vt, @seenVt);
+          continue(li + 1, bpNext)
+        }
+      };
+      continue(fi + 1, bp0 + blen)
+    }
+  };
+  (nt, nf)
+}
+
+def parseExportFuncs(path: String): List (String, Int) / TestFail = {
+  let secs = parseWasmSections(readWasmFile(path));
+  let es = match findWasmSec(secs, 7) { Some(b) -> b, None -> failTest(path + ": missing export section") };
+  let (ne, p0) = readUleb(es, 0);
+  let outRev: Cell (List (String, Int)) = cell Nil;
+  for (k = 0, p = p0) {
+    if (k < ne) {
+      let (nlen, p1) = readUleb(es, p);
+      let nm = bytesSliceToString(es, p1, nlen);
+      let p2 = p1 + nlen;
+      let kind = bytesGet(es, p2);
+      let (idx, p3) = readUleb(es, p2 + 1);
+      if (kind == 0) outRev <- Cons((nm, idx), @outRev);
+      continue(k + 1, p3)
+    }
+  };
+  listRev(@outRev)
+}
+
+def lookupExport(exps: List (String, Int), name: String): Option Int = match exps {
+  Nil -> None,
+  Cons((nm, idx), rest) -> if (nm == name) Some(idx) else lookupExport(rest, name),
+}
+
+def intInList(xs: List Int, target: Int): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else intInList(rest, target),
+}
+
+def incIntMap(tbl: List (Int, Int), key: Int): List (Int, Int) = match tbl {
+  Nil -> [(key, 1)],
+  Cons((k, v), rest) -> if (k == key) Cons((k, v + 1), rest) else Cons((k, v), incIntMap(rest, key)),
+}
+
+def lookupIntMap(tbl: List (Int, Int), key: Int): Int = match tbl {
+  Nil -> 0,
+  Cons((k, v), rest) -> if (k == key) v else lookupIntMap(rest, key),
+}
+
+def nthInt(xs: List Int, idx: Int): Int / TestFail = match xs {
+  Nil -> failTest("wasm: function type index out of range"),
+  Cons(x, rest) -> if (idx == 0) x else nthInt(rest, idx - 1),
+}
+
+def checkWave4Bytecode(path: String): Void / TestFail = {
+  let secs = parseWasmSections(readWasmFile(path));
+  let typeParamsRev: Cell (List Int) = cell Nil;
+  match findWasmSec(secs, 1) {
+    None -> (),
+    Some(ts) -> {
+      let (ng, q0) = readUleb(ts, 0);
+      for (gi = 0, q = q0) {
+        if (gi < ng) {
+          if (bytesGet(ts, q) == 0x4E) {
+            let (nc, q1) = readUleb(ts, q + 1);
+            let qEnd = for (ci = 0, qc = q1) {
+              if (ci < nc) {
+                let (td, qn) = readTypeDef(ts, qc);
+                let np = match td { TdFunc(_, _, FuncSig(ps, _)) -> listLenGeneric(ps), _ -> -1 };
+                typeParamsRev <- Cons(np, @typeParamsRev);
+                continue(ci + 1, qn)
+              } else qc
+            };
+            continue(gi + 1, qEnd)
+          } else {
+            let (td, qn) = readTypeDef(ts, q);
+            let np = match td { TdFunc(_, _, FuncSig(ps, _)) -> listLenGeneric(ps), _ -> -1 };
+            typeParamsRev <- Cons(np, @typeParamsRev);
+            continue(gi + 1, qn)
+          }
+        }
+      }
+    },
+  };
+  let typeParams = listRev(@typeParamsRev);
+  let fnTidxsRev: Cell (List Int) = cell Nil;
+  match findWasmSec(secs, 3) {
+    None -> (),
+    Some(fs) -> {
+      let (nf, q0) = readUleb(fs, 0);
+      for (i = 0, q = q0) {
+        if (i < nf) {
+          let (ti, qn) = readUleb(fs, q);
+          fnTidxsRev <- Cons(ti, @fnTidxsRev);
+          continue(i + 1, qn)
+        }
+      }
+    },
+  };
+  let fnTidxs = listRev(@fnTidxsRev);
+  let code = match findWasmSec(secs, 10) { Some(b) -> b, None -> failTest(path + ": missing code section") };
+  let (nf, q0) = readUleb(code, 0);
+  assertEqInt("wave4_fn_count", listLenGeneric(fnTidxs), nf);
+  let deadTees = cell 0;
+  let deadSets = cell 0;
+  let maxExtra = cell 0;
+  let structSetsNonCell = cell 0;
+  for (fi = 0, q = q0) {
+    if (fi < nf) {
+      let nparams = nthInt(typeParams, nthInt(fnTidxs, fi));
+      let (fsz, bp0) = readUleb(code, q);
+      let endOff = bp0 + fsz;
+      let (nloc, bp1) = readUleb(code, bp0);
+      let (extraCnt, bpBody) = for (li = 0, bp = bp1, acc = 0) {
+        if (li < nloc) {
+          let (c, b1) = readUleb(code, bp);
+          let (_, b2) = readValType(code, b1);
+          continue(li + 1, b2, acc + c)
+        } else (acc, bp)
+      };
+      if (extraCnt > @maxExtra) maxExtra <- extraCnt;
+      let gets: Cell (List (Int, Int)) = cell Nil;
+      let sets: Cell (List (Int, Int)) = cell Nil;
+      let tees: Cell (List (Int, Int)) = cell Nil;
+      for (p = bpBody) {
+        if (p < endOff) {
+          let op = bytesGet(code, p);
+          let p1 = p + 1;
+          if (op == 0x02 || op == 0x03 || op == 0x04) {
+            continue(skipBlockType(code, p1))
+          } else if (op == 0x20) {
+            let (idx, np) = readUleb(code, p1);
+            gets <- incIntMap(@gets, idx);
+            continue(np)
+          } else if (op == 0x21) {
+            let (idx, np) = readUleb(code, p1);
+            sets <- incIntMap(@sets, idx);
+            continue(np)
+          } else if (op == 0x22) {
+            let (idx, np) = readUleb(code, p1);
+            tees <- incIntMap(@tees, idx);
+            continue(np)
+          } else if (op == 0x0C || op == 0x0D || op == 0x10 || op == 0x12 || op == 0x14 || op == 0x15 || op == 0x23 || op == 0x24 || op == 0xD2) {
+            let (_, np) = readUleb(code, p1);
+            continue(np)
+          } else if (op == 0x0E) {
+            let (nt, np0) = readUleb(code, p1);
+            let npEnd = for (k = 0, kp = np0) {
+              if (k < nt + 1) { let (_, kn) = readUleb(code, kp); continue(k + 1, kn) } else kp
+            };
+            continue(npEnd)
+          } else if (op == 0x11 || op == 0x13) {
+            let (_, np0) = readUleb(code, p1);
+            let (_, np1) = readUleb(code, np0);
+            continue(np1)
+          } else if (op == 0x1C) {
+            let (nt, np0) = readUleb(code, p1);
+            let npEnd = for (k = 0, kp = np0) {
+              if (k < nt) { let (_, kn) = readValType(code, kp); continue(k + 1, kn) } else kp
+            };
+            continue(npEnd)
+          } else if (op >= 0x28 && op <= 0x3E) {
+            let (_, np0) = readUleb(code, p1);
+            let (_, np1) = readUleb(code, np0);
+            continue(np1)
+          } else if (op == 0x3F || op == 0x40) {
+            let (_, np) = readUleb(code, p1);
+            continue(np)
+          } else if (op == 0x41 || op == 0x42) {
+            let (_, np) = readSleb(code, p1);
+            continue(np)
+          } else if (op == 0x43) {
+            continue(p1 + 4)
+          } else if (op == 0x44) {
+            continue(p1 + 8)
+          } else if (op == 0xD0) {
+            let (_, np) = readSleb(code, p1);
+            continue(np)
+          } else if (op == 0xD5 || op == 0xD6) {
+            let (_, np) = readUleb(code, p1);
+            continue(np)
+          } else if (op == 0xFB) {
+            let (sub, sp0) = readUleb(code, p1);
+            if (sub == 0 || sub == 1 || sub == 6 || sub == 7 || sub == 11 || sub == 12 || sub == 13 || sub == 14 || sub == 16) {
+              let (_, sp1) = readUleb(code, sp0);
+              continue(sp1)
+            } else if (sub == 2 || sub == 3 || sub == 4 || sub == 5 || sub == 8 || sub == 9 || sub == 10 || sub == 17) {
+              let (_, sp1) = readUleb(code, sp0);
+              let (fidx, sp2) = readUleb(code, sp1);
+              if (sub == 5 && fidx >= 1) structSetsNonCell <- @structSetsNonCell + 1;
+              continue(sp2)
+            } else if (sub == 20 || sub == 21 || sub == 22 || sub == 23) {
+              let (_, sp1) = readSleb(code, sp0);
+              continue(sp1)
+            } else if (sub == 24 || sub == 25) {
+              let (_, sp1) = readUleb(code, sp0 + 1);
+              let (_, sp2) = readSleb(code, sp1);
+              let (_, sp3) = readSleb(code, sp2);
+              continue(sp3)
+            } else continue(sp0)
+          } else if (op == 0xFC) {
+            let (sub, sp0) = readUleb(code, p1);
+            if (sub == 8 || sub == 10 || sub == 12 || sub == 14) {
+              let (_, sp1) = readUleb(code, sp0);
+              let (_, sp2) = readUleb(code, sp1);
+              continue(sp2)
+            } else if (sub == 9 || sub == 11 || sub == 13 || sub == 15 || sub == 16 || sub == 17) {
+              let (_, sp1) = readUleb(code, sp0);
+              continue(sp1)
+            } else continue(sp0)
+          } else if (op == 0xFD) {
+            let (sub, sp0) = readUleb(code, p1);
+            if (sub == 12 || sub == 13) continue(sp0 + 16)
+            else if ((sub >= 0 && sub <= 11) || sub == 92 || sub == 93) {
+              let (_, sp1) = readUleb(code, sp0);
+              let (_, sp2) = readUleb(code, sp1);
+              continue(sp2)
+            } else if (sub >= 21 && sub <= 34) continue(sp0 + 1)
+            else continue(sp0)
+          } else continue(p1)
+        }
+      };
+      for (loc, cnt) in @tees {
+        if (loc >= nparams && lookupIntMap(@gets, loc) == 0) deadTees <- @deadTees + cnt
+      };
+      for (loc, cnt) in @sets {
+        if (loc >= nparams && lookupIntMap(@gets, loc) == 0) deadSets <- @deadSets + cnt
+      };
+      continue(fi + 1, endOff)
+    }
+  };
+  assertEqInt("wave4_dead_tees", 0, @deadTees);
+  assertEqInt("wave4_dead_sets", 0, @deadSets);
+  assertTrue("wave4_struct_sets_non_cell", @structSetsNonCell >= 1, "expected >=1 self-recursive closure env struct.set at field >= 1");
+  assertTrue("wave4_max_extra_locals", @maxExtra >= 128, f"expected >=128 extra locals, got {@maxExtra}")
+}
+
+def parseDedupStatInt(logText: String, key: String): Int / TestFail = {
+  let pfx = key + "=";
+  let pl = strLen(pfx);
+  let found: Cell (Option Int) = cell None;
+  for tok in splitWs(logText) {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strStartsWith(tok, pfx)) {
+        match parseInt(strSlice(tok, pl, strLen(tok))) {
+          Ok(v) -> found <- Some(v),
+          Err(_) -> (),
+        }
+      }
+    }
+  };
+  match @found {
+    Some(v) -> v,
+    None -> failTest(f"missing dedup stat '{key}' in:\n{logText}"),
+  }
+}
+
+def requireNode(): Option String = findTool("node")
+
+def runNodeEval(label: String, nodeBin: String, js: String, args: List String): String / TestFail = {
+  let r = runCmd(nodeBin, listAppend(["-e", js], args), None, InheritEnv);
+  if (r.rc != 0) failTest(f"FAIL [{label}]: node exited rc={r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}");
+  r.stdout
+}
+
+def wave3PolyASource(): String =
+  "use std.option.{Option, Some, None}\n"
+  + "use std.result.{Result, Ok, Err}\n"
+  + "use std.control.{len, map, filter}\n"
+  + "use std.list.{listRev, listAppend}\n"
+  + "use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}\n"
+  + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+  + "use std.str.{intToStr}\n"
+  + "use sys.ffi.{allocBytes, setByte, sliceToString}\n"
+  + "\n"
+  + "data Color { Red, Green, Blue } : Eq\n"
+  + "\n"
+  + "data User { uId: Int, uName: String }\n"
+  + "data Item { iCode: Int, iLabel: String }\n"
+  + "data TagBox { tbTag: String, tbUser: User }\n"
+  + "data PairBox a b { PairBox(a, b) }\n"
+  + "\n"
+  + "// Mutually recursive ADTs\n"
+  + "data Expr {\n"
+  + "    ELit(Int),\n"
+  + "    EStr(String),\n"
+  + "    EStmt(Stmt, Expr),\n"
+  + "}\n"
+  + "\n"
+  + "data Stmt {\n"
+  + "    SNoop,\n"
+  + "    SLet(String, Expr),\n"
+  + "}\n"
+  + "\n"
+  + "// Heterogeneous 2-hole TRMC ADT\n"
+  + "data Path {\n"
+  + "    PEnd(String),\n"
+  + "    PLeft(String, Path),\n"
+  + "    PRight(Int, Path),\n"
+  + "}\n"
+  + "\n"
+  + "// Non-regular / nested container stress\n"
+  + "data Rose a { Rose(a, List (Rose a)) }\n"
+  + "\n"
+  + "def buildPath(n: Int): Path =\n"
+  + "    if (n <= 0) PEnd(\"end\")\n"
+  + "    else if ((n & 1) == 0) PLeft(\"L\", buildPath(n - 1))\n"
+  + "    else PRight(n, buildPath(n - 1))\n"
+  + "\n"
+  + "def pathScore(p: Path): Int = match p {\n"
+  + "    PEnd(s) -> strLen(s),\n"
+  + "    PLeft(s, rest) -> strLen(s) + pathScore(rest),\n"
+  + "    PRight(k, rest) -> k + pathScore(rest),\n"
+  + "}\n"
+  + "\n"
+  + "def evalExpr(e: Expr): Int = match e {\n"
+  + "    ELit(n) -> n,\n"
+  + "    EStr(s) -> strLen(s),\n"
+  + "    EStmt(st, next) -> {\n"
+  + "        let a = match st {\n"
+  + "            SNoop -> 0,\n"
+  + "            SLet(nm, rhs) -> strLen(nm) + evalExpr(rhs),\n"
+  + "        };\n"
+  + "        a + evalExpr(next)\n"
+  + "    },\n"
+  + "}\n"
+  + "\n"
+  + "def roseCount(r: Rose a): Int = match r {\n"
+  + "    Rose(_, kids) -> for (cur = kids, sum = 1) {\n"
+  + "        match cur {\n"
+  + "            Nil -> sum,\n"
+  + "            Cons(k, rest) -> continue(rest, sum + roseCount(k)),\n"
+  + "        }\n"
+  + "    },\n"
+  + "}\n"
+  + "\n"
+  + "// Higher-order closure combinators across multiple concrete GC-ref types\n"
+  + "def applyTwice(f: a -> a, x: a): a = f(f(x))\n"
+  + "def composeRef(f: b -> c, g: a -> b, x: a): c = f(g(x))\n"
+  + "def wrapOpt(x: a): Option a = Some(x)\n"
+  + "def unwrapOr(o: Option a, fallback: a): a = match o { Some(v) -> v, None -> fallback }\n"
+  + "def mapResult(r: Result a e, f: a -> b): Result b e = match r {\n"
+  + "    Ok(v) -> Ok(f(v)),\n"
+  + "    Err(err) -> Err(err),\n"
+  + "}\n"
+  + "\n"
+  + "def bumpUser(u: User): User = User { uId: u.uId + 1, uName: u.uName + \"!\" }\n"
+  + "def bumpItem(it: Item): Item = Item { iCode: it.iCode + 10, iLabel: it.iLabel + \"+\" }\n"
+  + "def userToItem(u: User): Item = Item { iCode: u.uId * 2, iLabel: u.uName }\n"
+  + "def itemToTag(it: Item): TagBox = TagBox { tbTag: it.iLabel, tbUser: User { uId: it.iCode, uName: it.iLabel } }\n"
+  + "\n"
+  + "// Recursive self-capturing closure with multiple captured GC refs\n"
+  + "def makeAccClosure(prefix: String, baseUser: User): Int -> String = {\n"
+  + "    let rec = (n: Int) ->\n"
+  + "        if (n <= 0) prefix + \":\" + baseUser.uName\n"
+  + "        else rec(n - 1) + \".\" + intToStr(n);\n"
+  + "    rec\n"
+  + "}\n"
+  + "\n"
+  + "// Multi-field access on single-struct parameters (exercises entry-hoisted param narrowing)\n"
+  + "def scoreUserMulti(u: User): Int =\n"
+  + "    u.uId + strLen(u.uName) + u.uId + strLen(u.uName) + u.uId\n"
+  + "\n"
+  + "def scoreItemMulti(it: Item): Int =\n"
+  + "    it.iCode + strLen(it.iLabel) + it.iCode + strLen(it.iLabel) + it.iCode\n"
+  + "\n"
+  + "pub def runWave3Suite(): String = {\n"
+  + "    // 1. Polymorphic List/Vec/Map/Option/Result across 5+ GC-ref types\n"
+  + "    let u1 = User { uId: 3, uName: \"ada\" };\n"
+  + "    let u2 = User { uId: 5, uName: \"bob\" };\n"
+  + "    let i1 = Item { iCode: 7, iLabel: \"pen\" };\n"
+  + "    let i2 = Item { iCode: 9, iLabel: \"cup\" };\n"
+  + "    let t1 = TagBox { tbTag: \"t1\", tbUser: u1 };\n"
+  + "    let t2 = TagBox { tbTag: \"t2\", tbUser: u2 };\n"
+  + "\n"
+  + "    let vs: Vec String = vecNew();\n"
+  + "    vecPush(vs, \"a\"); vecPush(vs, \"bb\"); vecPush(vs, \"ccc\");\n"
+  + "    let vu: Vec User = vecNew();\n"
+  + "    vecPush(vu, u1); vecPush(vu, u2);\n"
+  + "    let vi: Vec Item = vecNew();\n"
+  + "    vecPush(vi, i1); vecPush(vi, i2);\n"
+  + "    let vt: Vec TagBox = vecNew();\n"
+  + "    vecPush(vt, t1); vecPush(vt, t2);\n"
+  + "    let vp: Vec (PairBox User Item) = vecNew();\n"
+  + "    vecPush(vp, PairBox(u1, i1)); vecPush(vp, PairBox(u2, i2));\n"
+  + "    vecSet(vu, 0, bumpUser(vecGetOr(vu, 0, u2)));\n"
+  + "\n"
+  + "    let ls = Cons(\"x\", Cons(\"yy\", Cons(\"zzz\", Nil)));\n"
+  + "    let lu = Cons(u1, Cons(u2, Nil));\n"
+  + "    let li = Cons(i1, Cons(i2, Nil));\n"
+  + "    let lt = Cons(t1, Cons(t2, Nil));\n"
+  + "    let lLenSum = len(ls) + len(lu) + len(li) + len(lt);\n"
+  + "    let luRev = listRev(lu);\n"
+  + "    let liRev = listRev(li);\n"
+  + "    let luMapped = map(luRev, bumpUser);\n"
+  + "    let liMapped = map(liRev, bumpItem);\n"
+  + "    let luApp = listAppend(luMapped, lu);\n"
+  + "    let luFilt = filter(luApp, (u: User) -> u.uId >= 5);\n"
+  + "\n"
+  + "    let mu: Map String User = mapNew();\n"
+  + "    mapInsert(mu, \"k1\", u1);\n"
+  + "    mapInsert(mu, \"k2\", u2);\n"
+  + "    let mi: Map String Item = mapNew();\n"
+  + "    mapInsert(mi, \"k1\", i1);\n"
+  + "    mapInsert(mi, \"k2\", i2);\n"
+  + "    let mt: Map String TagBox = mapNew();\n"
+  + "    mapInsert(mt, \"k1\", t1);\n"
+  + "\n"
+  + "    let uGot = unwrapOr(mapGet(mu, \"k2\"), u1);\n"
+  + "    let iGot = unwrapOr(mapGet(mi, \"k1\"), i2);\n"
+  + "    let tGot = unwrapOr(mapGet(mt, \"k1\"), t2);\n"
+  + "\n"
+  + "    // 2. Nested Option / Result with identical payload shapes (Ok vs Err tag RTT disjointness!)\n"
+  + "    let rOk: Result User String = Ok(u1);\n"
+  + "    let rErr: Result User String = Err(\"boom\");\n"
+  + "    let rOk2 = mapResult(rOk, userToItem);\n"
+  + "    let rErr2 = mapResult(rErr, userToItem);\n"
+  + "    let resSum =\n"
+  + "        (match rOk2 { Ok(it) -> it.iCode, Err(s) -> -strLen(s) })\n"
+  + "        + (match rErr2 { Ok(it) -> it.iCode, Err(s) -> -strLen(s) });\n"
+  + "    let optNested: Option (Option (Result String User)) = wrapOpt(wrapOpt(Err(u2)));\n"
+  + "    let nestedScore = match optNested {\n"
+  + "        Some(Some(Err(u))) -> u.uId,\n"
+  + "        Some(Some(Ok(s))) -> strLen(s),\n"
+  + "        _ -> -99,\n"
+  + "    };\n"
+  + "\n"
+  + "    // 3. Closures & higher-order call_ref across distinct concrete GC types\n"
+  + "    let uTwice = applyTwice(bumpUser, u1);\n"
+  + "    let iTwice = applyTwice(bumpItem, i1);\n"
+  + "    let tbComp = composeRef(itemToTag, userToItem, u2);\n"
+  + "    let recCls = makeAccClosure(\"go\", u1);\n"
+  + "    let clsOut = recCls(3);\n"
+  + "\n"
+  + "    // 4. Deep TRMC (uniform listMap on 4000 nodes + heterogeneous 200-step Path)\n"
+  + "    let big = for (k = 0, acc = Nil) {\n"
+  + "        if (k < 4000) continue(k + 1, Cons(\"a\", acc)) else acc\n"
+  + "    };\n"
+  + "    let bigMapped = map(big, (s: String) -> s);\n"
+  + "    let bigLen = len(bigMapped);\n"
+  + "    let pScore = pathScore(buildPath(20));\n"
+  + "\n"
+  + "    // 5. Mutually recursive ADT + Rose tree + unit enum i31ref\n"
+  + "    let expr = EStmt(SLet(\"xy\", ELit(10)), EStmt(SNoop, EStr(\"hello\")));\n"
+  + "    let eScore = evalExpr(expr);\n"
+  + "    let rose = Rose(u1, Cons(Rose(u2, Nil), Cons(Rose(u1, Cons(Rose(u2, Nil), Nil)), Nil)));\n"
+  + "    let rCnt = roseCount(rose);\n"
+  + "    let colOk = if (Red == Red && Green != Blue) 1 else 0;\n"
+  + "\n"
+  + "    // 6. Null-preserving Ptr & Option Ptr niche\n"
+  + "    let nullP: Option Ptr = None;\n"
+  + "    let someP: Option Ptr = Some(allocBytes(8));\n"
+  + "    let ptrScore =\n"
+  + "        (match nullP { None -> 1, Some(_) -> 0 })\n"
+  + "        + (match someP {\n"
+  + "            None -> 0,\n"
+  + "            Some(p) -> {\n"
+  + "                setByte(p, 0, 65);\n"
+  + "                setByte(p, 1, 66);\n"
+  + "                let s = sliceToString(p, 2);\n"
+  + "                if (s == \"AB\") 10 else 0\n"
+  + "            },\n"
+  + "        });\n"
+  + "\n"
+  + "    // 7. Entry-narrowed multi-field reads & let-narrowed reads\n"
+  + "    let multiScore = scoreUserMulti(uGot) + scoreItemMulti(iGot) + scoreUserMulti(tGot.tbUser);\n"
+  + "    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + len(luFilt);\n"
+  + "\n"
+  + "    intToStr(lLenSum) + \"|\"\n"
+  + "        + intToStr(vSum) + \"|\"\n"
+  + "        + intToStr(resSum) + \"|\"\n"
+  + "        + intToStr(nestedScore) + \"|\"\n"
+  + "        + intToStr(uTwice.uId) + \":\" + uTwice.uName + \"|\"\n"
+  + "        + intToStr(iTwice.iCode) + \":\" + iTwice.iLabel + \"|\"\n"
+  + "        + tbComp.tbTag + \":\" + intToStr(tbComp.tbUser.uId) + \"|\"\n"
+  + "        + clsOut + \"|\"\n"
+  + "        + intToStr(bigLen) + \"|\"\n"
+  + "        + intToStr(pScore) + \"|\"\n"
+  + "        + intToStr(eScore) + \"|\"\n"
+  + "        + intToStr(rCnt) + \"|\"\n"
+  + "        + intToStr(colOk) + \"|\"\n"
+  + "        + intToStr(ptrScore) + \"|\"\n"
+  + "        + intToStr(multiScore) + \"|\"\n"
+  + "        + intToStr(len(liMapped))\n"
+  + "}\n"
+  + "\n"
+  + "def main(): Void = printLn(runWave3Suite())\n"
+
+def wave3PolyBSource(): String =
+  "use std.option.{Option, Some, None}\n"
+  + "use std.result.{Result, Ok, Err}\n"
+  + "use std.control.{len, map, filter}\n"
+  + "use std.list.{listRev, listAppend}\n"
+  + "use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}\n"
+  + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+  + "use std.str.{intToStr}\n"
+  + "use sys.ffi.{allocBytes, setByte, sliceToString}\n"
+  + "\n"
+  + "data PairBox a b { PairBox(a, b) }\n"
+  + "data TagBox { tbUser: User, tbTag: String }\n"
+  + "data Item { iLabel: String, iCode: Int }\n"
+  + "data User { uName: String, uId: Int }\n"
+  + "data Color { Blue, Green, Red } : Eq\n"
+  + "\n"
+  + "data Stmt {\n"
+  + "    SLet(String, Expr),\n"
+  + "    SNoop,\n"
+  + "}\n"
+  + "\n"
+  + "data Expr {\n"
+  + "    EStmt(Stmt, Expr),\n"
+  + "    EStr(String),\n"
+  + "    ELit(Int),\n"
+  + "}\n"
+  + "\n"
+  + "data Path {\n"
+  + "    PRight(Int, Path),\n"
+  + "    PLeft(String, Path),\n"
+  + "    PEnd(String),\n"
+  + "}\n"
+  + "\n"
+  + "data Rose a { Rose(a, List (Rose a)) }\n"
+  + "\n"
+  + "def scoreItemMulti(it: Item): Int =\n"
+  + "    it.iCode + strLen(it.iLabel) + it.iCode + strLen(it.iLabel) + it.iCode\n"
+  + "\n"
+  + "def scoreUserMulti(u: User): Int =\n"
+  + "    u.uId + strLen(u.uName) + u.uId + strLen(u.uName) + u.uId\n"
+  + "\n"
+  + "def makeAccClosure(prefix: String, baseUser: User): Int -> String = {\n"
+  + "    let rec = (n: Int) ->\n"
+  + "        if (n <= 0) prefix + \":\" + baseUser.uName\n"
+  + "        else rec(n - 1) + \".\" + intToStr(n);\n"
+  + "    rec\n"
+  + "}\n"
+  + "\n"
+  + "def itemToTag(it: Item): TagBox = TagBox { tbTag: it.iLabel, tbUser: User { uId: it.iCode, uName: it.iLabel } }\n"
+  + "def userToItem(u: User): Item = Item { iCode: u.uId * 2, iLabel: u.uName }\n"
+  + "def bumpItem(it: Item): Item = Item { iCode: it.iCode + 10, iLabel: it.iLabel + \"+\" }\n"
+  + "def bumpUser(u: User): User = User { uId: u.uId + 1, uName: u.uName + \"!\" }\n"
+  + "\n"
+  + "def mapResult(r: Result a e, f: a -> b): Result b e = match r {\n"
+  + "    Ok(v) -> Ok(f(v)),\n"
+  + "    Err(err) -> Err(err),\n"
+  + "}\n"
+  + "def unwrapOr(o: Option a, fallback: a): a = match o { Some(v) -> v, None -> fallback }\n"
+  + "def wrapOpt(x: a): Option a = Some(x)\n"
+  + "def composeRef(f: b -> c, g: a -> b, x: a): c = f(g(x))\n"
+  + "def applyTwice(f: a -> a, x: a): a = f(f(x))\n"
+  + "\n"
+  + "def roseCount(r: Rose a): Int = match r {\n"
+  + "    Rose(_, kids) -> for (cur = kids, sum = 1) {\n"
+  + "        match cur {\n"
+  + "            Nil -> sum,\n"
+  + "            Cons(k, rest) -> continue(rest, sum + roseCount(k)),\n"
+  + "        }\n"
+  + "    },\n"
+  + "}\n"
+  + "\n"
+  + "def evalExpr(e: Expr): Int = match e {\n"
+  + "    ELit(n) -> n,\n"
+  + "    EStr(s) -> strLen(s),\n"
+  + "    EStmt(st, next) -> {\n"
+  + "        let a = match st {\n"
+  + "            SNoop -> 0,\n"
+  + "            SLet(nm, rhs) -> strLen(nm) + evalExpr(rhs),\n"
+  + "        };\n"
+  + "        a + evalExpr(next)\n"
+  + "    },\n"
+  + "}\n"
+  + "\n"
+  + "def pathScore(p: Path): Int = match p {\n"
+  + "    PEnd(s) -> strLen(s),\n"
+  + "    PLeft(s, rest) -> strLen(s) + pathScore(rest),\n"
+  + "    PRight(k, rest) -> k + pathScore(rest),\n"
+  + "}\n"
+  + "\n"
+  + "def buildPath(n: Int): Path =\n"
+  + "    if (n <= 0) PEnd(\"end\")\n"
+  + "    else if ((n & 1) == 0) PLeft(\"L\", buildPath(n - 1))\n"
+  + "    else PRight(n, buildPath(n - 1))\n"
+  + "\n"
+  + "pub def runWave3Suite(): String = {\n"
+  + "    let u1 = User { uId: 3, uName: \"ada\" };\n"
+  + "    let u2 = User { uId: 5, uName: \"bob\" };\n"
+  + "    let i1 = Item { iCode: 7, iLabel: \"pen\" };\n"
+  + "    let i2 = Item { iCode: 9, iLabel: \"cup\" };\n"
+  + "    let t1 = TagBox { tbTag: \"t1\", tbUser: u1 };\n"
+  + "    let t2 = TagBox { tbTag: \"t2\", tbUser: u2 };\n"
+  + "\n"
+  + "    let vs: Vec String = vecNew();\n"
+  + "    vecPush(vs, \"a\"); vecPush(vs, \"bb\"); vecPush(vs, \"ccc\");\n"
+  + "    let vu: Vec User = vecNew();\n"
+  + "    vecPush(vu, u1); vecPush(vu, u2);\n"
+  + "    let vi: Vec Item = vecNew();\n"
+  + "    vecPush(vi, i1); vecPush(vi, i2);\n"
+  + "    let vt: Vec TagBox = vecNew();\n"
+  + "    vecPush(vt, t1); vecPush(vt, t2);\n"
+  + "    let vp: Vec (PairBox User Item) = vecNew();\n"
+  + "    vecPush(vp, PairBox(u1, i1)); vecPush(vp, PairBox(u2, i2));\n"
+  + "    vecSet(vu, 0, bumpUser(vecGetOr(vu, 0, u2)));\n"
+  + "\n"
+  + "    let ls = Cons(\"x\", Cons(\"yy\", Cons(\"zzz\", Nil)));\n"
+  + "    let lu = Cons(u1, Cons(u2, Nil));\n"
+  + "    let li = Cons(i1, Cons(i2, Nil));\n"
+  + "    let lt = Cons(t1, Cons(t2, Nil));\n"
+  + "    let lLenSum = len(ls) + len(lu) + len(li) + len(lt);\n"
+  + "    let luRev = listRev(lu);\n"
+  + "    let liRev = listRev(li);\n"
+  + "    let luMapped = map(luRev, bumpUser);\n"
+  + "    let liMapped = map(liRev, bumpItem);\n"
+  + "    let luApp = listAppend(luMapped, lu);\n"
+  + "    let luFilt = filter(luApp, (u: User) -> u.uId >= 5);\n"
+  + "\n"
+  + "    let mu: Map String User = mapNew();\n"
+  + "    mapInsert(mu, \"k1\", u1);\n"
+  + "    mapInsert(mu, \"k2\", u2);\n"
+  + "    let mi: Map String Item = mapNew();\n"
+  + "    mapInsert(mi, \"k1\", i1);\n"
+  + "    mapInsert(mi, \"k2\", i2);\n"
+  + "    let mt: Map String TagBox = mapNew();\n"
+  + "    mapInsert(mt, \"k1\", t1);\n"
+  + "\n"
+  + "    let uGot = unwrapOr(mapGet(mu, \"k2\"), u1);\n"
+  + "    let iGot = unwrapOr(mapGet(mi, \"k1\"), i2);\n"
+  + "    let tGot = unwrapOr(mapGet(mt, \"k1\"), t2);\n"
+  + "\n"
+  + "    let rOk: Result User String = Ok(u1);\n"
+  + "    let rErr: Result User String = Err(\"boom\");\n"
+  + "    let rOk2 = mapResult(rOk, userToItem);\n"
+  + "    let rErr2 = mapResult(rErr, userToItem);\n"
+  + "    let resSum =\n"
+  + "        (match rOk2 { Ok(it) -> it.iCode, Err(s) -> -strLen(s) })\n"
+  + "        + (match rErr2 { Ok(it) -> it.iCode, Err(s) -> -strLen(s) });\n"
+  + "    let optNested: Option (Option (Result String User)) = wrapOpt(wrapOpt(Err(u2)));\n"
+  + "    let nestedScore = match optNested {\n"
+  + "        Some(Some(Err(u))) -> u.uId,\n"
+  + "        Some(Some(Ok(s))) -> strLen(s),\n"
+  + "        _ -> -99,\n"
+  + "    };\n"
+  + "\n"
+  + "    let uTwice = applyTwice(bumpUser, u1);\n"
+  + "    let iTwice = applyTwice(bumpItem, i1);\n"
+  + "    let tbComp = composeRef(itemToTag, userToItem, u2);\n"
+  + "    let recCls = makeAccClosure(\"go\", u1);\n"
+  + "    let clsOut = recCls(3);\n"
+  + "\n"
+  + "    let big = for (k = 0, acc = Nil) {\n"
+  + "        if (k < 4000) continue(k + 1, Cons(\"a\", acc)) else acc\n"
+  + "    };\n"
+  + "    let bigMapped = map(big, (s: String) -> s);\n"
+  + "    let bigLen = len(bigMapped);\n"
+  + "    let pScore = pathScore(buildPath(20));\n"
+  + "\n"
+  + "    let expr = EStmt(SLet(\"xy\", ELit(10)), EStmt(SNoop, EStr(\"hello\")));\n"
+  + "    let eScore = evalExpr(expr);\n"
+  + "    let rose = Rose(u1, Cons(Rose(u2, Nil), Cons(Rose(u1, Cons(Rose(u2, Nil), Nil)), Nil)));\n"
+  + "    let rCnt = roseCount(rose);\n"
+  + "    let colOk = if (Red == Red && Green != Blue) 1 else 0;\n"
+  + "\n"
+  + "    let nullP: Option Ptr = None;\n"
+  + "    let someP: Option Ptr = Some(allocBytes(8));\n"
+  + "    let ptrScore =\n"
+  + "        (match nullP { None -> 1, Some(_) -> 0 })\n"
+  + "        + (match someP {\n"
+  + "            None -> 0,\n"
+  + "            Some(p) -> {\n"
+  + "                setByte(p, 0, 65);\n"
+  + "                setByte(p, 1, 66);\n"
+  + "                let s = sliceToString(p, 2);\n"
+  + "                if (s == \"AB\") 10 else 0\n"
+  + "            },\n"
+  + "        });\n"
+  + "\n"
+  + "    let multiScore = scoreUserMulti(uGot) + scoreItemMulti(iGot) + scoreUserMulti(tGot.tbUser);\n"
+  + "    let vSum = vecLen(vs) + vecLen(vu) + vecLen(vi) + vecLen(vt) + vecLen(vp) + len(luFilt);\n"
+  + "\n"
+  + "    intToStr(lLenSum) + \"|\"\n"
+  + "        + intToStr(vSum) + \"|\"\n"
+  + "        + intToStr(resSum) + \"|\"\n"
+  + "        + intToStr(nestedScore) + \"|\"\n"
+  + "        + intToStr(uTwice.uId) + \":\" + uTwice.uName + \"|\"\n"
+  + "        + intToStr(iTwice.iCode) + \":\" + iTwice.iLabel + \"|\"\n"
+  + "        + tbComp.tbTag + \":\" + intToStr(tbComp.tbUser.uId) + \"|\"\n"
+  + "        + clsOut + \"|\"\n"
+  + "        + intToStr(bigLen) + \"|\"\n"
+  + "        + intToStr(pScore) + \"|\"\n"
+  + "        + intToStr(eScore) + \"|\"\n"
+  + "        + intToStr(rCnt) + \"|\"\n"
+  + "        + intToStr(colOk) + \"|\"\n"
+  + "        + intToStr(ptrScore) + \"|\"\n"
+  + "        + intToStr(multiScore) + \"|\"\n"
+  + "        + intToStr(len(liMapped))\n"
+  + "}\n"
+  + "\n"
+  + "def main(): Void = printLn(runWave3Suite())\n"
+
+def test_wave3_poly_invariants_and_parity(): Void =
+  match requireNode() {
+    None -> printLn("SKIP [wasmgc_size_wave3]: node not found on PATH"),
+    Some(nodeBin) -> {
+      let sidra = resolveSidraBin();
+      let rt = resolveSidraRuntime();
+      let expected = "9|13|2|5|5:ada!!|27:pen++|bob:10|go:ada.1.2.3|4000|113|17|4|1|11|63|2";
+      withTempDir("wgc_wave3_poly", dir -> {
+        let polyA = pathJoin(dir, "wave3_poly_a.sdr");
+        let polyB = pathJoin(dir, "wave3_poly_b.sdr");
+        writeFileOrFail(polyA, wave3PolyASource());
+        writeFileOrFail(polyB, wave3PolyBSource());
+        assertEqInt("chk_a_rc", 0, runCmd(sidra, ["check", "--no-project", polyA], None, InheritEnv).rc);
+        assertEqInt("chk_b_rc", 0, runCmd(sidra, ["check", "--no-project", polyB], None, InheritEnv).rc);
+        let natExe = exePath(dir, "wave3_native");
+        assertEqInt("nat_build_rc", 0, runCmd(sidra, ["--runtime", rt, "-o", natExe, polyA], None, InheritEnv).rc);
+        let natR = runCmd(natExe, Nil, None, InheritEnv);
+        assertEqInt("nat_run_rc", 0, natR.rc);
+        assertEqCmdSubst("wave3_native_ref", expected, natR.stdout);
+
+        let jsRunSuite =
+          "const fs = require('fs'); const { pathToFileURL } = require('url');\n"
+          + "(async () => {\n"
+          + "  const bytes = fs.readFileSync(process.argv[1]);\n"
+          + "  if (!WebAssembly.validate(bytes)) { console.error('INVALID WASM'); process.exit(1); }\n"
+          + "  const mod = await import(pathToFileURL(process.argv[2]).href);\n"
+          + "  await mod.instantiate(bytes);\n"
+          + "  console.log(mod.runWave3Suite());\n"
+          + "})();\n";
+
+        for opt in ["O0", "O2", "Oz"] {
+          let wasmA = pathJoin(dir, "w3_a_" + opt + ".wasm");
+          let mjsA = pathJoin(dir, "w3_a_" + opt + ".mjs");
+          let wasmB = pathJoin(dir, "w3_b_" + opt + ".wasm");
+          let mjsB = pathJoin(dir, "w3_b_" + opt + ".mjs");
+          let buildA = runCmd(
+            sidra,
+            ["build", "--no-project", "--no-cache", "--no-main", "--target", "wasm-gc", "-" + opt, "--export", "runWave3Suite", "-o", wasmA, polyA],
+            None,
+            OverrideEnv([("SIDRA_WGC_DEDUP_STATS", "1")])
+          );
+          assertEqInt("wgc_a_rc_" + opt, 0, buildA.rc);
+          let buildB = runCmd(
+            sidra,
+            ["build", "--no-project", "--no-cache", "--no-main", "--target", "wasm-gc", "-" + opt, "--export", "runWave3Suite", "-o", wasmB, polyB],
+            None,
+            InheritEnv
+          );
+          assertEqInt("wgc_b_rc_" + opt, 0, buildB.rc);
+
+          let outA = runNodeEval("wgc_a_" + opt, nodeBin, jsRunSuite, [wasmA, mjsA]);
+          assertEqCmdSubst("wave3_wgc_a_" + opt, expected, outA);
+          let outB = runNodeEval("wgc_b_" + opt, nodeBin, jsRunSuite, [wasmB, mjsB]);
+          assertEqCmdSubst("wave3_wgc_b_" + opt, expected, outB);
+
+          let _ = parseDedupStatInt(buildA.stderr, "init_fns");
+          let _ = parseDedupStatInt(buildA.stderr, "final_fns");
+          let merged = parseDedupStatInt(buildA.stderr, "merged");
+          assertTrue("wave3_merged_" + opt, merged >= 15, f"expected >= 15 cross-type merges in {opt}, got {merged}:\n{buildA.stderr}");
+
+          let (ntA, nfA) = checkWave3WasmInvariants(wasmA);
+          let (ntB, nfB) = checkWave3WasmInvariants(wasmB);
+          assertTrue("wave3_nt_" + opt, ntA < 100 && ntB < 100, f"expected < 100 types, got A={ntA}, B={ntB}");
+          let diffNf = if (nfA >= nfB) nfA - nfB else nfB - nfA;
+          assertTrue("wave3_order_indep_" + opt, diffNf <= 2, f"order independence drift too large: nfA={nfA}, nfB={nfB}")
+        }
+      })
+    },
+  }
+
+def test_wave3_host_str_array_jobs_and_cache(): Void =
+  match requireNode() {
+    None -> printLn("SKIP [wasmgc_size_wave3_host]: node not found on PATH"),
+    Some(nodeBin) -> {
+      let sidra = resolveSidraBin();
+      withTempDir("wgc_wave3_host", dir -> {
+        let proj = pathJoin(dir, "host_proj");
+        let srcDir = pathJoin(proj, "src");
+        let isoCache = pathJoin(dir, "cache");
+        let _ = mkdirAll(srcDir);
+        writeFileOrFail(
+          pathJoin(proj, "sidra.toml"),
+          "name = \"w3_host\"\n"
+          + "version = \"0.1.0\"\n"
+          + "entry = \"src/main.sdr\"\n"
+          + "src_dir = \"src\"\n"
+          + "\n"
+          + "[target.wasm-gc]\n"
+          + "exports = [\"runHost\"]\n"
+          + "owns_main = true\n"
+          + "dts = false\n"
+        );
+        writeFileOrFail(
+          pathJoin(srcDir, "main.sdr"),
+          "use std.str.intToStr\n"
+          + "\n"
+          + "extern \"host_join\" def hostJoin(xs: MutArray String): String\n"
+          + "extern \"host_echo\" def hostEcho(s: String): String\n"
+          + "\n"
+          + "// User-defined shadowing of common names\n"
+          + "data Box { boxVal: String }\n"
+          + "def len(b: Box): Int = strLen(b.boxVal)\n"
+          + "\n"
+          + "pub extern \"ext_compute\" def extCompute(s: String, n: Int): String =\n"
+          + "    s + \":\" + intToStr(n * 2)\n"
+          + "\n"
+          + "pub def runHost(): String = {\n"
+          + "    let arr: MutArray String = arrayNew(3, \"\");\n"
+          + "    arraySet(arr, 0, \"alpha\");\n"
+          + "    arraySet(arr, 1, \"beta\");\n"
+          + "    arraySet(arr, 2, hostEcho(\"gamma\"));\n"
+          + "    let joined = hostJoin(arr);\n"
+          + "    let b = Box { boxVal: joined };\n"
+          + "    if (len(b) == strLen(joined)) joined else \"bad\"\n"
+          + "}\n"
+          + "\n"
+          + "def main(): Void = ()\n"
+        );
+        let j1 = pathJoin(dir, "host_j1.wasm");
+        let j4 = pathJoin(dir, "host_j4.wasm");
+        let j4c = pathJoin(dir, "host_j4_cached.wasm");
+        let r1 = runCmd(sidra, ["build", "--target", "wasm-gc", "-Oz", "--no-cache", "-o", j1], Some(proj), OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)]));
+        assertEqInt("host_j1_rc", 0, r1.rc);
+        let r2 = runCmd(sidra, ["build", "--target", "wasm-gc", "-Oz", "--no-cache", "-o", j4], Some(proj), OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)]));
+        assertEqInt("host_j4_rc", 0, r2.rc);
+        let r3 = runCmd(sidra, ["build", "--target", "wasm-gc", "-Oz", "-o", j4c], Some(proj), OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)]));
+        assertEqInt("host_j4c_rc", 0, r3.rc);
+        let b1 = readWasmFile(j1);
+        let b4 = readWasmFile(j4);
+        let b4c = readWasmFile(j4c);
+        assertTrue("host_j1_eq_j4", bytesEqual(b1, b4), "host_j1.wasm != host_j4.wasm");
+        assertTrue("host_j4_eq_cached", bytesEqual(b4, b4c), "host_j4.wasm != host_j4_cached.wasm");
+
+        let jsHost =
+          "const fs = require('fs'); const { pathToFileURL } = require('url');\n"
+          + "(async () => {\n"
+          + "  const bytes = fs.readFileSync(process.argv[1]);\n"
+          + "  if (!WebAssembly.validate(bytes)) { console.error('INVALID HOST WASM'); process.exit(1); }\n"
+          + "  const mod = await import(pathToFileURL(process.argv[2]).href);\n"
+          + "  await mod.instantiate(bytes, { env: { host_join: (arr) => arr.join('+'), host_echo: (s) => s.toUpperCase() } });\n"
+          + "  console.log(mod.runHost() + '|' + mod.ext_compute('ok', 21n));\n"
+          + "})();\n";
+        let hostOut = runNodeEval("wave3_host", nodeBin, jsHost, [j4, pathJoin(dir, "host_j4.mjs")]);
+        assertEqCmdSubst("wave3_host_str_array_and_pub_extern", "alpha+beta+GAMMA|ok:42", hostOut)
+      })
+    },
+  }
+
+def test_wave3_export_identity(): Void =
+  match requireNode() {
+    None -> printLn("SKIP [wasmgc_size_wave3_exp_id]: node not found on PATH"),
+    Some(nodeBin) -> {
+      let sidra = resolveSidraBin();
+      withTempDir("wgc_wave3_expid", dir -> {
+        let sdr = pathJoin(dir, "export_identity.sdr");
+        writeFileOrFail(
+          sdr,
+          "pub extern \"ptr_entry\" def ptrEntry(p: Ptr): Int = 7\n"
+          + "pub def textEntry(s: String): Int = 7\n"
+          + "\n"
+          + "def internalDupArr(xs: MutArray Int): Int = 7\n"
+          + "def internalDupStr(s: String): Int = 7\n"
+          + "\n"
+          + "pub def callInternals(s: String): Int =\n"
+          + "    internalDupStr(s) + internalDupArr(arrayNew(1, 0))\n"
+          + "\n"
+          + "def main(): Void = ()\n"
+        );
+        let jsExp =
+          "const fs = require('fs'); const { pathToFileURL } = require('url');\n"
+          + "(async () => {\n"
+          + "  const bytes = fs.readFileSync(process.argv[1]);\n"
+          + "  if (!WebAssembly.validate(bytes)) { console.error('INVALID EXPORT WASM'); process.exit(1); }\n"
+          + "  const mod = await import(pathToFileURL(process.argv[2]).href);\n"
+          + "  const inst = await mod.instantiate(bytes);\n"
+          + "  if (inst.exports.ptr_entry === inst.exports.textEntry) { console.error('EXPORT IDENTITY COLLAPSED'); process.exit(1); }\n"
+          + "  const rPtr = Number(inst.exports.ptr_entry(null));\n"
+          + "  const rTxt = Number(mod.textEntry('hello'));\n"
+          + "  const rInt = Number(mod.callInternals('world'));\n"
+          + "  console.log(`${rPtr}|${rTxt}|${rInt}|distinct=${inst.exports.ptr_entry !== inst.exports.textEntry}`);\n"
+          + "})();\n";
+        for opt in ["O0", "O2", "Oz"] {
+          let wasm = pathJoin(dir, "exp_id_" + opt + ".wasm");
+          let mjs = pathJoin(dir, "exp_id_" + opt + ".mjs");
+          let br = runCmd(
+            sidra,
+            ["build", "--no-project", "--no-cache", "--no-main", "--target", "wasm-gc", "-" + opt, "--export", "textEntry", "--export", "callInternals", "-o", wasm, sdr],
+            None,
+            OverrideEnv([("SIDRA_WGC_DEDUP_STATS", "1")])
+          );
+          assertEqInt("exp_id_build_rc_" + opt, 0, br.rc);
+          let exps = parseExportFuncs(wasm);
+          let pIdx = match lookupExport(exps, "ptr_entry") { Some(i) -> i, None -> failTest("missing ptr_entry export") };
+          let tIdx = match lookupExport(exps, "textEntry") { Some(i) -> i, None -> failTest("missing textEntry export") };
+          assertTrue("exp_id_distinct_" + opt, pIdx != tIdx, f"P1 regression ({opt}): ptr_entry and textEntry merged to index {pIdx}");
+          if (opt == "O0") {
+            let merged = parseDedupStatInt(br.stderr, "merged");
+            assertTrue("exp_id_o0_merged", merged >= 1, f"expected internal duplicates to merge at O0, got:\n{br.stderr}")
+          };
+          let out = runNodeEval("exp_id_" + opt, nodeBin, jsExp, [wasm, mjs]);
+          assertEqCmdSubst("wave3_export_identity_" + opt, "7|7|14|distinct=true", out)
+        }
+      })
+    },
+  }
+
+def test_wave3_export_bucket_linear(): Void =
+  match requireNode() {
+    None -> printLn("SKIP [wasmgc_size_wave3_bucket]: node not found on PATH"),
+    Some(nodeBin) -> {
+      let sidra = resolveSidraBin();
+      withTempDir("wgc_wave3_bucket", dir -> {
+        let jsBucket =
+          "const fs = require('fs'); const { pathToFileURL } = require('url');\n"
+          + "(async () => {\n"
+          + "  const bytes = fs.readFileSync(process.argv[1]);\n"
+          + "  if (!WebAssembly.validate(bytes)) { console.error('INVALID N_EXP WASM'); process.exit(1); }\n"
+          + "  const mod = await import(pathToFileURL(process.argv[2]).href);\n"
+          + "  const inst = await mod.instantiate(bytes, { env: { same_host: (x) => x * 2n } });\n"
+          + "  const last = Number(process.argv[3]) - 1;\n"
+          + "  const f0 = inst.exports['entry_0'];\n"
+          + "  const fn = inst.exports['entry_' + last];\n"
+          + "  console.log(`${f0 !== fn}|${f0(10n)}|${fn(10n)}`);\n"
+          + "})();\n";
+        for nExp in [32, 64] {
+          let srcBuf = bytesNew();
+          let push = (s: String) -> {
+            let n = strLen(s);
+            for (i = 0) { if (i < n) { bytesPushByte(srcBuf, strByteAt(s, i)); continue(i + 1) } }
+          };
+          push("extern \"same_host\" def sameHost(x: Int): Int\n");
+          push("def hostPlus(x: Int): Int = sameHost(x) + 1\n");
+          for (i = 0) {
+            if (i < nExp) {
+              push(f"pub extern \"entry_{i}\" def entry{i}(x: Int): Int = hostPlus(x) + 1\n");
+              continue(i + 1)
+            }
+          };
+          push("def main(): Void = ()\n");
+          let sdr = pathJoin(dir, f"exp_bucket_{nExp}.sdr");
+          let wasm = pathJoin(dir, f"exp_bucket_{nExp}.wasm");
+          let mjs = pathJoin(dir, f"exp_bucket_{nExp}.mjs");
+          writeFileOrFail(sdr, bytesToString(srcBuf));
+          let br = runCmd(
+            sidra,
+            ["build", "--no-project", "--no-cache", "--no-main", "--target", "wasm-gc", "-O0", "-o", wasm, sdr],
+            None,
+            OverrideEnv([("SIDRA_WGC_DEDUP_STATS", "1")])
+          );
+          assertEqInt(f"bucket_rc_{nExp}", 0, br.rc);
+          let initFns = parseDedupStatInt(br.stderr, "init_fns");
+          let finalFns = parseDedupStatInt(br.stderr, "final_fns");
+          let merged = parseDedupStatInt(br.stderr, "merged");
+          let _ = parseDedupStatInt(br.stderr, "visits");
+          let edgeWalks = parseDedupStatInt(br.stderr, "edge_walks");
+          let slotUpdates = parseDedupStatInt(br.stderr, "slot_updates");
+          let verifySlots = parseDedupStatInt(br.stderr, "verify_slots");
+          let rehashBytes = parseDedupStatInt(br.stderr, "rehash_bytes");
+          assertEqInt(f"bucket_verify_slots_{nExp}", 0, verifySlots);
+          assertEqInt(f"bucket_merged_{nExp}", 0, merged);
+          assertEqInt(f"bucket_final_fns_{nExp}", initFns, finalFns);
+          assertEqInt(f"bucket_rehash_{nExp}", 0, rehashBytes);
+          assertEqInt(f"bucket_edge_walks_{nExp}", 0, edgeWalks);
+          assertEqInt(f"bucket_slot_updates_{nExp}", 0, slotUpdates);
+
+          let exps = parseExportFuncs(wasm);
+          let seenIdxs: Cell (List Int) = cell Nil;
+          let countEntry = cell 0;
+          for (nm, idx) in exps {
+            if (strStartsWith(nm, "entry_")) {
+              assertTrue(f"bucket_distinct_idx_{nExp}", !intInList(@seenIdxs, idx), f"duplicate func index {idx} for {nm}");
+              seenIdxs <- Cons(idx, @seenIdxs);
+              countEntry <- @countEntry + 1
+            }
+          };
+          assertEqInt(f"bucket_export_count_{nExp}", nExp, @countEntry);
+          let out = runNodeEval(f"bucket_{nExp}", nodeBin, jsBucket, [wasm, mjs, intToStr(nExp)]);
+          assertEqCmdSubst(f"wave3_export_bucket_linear_{nExp}", "true|22|22", out)
+        }
+      })
+    },
+  }
+
+def wave4CommonBody(): String =
+  "use std.option.{Option, Some, None}\n"
+  + "use std.str.{intToStr}\n"
+  + "\n"
+  + "data Triple { a: Int, b: Int, c: Int }\n"
+  + "\n"
+  + "def gCounter: Cell Int = cell 0\n"
+  + "def gInitFn: Int -> Int = {\n"
+  + "    let base = { gCounter <- @gCounter + 10; @gCounter };\n"
+  + "    let unused = { gCounter <- @gCounter + 5; 999 };\n"
+  + "    (x: Int) -> x + base\n"
+  + "}\n"
+  + "\n"
+  + "def applyTwice(f: Int -> Int, x: Int): Int = f(f(x))\n"
+  + "\n"
+  + "def selfRecPass(f: Int -> Int, n: Int): Int = if (n <= 0) 0 else f(n)\n"
+  + "\n"
+  + "def selfRecValueCapture(n: Int, base: Int): Int = {\n"
+  + "    let rec = (k: Int) -> if (k <= 0) base else k + selfRecPass(rec, k - 1);\n"
+  + "    rec(n)\n"
+  + "}\n"
+  + "\n"
+  + "def singleFvClosure(k: Int): Int -> Int = (x: Int) -> x + k\n"
+  + "\n"
+  + "def matchAliasSum(t: Triple): Int = match t {\n"
+  + "    Triple { a: x, b: y, c: z } -> x + y * 2 + z * 3,\n"
+  + "}\n"
+  + "\n"
+  + "def directSingleUseCls(n: Int): Int = {\n"
+  + "    let f = if (n > 0) ((x: Int) -> x + n) else ((x: Int) -> x * 2);\n"
+  + "    f(7)\n"
+  + "}\n"
+  + "\n"
+  + "def bumpWide(x: Int): Int = x + 1\n"
+  + "\n"
+  + "def wideUlebBoundary(n: Int): Int = {\n"
+  + "    // Force >128 live locals across ULEB128 1-byte -> 2-byte boundary with interleaved calls.\n"
+  + "    let a0 = bumpWide(n); let a1 = bumpWide(a0); let a2 = bumpWide(a1); let a3 = bumpWide(a2);\n"
+  + "    let a4 = bumpWide(a3); let a5 = bumpWide(a4); let a6 = bumpWide(a5); let a7 = bumpWide(a6);\n"
+  + "    let a8 = bumpWide(a7); let a9 = bumpWide(a8); let a10 = bumpWide(a9); let a11 = bumpWide(a10);\n"
+  + "    let a12 = bumpWide(a11); let a13 = bumpWide(a12); let a14 = bumpWide(a13); let a15 = bumpWide(a14);\n"
+  + "    let a16 = bumpWide(a15); let a17 = bumpWide(a16); let a18 = bumpWide(a17); let a19 = bumpWide(a18);\n"
+  + "    let a20 = bumpWide(a19); let a21 = bumpWide(a20); let a22 = bumpWide(a21); let a23 = bumpWide(a22);\n"
+  + "    let a24 = bumpWide(a23); let a25 = bumpWide(a24); let a26 = bumpWide(a25); let a27 = bumpWide(a26);\n"
+  + "    let a28 = bumpWide(a27); let a29 = bumpWide(a28); let a30 = bumpWide(a29); let a31 = bumpWide(a30);\n"
+  + "    let b0 = a0 + a1; let b1 = a2 + a3; let b2 = a4 + a5; let b3 = a6 + a7;\n"
+  + "    let b4 = a8 + a9; let b5 = a10 + a11; let b6 = a12 + a13; let b7 = a14 + a15;\n"
+  + "    let b8 = a16 + a17; let b9 = a18 + a19; let b10 = a20 + a21; let b11 = a22 + a23;\n"
+  + "    let b12 = a24 + a25; let b13 = a26 + a27; let b14 = a28 + a29; let b15 = a30 + a31;\n"
+  + "    let c0 = bumpWide(b0); let c1 = bumpWide(b1); let c2 = bumpWide(b2); let c3 = bumpWide(b3);\n"
+  + "    let c4 = bumpWide(b4); let c5 = bumpWide(b5); let c6 = bumpWide(b6); let c7 = bumpWide(b7);\n"
+  + "    let c8 = bumpWide(b8); let c9 = bumpWide(b9); let c10 = bumpWide(b10); let c11 = bumpWide(b11);\n"
+  + "    let c12 = bumpWide(b12); let c13 = bumpWide(b13); let c14 = bumpWide(b14); let c15 = bumpWide(b15);\n"
+  + "    let d0 = bumpWide(c0); let d1 = bumpWide(c1); let d2 = bumpWide(c2); let d3 = bumpWide(c3);\n"
+  + "    let d4 = bumpWide(c4); let d5 = bumpWide(c5); let d6 = bumpWide(c6); let d7 = bumpWide(c7);\n"
+  + "    let d8 = bumpWide(c8); let d9 = bumpWide(c9); let d10 = bumpWide(c10); let d11 = bumpWide(c11);\n"
+  + "    let d12 = bumpWide(c12); let d13 = bumpWide(c13); let d14 = bumpWide(c14); let d15 = bumpWide(c15);\n"
+  + "    let e0 = bumpWide(d0); let e1 = bumpWide(d1); let e2 = bumpWide(d2); let e3 = bumpWide(d3);\n"
+  + "    let e4 = bumpWide(d4); let e5 = bumpWide(d5); let e6 = bumpWide(d6); let e7 = bumpWide(d7);\n"
+  + "    let e8 = bumpWide(d8); let e9 = bumpWide(d9); let e10 = bumpWide(d10); let e11 = bumpWide(d11);\n"
+  + "    let e12 = bumpWide(d12); let e13 = bumpWide(d13); let e14 = bumpWide(d14); let e15 = bumpWide(d15);\n"
+  + "    let f0 = bumpWide(e0); let f1 = bumpWide(e1); let f2 = bumpWide(e2); let f3 = bumpWide(e3);\n"
+  + "    let f4 = bumpWide(e4); let f5 = bumpWide(e5); let f6 = bumpWide(e6); let f7 = bumpWide(e7);\n"
+  + "    let f8 = bumpWide(e8); let f9 = bumpWide(e9); let f10 = bumpWide(e10); let f11 = bumpWide(e11);\n"
+  + "    let f12 = bumpWide(e12); let f13 = bumpWide(e13); let f14 = bumpWide(e14); let f15 = bumpWide(e15);\n"
+  + "    let g0 = bumpWide(f0); let g1 = bumpWide(f1); let g2 = bumpWide(f2); let g3 = bumpWide(f3);\n"
+  + "    let g4 = bumpWide(f4); let g5 = bumpWide(f5); let g6 = bumpWide(f6); let g7 = bumpWide(f7);\n"
+  + "    let g8 = bumpWide(f8); let g9 = bumpWide(f9); let g10 = bumpWide(f10); let g11 = bumpWide(f11);\n"
+  + "    let g12 = bumpWide(f12); let g13 = bumpWide(f13); let g14 = bumpWide(f14); let g15 = bumpWide(f15);\n"
+  + "    let h0 = bumpWide(g0); let h1 = bumpWide(g1); let h2 = bumpWide(g2); let h3 = bumpWide(g3);\n"
+  + "    let h4 = bumpWide(g4); let h5 = bumpWide(g5); let h6 = bumpWide(g6); let h7 = bumpWide(g7);\n"
+  + "    let h8 = bumpWide(g8); let h9 = bumpWide(g9); let h10 = bumpWide(g10); let h11 = bumpWide(g11);\n"
+  + "    let h12 = bumpWide(g12); let h13 = bumpWide(g13); let h14 = bumpWide(g14); let h15 = bumpWide(g15);\n"
+  + "    (a0 + a31 + b0 + b15 + c0 + c15 + d0 + d15 + e0 + e15 + f0 + f15 + g0 + g15\n"
+  + "        + h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7 + h8 + h9 + h10 + h11 + h12 + h13 + h14 + h15) % 97\n"
+  + "}\n"
+
+def test_wave4_locals_and_zero_dead_tee(): Void =
+  match requireNode() {
+    None -> printLn("SKIP [wasmgc_size_wave4]: node not found on PATH"),
+    Some(nodeBin) -> {
+      let sidra = resolveSidraBin();
+      let rt = resolveSidraRuntime();
+      withTempDir("wgc_wave4_locals", dir -> {
+        let w4Sdr = pathJoin(dir, "wave4_locals.sdr");
+        let w4Wasm = pathJoin(dir, "wave4_locals.wasm");
+        let w4Mjs = pathJoin(dir, "wave4_locals.mjs");
+        writeFileOrFail(
+          w4Sdr,
+          wave4CommonBody()
+          + "\n"
+          + "pub extern \"wave4_run\" def wave4Run(n: Int): Int = {\n"
+          + "    let side = { gCounter <- @gCounter + 1; 42 };\n"
+          + "    let addK = singleFvClosure(n);\n"
+          + "    let r1 = applyTwice(addK, 3);\n"
+          + "    let r2 = selfRecValueCapture(n, 2);\n"
+          + "    let r3 = matchAliasSum(Triple { a: 1, b: 2, c: 3 });\n"
+          + "    let r4 = gInitFn(n);\n"
+          + "    let r5 = directSingleUseCls(n);\n"
+          + "    let r6 = wideUlebBoundary(n);\n"
+          + "    r1 + r2 + r3 + r4 + r5 + r6 + @gCounter\n"
+          + "}\n"
+          + "\n"
+          + "def main(): Void = ()\n"
+        );
+        let br = runCmd(sidra, ["build", "--no-project", "--no-cache", "--no-main", "--target", "wasm-gc", "-O2", "-o", w4Wasm, w4Sdr], None, InheritEnv);
+        assertEqInt("w4_build_rc", 0, br.rc);
+        checkWave4Bytecode(w4Wasm);
+        let jsW4 =
+          "const fs = require('fs'); const { pathToFileURL } = require('url');\n"
+          + "(async () => {\n"
+          + "  const bytes = fs.readFileSync(process.argv[1]);\n"
+          + "  if (!WebAssembly.validate(bytes)) { console.error('INVALID WAVE4 WASM'); process.exit(1); }\n"
+          + "  const mod = await import(pathToFileURL(process.argv[2]).href);\n"
+          + "  const inst = await mod.instantiate(bytes);\n"
+          + "  console.log(String(inst.exports.wave4_run(4n)));\n"
+          + "})();\n";
+        let w4Out = runNodeEval("wave4_wgc", nodeBin, jsW4, [w4Wasm, w4Mjs]);
+
+        let natSdr = pathJoin(dir, "wave4_nat.sdr");
+        let natExe = exePath(dir, "wave4_nat");
+        writeFileOrFail(
+          natSdr,
+          wave4CommonBody()
+          + "\n"
+          + "def main(): Void = {\n"
+          + "    let side = { gCounter <- @gCounter + 1; 42 };\n"
+          + "    let addK = singleFvClosure(4);\n"
+          + "    let r1 = applyTwice(addK, 3);\n"
+          + "    let r2 = selfRecValueCapture(4, 2);\n"
+          + "    let r3 = matchAliasSum(Triple { a: 1, b: 2, c: 3 });\n"
+          + "    let r4 = gInitFn(4);\n"
+          + "    let r5 = directSingleUseCls(4);\n"
+          + "    let r6 = wideUlebBoundary(4);\n"
+          + "    printLn(intToStr(r1 + r2 + r3 + r4 + r5 + r6 + @gCounter))\n"
+          + "}\n"
+        );
+        assertEqInt("w4_nat_build_rc", 0, runCmd(sidra, ["--runtime", rt, "-o", natExe, natSdr], None, InheritEnv).rc);
+        let natR = runCmd(natExe, Nil, None, InheritEnv);
+        assertEqInt("w4_nat_run_rc", 0, natR.rc);
+        assertEqCmdSubst("wave4_locals_and_zero_dead_tee", natR.stdout, w4Out)
+      })
+    },
+  }

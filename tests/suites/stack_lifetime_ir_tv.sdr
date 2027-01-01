@@ -1,0 +1,1400 @@
+// Migrated from tests/stack_lifetime_ir_tv.sh (Wave 5F).
+// End-to-end LLVM IR Stack & Lifetime Translation Validation test suite.
+
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.list.{listRev}
+use std.str.{strContains, strSplitChar, strJoin}
+use sys.env.{getEnv}
+use sys.fs.{fileExists}
+use sys.proc.{InheritEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  verifyLlvmIrOrFail, fileIsNewerOrSame, findSubstr, countSubstr, strReplaceAll,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def assertTvOk(tvBin: String, name: String, llPath: String): Void / TestFail = {
+  let r = runCmd(tvBin, [llPath], None, InheritEnv);
+  if (r.rc != 0) failTest(f"FAIL [{name}]: expected ir_stack_verify PASS on {llPath}, got rc={r.rc}\n{r.stdout}{r.stderr}")
+}
+
+def assertTvErr(
+  tvBin: String,
+  name: String,
+  llPath: String,
+  expectFn: String,
+  expectCode: String
+): Void / TestFail = {
+  let r = runCmd(tvBin, [llPath], None, InheritEnv);
+  let comb = r.stdout + r.stderr;
+  if (r.rc == 0) failTest(f"FAIL [{name}]: expected ir_stack_verify to REJECT {llPath}, but it passed!\n{comb}");
+  assertContains(name + "_fn", comb, expectFn);
+  assertContains(name + "_code", comb, expectCode)
+}
+
+def writeAndVerifyNeg(
+  tvBin: String,
+  tmp: String,
+  name: String,
+  irText: String,
+  expectFn: String,
+  expectCode: String
+): Void / TestFail = {
+  let p = pathJoin(tmp, name + ".ll");
+  writeFileOrFail(p, irText);
+  verifyLlvmIrOrFail(p);
+  assertTvErr(tvBin, name, p, expectFn, expectCode)
+}
+
+def writeAndVerifyPos(
+  tvBin: String,
+  tmp: String,
+  name: String,
+  irText: String
+): Void / TestFail = {
+  let p = pathJoin(tmp, name + ".ll");
+  writeFileOrFail(p, irText);
+  verifyLlvmIrOrFail(p);
+  assertTvOk(tvBin, name, p)
+}
+
+def extractFnBySubstr(irText: String, needle: String): String / TestFail = {
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in extractLlvmFnBlocks(irText) {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strContains(sym, needle)) found <- Some(body)
+    }
+  };
+  match @found {
+    Some(b) -> b,
+    None -> failTest("missing function containing '" + needle + "' in wave2a_compact.ll"),
+  }
+}
+
+def replaceOnceOrFail(label: String, hay: String, needle: String, repl: String): String / TestFail = {
+  let pos = findSubstr(hay, needle);
+  if (pos < 0) failTest(f"FAIL [{label}]: pattern not found: {needle}");
+  strSlice(hay, 0, pos) + repl + strSlice(hay, pos + strLen(needle), strLen(hay))
+}
+
+def moveFirstLineAfter(label: String, fnText: String, moveNeedle: String, afterNeedle: String): String / TestFail = {
+  let lines = strSplitChar(stripCrBytes(fnText), '\n');
+  let moveIdx = cell -1;
+  let movedLine = cell "";
+  let idx = cell 0;
+  for ln in lines {
+    if (@moveIdx < 0 && strContains(ln, moveNeedle)) {
+      moveIdx <- @idx;
+      movedLine <- ln
+    };
+    idx <- @idx + 1
+  };
+  if (@moveIdx < 0) failTest(f"FAIL [{label}]: missing move line matching '{moveNeedle}'");
+  let withoutRev: Cell (List String) = cell Nil;
+  let j = cell 0;
+  for ln in lines {
+    if (@j != @moveIdx) withoutRev <- Cons(ln, @withoutRev);
+    j <- @j + 1
+  };
+  let without = listRev(@withoutRev);
+  let inserted = cell false;
+  let outRev: Cell (List String) = cell Nil;
+  for ln in without {
+    outRev <- Cons(ln, @outRev);
+    if (!@inserted && strContains(ln, afterNeedle)) {
+      outRev <- Cons(@movedLine, @outRev);
+      inserted <- true
+    }
+  };
+  if (!@inserted) failTest(f"FAIL [{label}]: missing anchor line matching '{afterNeedle}'");
+  strJoin(listRev(@outRev), "\n")
+}
+
+def removeFirstLineContaining(label: String, fnText: String, needle: String): String / TestFail = {
+  let lines = strSplitChar(stripCrBytes(fnText), '\n');
+  let removed = cell false;
+  let outRev: Cell (List String) = cell Nil;
+  for ln in lines {
+    if (!@removed && strContains(ln, needle)) {
+      removed <- true
+    } else {
+      outRev <- Cons(ln, @outRev)
+    }
+  };
+  if (!@removed) failTest(f"FAIL [{label}]: missing line matching '{needle}'");
+  strJoin(listRev(@outRev), "\n")
+}
+
+def insertLoadAfterLifetimeEnd(label: String, fnText: String): String / TestFail = {
+  let needle = "llvm.lifetime.end.p0(i64 4,";
+  let lines = strSplitChar(stripCrBytes(fnText), '\n');
+  let inserted = cell false;
+  let outRev: Cell (List String) = cell Nil;
+  for ln in lines {
+    outRev <- Cons(ln, @outRev);
+    if (!@inserted && strContains(ln, needle)) {
+      let ptrPos = findSubstr(ln, "ptr %");
+      if (ptrPos < 0) failTest(f"FAIL [{label}]: missing 'ptr %' in line: {ln}");
+      let regStart = ptrPos + 4;
+      let n = strLen(ln);
+      let regEnd = for (k = regStart) {
+        if (k < n) {
+          let b = strByteAt(ln, k);
+          if (b == 32 || b == 9 || b == 41 || b == 44) k else continue(k + 1)
+        } else k
+      };
+      let reg = strSlice(ln, regStart, regEnd);
+      outRev <- Cons(f"  %use_after_end_bad = load i32, ptr {reg}, align 4", @outRev);
+      inserted <- true
+    }
+  };
+  if (!@inserted) failTest(f"FAIL [{label}]: missing line matching '{needle}'");
+  strJoin(listRev(@outRev), "\n")
+}
+
+def runPosCorpus(sidra: String, tvBin: String, tmp: String): String / TestFail = {
+  // 2. Positive Corpus: Compiler (stage2.ll) & Freestanding Runtime IRs
+  let envStage2 = match getEnv("SIDRA_STAGE2_LL") {
+    Some(p) if (strLen(p) > 0 && fileExists(p)) -> Some(p),
+    _ -> None,
+  };
+  let rejectStale = match getEnv("SIDRA_REJECT_STALE_STAGE2_LL") { Some("1") -> true, _ -> false };
+  let stage2Ll = match envStage2 {
+    Some(p) -> p,
+    None -> if (!rejectStale && fileExists("build/stage3.ll") && fileIsNewerOrSame("build/stage3.ll", sidra)) "build/stage3.ll"
+      else if (!rejectStale && fileExists("build/stage2.ll") && fileIsNewerOrSame("build/stage2.ll", sidra)) "build/stage2.ll"
+      else {
+        let outLl = pathJoin(tmp, "stage2.ll");
+        let _ = runOkStdout("emit_stage2_ll", sidra, ["build", "-e", "-o", outLl], None, InheritEnv);
+        outLl
+      },
+  };
+  assertTvOk(tvBin, "pos_stage2_ll", stage2Ll);
+
+  let runtimeLl = if (fileExists("build/runtime.ll")) "build/runtime.ll"
+    else {
+      let outLl = pathJoin(tmp, "runtime.ll");
+      let _ = runOkStdout(
+        "emit_runtime_ll",
+        sidra,
+        ["--freestanding", "--no-project", "--src-root", "runtime/src", "-e", "runtime/src/runtime.sdr", "-o", outLl],
+        None,
+        InheritEnv
+      );
+      outLl
+    };
+  assertTvOk(tvBin, "pos_runtime_ll", runtimeLl);
+
+  for rtMod in ["conc", "sys_fs"] {
+    let p = "build/" + rtMod + ".ll";
+    if (fileExists(p)) assertTvOk(tvBin, "pos_" + rtMod + "_ll", p)
+  };
+
+  // 3. Positive Corpus: Representative Wave 2a Stack & Lifetime IR Programs
+  let wave2aSrc = pathJoin(tmp, "wave2a_corpus.sdr");
+  writeFileOrFail(
+    wave2aSrc,
+    "use sys.ffi.{offset, byteAt, setByte, writeI64Le, readI64Le, withStack}\n"
+    + "use std.str.intToStr\n\n"
+    + "data Buf { Buf { p: Ptr, len: Int } }\n\n"
+    + "data BigRec {\n"
+    + "    a: Int, b: Int, c: Int, d: Int, e: Int,\n"
+    + "    f: Int, g: Int, h: Int, i: Int, tag: String,\n"
+    + "}\n\n"
+    + "pub def testDynBuf(n: Int): Int = {\n"
+    + "    let b = Buf { p: local stackBytes(n), len: n };\n"
+    + "    setByte(b.p, 0, 42);\n"
+    + "    byteAt(b.p, 0) + b.len\n"
+    + "}\n\n"
+    + "pub def testDynOffset(n: Int): Int = {\n"
+    + "    let q = offset(local stackBytes(n), 8);\n"
+    + "    setByte(q, 0, 7);\n"
+    + "    byteAt(q, 0)\n"
+    + "}\n\n"
+    + "pub def testConstStackBytes(): Int = {\n"
+    + "    let buf = local stackBytes(64);\n"
+    + "    writeI64Le(buf, 0, 123);\n"
+    + "    let q = offset(buf, 8);\n"
+    + "    writeI64Le(q, 0, 456);\n"
+    + "    readI64Le(buf, 0) + readI64Le(q, 0)\n"
+    + "}\n\n"
+    + "pub def testSmallCells(): Int = {\n"
+    + "    let ci = local cell 1i32;\n"
+    + "    let cb = local cell true;\n"
+    + "    let cf = local cell 1.5;\n"
+    + "    let cs = local cell \"ok\";\n"
+    + "    ci <- @ci + 40i32;\n"
+    + "    cs <- @cs + \"!\";\n"
+    + "    let base = i32ToInt(@ci) + strLen(@cs);\n"
+    + "    if (@cb && @cf > 1.0) base + 1 else base\n"
+    + "}\n\n"
+    + "pub def testWhileBreakContinue(n: Int): Int = {\n"
+    + "    for (i = 0, acc = 0) {\n"
+    + "        if (i >= n) acc else {\n"
+    + "            let tmp = local stackBytes(16 + i);\n"
+    + "            let c = local cell 1i32;\n"
+    + "            setByte(tmp, 0, i % 100);\n"
+    + "            if (i == 3) continue(i + 1, acc)\n"
+    + "            else if (i == 7) acc\n"
+    + "            else continue(i + 1, acc + byteAt(tmp, 0) + i32ToInt(@c))\n"
+    + "        }\n"
+    + "    }\n"
+    + "}\n\n"
+    + "pub def testForBreakContinue(n: Int): Int = {\n"
+    + "    let acc = local cell 0;\n"
+    + "    for k in range(0, n) {\n"
+    + "        let tmp = local stackBytes(16 + k);\n"
+    + "        let flag = local cell true;\n"
+    + "        setByte(tmp, 0, k % 50);\n"
+    + "        if (k == 2) continue;\n"
+    + "        if (k == 6) break;\n"
+    + "        if (@flag) acc <- @acc + byteAt(tmp, 0)\n"
+    + "    };\n"
+    + "    @acc\n"
+    + "}\n\n"
+    + "pub def testNestedDynAndBoundary(flag: Bool, n: Int): Int = boundary done {\n"
+    + "    let c = local cell 10i32;\n"
+    + "    let outer = local stackBytes(n);\n"
+    + "    setByte(outer, 0, 5);\n"
+    + "    let innerRes = {\n"
+    + "        let inner = local stackBytes(n + 8);\n"
+    + "        setByte(inner, 0, 9);\n"
+    + "        if (flag) exit done (i32ToInt(@c) + byteAt(outer, 0) + byteAt(inner, 0));\n"
+    + "        byteAt(inner, 0)\n"
+    + "    };\n"
+    + "    i32ToInt(@c) + byteAt(outer, 0) + innerRes\n"
+    + "}\n\n"
+    + "pub def testWithAllocaBoth(n: Int): Int = {\n"
+    + "    let r1 = withStack(32, p -> {\n"
+    + "        setByte(p, 0, 11);\n"
+    + "        byteAt(p, 0)\n"
+    + "    });\n"
+    + "    let r2 = withStack(n, p -> {\n"
+    + "        setByte(p, 0, 22);\n"
+    + "        byteAt(p, 0)\n"
+    + "    });\n"
+    + "    r1 + r2\n"
+    + "}\n\n"
+    + "pub def testLocalClosureAndAdt(k: Int): Int = {\n"
+    + "    let c = local cell k;\n"
+    + "    let rec = local BigRec { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, tag: \"hi\" };\n"
+    + "    let f = local (x: Int) -> { c <- @c + x + rec.a; @c };\n"
+    + "    f(5) + rec.i\n"
+    + "}\n\n"
+    + "def main(): Void = {\n"
+    + "    let total =\n"
+    + "        testDynBuf(16)\n"
+    + "        + testDynOffset(32)\n"
+    + "        + testConstStackBytes()\n"
+    + "        + testSmallCells()\n"
+    + "        + testWhileBreakContinue(10)\n"
+    + "        + testForBreakContinue(10)\n"
+    + "        + testNestedDynAndBoundary(true, 16)\n"
+    + "        + testWithAllocaBoth(24)\n"
+    + "        + testLocalClosureAndAdt(3);\n"
+    + "    printLn(intToStr(total))\n"
+    + "}\n"
+  );
+
+  let compactLl = pathJoin(tmp, "wave2a_compact.ll");
+  let o0Ll = pathJoin(tmp, "wave2a_o0.ll");
+  let dbgLl = pathJoin(tmp, "wave2a_dbg.ll");
+  let _ = runOkStdout("emit_wave2a_compact", sidra, ["-e", "--no-cache", "-o", compactLl, wave2aSrc], None, InheritEnv);
+  verifyLlvmIrOrFail(compactLl);
+  assertTvOk(tvBin, "pos_wave2a_compact", compactLl);
+
+  let _ = runOkStdout("emit_wave2a_o0", sidra, ["-e", "-O0", "--no-cache", "-o", o0Ll, wave2aSrc], None, InheritEnv);
+  verifyLlvmIrOrFail(o0Ll);
+  assertTvOk(tvBin, "pos_wave2a_o0", o0Ll);
+
+  let _ = runOkStdout("emit_wave2a_dbg", sidra, ["-e", "-g", "--no-cache", "-o", dbgLl, wave2aSrc], None, InheritEnv);
+  verifyLlvmIrOrFail(dbgLl);
+  assertTvOk(tvBin, "pos_wave2a_dbg", dbgLl);
+  compactLl
+}
+
+def runNegMutations(tvBin: String, tmp: String, compactLl: String): Void / TestFail = {
+  // 4. Fail-Closed Negative Mutation Corpus (11 Mutation Classes)
+  let ir = readFileOrFail(compactLl);
+
+  // Neg 1: Move stackrestore BEFORE store/load in testDynBuf
+  let fnBuf = extractFnBySubstr(ir, "testDynBuf");
+  let n1 = pathJoin(tmp, "neg1_restore_before_store.ll");
+  writeFileOrFail(n1, replaceOnceOrFail("neg1_replace", ir, fnBuf, moveFirstLineAfter("neg1_move", fnBuf, "@llvm.stackrestore", "alloca i8, i64")));
+  assertTvErr(tvBin, "neg1_restore_before_store", n1, "testDynBuf", "use-after-lifetime-end-or-restore");
+
+  // Neg 2: Move stackrestore BEFORE GEP store/load in testDynOffset
+  let fnOff = extractFnBySubstr(ir, "testDynOffset");
+  let n2 = pathJoin(tmp, "neg2_restore_before_gep_access.ll");
+  writeFileOrFail(n2, replaceOnceOrFail("neg2_replace", ir, fnOff, moveFirstLineAfter("neg2_move", fnOff, "@llvm.stackrestore", "getelementptr")));
+  assertTvErr(tvBin, "neg2_restore_before_gep_access", n2, "testDynOffset", "use-after-lifetime-end-or-restore");
+
+  // Neg 4: Inflate lifetime.start size on i32 cell from 4 to 8 in testSmallCells
+  let fnSmall = extractFnBySubstr(ir, "testSmallCells");
+  let n4 = pathJoin(tmp, "neg4_oversized_i32_lifetime.ll");
+  writeFileOrFail(n4, replaceOnceOrFail("neg4_replace", ir, fnSmall, replaceOnceOrFail("neg4_lt", fnSmall, "llvm.lifetime.start.p0(i64 4,", "llvm.lifetime.start.p0(i64 8,")));
+  assertTvErr(tvBin, "neg4_oversized_i32_lifetime", n4, "testSmallCells", "lifetime-size-exceeds-alloca");
+
+  // Neg 4b: Inflate lifetime.start size on i1 cell from 1 to 8 in testSmallCells
+  let n4b = pathJoin(tmp, "neg4b_oversized_i1_lifetime.ll");
+  writeFileOrFail(n4b, replaceOnceOrFail("neg4b_replace", ir, fnSmall, replaceOnceOrFail("neg4b_lt", fnSmall, "llvm.lifetime.start.p0(i64 1,", "llvm.lifetime.start.p0(i64 8,")));
+  assertTvErr(tvBin, "neg4b_oversized_i1_lifetime", n4b, "testSmallCells", "lifetime-size-exceeds-alloca");
+
+  // Neg 5: Drop lifetime.end on break path in testWhileBreakContinue
+  let fnLoop = extractFnBySubstr(ir, "testWhileBreakContinue");
+  assertTrue("neg5_count", countSubstr(fnLoop, "llvm.lifetime.end.p0(i64 4,") >= 2, "expected >=2 lifetime.end(i64 4,) in testWhileBreakContinue");
+  let n5 = pathJoin(tmp, "neg5_break_missing_lifetime_end.ll");
+  writeFileOrFail(n5, replaceOnceOrFail("neg5_replace", ir, fnLoop, removeFirstLineContaining("neg5_rm", fnLoop, "llvm.lifetime.end.p0(i64 4,")));
+  assertTvErr(tvBin, "neg5_break_missing_lifetime_end", n5, "testWhileBreakContinue", "conflicting-lifetime-or-stack-state");
+
+  // Neg 6: Drop stackrestore on loop back-edge in testWhileBreakContinue
+  assertTrue("neg6_count", countSubstr(fnLoop, "llvm.stackrestore.p0") >= 2, "expected >=2 stackrestore.p0 in testWhileBreakContinue");
+  let n6 = pathJoin(tmp, "neg6_loop_missing_stackrestore.ll");
+  writeFileOrFail(n6, replaceOnceOrFail("neg6_replace", ir, fnLoop, removeFirstLineContaining("neg6_rm", fnLoop, "llvm.stackrestore.p0")));
+  assertTvErr(tvBin, "neg6_loop_missing_stackrestore", n6, "testWhileBreakContinue", "conflicting-lifetime-or-stack-state");
+
+  // Neg 7: Insert load AFTER lifetime.end in testSmallCells
+  let n7 = pathJoin(tmp, "neg7_load_after_lifetime_end.ll");
+  writeFileOrFail(n7, replaceOnceOrFail("neg7_replace", ir, fnSmall, insertLoadAfterLifetimeEnd("neg7_ins", fnSmall)));
+  assertTvErr(tvBin, "neg7_load_after_lifetime_end", n7, "testSmallCells", "use-after-lifetime-end-or-restore");
+
+  // Neg 3: Use-After-Restore through stack-allocated Buf { ptr, i64 } struct store/load
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg3_buf_struct_uar",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define i8 @bad_buf_struct_uar(i64 %n) {\n"
+    + "entry:\n"
+    + "  %buf = alloca { ptr, i64 }, align 8\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  %pfield = getelementptr inbounds { ptr, i64 }, ptr %buf, i32 0, i32 0\n"
+    + "  store ptr %dyn, ptr %pfield, align 8\n"
+    + "  store i8 42, ptr %dyn, align 1\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp)\n"
+    + "  %reloaded = load ptr, ptr %pfield, align 8\n"
+    + "  %val = load i8, ptr %reloaded, align 1\n"
+    + "  ret i8 %val\n"
+    + "}\n",
+    "@bad_buf_struct_uar", "use-after-lifetime-end-or-restore"
+  );
+
+  // Neg 7b: Passing ended pointer to external call after lifetime.end
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg7b_call_after_end",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @ext_sink(ptr)\n\n"
+    + "define void @bad_call_after_end() {\n"
+    + "entry:\n"
+    + "  %slot = alloca [16 x i8], align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %slot)\n"
+    + "  call void @ext_sink(ptr %slot)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %slot)\n"
+    + "  call void @ext_sink(ptr %slot)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_call_after_end", "use-after-lifetime-end-or-restore"
+  );
+
+  // Neg 8: Store before lifetime.start
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg8_use_before_start",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define i32 @bad_use_before_start() {\n"
+    + "entry:\n"
+    + "  %c = alloca i32, align 4\n"
+    + "  store i32 7, ptr %c, align 4\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %c)\n"
+    + "  %v = load i32, ptr %c, align 4\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret i32 %v\n"
+    + "}\n",
+    "@bad_use_before_start", "use-before-lifetime-start"
+  );
+
+  // Neg 9a: lifetime.end without lifetime.start
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg9a_end_without_start",
+    "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define void @bad_end_without_start() {\n"
+    + "entry:\n"
+    + "  %c = alloca i32, align 4\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_end_without_start", "lifetime-end-without-start"
+  );
+
+  // Neg 9b: Double lifetime.end
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg9b_double_end",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define void @bad_double_end() {\n"
+    + "entry:\n"
+    + "  %c = alloca i32, align 4\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %c)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_double_end", "lifetime-double-end"
+  );
+
+  // Neg 9c: Mismatched start/end lifetime sizes
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg9c_size_mismatch",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define void @bad_size_mismatch() {\n"
+    + "entry:\n"
+    + "  %c = alloca i64, align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 8, ptr %c)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_size_mismatch", "lifetime-size-mismatch"
+  );
+
+  // Neg 10a: stacksave leaked at ret
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg10a_stacksave_leak_exit",
+    "declare ptr @llvm.stacksave.p0() nounwind\n\n"
+    + "define i8 @bad_stacksave_leak_exit(i64 %n) {\n"
+    + "entry:\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %p = alloca i8, i64 %n, align 16\n"
+    + "  store i8 3, ptr %p, align 1\n"
+    + "  %v = load i8, ptr %p, align 1\n"
+    + "  ret i8 %v\n"
+    + "}\n",
+    "@bad_stacksave_leak_exit", "stacksave-leak-at-exit"
+  );
+
+  // Neg 10b: Unguarded dynamic alloca in loop without stacksave/stackrestore
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg10b_loop_dyn_no_save",
+    "define void @bad_loop_dyn_no_save(i64 %n) {\n"
+    + "entry:\n"
+    + "  br label %loop\n"
+    + "loop:\n"
+    + "  %p = alloca i8, i64 %n, align 16\n"
+    + "  store i8 1, ptr %p, align 1\n"
+    + "  %c = icmp sgt i64 %n, 0\n"
+    + "  br i1 %c, label %loop, label %done\n"
+    + "done:\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_loop_dyn_no_save", "conflicting-lifetime-or-stack-state"
+  );
+
+  // Neg 10c: Returning pointer to stack alloca
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg10c_return_stack_ptr",
+    "define ptr @bad_return_stack_ptr() {\n"
+    + "entry:\n"
+    + "  %buf = alloca [16 x i8], align 8\n"
+    + "  %q = getelementptr inbounds i8, ptr %buf, i64 4\n"
+    + "  ret ptr %q\n"
+    + "}\n",
+    "@bad_return_stack_ptr", "return-stack-pointer"
+  );
+
+  // Neg 11: Multiline switch where one case skips lifetime.end
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg11_multiline_switch_leak",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define i32 @bad_multiline_switch_leak(i32 %tag) {\n"
+    + "entry:\n"
+    + "  %c = alloca i32, align 4\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %c)\n"
+    + "  store i32 10, ptr %c, align 4\n"
+    + "  switch i32 %tag, label %def [\n"
+    + "    i32 0, label %c0\n"
+    + "    i32 1, label %c1\n"
+    + "  ]\n"
+    + "c0:\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret i32 0\n"
+    + "c1:\n"
+    + "  ; BUG: forgot lifetime.end on case 1!\n"
+    + "  ret i32 1\n"
+    + "def:\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %c)\n"
+    + "  ret i32 2\n"
+    + "}\n",
+    "@bad_multiline_switch_leak", "lifetime-leak-at-exit"
+  )
+}
+
+def runR1R2W1Regressions(tvBin: String, tmp: String): Void / TestFail = {
+  // 5. Round 1 P1 Regressions
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_1a_spill_null_lifetime",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define void @bad_spill_null_lifetime(i1 %flag) {\n"
+    + "entry:\n"
+    + "  %buf = alloca [16 x i8], align 8\n"
+    + "  %spill = alloca ptr, align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %buf)\n"
+    + "  store ptr %buf, ptr %spill, align 8\n"
+    + "  br i1 %flag, label %clobber, label %done\n"
+    + "clobber:\n"
+    + "  store ptr null, ptr %spill, align 8\n"
+    + "  br label %done\n"
+    + "done:\n"
+    + "  %p = load ptr, ptr %spill, align 8\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %p)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_spill_null_lifetime", "lifetime-non-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_1b_spill_arg_stackrestore",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define void @bad_spill_arg_stackrestore(i64 %n, ptr %arg, i1 %flag) {\n"
+    + "entry:\n"
+    + "  %spill = alloca ptr, align 8\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  store ptr %sp, ptr %spill, align 8\n"
+    + "  store i8 1, ptr %dyn, align 1\n"
+    + "  br i1 %flag, label %clobber, label %done\n"
+    + "clobber:\n"
+    + "  store ptr %arg, ptr %spill, align 8\n"
+    + "  br label %done\n"
+    + "done:\n"
+    + "  %sp_loaded = load ptr, ptr %spill, align 8\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp_loaded)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_spill_arg_stackrestore", "stackrestore-unknown-save"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_1c_select_null_stackrestore",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define void @bad_select_null_stackrestore(i64 %n, i1 %flag) {\n"
+    + "entry:\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  store i8 2, ptr %dyn, align 1\n"
+    + "  %chosen = select i1 %flag, ptr %sp, ptr null\n"
+    + "  call void @llvm.stackrestore.p0(ptr %chosen)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_select_null_stackrestore", "stackrestore-unknown-save"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_2a_anon_entry_loop_alloca",
+    "define void @bad_anon_entry_loop_alloca(i1 %cond) {\n"
+    + "  br label %loop\n"
+    + "loop:\n"
+    + "  %slot = alloca i64, align 8\n"
+    + "  store i64 1, ptr %slot, align 8\n"
+    + "  br i1 %cond, label %loop, label %done\n"
+    + "done:\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_anon_entry_loop_alloca", "conflicting-lifetime-or-stack-state"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_2b_ret_agg_stack_ptr",
+    "define { ptr, i64 } @bad_ret_agg_stack_ptr() {\n"
+    + "entry:\n"
+    + "  %buf = alloca [16 x i8], align 8\n"
+    + "  %a0 = insertvalue { ptr, i64 } undef, ptr %buf, 0\n"
+    + "  %a1 = insertvalue { ptr, i64 } %a0, i64 16, 1\n"
+    + "  ret { ptr, i64 } %a1\n"
+    + "}\n",
+    "@bad_ret_agg_stack_ptr", "return-stack-pointer"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_2c_ret_ptrtoint_stack",
+    "define i64 @bad_ret_ptrtoint_stack() {\n"
+    + "entry:\n"
+    + "  %buf = alloca [16 x i8], align 8\n"
+    + "  %addr = ptrtoint ptr %buf to i64\n"
+    + "  ret i64 %addr\n"
+    + "}\n",
+    "@bad_ret_ptrtoint_stack", "return-stack-pointer"
+  );
+
+  writeAndVerifyPos(
+    tvBin, tmp, "r1_p1_3a_ret_attr_call_pos",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare ptr @llvm.launder.invariant.group.p0(ptr) nounwind\n\n"
+    + "define i32 @ok_ret_attr_launder() {\n"
+    + "entry:\n"
+    + "  %slot = alloca i32, align 4\n"
+    + "  %l = call dereferenceable(4) ptr @llvm.launder.invariant.group.p0(ptr %slot)\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %l)\n"
+    + "  store i32 42, ptr %l, align 4\n"
+    + "  %v = load i32, ptr %l, align 4\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %l)\n"
+    + "  ret i32 %v\n"
+    + "}\n"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_3a_ret_attr_call_neg",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare ptr @ext_read(ptr)\n\n"
+    + "define void @bad_ret_attr_call() {\n"
+    + "entry:\n"
+    + "  %slot = alloca i32, align 4\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %slot)\n"
+    + "  store i32 7, ptr %slot, align 4\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %slot)\n"
+    + "  %r = call dereferenceable(4) ptr @ext_read(ptr %slot)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_ret_attr_call", "use-after-lifetime-end-or-restore"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_3b_multiarg_gep_helper_neg",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define internal ptr @gep_offset2(ptr %p, i64 %off) nounwind {\n"
+    + "entry:\n"
+    + "  %q = getelementptr inbounds i8, ptr %p, i64 %off\n"
+    + "  ret ptr %q\n"
+    + "}\n\n"
+    + "define i8 @bad_multiarg_gep_uar(i64 %n) {\n"
+    + "entry:\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  %offp = call ptr @gep_offset2(ptr %dyn, i64 4)\n"
+    + "  store i8 9, ptr %offp, align 1\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp)\n"
+    + "  %v = load i8, ptr %offp, align 1\n"
+    + "  ret i8 %v\n"
+    + "}\n",
+    "@bad_multiarg_gep_uar", "use-after-lifetime-end-or-restore"
+  );
+
+  let dbgMetaPos =
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define i32 @ok_dbg_meta_alloca_gep() !dbg !3 {\n"
+    + "entry:\n"
+    + "  %slot = alloca { i32, i32 }, align 4, !dbg !5\n"
+    + "  %p0 = getelementptr inbounds { i32, i32 }, ptr %slot, i32 0, i32 0, !dbg !5\n"
+    + "  call void @llvm.lifetime.start.p0(i64 8, ptr %p0), !dbg !5\n"
+    + "  store i32 11, ptr %p0, align 4, !dbg !5\n"
+    + "  %v = load i32, ptr %p0, align 4, !dbg !5\n"
+    + "  call void @llvm.lifetime.end.p0(i64 8, ptr %p0), !dbg !5\n"
+    + "  ret i32 %v, !dbg !5\n"
+    + "}\n\n"
+    + "!llvm.dbg.cu = !{!0}\n"
+    + "!llvm.module.flags = !{!2}\n"
+    + "!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, isOptimized: false, runtimeVersion: 0, emissionKind: NoDebug)\n"
+    + "!1 = !DIFile(filename: \"t.sdr\", directory: \".\")\n"
+    + "!2 = !{i32 2, !\"Debug Info Version\", i32 3}\n"
+    + "!3 = distinct !DISubprogram(name: \"ok_dbg_meta_alloca_gep\", scope: !1, file: !1, line: 1, type: !4, unit: !0)\n"
+    + "!4 = !DISubroutineType(types: !{})\n"
+    + "!5 = !DILocation(line: 2, column: 1, scope: !3)\n";
+  writeAndVerifyPos(tvBin, tmp, "r1_p1_4_dbg_meta_pos", dbgMetaPos);
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_4_dbg_meta_neg",
+    strReplaceAll(dbgMetaPos, "i64 8", "i64 16"),
+    "@ok_dbg_meta_alloca_gep", "lifetime-size-exceeds-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_p1_5_nested_stacksave_non_lifo",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define void @bad_nested_stacksave_non_lifo(i64 %n, i64 %m) {\n"
+    + "entry:\n"
+    + "  %sp1 = call ptr @llvm.stacksave.p0()\n"
+    + "  %d1 = alloca i8, i64 %n, align 16\n"
+    + "  store i8 1, ptr %d1, align 1\n"
+    + "  %sp2 = call ptr @llvm.stacksave.p0()\n"
+    + "  %d2 = alloca i8, i64 %m, align 16\n"
+    + "  store i8 2, ptr %d2, align 1\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp1)\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp2)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_nested_stacksave_non_lifo", "stackrestore-out-of-order"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_bonus_memcpy_buf_uar",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n"
+    + "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind\n\n"
+    + "define i8 @bad_memcpy_buf_uar(i64 %n) {\n"
+    + "entry:\n"
+    + "  %buf1 = alloca { ptr, i64 }, align 8\n"
+    + "  %buf2 = alloca { ptr, i64 }, align 8\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  store ptr %dyn, ptr %buf1, align 8\n"
+    + "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %buf2, ptr align 8 %buf1, i64 16, i1 false)\n"
+    + "  store i8 55, ptr %dyn, align 1\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp)\n"
+    + "  %reloaded = load ptr, ptr %buf2, align 8\n"
+    + "  %v = load i8, ptr %reloaded, align 1\n"
+    + "  ret i8 %v\n"
+    + "}\n",
+    "@bad_memcpy_buf_uar", "use-after-lifetime-end-or-restore"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r1_bonus_multiline_invoke_leak",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @may_throw(ptr)\n"
+    + "declare i32 @__gxx_personality_v0(...)\n\n"
+    + "define void @bad_multiline_invoke_leak() personality ptr @__gxx_personality_v0 {\n"
+    + "entry:\n"
+    + "  %slot = alloca i32, align 4\n"
+    + "  call void @llvm.lifetime.start.p0(i64 4, ptr %slot)\n"
+    + "  invoke void @may_throw(ptr %slot)\n"
+    + "          to label %normal\n"
+    + "          unwind label %lpad\n"
+    + "normal:\n"
+    + "  call void @llvm.lifetime.end.p0(i64 4, ptr %slot)\n"
+    + "  ret void\n"
+    + "lpad:\n"
+    + "  %lp = landingpad { ptr, i32 } cleanup\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_multiline_invoke_leak", "lifetime-leak-at-exit"
+  );
+
+  // 6. Round 2 P1 Regressions
+  writeAndVerifyNeg(
+    tvBin, tmp, "r2_p1_a_select_spill_load_lifetime",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n\n"
+    + "define void @bad_select_spill_load_lifetime(i1 %flag, ptr %arg) {\n"
+    + "entry:\n"
+    + "  %buf = alloca [16 x i8], align 8\n"
+    + "  %spill = alloca ptr, align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %buf)\n"
+    + "  store ptr %buf, ptr %spill, align 8\n"
+    + "  %q = select i1 %flag, ptr %spill, ptr %arg\n"
+    + "  %p = load ptr, ptr %q, align 8\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %p)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_select_spill_load_lifetime", "lifetime-non-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "r2_p1_b_select_spill_load_stackrestore",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define void @bad_select_spill_load_stackrestore(i64 %n, i1 %flag, ptr %arg) {\n"
+    + "entry:\n"
+    + "  %spill = alloca ptr, align 8\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  store ptr %sp, ptr %spill, align 8\n"
+    + "  store i8 1, ptr %dyn, align 1\n"
+    + "  %q = select i1 %flag, ptr %spill, ptr %arg\n"
+    + "  %sp_loaded = load ptr, ptr %q, align 8\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp_loaded)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_select_spill_load_stackrestore", "stackrestore-unknown-save"
+  );
+
+  // 7. Wave 1 V-P0-14 Regression: Multi-hop guard-set propagation
+  writeAndVerifyNeg(
+    tvBin, tmp, "w1_v_p0_14_multihop_guard_uar",
+    "declare ptr @llvm.stacksave.p0() nounwind\n"
+    + "declare void @llvm.stackrestore.p0(ptr) nounwind\n\n"
+    + "define i8 @bad_multihop_guard_uar(i64 %n, i1 %c1, i1 %c2, ptr %fallback) {\n"
+    + "entry:\n"
+    + "  %sp = call ptr @llvm.stacksave.p0()\n"
+    + "  br i1 %c1, label %fast_branch, label %delay1\n\n"
+    + "fast_branch:\n"
+    + "  br i1 %c2, label %fast_alloc_pre, label %seed_save_mid\n\n"
+    + "fast_alloc_pre:\n"
+    + "  ; First visit to alloc_blk sees %sp == SpRestored, so dynGuards[%dyn] is empty!\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp)\n"
+    + "  br label %alloc_blk\n\n"
+    + "seed_save_mid:\n"
+    + "  br label %mid_blk\n\n"
+    + "delay1:\n"
+    + "  br label %delay2\n\n"
+    + "delay2:\n"
+    + "  br label %delay3\n\n"
+    + "delay3:\n"
+    + "  br label %alloc_blk\n\n"
+    + "alloc_blk:\n"
+    + "  %dyn = alloca i8, i64 %n, align 16\n"
+    + "  store i8 42, ptr %dyn, align 1\n"
+    + "  br label %mid_blk\n\n"
+    + "mid_blk:\n"
+    + "  %p = phi ptr [ %dyn, %alloc_blk ], [ %fallback, %seed_save_mid ]\n"
+    + "  br label %restore_blk\n\n"
+    + "restore_blk:\n"
+    + "  call void @llvm.stackrestore.p0(ptr %sp)\n"
+    + "  br label %use_blk\n\n"
+    + "use_blk:\n"
+    + "  %v = load i8, ptr %p, align 1\n"
+    + "  ret i8 %v\n"
+    + "}\n",
+    "@bad_multihop_guard_uar", "access to dynamic alloca %dyn via %p"
+  )
+}
+
+def runClosureLifetime(sidra: String, rt: String, tvBin: String, tmp: String): Void / TestFail = {
+  // 8. Double-$icls$ & Unfloated Stack Closure Lifetime + Uninit-Closure Gate
+  let diclsSrc = pathJoin(tmp, "double_icls_closure.sdr");
+  writeFileOrFail(
+    diclsSrc,
+    "use std.str.intToStr\n\n"
+    + "effect Build {\n    def tag(): Int\n}\n\n"
+    + "def sink(x: Int): Int = {\n    if (x == 999999) printLn(\"x\");\n    x + 1\n}\n\n"
+    + "def callBorrowed(f: () -> Int): Int = {\n"
+    + "    let r1 = f(); let r2 = f(); let r3 = f(); let r4 = f();\n"
+    + "    let r5 = f(); let r6 = f(); let r7 = f(); let r8 = f();\n"
+    + "    sink(r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8)\n}\n\n"
+    + "def callBorrowedEff(f: () -> Int): Int / {Build} = {\n"
+    + "    let t = Build.tag();\n"
+    + "    let r1 = f(); let r2 = f(); let r3 = f(); let r4 = f();\n"
+    + "    let r5 = f(); let r6 = f(); let r7 = f(); let r8 = f();\n"
+    + "    sink(t + r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8)\n}\n\n"
+    + "def callBorrowedLocal(f: () ->[local] Int): Int = {\n"
+    + "    let r1 = f(); let r2 = f(); let r3 = f(); let r4 = f();\n"
+    + "    sink(r1 + r2 + r3 + r4)\n}\n\n"
+    + "data Holder { cb: () -> Int }\n"
+    + "data OuterHolder { mk: () -> Holder }\n"
+    + "data EffHolder { ecb: () -> Int / {Build} }\n"
+    + "data EffOuterHolder { emk: () -> EffHolder }\n\n"
+    + "def makeBtn(a: Int): Holder = Holder { cb: () -> callBorrowed(() -> a + 1) }\n"
+    + "def topMid(b: Int): Holder = makeBtn(b)\n"
+    + "def makeOuter(c: Int): OuterHolder = OuterHolder { mk: () -> topMid(c) }\n\n"
+    + "def makeEffBtn(a: Float, b: Float, c: Float, d: Float, flag: Bool): EffHolder =\n"
+    + "    EffHolder { ecb: () -> callBorrowedEff(() -> {\n"
+    + "        let s = a + b + c + d;\n"
+    + "        if (flag) (if (s > 5.0) 10 else 2) else 1\n"
+    + "    }) }\n"
+    + "def topEffMid(a2: Float, b2: Float, c2: Float, d2: Float, f2: Bool): EffHolder =\n"
+    + "    makeEffBtn(a2, b2, c2, d2, f2)\n"
+    + "def makeEffOuter(a3: Float, b3: Float, c3: Float, d3: Float, f3: Bool): EffOuterHolder =\n"
+    + "    EffOuterHolder { emk: () -> topEffMid(a3, b3, c3, d3, f3) }\n\n"
+    + "def testLocalArg(x: Int): Int = callBorrowedLocal(local () -> x + 3)\n"
+    + "def runPure(oh: OuterHolder): Int = { let h = (oh.mk)(); (h.cb)() }\n"
+    + "def runEff(oh: EffOuterHolder): Int = {\n"
+    + "    let h = (oh.emk)();\n"
+    + "    match (h.ecb)() { v -> v, effect Build.tag() -> resume(7) }\n}\n\n"
+    + "def main(): Void = {\n"
+    + "    let mk1 = cell makeOuter; let rp = cell runPure;\n"
+    + "    let r1 = (@rp)((@mk1)(41));\n"
+    + "    let mk2 = cell makeEffOuter; let re = cell runEff;\n"
+    + "    let r2 = (@re)((@mk2)(1.0, 2.0, 3.0, 4.0, true));\n"
+    + "    let r3 = testLocalArg(10);\n"
+    + "    printLn(intToStr(r1) + \",\" + intToStr(r2) + \",\" + intToStr(r3))\n}\n"
+  );
+  let _ = runOkStdout("double_icls_check", sidra, ["check", "--no-project", "--no-cache", diclsSrc], None, InheritEnv);
+  let diclsO0Ll = pathJoin(tmp, "double_icls_o0.ll");
+  let diclsO2Ll = pathJoin(tmp, "double_icls_o2.ll");
+  let _ = runOkStdout(
+    "double_icls_emit_o0", sidra,
+    ["-O0", "--no-project", "--no-cache", "--export", "makeOuter", "--export", "makeEffOuter", "--export", "testLocalArg", "--emit-llvm", "-o", diclsO0Ll, diclsSrc],
+    None, InheritEnv
+  );
+  let _ = runOkStdout(
+    "double_icls_emit_o2", sidra,
+    ["-O2", "--no-project", "--no-cache", "--export", "makeOuter", "--export", "makeEffOuter", "--export", "testLocalArg", "--emit-llvm", "-o", diclsO2Ll, diclsSrc],
+    None, InheritEnv
+  );
+  assertTvOk(tvBin, "double_icls_o0_ir_tv", diclsO0Ll);
+  assertTvOk(tvBin, "double_icls_o2_ir_tv", diclsO2Ll);
+
+  let diclsO0Bin = exePath(tmp, "double_icls_o0");
+  let diclsO2Bin = exePath(tmp, "double_icls_o2");
+  let _ = runOkStdout("double_icls_build_o0", sidra, ["-O0", "--no-project", "--no-cache", "--runtime", rt, "-o", diclsO0Bin, diclsSrc], None, InheritEnv);
+  let _ = runOkStdout("double_icls_build_o2", sidra, ["-O2", "--no-project", "--no-cache", "--runtime", rt, "-o", diclsO2Bin, diclsSrc], None, InheritEnv);
+  let outO0 = runOkStdout("double_icls_run_o0", diclsO0Bin, Nil, None, InheritEnv);
+  let outO2 = runOkStdout("double_icls_run_o2", diclsO2Bin, Nil, None, InheritEnv);
+  assertEqCmdSubst("double_icls_o0_out", "337,88,53", outO0);
+  assertEqCmdSubst("double_icls_o2_out", "337,88,53", outO2);
+
+  // Neg 8a-8d
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_call",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare ptr @llvm.launder.invariant.group.p0(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_uninit_closure_call() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)\n"
+    + "  %p = call ptr @llvm.launder.invariant.group.p0(ptr %cls)\n"
+    + "  %r = call i64 @consume_closure(ptr %p)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_uninit_closure_call", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_env_only",
+    "declare ptr @llvm.launder.invariant.group.p0(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_uninit_closure_env_only(i64 %x) {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  %p = call ptr @llvm.launder.invariant.group.p0(ptr %cls)\n"
+    + "  %env = getelementptr inbounds { ptr, { i64 } }, ptr %p, i32 0, i32 1\n"
+    + "  store i64 %x, ptr %env, align 8\n"
+    + "  %r = call i64 @consume_closure(ptr %p)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_uninit_closure_env_only", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_branch",
+    "declare i64 @dummy_entry(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_uninit_closure_branch(i1 %cond) {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  br i1 %cond, label %init_blk, label %skip_blk\n"
+    + "init_blk:\n"
+    + "  store ptr @dummy_entry, ptr %cls, align 8\n"
+    + "  br label %merge_blk\n"
+    + "skip_blk:\n"
+    + "  br label %merge_blk\n"
+    + "merge_blk:\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_uninit_closure_branch", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_reused_slot",
+    "declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare void @llvm.lifetime.end.p0(i64 immarg, ptr nocapture) nounwind\n"
+    + "declare i64 @dummy_entry(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_uninit_closure_reused_slot() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)\n"
+    + "  store ptr @dummy_entry, ptr %cls, align 8\n"
+    + "  %r1 = call i64 @consume_closure(ptr %cls)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)\n"
+    + "  call void @llvm.lifetime.start.p0(i64 16, ptr %cls)\n"
+    + "  %r2 = call i64 @consume_closure(ptr %cls)\n"
+    + "  call void @llvm.lifetime.end.p0(i64 16, ptr %cls)\n"
+    + "  %sum = add i64 %r1, %r2\n"
+    + "  ret i64 %sum\n"
+    + "}\n",
+    "@bad_uninit_closure_reused_slot", "uninit-closure-alloca"
+  );
+
+  // Positive 8e: stress_closure_merge.sdr
+  let stressSrc = pathJoin(tmp, "stress_closure_merge.sdr");
+  writeFileOrFail(
+    stressSrc,
+    "use std.str.intToStr\n\n"
+    + "def sink(x: Int): Int = {\n    if (x == 999999) printLn(\"x\");\n    x + 1\n}\n\n"
+    + "def callBorrowed(f: () -> Int): Int = {\n"
+    + "    let a = f(); let b = f(); let c = f(); let d = f(); let e = f(); let g = f();\n"
+    + "    sink(a + b + c + d + e + g)\n}\n\n"
+    + "def callLocal(f: () ->[local] Int): Int = {\n"
+    + "    let a = f(); let b = f(); let c = f(); let d = f();\n"
+    + "    sink(a + b + c + d)\n}\n\n"
+    + "def callLocalPair(f: () ->[local] Int, g: () ->[local] Int): Int = {\n"
+    + "    let a = f(); let b = g(); sink(a + b)\n}\n\n"
+    + "def readCell(c: Cell Int): Int = {\n"
+    + "    let a = @c; c <- a + 1; let b = @c; sink(a + b)\n}\n\n"
+    + "def testIfEscStack(cond: Bool, x: Int): Int =\n"
+    + "    callBorrowed(if (cond) (() -> x + 1) else (() -> x + 2))\n\n"
+    + "def testMatchEscStack(n: Int, x: Int): Int =\n"
+    + "    callBorrowed(match n { 0 -> (() -> x + 10), _ -> (() -> x + 20) })\n\n"
+    + "def testEscCellIf(cond: Bool, x: Int): Int =\n"
+    + "    readCell(if (cond) { let c = cell x; c } else { let d = cell (x + 5); d })\n\n"
+    + "def testWhileLocal(n: Int): Int = {\n"
+    + "    let acc = local cell 0;\n"
+    + "    let i = local cell 0;\n"
+    + "    for () {\n"
+    + "        if (@i < n) {\n"
+    + "            let cur = @i;\n"
+    + "            let v = callLocal(local () -> cur + 1);\n"
+    + "            acc <- @acc + v;\n"
+    + "            i <- cur + 1;\n"
+    + "            continue()\n"
+    + "        }\n"
+    + "    };\n"
+    + "    @acc\n}\n\n"
+    + "def testShadowing(x: Int): Int = {\n"
+    + "    let f = local () -> x + 1;\n"
+    + "    let r1 = callLocal(f);\n"
+    + "    let r2 = { let f = 99; f };\n"
+    + "    let r3 = match (10, 20) { (f, y) -> f + y };\n"
+    + "    r1 + r2 + r3\n}\n\n"
+    + "def testScannedUnfloated(s: String, n: Int): Int =\n"
+    + "    callLocal(local () -> strLen(s) + n)\n\n"
+    + "def testTwoUnfloated(x: Int, y: Int): Int =\n"
+    + "    callLocalPair(local () -> x + 1, local () -> y + 2)\n\n"
+    + "def testScannedIf(cond: Bool, s: String, a: Float, b: Float, c: Float, d: Float): Int =\n"
+    + "    callBorrowed(if (cond) (() -> strLen(s) + (if (a + b + c + d > 0.0) 1 else 2)) else (() -> strLen(s) + (if (c + d > 0.0) 3 else 4)))\n\n"
+    + "def main(): Void = {\n"
+    + "    let r1 = testIfEscStack(true, 10) + testIfEscStack(false, 10);\n"
+    + "    let r2 = testMatchEscStack(0, 5) + testMatchEscStack(1, 5);\n"
+    + "    let r3 = testEscCellIf(true, 7) + testEscCellIf(false, 7);\n"
+    + "    let r4 = testWhileLocal(3);\n"
+    + "    let r5 = testShadowing(4);\n"
+    + "    let r6 = testScannedUnfloated(\"hello\", 3);\n"
+    + "    let r7 = testTwoUnfloated(10, 20);\n"
+    + "    let r8 = testScannedIf(true, \"abc\", 1.0, 2.0, 3.0, 4.0) + testScannedIf(false, \"abc\", 1.0, 2.0, 3.0, 4.0);\n"
+    + "    printLn(f\"{r1},{r2},{r3},{r4},{r5},{r6},{r7},{r8}\")\n}\n"
+  );
+  let _ = runOkStdout("stress_check", sidra, ["check", "--no-project", "--no-cache", stressSrc], None, InheritEnv);
+  let sO0Ll = pathJoin(tmp, "stress_o0.ll");
+  let sO2Ll = pathJoin(tmp, "stress_o2.ll");
+  let sGLl = pathJoin(tmp, "stress_g.ll");
+  let _ = runOkStdout("stress_emit_o0", sidra, ["-O0", "--no-project", "--no-cache", "--emit-llvm", "-o", sO0Ll, stressSrc], None, InheritEnv);
+  let _ = runOkStdout("stress_emit_o2", sidra, ["-O2", "--no-project", "--no-cache", "--emit-llvm", "-o", sO2Ll, stressSrc], None, InheritEnv);
+  let _ = runOkStdout("stress_emit_g", sidra, ["-g", "--no-project", "--no-cache", "--emit-llvm", "-o", sGLl, stressSrc], None, InheritEnv);
+  assertTvOk(tvBin, "pos_stress_closure_merge_o0", sO0Ll);
+  assertTvOk(tvBin, "pos_stress_closure_merge_o2", sO2Ll);
+  assertTvOk(tvBin, "pos_stress_closure_merge_g", sGLl);
+
+  let cc = resolveCc();
+  let sClangLl = pathJoin(tmp, "stress_clang_o2.ll");
+  let ccRes = runCmd(cc, ["-O2", "-S", "-emit-llvm", "-x", "ir", sO2Ll, "-o", sClangLl], None, InheritEnv);
+  if (ccRes.rc == 0) assertTvOk(tvBin, "pos_stress_closure_merge_clang_o2", sClangLl);
+
+  let sO0Bin = exePath(tmp, "stress_o0");
+  let sO2Bin = exePath(tmp, "stress_o2");
+  let sGBin = exePath(tmp, "stress_g");
+  let _ = runOkStdout("stress_build_o0", sidra, ["-O0", "--no-project", "--no-cache", "--runtime", rt, "-o", sO0Bin, stressSrc], None, InheritEnv);
+  let _ = runOkStdout("stress_build_o2", sidra, ["-O2", "--no-project", "--no-cache", "--runtime", rt, "-o", sO2Bin, stressSrc], None, InheritEnv);
+  let _ = runOkStdout("stress_build_g", sidra, ["-g", "--no-project", "--no-cache", "--runtime", rt, "-o", sGBin, stressSrc], None, InheritEnv);
+  let sO0 = runOkStdout("stress_run_o0", sO0Bin, Nil, None, InheritEnv);
+  let sO2 = runOkStdout("stress_run_o2", sO2Bin, Nil, None, InheritEnv);
+  let sG = runOkStdout("stress_run_g", sGBin, Nil, None, InheritEnv);
+  assertEqCmdSubst("stress_o0_eq_o2", sO0, sO2);
+  assertEqCmdSubst("stress_o0_eq_g", sO0, sG);
+
+  // Positive 8f: Plain C extern data zero-initialized local cell
+  let cstructSrc = pathJoin(tmp, "pos_extern_cstruct_zero.sdr");
+  writeFileOrFail(
+    cstructSrc,
+    "use std.option.{Option, Some, None}\n"
+    + "use std.str.intToStr\n\n"
+    + "extern data Inner { x: Int, y: Int }\n"
+    + "extern data Outer { p: Option Ptr, inner: Inner }\n\n"
+    + "def sink(x: Int): Int = { if (x == 999999) printLn(\"x\"); x + 1 }\n\n"
+    + "def readOuterCell(c: local Cell Outer): Int = {\n"
+    + "    let v1 = @c; let v2 = @c; let v3 = @c; let v4 = @c; let v5 = @c; let v6 = @c;\n"
+    + "    sink(v1.inner.x + v2.inner.y + v3.inner.x + v4.inner.y + v5.inner.x + v6.inner.y)\n}\n\n"
+    + "def testZeroOuterCell(): Int = {\n"
+    + "    let o = local cell Outer { p: None, inner: Inner { x: 0, y: 0 } };\n"
+    + "    readOuterCell(o)\n}\n\n"
+    + "def main(): Void = printLn(intToStr(testZeroOuterCell()))\n"
+  );
+  let csO2Ll = pathJoin(tmp, "pos_cstruct_o2.ll");
+  let _ = runOkStdout("pos_cstruct_emit", sidra, ["-O2", "--no-project", "--no-cache", "--emit-llvm", "-o", csO2Ll, cstructSrc], None, InheritEnv);
+  assertTvOk(tvBin, "pos_extern_cstruct_zero_o2", csO2Ll);
+  let csClangLl = pathJoin(tmp, "pos_cstruct_clang_o2.ll");
+  let csCcRes = runCmd(cc, ["-O2", "-S", "-emit-llvm", "-x", "ir", csO2Ll, "-o", csClangLl], None, InheritEnv);
+  if (csCcRes.rc == 0) assertTvOk(tvBin, "pos_extern_cstruct_zero_clang_o2", csClangLl);
+
+  // Positive 8g
+  writeAndVerifyPos(
+    tvBin, tmp, "pos_sret_named_cls",
+    "%t.cls = type { ptr, { i64 } }\n"
+    + "declare void @init_cls(ptr sret(%t.cls) align 8)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @ok_sret_named() {\n"
+    + "entry:\n"
+    + "  %cls = alloca %t.cls, align 8\n"
+    + "  call void @init_cls(ptr sret(%t.cls) align 8 %cls)\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n"
+  );
+
+  // Neg 8e-8l
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_zero_i64",
+    "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_zero_i64() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  store i64 0, ptr %cls, align 8\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_zero_i64", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_agg_null",
+    "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_agg_null() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  store { ptr, { i64 } } { ptr null, { i64 } { i64 42 } }, ptr %cls, align 8\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_agg_null", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_bwh_null",
+    "declare i64 @consume_closure(ptr)\n\n"
+    + "define internal void @write_ptr(ptr %dst, ptr %v) {\n"
+    + "entry:\n"
+    + "  store ptr %v, ptr %dst, align 8\n"
+    + "  ret void\n"
+    + "}\n\n"
+    + "define i64 @bad_bwh_null() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  call void @write_ptr(ptr %cls, ptr null)\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_bwh_null", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_short_memcpy",
+    "declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_short_memcpy(ptr %src) {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  call void @llvm.memcpy.p0.p0.i64(ptr %cls, ptr %src, i64 4, i1 false)\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_short_memcpy", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_zero_memset",
+    "declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i1 immarg) nounwind\n"
+    + "declare i64 @dummy_entry(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_zero_memset() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  store ptr @dummy_entry, ptr %cls, align 8\n"
+    + "  call void @llvm.memset.p0.i64(ptr %cls, i8 0, i64 16, i1 false)\n"
+    + "  %r = call i64 @consume_closure(ptr %cls)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_zero_memset", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_phi_one_uninit",
+    "declare i64 @dummy_entry(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_phi_one_uninit(i1 %cond) {\n"
+    + "entry:\n"
+    + "  %c1 = alloca { ptr, { i64 } }, align 8\n"
+    + "  %c2 = alloca { ptr, { i64 } }, align 8\n"
+    + "  br i1 %cond, label %then_bb, label %else_bb\n"
+    + "then_bb:\n"
+    + "  store ptr @dummy_entry, ptr %c1, align 8\n"
+    + "  br label %merge_bb\n"
+    + "else_bb:\n"
+    + "  br label %merge_bb\n"
+    + "merge_bb:\n"
+    + "  %p = phi ptr [ %c1, %then_bb ], [ %c2, %else_bb ]\n"
+    + "  %r = call i64 @consume_closure(ptr %p)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_phi_one_uninit", "uninit-closure-alloca"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "neg_uninit_closure_select_uninit",
+    "declare i64 @dummy_entry(ptr)\n"
+    + "declare i64 @consume_closure(ptr)\n\n"
+    + "define i64 @bad_select_uninit(i1 %cond) {\n"
+    + "entry:\n"
+    + "  %c1 = alloca { ptr, { i64 } }, align 8\n"
+    + "  %c2 = alloca { ptr, { i64 } }, align 8\n"
+    + "  store ptr @dummy_entry, ptr %c1, align 8\n"
+    + "  %p = select i1 %cond, ptr %c1, ptr %c2\n"
+    + "  %r = call i64 @consume_closure(ptr %p)\n"
+    + "  ret i64 %r\n"
+    + "}\n",
+    "@bad_select_uninit", "uninit-closure-alloca"
+  );
+
+  let atomicPath = pathJoin(tmp, "neg_uninit_closure_atomic.ll");
+  writeFileOrFail(
+    atomicPath,
+    "define i64 @bad_atomicrmw_uninit() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  %old = atomicrmw xchg ptr %cls, i64 1 monotonic, align 8\n"
+    + "  ret i64 %old\n"
+    + "}\n\n"
+    + "define i64 @bad_cmpxchg_uninit() {\n"
+    + "entry:\n"
+    + "  %cls = alloca { ptr, { i64 } }, align 8\n"
+    + "  %res = cmpxchg ptr %cls, i64 0, i64 1 seq_cst monotonic, align 8\n"
+    + "  %v = extractvalue { i64, i1 } %res, 0\n"
+    + "  ret i64 %v\n"
+    + "}\n"
+  );
+  verifyLlvmIrOrFail(atomicPath);
+  assertTvErr(tvBin, "neg_uninit_closure_atomicrmw", atomicPath, "@bad_atomicrmw_uninit", "uninit-closure-alloca");
+  assertTvErr(tvBin, "neg_uninit_closure_cmpxchg", atomicPath, "@bad_cmpxchg_uninit", "uninit-closure-alloca")
+}
+
+def runReuseTokBalance(tvBin: String, tmp: String): Void / TestFail = {
+  // 9. Wave R4 Perceus $RcReuseTok Linear / Affine Balance Verification
+  writeAndVerifyPos(
+    tvBin, tmp, "w4_reuse_tok_ok",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n"
+    + "declare ptr @__sdr_rc_reuse_take(ptr) nounwind\n"
+    + "declare void @__sdr_rc_free_tok(ptr) nounwind\n\n"
+    + "define ptr @good_reuse_tok_branch_and_loop(ptr %p, i1 %keep, i1 %cont) {\n"
+    + "entry:\n"
+    + "  br label %loop\n"
+    + "loop:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  br i1 %keep, label %do_reuse, label %do_free\n"
+    + "do_reuse:\n"
+    + "  %node = call ptr @__sdr_rc_reuse_take(ptr %tok)\n"
+    + "  br label %merge\n"
+    + "do_free:\n"
+    + "  call void @__sdr_rc_free_tok(ptr %tok)\n"
+    + "  br label %merge\n"
+    + "merge:\n"
+    + "  %res = phi ptr [ %node, %do_reuse ], [ null, %do_free ]\n"
+    + "  br i1 %cont, label %loop, label %done\n"
+    + "done:\n"
+    + "  ret ptr %res\n"
+    + "}\n"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "w4_reuse_tok_leak_exit",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n\n"
+    + "define void @bad_reuse_tok_leak_exit(ptr %p) {\n"
+    + "entry:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_reuse_tok_leak_exit", "reuse-tok-leak-at-exit"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "w4_reuse_tok_double",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n"
+    + "declare ptr @__sdr_rc_reuse_take(ptr) nounwind\n"
+    + "declare void @__sdr_rc_free_tok(ptr) nounwind\n\n"
+    + "define ptr @bad_reuse_tok_double(ptr %p) {\n"
+    + "entry:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  %n1 = call ptr @__sdr_rc_reuse_take(ptr %tok)\n"
+    + "  call void @__sdr_rc_free_tok(ptr %tok)\n"
+    + "  ret ptr %n1\n"
+    + "}\n",
+    "@bad_reuse_tok_double", "reuse-tok-double-consume"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "w4_reuse_tok_loop_leak",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n"
+    + "declare void @__sdr_rc_free_tok(ptr) nounwind\n\n"
+    + "define void @bad_reuse_tok_loop_leak(ptr %p, i1 %cont) {\n"
+    + "entry:\n"
+    + "  br label %loop\n"
+    + "loop:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  br i1 %cont, label %loop, label %done\n"
+    + "done:\n"
+    + "  call void @__sdr_rc_free_tok(ptr %tok)\n"
+    + "  ret void\n"
+    + "}\n",
+    "@bad_reuse_tok_loop_leak", "conflicting-lifetime-or-stack-state"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "w4_reuse_tok_asym_branch",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n"
+    + "declare ptr @__sdr_rc_reuse_take(ptr) nounwind\n\n"
+    + "define ptr @bad_reuse_tok_asym_branch(ptr %p, i1 %ok) {\n"
+    + "entry:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  br i1 %ok, label %hit, label %abort_miss\n"
+    + "hit:\n"
+    + "  %n = call ptr @__sdr_rc_reuse_take(ptr %tok)\n"
+    + "  br label %done\n"
+    + "abort_miss:\n"
+    + "  br label %done\n"
+    + "done:\n"
+    + "  %res = phi ptr [ %n, %hit ], [ null, %abort_miss ]\n"
+    + "  ret ptr %res\n"
+    + "}\n",
+    "@bad_reuse_tok_asym_branch", "conflicting-lifetime-or-stack-state"
+  );
+
+  writeAndVerifyNeg(
+    tvBin, tmp, "w4_reuse_tok_ret_escape",
+    "declare ptr @__sdr_rc_reset_0(ptr) nounwind\n"
+    + "declare void @__sdr_rc_free_tok(ptr) nounwind\n\n"
+    + "define ptr @bad_reuse_tok_ret_escape(ptr %p) {\n"
+    + "entry:\n"
+    + "  %tok = call ptr @__sdr_rc_reset_0(ptr %p)\n"
+    + "  call void @__sdr_rc_free_tok(ptr %tok)\n"
+    + "  ret ptr %tok\n"
+    + "}\n",
+    "@bad_reuse_tok_ret_escape", "reuse-tok-return-escape"
+  )
+}
+
+def test_stack_lifetime_ir_tv(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("stack_lifetime_ir_tv", tmp -> {
+    // 1. Typecheck & build pure-Sidra IR validator (tools/ir_stack_verify.sdr)
+    let chk = runCmd(sidra, ["check", "--no-project", "--src-root", "tools", "tools/ir_stack_verify.sdr"], None, InheritEnv);
+    assertEqInt("ir_stack_verify_check_rc", 0, chk.rc);
+    assertNotContains("ir_stack_verify_check_no_warn", chk.stdout + chk.stderr, "warning[");
+
+    let tvBin = exePath(tmp, "ir_stack_verify");
+    let _ = runOkStdout(
+      "ir_stack_verify_build", sidra,
+      ["build", "--no-project", "--src-root", "tools", "-O2", "--runtime", rt, "-o", tvBin, "tools/ir_stack_verify.sdr"],
+      None, InheritEnv
+    );
+
+    let compactLl = runPosCorpus(sidra, tvBin, tmp);
+    runNegMutations(tvBin, tmp, compactLl);
+    runR1R2W1Regressions(tvBin, tmp);
+    runClosureLifetime(sidra, rt, tvBin, tmp);
+    runReuseTokBalance(tvBin, tmp)
+  })
+}

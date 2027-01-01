@@ -1,0 +1,846 @@
+// Migrated from tests/p7_8_inline_cell.sh (Wave 5F).
+// Record inline Cell flattening: escape/inline-cell plan, boxed layout, single-alloc flattening,
+// sidra_cell TBAA without !invariant.group, Perceus RC drop, -O2 loop-alias & shared/escaping
+// cell soundness, generational GC stress + optional ASan/UBSan, depth>32 & mutual-poly & doubling
+// nominal guards, multi-CGU cold/warm + opt IR verification, debug, freestanding, JS/WasmGC parity,
+// and TmJoin colliding cell-binder shadowing regression.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, strJoin}
+use std.path.{pathJoin, isWinHost}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{mkdirAll, readDir, isDir}
+use sys.proc.{InheritEnv, OverrideEnv, EnvMode}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, isExecutableFile,
+  exePath, hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir, writeFileOrFail,
+  readFileOrFail, runCmd, runOkStdout, tryRunCmd, verifyLlvmIrOrFail, linkLlvmIr, runWgc,
+  requireLlvmFn, fnHeaderLine, fnBodyAfterHeader, countIrCallsExact, findSubstr, strReplaceAll,
+  assertEqCmdSubst, assertEqInt, assertContains, assertNotContains, assertTrue,
+}
+
+def p78Env(extra: List (String, String)): EnvMode = {
+  let base = if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
+  match listAppend(base, extra) {
+    Nil -> InheritEnv,
+    xs -> OverrideEnv(xs),
+  }
+}
+
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def isCellTypeByte(b: Int): Bool =
+  (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def parseDigits(s: String, start: Int): (String, Int) = {
+  let n = strLen(s);
+  let e = for (i = start) {
+    if (i < n && isDigitByte(strByteAt(s, i))) continue(i + 1) else i
+  };
+  (strSlice(s, start, e), e)
+}
+
+def collectCellTbaaTags(ir: String): List String = {
+  let irLf = stripCrBytes(ir);
+  let typeIds: Cell (List String) = cell Nil;
+  for raw in strSplitChar(irLf, '\n') {
+    if (strStartsWith(raw, "!")) {
+      let (id, afterId) = parseDigits(raw, 1);
+      if (strLen(id) > 0 && strStartsWith(strSlice(raw, afterId, strLen(raw)), " = !{!\"sidra_cell_")) {
+        let p = afterId + 18;
+        let e = for (j = p) {
+          if (j < strLen(raw) && isCellTypeByte(strByteAt(raw, j))) continue(j + 1) else j
+        };
+        if (e > p && e < strLen(raw) && strByteAt(raw, e) == 34) {
+          typeIds <- Cons(id, @typeIds)
+        }
+      }
+    }
+  };
+  let tags: Cell (List String) = cell Nil;
+  for raw in strSplitChar(irLf, '\n') {
+    if (strStartsWith(raw, "!")) {
+      let (tagId, afterTag) = parseDigits(raw, 1);
+      let prefix = " = !{!";
+      if (strLen(tagId) > 0 && strStartsWith(strSlice(raw, afterTag, strLen(raw)), prefix)) {
+        let (t1, afterT1) = parseDigits(raw, afterTag + strLen(prefix));
+        if (strLen(t1) > 0 && strInList(@typeIds, t1) && strStartsWith(strSlice(raw, afterT1, strLen(raw)), ", !" + t1 + ",")) {
+          tags <- Cons(tagId, @tags)
+        }
+      }
+    }
+  };
+  @tags
+}
+
+def countCellTbaaLoads(fnBlock: String, cellTags: List String, fnLabel: String): Int / TestFail = {
+  let count = cell 0;
+  for raw in strSplitChar(stripCrBytes(fnBodyAfterHeader(fnBlock)), '\n') {
+    let line = strTrim(raw);
+    if (strStartsWith(line, "%")) {
+      let eqPos = findSubstr(line, "=");
+      if (eqPos > 0) {
+        let rhs = strTrim(strSlice(line, eqPos + 1, strLen(line)));
+        if (strStartsWith(rhs, "load ") || strStartsWith(rhs, "load\t")) {
+          let tPos = findSubstr(rhs, "!tbaa");
+          if (tPos >= 0) {
+            let n = strLen(rhs);
+            let p = for (i = tPos + 5) {
+              if (i < n && (strByteAt(rhs, i) == 32 || strByteAt(rhs, i) == 9)) continue(i + 1) else i
+            };
+            if (p < n && strByteAt(rhs, p) == 33) {
+              let (tid, _) = parseDigits(rhs, p + 1);
+              if (strLen(tid) > 0 && strInList(cellTags, tid)) {
+                assertNotContains(fnLabel + "_no_invariant_group", line, "!invariant.group");
+                count <- @count + 1
+              }
+            }
+          }
+        }
+      }
+    }
+  };
+  @count
+}
+
+def countRcAllocs(fnBlock: String): Int =
+  countIrCallsExact(fnBlock, "rc_alloc")
+  + countIrCallsExact(fnBlock, "rc_alloc_small")
+  + countIrCallsExact(fnBlock, "rc_alloc_large")
+
+def resolveOptionalOptBin(): Option String / TestFail = match getEnv("OPT_BIN") {
+  Some(p) if (strLen(p) > 0) -> {
+    let resolved = if (isExecutableFile(p)) Some(p) else findTool(p);
+    match resolved {
+      Some(rp) -> Some(rp),
+      None -> failTest("OPT_BIN is set to non-existent or non-executable path: " + p),
+    }
+  },
+  _ -> findTool("opt"),
+}
+
+def genDeepNestSource(depth: Int): String = {
+  let ty = cell "DeepLeafBox";
+  let expr = cell "mkDeepLeafBox(7)";
+  for (i = 0) {
+    if (i < depth) {
+      if (i % 4 == 0) {
+        ty <- "Option (" + @ty + ")";
+        expr <- "Some(" + @expr + ")"
+      } else {
+        ty <- "(Int, " + @ty + ")";
+        expr <- "(1, " + @expr + ")"
+      };
+      continue(i + 1)
+    }
+  };
+  let buf = bytesNew();
+  let push = (s: String) -> {
+    let n = strLen(s);
+    for (k = 0) { if (k < n) { bytesPushByte(buf, strByteAt(s, k)); continue(k + 1) } }
+  };
+  push(
+    "use std.str.intToStr\n"
+    + "use std.option.{Option, Some, None}\n"
+    + "use sys.env.argCount\n\n"
+    + "data DeepLeafBox {\n    dlbVal: Cell Int,\n    dlbExtra: Int,\n}\n\n"
+    + "def mkDeepLeafBox(n: Int): DeepLeafBox = {\n"
+    + "    let k = if (argCount() < 0) 1 else 0;\n"
+    + "    DeepLeafBox { dlbVal: cell (n + k), dlbExtra: n * 10 }\n}\n\n"
+    + "def unwrapLeaf(v0: " + @ty + "): Int = {\n"
+  );
+  let cur = cell "v0";
+  let closes: Cell Int = cell 0;
+  for (i = depth - 1) {
+    if (i >= 0) {
+      let nxt = "v_" + intToStr(i);
+      if (i % 4 == 0) {
+        push("    match " + @cur + " { None -> 0, Some(" + nxt + ") -> {\n");
+        closes <- @closes + 1
+      } else {
+        push("    let (_, " + nxt + ") = " + @cur + ";\n")
+      };
+      cur <- nxt;
+      continue(i - 1)
+    }
+  };
+  push("    " + @cur + ".dlbVal <- @" + @cur + ".dlbVal + 5;\n");
+  push("    @" + @cur + ".dlbVal + " + @cur + ".dlbExtra\n");
+  for (c = 0) {
+    if (c < @closes) {
+      push("    } }\n");
+      continue(c + 1)
+    }
+  };
+  push(
+    "}\n\n"
+    + "def main(): Void = {\n"
+    + "    let arr: MutArray (" + @ty + ") = arrayNewZeroed(2);\n"
+    + "    arraySet(arr, 0, " + @expr + ");\n"
+    + "    printLn(intToStr(unwrapLeaf(arrayGet(arr, 0))))\n}\n"
+  );
+  bytesToString(buf)
+}
+
+def ccWrapSource(): String =
+  "#include <stdio.h>\n"
+  + "#include <stdlib.h>\n"
+  + "#include <string.h>\n"
+  + "#ifdef _WIN32\n"
+  + "#include <io.h>\n"
+  + "#include <process.h>\n"
+  + "#include <fcntl.h>\n"
+  + "#define P78_DUP _dup\n"
+  + "#define P78_DUP2 _dup2\n"
+  + "#define P78_OPEN _open\n"
+  + "#define P78_CLOSE _close\n"
+  + "#define P78_O_RDONLY (_O_RDONLY | _O_BINARY)\n"
+  + "#else\n"
+  + "#include <unistd.h>\n"
+  + "#include <fcntl.h>\n"
+  + "#define P78_DUP dup\n"
+  + "#define P78_DUP2 dup2\n"
+  + "#define P78_OPEN open\n"
+  + "#define P78_CLOSE close\n"
+  + "#define P78_O_RDONLY O_RDONLY\n"
+  + "#endif\n"
+  + "static int g_seq = 0;\n"
+  + "static void copy_file(const char *src, const char *dst) {\n"
+  + "    FILE *in = fopen(src, \"rb\");\n"
+  + "    if (!in) exit(125);\n"
+  + "    FILE *out = fopen(dst, \"wb\");\n"
+  + "    if (!out) { fclose(in); exit(125); }\n"
+  + "    char buf[8192]; size_t n;\n"
+  + "    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {\n"
+  + "        if (fwrite(buf, 1, n, out) != n) { fclose(in); fclose(out); exit(125); }\n"
+  + "    }\n"
+  + "    fclose(in); fclose(out);\n"
+  + "}\n"
+  + "static void copy_stdin(const char *dst) {\n"
+  + "    FILE *out = fopen(dst, \"wb\");\n"
+  + "    if (!out) exit(125);\n"
+  + "    char buf[8192]; size_t n;\n"
+  + "    while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) {\n"
+  + "        if (fwrite(buf, 1, n, out) != n) { fclose(out); exit(125); }\n"
+  + "    }\n"
+  + "    fclose(out);\n"
+  + "}\n"
+  + "int main(int argc, char **argv) {\n"
+  + "    const char *real_cc = getenv(\"REAL_CC\");\n"
+  + "    const char *log_dir = getenv(\"P78_IR_LOG_DIR\");\n"
+  + "    if (!real_cc || !*real_cc) return 127;\n"
+  + "    int is_ir = 0; const char *ir_src = NULL;\n"
+  + "    for (int i = 1; i < argc; i++) {\n"
+  + "        if (is_ir) { ir_src = argv[i]; is_ir = 0; }\n"
+  + "        else if (strcmp(argv[i], \"ir\") == 0) { is_ir = 1; }\n"
+  + "    }\n"
+  + "    char tmp_ir[4096]; tmp_ir[0] = '\\0';\n"
+  + "    int from_stdin = 0;\n"
+  + "    if (ir_src && log_dir && *log_dir) {\n"
+  + "        for (;;) {\n"
+  + "            snprintf(tmp_ir, sizeof(tmp_ir), \"%s/cgu_%d_%d.ll\", log_dir, (int)getpid(), g_seq++);\n"
+  + "            FILE *chk = fopen(tmp_ir, \"rb\");\n"
+  + "            if (!chk) break;\n"
+  + "            fclose(chk);\n"
+  + "        }\n"
+  + "        if (strcmp(ir_src, \"-\") == 0) {\n"
+  + "            copy_stdin(tmp_ir);\n"
+  + "            from_stdin = 1;\n"
+  + "        } else {\n"
+  + "            copy_file(ir_src, tmp_ir);\n"
+  + "        }\n"
+  + "    }\n"
+  + "    if (from_stdin) {\n"
+  + "        int fd = P78_OPEN(tmp_ir, P78_O_RDONLY);\n"
+  + "        if (fd < 0) return 124;\n"
+  + "        P78_DUP2(fd, 0);\n"
+  + "        P78_CLOSE(fd);\n"
+  + "    }\n"
+  + "    char **fwd = (char **)malloc((size_t)(argc + 1) * sizeof(char *));\n"
+  + "    if (!fwd) return 126;\n"
+  + "    fwd[0] = (char *)real_cc;\n"
+  + "    for (int i = 1; i < argc; i++) fwd[i] = argv[i];\n"
+  + "    fwd[argc] = NULL;\n"
+  + "#ifdef _WIN32\n"
+  + "    int rc = (int)_spawnvp(_P_WAIT, real_cc, (const char *const *)fwd);\n"
+  + "    return rc < 0 ? 127 : rc;\n"
+  + "#else\n"
+  + "    execvp(real_cc, fwd);\n"
+  + "    return 127;\n"
+  + "#endif\n"
+  + "}\n"
+
+def test_p7_8_ir_layout_and_exec(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p7_8_ir", tmp -> {
+    let env = p78Env([("SIDRA_CACHE_DIR", pathJoin(tmp, "cache"))]);
+    let src = pathJoin(tmp, "p78_ir.sdr");
+    let ll = pathJoin(tmp, "p78_ir.ll");
+    let bin = exePath(tmp, "p78_ir_bin");
+    writeFileOrFail(
+      src,
+      "use std.str.intToStr\n"
+      + "use sys.env.argCount\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecLen}\n"
+      + "use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesPushStr, bytesLen, bytesToString}\n"
+      + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+      + "use std.option.{Option, Some, None}\n\n"
+      + "data CustomRec {\n    crCount: Cell Int,\n    crLabel: Cell String,\n    crTag: String,\n}\n\n"
+      + "def mkCustomRec(tag: String, initN: Int, initS: String): CustomRec = {\n"
+      + "    let delta = if (argCount() < 0) 1 else 0;\n"
+      + "    CustomRec { crCount: cell (initN + delta), crLabel: cell initS, crTag: tag }\n}\n\n"
+      + "def bumpCustomRec(r: CustomRec, delta: Int, sfx: String): Void = {\n"
+      + "    if (argCount() >= 0) {\n"
+      + "        r.crCount <- @r.crCount + delta;\n"
+      + "        r.crLabel <- @r.crLabel + sfx\n    }\n}\n\n"
+      + "def readCustomRec(r: CustomRec): String = match r {\n"
+      + "    CustomRec { crCount: c, crLabel: l, crTag: t } ->\n"
+      + "        t + \":\" + intToStr(@c) + \":\" + @l,\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let v: Vec Int = vecNew();\n    vecPush(v, 10);\n    vecPush(v, 20);\n\n"
+      + "    let b = bytesNew();\n    bytesPushStr(b, \"ab\");\n    bytesPushByte(b, 99);\n\n"
+      + "    let m: Map String Int = mapNew();\n    mapInsert(m, \"k\", 7);\n\n"
+      + "    let r = mkCustomRec(\"tag\", 5, \"hi\");\n    bumpCustomRec(r, 3, \"!\");\n"
+      + "    let mv = match mapGet(m, \"k\") { Some(x) -> x, None -> 0 };\n"
+      + "    printLn(\n"
+      + "        intToStr(vecGetOr(v, 1, 0)) + \"|\" +\n"
+      + "        intToStr(vecLen(v)) + \"|\" +\n"
+      + "        bytesToString(b) + \"|\" +\n"
+      + "        intToStr(bytesLen(b)) + \"|\" +\n"
+      + "        intToStr(mv) + \"|\" +\n"
+      + "        readCustomRec(r)\n    )\n}\n"
+    );
+    let _ = runOkStdout("p78_ir_emit", sidra, ["-c", "-e", "-o", ll, src], None, env);
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+
+    let mkIr = requireLlvmFn(ir, "mkCustomRec");
+    let mkHdr = fnHeaderLine(mkIr);
+    assertTrue(
+      "mkCustomRec_ptr_ret",
+      strContains(mkHdr, " ptr @__sdr_fn_mkCustomRec") || strContains(mkHdr, "ptr @\"__sdr_fn_mkCustomRec"),
+      "unexpected mkCustomRec header: " + mkHdr
+    );
+    assertEqInt("mkCustomRec_single_alloc", 1, countRcAllocs(mkIr));
+
+    let cellTags = collectCellTbaaTags(ir);
+    assertTrue("cell_tbaa_tags_nonempty", match cellTags { Cons(_, _) -> true, Nil -> false }, "expected sidra_cell_* TBAA tags in IR");
+    for fname in ["readCustomRec", "bumpCustomRec"] {
+      let fnIr = requireLlvmFn(ir, fname);
+      let loads = countCellTbaaLoads(fnIr, cellTags, fname);
+      assertTrue(fname + "_cell_loads", loads >= 2, f"expected >=2 inline cell loads in {fname}, got {loads}")
+    };
+
+    let vecIr = requireLlvmFn(ir, "std.vec.vecNew_Int");
+    assertContains("vecNew_ptr_ret", fnHeaderLine(vecIr), " ptr @__sdr_fn_std.vec.vecNew_Int(");
+    assertTrue("vecNew_allocs", countRcAllocs(vecIr) <= 2, f"expected <=2 allocs in vecNew_Int, got {countRcAllocs(vecIr)}");
+
+    let bytesIr = requireLlvmFn(ir, "std.bytes.bytesNew");
+    assertContains("bytesNew_ptr_ret", fnHeaderLine(bytesIr), " ptr @__sdr_fn_std.bytes.bytesNew(");
+    assertTrue("bytesNew_allocs", countRcAllocs(bytesIr) <= 2, f"expected <=2 allocs in bytesNew, got {countRcAllocs(bytesIr)}");
+
+    let mapIr = requireLlvmFn(ir, "std.map.mapNew_");
+    assertContains("mapNew_ptr_ret", fnHeaderLine(mapIr), " ptr @");
+    assertTrue("mapNew_allocs", countRcAllocs(mapIr) <= 1, f"expected <=1 alloc in mapNew, got {countRcAllocs(mapIr)}");
+
+    let bumpIr = requireLlvmFn(ir, "bumpCustomRec");
+    assertNotContains("bumpCustomRec_no_wb", bumpIr, "call void @.wb");
+    assertNotContains("bumpCustomRec_no_gc_wb", bumpIr, "@gc_write_barrier");
+    assertContains("bumpCustomRec_rc_drop", bumpIr, "@__sdr_rc_drop_");
+
+    let _ = runOkStdout("p78_ir_build", sidra, ["--runtime", rt, "-O2", "-o", bin, src], None, env);
+    let out = runOkStdout("p78_ir_run", bin, Nil, None, env);
+    assertEqCmdSubst("p78_ir_exec", "20|2|abc|3|7|tag:8:hi!", out)
+  })
+}
+
+def test_p7_8_adversarial_and_backends(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p7_8_adv", tmp -> {
+    let env = p78Env([("SIDRA_CACHE_DIR", pathJoin(tmp, "cache"))]);
+    let src = pathJoin(tmp, "p78_adv.sdr");
+    let ll = pathJoin(tmp, "p78_adv.ll");
+    let bin = exePath(tmp, "p78_adv_bin");
+    let dbgLl = pathJoin(tmp, "p78_dbg.ll");
+    let dbgBin = exePath(tmp, "p78_dbg_bin");
+    writeFileOrFail(
+      src,
+      "use std.str.intToStr\n"
+      + "use sys.env.argCount\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecGetOr}\n"
+      + "use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}\n"
+      + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+      + "use std.option.{Option, Some, None}\n\n"
+      + "data LoopRec { lrN: Cell Int, lrS: Cell String }\n"
+      + "data SharedBox { SharedBox(Cell Int) }\n"
+      + "data EscBox { EscBox(Cell Int) }\n"
+      + "data PairCell { pcX: Cell Int, pcY: Cell Int }\n"
+      + "data MultiVariantBox { MvCell(Cell Int), MvTag(Int) }\n"
+      + "data DupBox { df: Cell Int }\n"
+      + "data FlatDupBox { fa: Cell Int }\n"
+      + "data NonFlatDupBox { fb: Cell Int }\n\n"
+      + "def dupCellTwoBranches(flag: Bool): Int =\n"
+      + "    if (flag) {\n        let c = cell 10;\n        let b = DupBox { df: c };\n        match b { DupBox { df: x } -> @x }\n"
+      + "    } else {\n        let c = cell 20;\n        c <- 30;\n        @c\n    }\n\n"
+      + "def escapeNonFlatDup(b: NonFlatDupBox): Cell Int = match b { NonFlatDupBox { fb: x } -> x }\n\n"
+      + "def dupCellFlatVsNonFlat(flag: Bool): Int =\n"
+      + "    if (flag) {\n        let c = cell 11;\n        let a = FlatDupBox { fa: c };\n        @a.fa\n"
+      + "    } else {\n        let c = cell 22;\n        let b = NonFlatDupBox { fb: c };\n        match b { NonFlatDupBox { fb: x } -> { x <- @x + 5; @x } }\n    }\n\n"
+      + "def mutateViaAlias(r: LoopRec, k: Int): Void = {\n"
+      + "    if (argCount() >= 0) {\n        r.lrN <- @r.lrN + k;\n        r.lrS <- \"v\" + intToStr(@r.lrN)\n    }\n}\n\n"
+      + "def loopAliasCheck(r: LoopRec): String = {\n"
+      + "    let (sum, lastStr) = for (i = 0, sum = 0, lastStr = \"\") {\n"
+      + "        if (i < 10) {\n"
+      + "            let beforeN = @r.lrN;\n            let beforeS = @r.lrS;\n"
+      + "            mutateViaAlias(r, i + 1);\n"
+      + "            let afterN = @r.lrN;\n            let afterS = @r.lrS;\n"
+      + "            let sum = sum + beforeN + afterN;\n            let lastStr = beforeS + \"->\" + afterS;\n"
+      + "            continue(i + 1, sum, lastStr)\n        } else (sum, lastStr)\n    };\n"
+      + "    intToStr(sum) + \"|\" + lastStr\n}\n\n"
+      + "def getShared(b: SharedBox): Int = match b { SharedBox(c) -> @c }\n"
+      + "def setShared(b: SharedBox, v: Int): Void = match b { SharedBox(c) -> c <- v }\n"
+      + "def bumpRawCell(c: Cell Int, d: Int): Int = { c <- @c + d; @c }\n"
+      + "def extractCellFn(b: EscBox): Cell Int = match b { EscBox(c) -> c }\n"
+      + "def setPairX(p: PairCell, v: Int): Void = { p.pcX <- v }\n\n"
+      + "def testCopyAliasPair(p: PairCell): Int = {\n"
+      + "    let copy1 = p;\n    setPairX(p, 77);\n    let a = @copy1.pcX;\n    copy1.pcY <- 88;\n    a + @p.pcY\n}\n\n"
+      + "def tupleMatchVecEq(): String = {\n"
+      + "    let v1: Vec Int = vecNew();\n    let v2: Vec Int = vecNew();\n"
+      + "    vecPush(v1, 1);\n    vecPush(v1, 2);\n    vecPush(v2, 1);\n    vecPush(v2, 2);\n"
+      + "    let same1 = if (v1 == v2) \"1\" else \"0\";\n"
+      + "    vecPush(v2, 3);\n"
+      + "    let same2 = if (v1 == v2) \"1\" else \"0\";\n"
+      + "    same1 + same2\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let lr = LoopRec { lrN: cell 0, lrS: cell \"v0\" };\n    let lrRes = loopAliasCheck(lr);\n"
+      + "    let sh = cell 1;\n    let sb1 = SharedBox(sh);\n    let sb2 = SharedBox(sh);\n"
+      + "    setShared(sb1, 99);\n    let shRead1 = getShared(sb2);\n"
+      + "    sh <- 123;\n    let shRead2 = getShared(sb1) + getShared(sb2);\n"
+      + "    let eb = EscBox(cell 10);\n"
+      + "    let escBump = match eb {\n"
+      + "        EscBox(c) -> {\n"
+      + "            let _ = bumpRawCell(c, 5);\n"
+      + "            let cls = () -> { c <- @c + 2; @c };\n"
+      + "            let xs = [c];\n"
+      + "            let x0 = match xs { Cons(hd, _) -> { hd <- @hd + 3; @hd }, Nil -> 0 };\n"
+      + "            cls() + x0\n        },\n    };\n"
+      + "    let retC = extractCellFn(eb);\n    retC <- @retC + 100;\n"
+      + "    let ebFinal = match eb { EscBox(c) -> @c };\n"
+      + "    let pc = PairCell { pcX: cell 1, pcY: cell 2 };\n    let pairRes = testCopyAliasPair(pc);\n"
+      + "    let mv = MvCell(cell 33);\n"
+      + "    let mvVal = match mv { MvCell(c) -> { c <- @c + 9; @c }, MvTag(k) -> k };\n"
+      + "    let eqRes = tupleMatchVecEq();\n"
+      + "    let dup1 = dupCellTwoBranches(true) * 100 + dupCellTwoBranches(false);\n"
+      + "    let f0 = FlatDupBox { fa: cell 5 };\n    f0.fa <- 7;\n"
+      + "    let escNfb = escapeNonFlatDup(NonFlatDupBox { fb: cell 40 });\n    escNfb <- @escNfb + 1;\n"
+      + "    let dup2 = dupCellFlatVsNonFlat(true) + dupCellFlatVsNonFlat(false) + @f0.fa + @escNfb;\n"
+      + "    printLn(\n"
+      + "        lrRes + \"|\" +\n"
+      + "        intToStr(shRead1) + \":\" + intToStr(shRead2) + \"|\" +\n"
+      + "        intToStr(escBump) + \":\" + intToStr(ebFinal) + \"|\" +\n"
+      + "        intToStr(pairRes) + \"|\" +\n"
+      + "        intToStr(mvVal) + \"|\" +\n"
+      + "        eqRes + \"|\" +\n"
+      + "        intToStr(dup1) + \":\" + intToStr(dup2)\n    )\n}\n"
+    );
+    let expected = "385|v45->v55|99:246|38:120|165|42|10|1030:86";
+    let _ = runOkStdout("p78_adv_emit", sidra, ["-e", "-O2", "-o", ll, src], None, env);
+    verifyLlvmIrOrFail(ll);
+    linkLlvmIr(["-O2"], ll, bin);
+    assertEqCmdSubst("p78_adversarial_O2", expected, runOkStdout("p78_adv_run", bin, Nil, None, env));
+
+    // Debug mode (--debug)
+    let _ = runOkStdout("p78_dbg_emit", sidra, ["--debug", "-e", "-o", dbgLl, src], None, env);
+    verifyLlvmIrOrFail(dbgLl);
+    linkLlvmIr(["-g", "-O0"], dbgLl, dbgBin);
+    assertEqCmdSubst("p78_debug_exec", expected, runOkStdout("p78_dbg_run", dbgBin, Nil, None, env));
+
+    // JS + WasmGC cross-backend equivalence
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jsOut = pathJoin(tmp, "p78_adv.mjs");
+        let wgcWasm = pathJoin(tmp, "p78_adv_wgc.wasm");
+        let wgcMjs = pathJoin(tmp, "p78_adv_wgc.mjs");
+        let _ = runOkStdout("p78_js_build", sidra, ["--target", "js", "-o", jsOut, src], None, env);
+        assertEqCmdSubst("p78_js_equiv", expected, runOkStdout("p78_js_run", nodeBin, [jsOut], None, env));
+        let _ = runOkStdout("p78_wgc_build", sidra, ["--target", "wasm-gc", "-o", wgcWasm, src], None, env);
+        let wRes = runWgc(nodeBin, wgcWasm, wgcMjs);
+        assertEqInt("p78_wgc_rc", 0, wRes.rc);
+        assertEqCmdSubst("p78_wasmgc_equiv", expected, wRes.stdout)
+      },
+      None -> (),
+    }
+  })
+}
+
+def test_p7_8_gc_stress_and_deep_types(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("p7_8_gc", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let env = p78Env([("SIDRA_CACHE_DIR", cacheDir)]);
+    let stressEnv = p78Env([
+      ("SIDRA_CACHE_DIR", cacheDir),
+      ("SIDRA_GC_STRESS", "1"),
+      ("SIDRA_GC_POISON", "1"),
+      ("SIDRA_GC_VERIFY_WB", "1"),
+    ]);
+    let src = pathJoin(tmp, "p78_gc_stress.sdr");
+    let ll = pathJoin(tmp, "p78_gc_stress.ll");
+    let bin = exePath(tmp, "p78_gc_stress_bin");
+    writeFileOrFail(
+      src,
+      "use std.str.intToStr\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecLen}\n"
+      + "use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesToString}\n"
+      + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+      + "use std.option.{Option, Some, None}\n\n"
+      + "data GcHost {\n"
+      + "    ghId: Cell Int,\n    ghStr: Cell String,\n    ghVec: Cell (Vec String),\n"
+      + "    ghArr: Cell (MutArray String),\n    ghBytes: Bytes,\n    ghMap: Map String (Vec Int),\n}\n\n"
+      + "def mkGcHost(seed: Int): GcHost = {\n"
+      + "    let arr = arrayNew(4, \"init\");\n"
+      + "    let v: Vec String = vecNew();\n    vecPush(v, \"s\" + intToStr(seed));\n"
+      + "    let b = bytesNew();\n    bytesPushStr(b, \"b\" + intToStr(seed));\n"
+      + "    let m: Map String (Vec Int) = mapNew();\n"
+      + "    let mv: Vec Int = vecNew();\n    vecPush(mv, seed);\n    mapInsert(m, \"k0\", mv);\n"
+      + "    GcHost {\n"
+      + "        ghId: cell seed,\n        ghStr: cell (\"seed-\" + intToStr(seed)),\n"
+      + "        ghVec: cell v,\n        ghArr: cell arr,\n        ghBytes: b,\n        ghMap: m,\n    }\n}\n\n"
+      + "def churnYoungGen(rounds: Int): Int = {\n"
+      + "    for (i = 0, acc = 0) {\n"
+      + "        if (i < rounds) {\n"
+      + "            let s = \"garbage-\" + intToStr(i) + \"-\" + intToStr(i * 3);\n"
+      + "            continue(i + 1, acc + strLen(s))\n        } else acc\n    }\n}\n\n"
+      + "def mutateTenuredHost(h: GcHost, step: Int): Void = {\n"
+      + "    let freshStr = \"step-\" + intToStr(step) + \"-gen\";\n"
+      + "    let freshVec: Vec String = vecNew();\n"
+      + "    vecPush(freshVec, freshStr);\n    vecPush(freshVec, \"extra-\" + intToStr(step));\n"
+      + "    let freshArr = arrayNew(2, freshStr);\n    arraySet(freshArr, 1, \"arr-\" + intToStr(step));\n"
+      + "    h.ghId <- @h.ghId + 1;\n    h.ghStr <- freshStr;\n    h.ghVec <- freshVec;\n    h.ghArr <- freshArr;\n"
+      + "    match h {\n"
+      + "        GcHost { ghId: _, ghStr: _, ghVec: _, ghArr: _, ghBytes: b, ghMap: m } -> {\n"
+      + "            bytesPushStr(b, \"+\");\n"
+      + "            let v2: Vec Int = vecNew();\n            vecPush(v2, step * 7);\n"
+      + "            mapInsert(m, \"k\" + intToStr(step % 4), v2)\n        },\n    }\n}\n\n"
+      + "data RegPayload { rpC: Cell Int, rpV: Int }\n"
+      + "data RegTree { RtLeaf, RtNode(RegPayload, String, RegTree) }\n"
+      + "data WideZeroElem { wzTupleCell: Cell (Int, Int, Int), wzTail: Int }\n\n"
+      + "def mkRegPayload(i: Int): RegPayload = RegPayload { rpC: cell i, rpV: i * 2 }\n"
+      + "def buildRegTree(n: Int): RegTree =\n"
+      + "    if (n <= 0) RtLeaf else RtNode(mkRegPayload(n), \"n-\" + intToStr(n), buildRegTree(n - 1))\n"
+      + "def evalRegTree(t: RegTree): Int = match t {\n"
+      + "    RtLeaf -> 0,\n    RtNode(rp, lbl, tail) -> @rp.rpC + rp.rpV + strLen(lbl) + evalRegTree(tail),\n}\n"
+      + "def runReg(n: Int): Int = {\n"
+      + "    let rt = buildRegTree(n);\n    let _ = churnYoungGen(500);\n"
+      + "    let acc = for (acc = 0, i = 0) {\n"
+      + "        if (i < 2) continue(acc + evalRegTree(rt), i + 1) else acc\n    };\n    acc / 2\n}\n\n"
+      + "def testWideArrayZero(): Int = {\n"
+      + "    let arr: MutArray WideZeroElem = arrayNewZeroed(4);\n"
+      + "    let e0 = arrayGet(arr, 0);\n    let t0 = e0.wzTail;\n"
+      + "    arraySet(arr, 1, WideZeroElem { wzTupleCell: cell (10, 20, 30), wzTail: 77 });\n"
+      + "    let e1 = arrayGet(arr, 1);\n    let (a1, b1, c1) = @e1.wzTupleCell;\n"
+      + "    e1.wzTupleCell <- (11, 22, 33);\n    let (a2, b2, c2) = @e1.wzTupleCell;\n"
+      + "    let e2 = arrayGet(arr, 2);\n"
+      + "    t0 + (a1 + b1 + c1 + e1.wzTail) + (a2 + b2 + c2 + e2.wzTail)\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let h1 = mkGcHost(1);\n    let h2 = mkGcHost(2);\n    let regSum = runReg(30);\n"
+      + "    let _ = churnYoungGen(4000);\n"
+      + "    for (step = 0) {\n"
+      + "        if (step < 120) {\n"
+      + "            mutateTenuredHost(h1, step);\n            mutateTenuredHost(h2, step + 100);\n"
+      + "            if (step % 10 == 0) { let _ = churnYoungGen(500); () };\n"
+      + "            continue(step + 1)\n        }\n    };\n"
+      + "    let _ = churnYoungGen(4000);\n"
+      + "    let g1 = @h1.ghStr + \":\" + vecGetOr(@h1.ghVec, 1, \"\") + \":\" + arrayGet(@h1.ghArr, 1);\n"
+      + "    let g2 = @h2.ghStr + \":\" + vecGetOr(@h2.ghVec, 1, \"\") + \":\" + arrayGet(@h2.ghArr, 1);\n"
+      + "    let m1 = match mapGet(h1.ghMap, \"k3\") { Some(v) -> vecGetOr(v, 0, -1), None -> -1 };\n"
+      + "    let b1 = strLen(bytesToString(h1.ghBytes));\n"
+      + "    let wideSum = testWideArrayZero();\n"
+      + "    printLn(intToStr(@h1.ghId) + \"|\" + g1 + \"|\" + g2 + \"|\" + intToStr(m1) + \"|\" + intToStr(b1) + \"|\" + intToStr(regSum) + \"|\" + intToStr(wideSum))\n}\n"
+    );
+    let _ = runOkStdout("gc_emit", sidra, ["-c", "-e", "-O2", "-o", ll, src], None, env);
+    verifyLlvmIrOrFail(ll);
+    let regHdr = fnHeaderLine(requireLlvmFn(readFileOrFail(ll), "mkRegPayload"));
+    assertTrue(
+      "mkRegPayload_sig",
+      strContains(regHdr, "ptr @__sdr_fn_mkRegPayload") || strContains(regHdr, "{ ptr, i64 }"),
+      "unexpected mkRegPayload signature: " + regHdr
+    );
+    let _ = runOkStdout("gc_build", sidra, ["--runtime", rt, "-O2", "-o", bin, src], None, env);
+    let expectedGc = "121|step-119-gen:extra-119:arr-119|step-219-gen:extra-219:arr-219|833|122|1506|203";
+    assertEqCmdSubst("p78_gc_stress_normal", expectedGc, runOkStdout("gc_norm", bin, Nil, None, env));
+    assertEqCmdSubst("p78_gc_stress_verified", expectedGc, runOkStdout("gc_ver", bin, Nil, None, stressEnv));
+
+    // Optional ASan + UBSan check when supported by CC
+    if (!isWinHost()) {
+      let asanBin = exePath(tmp, "p78_gc_asan");
+      let asanArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-fsanitize=address,undefined", "-x", "ir", ll, "-x", "none", rt],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", asanBin]))
+        )
+      );
+      match tryRunCmd(cc, asanArgs, None, env) {
+        Ok(r) if (r.rc == 0) -> {
+          let asanEnv = p78Env([("ASAN_OPTIONS", "detect_leaks=0")]);
+          assertEqCmdSubst("p78_gc_stress_asan_ubsan", expectedGc, runOkStdout("gc_asan", asanBin, Nil, None, asanEnv))
+        },
+        _ -> (),
+      }
+    };
+
+    // Depth > 32 nominal closure regression
+    let deepSrc = pathJoin(tmp, "p78_deep_nest.sdr");
+    let deepLl = pathJoin(tmp, "p78_deep_nest.ll");
+    let deepBin = exePath(tmp, "p78_deep_nest_bin");
+    writeFileOrFail(deepSrc, genDeepNestSource(36));
+    let _ = runOkStdout("deep_emit", sidra, ["-c", "-e", "-O2", "-o", deepLl, deepSrc], None, env);
+    verifyLlvmIrOrFail(deepLl);
+    let deepHdr = fnHeaderLine(requireLlvmFn(readFileOrFail(deepLl), "mkDeepLeafBox"));
+    assertContains("deep_nest_blocked", deepHdr, "{ ptr, i64 }");
+    let _ = runOkStdout("deep_build", sidra, ["--runtime", rt, "-O2", "-o", deepBin, deepSrc], None, env);
+    assertEqCmdSubst("p78_deep_nest_exec", "82", runOkStdout("deep_run", deepBin, Nil, None, env));
+
+    // Mutual polymorphic recursion pathAdts/nominal guard
+    let polySrc = pathJoin(tmp, "p78_polynest.sdr");
+    let polyLl = pathJoin(tmp, "p78_polynest.ll");
+    let polyBin = exePath(tmp, "p78_polynest_bin");
+    writeFileOrFail(
+      polySrc,
+      "use std.str.intToStr\nuse std.option.{Option, Some, None}\nuse sys.env.argCount\n\n"
+      + "data MutLeafBox { mlVal: Cell Int, mlTag: Int }\n"
+      + "data ChainA a { CaEnd, CaStep(a, ChainB a) }\n"
+      + "data ChainB a { CbEnd, CbStep(MutLeafBox, ChainA a) }\n\n"
+      + "def mkMutLeafBox(n: Int): MutLeafBox = {\n"
+      + "    let k = if (argCount() < 0) 1 else 0;\n"
+      + "    MutLeafBox { mlVal: cell (n + k), mlTag: n * 3 }\n}\n\n"
+      + "def chainTag(c: ChainA a): Int = match c { CaEnd -> 0, CaStep(_, _) -> 1 }\n\n"
+      + "def main(): Void = {\n"
+      + "    let arr: MutArray (ChainA (Option MutLeafBox)) = arrayNewZeroed(2);\n"
+      + "    let c0: ChainA (Option MutLeafBox) = CaEnd;\n"
+      + "    let b0: ChainB (Option MutLeafBox) = CbStep(mkMutLeafBox(9), c0);\n"
+      + "    let c1: ChainA (Option MutLeafBox) = CaStep(Some(mkMutLeafBox(5)), b0);\n"
+      + "    arraySet(arr, 0, c1);\n"
+      + "    let b = mkMutLeafBox(9);\n    b.mlVal <- @b.mlVal + 4;\n"
+      + "    printLn(intToStr(chainTag(arrayGet(arr, 0))) + \"|\" + intToStr(@b.mlVal + b.mlTag))\n}\n"
+    );
+    let _ = runOkStdout("poly_emit", sidra, ["-c", "-e", "-O2", "-o", polyLl, polySrc], None, env);
+    verifyLlvmIrOrFail(polyLl);
+    assertContains("polynest_blocked", fnHeaderLine(requireLlvmFn(readFileOrFail(polyLl), "mkMutLeafBox")), "{ ptr, i64 }");
+    let _ = runOkStdout("poly_build", sidra, ["--runtime", rt, "-O2", "-o", polyBin, polySrc], None, env);
+    assertEqCmdSubst("p78_polynest_exec", "1|40", runOkStdout("poly_run", polyBin, Nil, None, env));
+
+    // Acyclic argument-doubling DAG chain budget & nominal fallback guard
+    let dblSrc = pathJoin(tmp, "p78_doubling.sdr");
+    let dblLl = pathJoin(tmp, "p78_doubling.ll");
+    let dblBin = exePath(tmp, "p78_doubling_bin");
+    writeFileOrFail(
+      dblSrc,
+      "use std.str.intToStr\nuse sys.env.argCount\n\n"
+      + "data DoubledLeafBox { dlVal: Cell Int, dlTag: Int }\n"
+      + "data D0 a { D0Wrap(DoubledLeafBox, a) }\n"
+      + "data D1 a { D1Wrap(D0 (a, a)) }\n"
+      + "data D2 a { D2Wrap(D1 (a, a)) }\n"
+      + "data D3 a { D3Wrap(D2 (a, a)) }\n"
+      + "data D4 a { D4Wrap(D3 (a, a)) }\n"
+      + "data D5 a { D5Wrap(D4 (a, a)) }\n"
+      + "data D6 a { D6Wrap(D5 (a, a)) }\n"
+      + "data D7 a { D7Wrap(D6 (a, a)) }\n"
+      + "data D8 a { D8Wrap(D7 (a, a)) }\n"
+      + "data D9 a { D9Wrap(D8 (a, a)) }\n"
+      + "data D10 a { D10Wrap(D9 (a, a)) }\n"
+      + "data D11 a { D11Wrap(D10 (a, a)) }\n"
+      + "data D12 a { D12Wrap(D11 (a, a)) }\n\n"
+      + "def mkDoubledLeafBox(n: Int): DoubledLeafBox = {\n"
+      + "    let k = if (argCount() < 0) 1 else 0;\n"
+      + "    DoubledLeafBox { dlVal: cell (n + k), dlTag: n * 2 }\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let arr: MutArray (D12 Int) = arrayNewZeroed(2);\n"
+      + "    let b = mkDoubledLeafBox(11);\n    b.dlVal <- @b.dlVal + 7;\n"
+      + "    printLn(intToStr(arrayLen(arr)) + \"|\" + intToStr(@b.dlVal + b.dlTag))\n}\n"
+    );
+    let _ = runOkStdout("dbl_emit", sidra, ["-c", "-e", "-O2", "-o", dblLl, dblSrc], None, env);
+    verifyLlvmIrOrFail(dblLl);
+    assertContains("doubling_blocked", fnHeaderLine(requireLlvmFn(readFileOrFail(dblLl), "mkDoubledLeafBox")), "{ ptr, i64 }");
+    let _ = runOkStdout("dbl_build", sidra, ["--runtime", rt, "-O2", "-o", dblBin, dblSrc], None, env);
+    assertEqCmdSubst("p78_doubling_exec", "2|40", runOkStdout("dbl_run", dblBin, Nil, None, env));
+
+    // Storage width / tag permutation regression across SIDRA_JOBS=1 and 4
+    let st1Code = "use std.str.intToStr\nuse sys.env.argCount\n\n"
+      + "data Parcel a { Stop, Values(a, a, a, a, a, a, a), Mark(Int) }\n"
+      + "data Chain { End, Link(Int, Chain), Skip(Chain) }\n\n"
+      + "pub def readInt(p: Parcel Int): Int = match p {\n"
+      + "    Stop -> 0,\n    Values(_, _, _, _, _, _, n) -> n,\n    Mark(i) -> i,\n}\n\n"
+      + "pub def readPair(p: Parcel (Int, Int)): Int = match p {\n"
+      + "    Values(_, _, _, _, _, _, (a, b)) -> a + b,\n    _ -> 0,\n}\n\n"
+      + "pub def bump(xs: Chain): Chain = match xs {\n"
+      + "    End -> End,\n    Skip(t) -> bump(t),\n    Link(n, t) -> Link(n + 1, bump(t)),\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let n = if (argCount() < 0) 0 else 9;\n    let p = (n, n + 1);\n"
+      + "    let a = readInt(Values(n, n, n, n, n, n, n));\n"
+      + "    let b = readPair(Values(p, p, p, p, p, p, p));\n"
+      + "    let xs = bump(Link(a, Skip(Link(b, End))));\n"
+      + "    match xs {\n"
+      + "        Link(i, Link(j, End)) -> printLn(intToStr(i) + \":\" + intToStr(j)),\n"
+      + "        _ -> panic(\"chain\"),\n    }\n}\n";
+    let st4Code = strReplaceAll(
+      strReplaceAll(
+        strReplaceAll(st1Code, "Stop, Values", "Values"),
+        "Mark(Int) }",
+        "Mark(Int), Stop }"
+      ),
+      "End, Link(Int, Chain), Skip(Chain)",
+      "Skip(Chain), End, Link(Int, Chain)"
+    );
+    for (j, code) in [("1", st1Code), ("4", st4Code)] {
+      let sFile = pathJoin(tmp, "storage" + j + ".sdr");
+      let sLl = pathJoin(tmp, "storage" + j + ".ll");
+      let sBin = exePath(tmp, "storage" + j);
+      writeFileOrFail(sFile, code);
+      let jEnv = p78Env([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", j)]);
+      let _ = runOkStdout("storage_chk_" + j, sidra, ["check", sFile], None, jEnv);
+      let _ = runOkStdout("storage_emit_" + j, sidra, ["-O2", "-e", "-o", sLl, sFile], None, jEnv);
+      verifyLlvmIrOrFail(sLl);
+      linkLlvmIr(["-O2"], sLl, sBin);
+      assertEqCmdSubst("p78_storage_" + j, "10:20", runOkStdout("storage_run_" + j, sBin, Nil, None, env))
+    }
+  })
+}
+
+def test_p7_8_mcgu_freestanding_and_join_shadow(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("p7_8_mcgu", tmp -> {
+    let optOpt = resolveOptionalOptBin();
+    let mcDir = pathJoin(tmp, "mcgu_proj");
+    let mcSrc = pathJoin(mcDir, "src");
+    let mcCache = pathJoin(mcDir, "cache");
+    let mcIrDir = pathJoin(mcDir, "ir");
+    let _ = mkdirAll(mcSrc);
+    writeFileOrFail(pathJoin(mcDir, "sidra.toml"), "name = \"p78_mcgu\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(
+      pathJoin(mcSrc, "types.sdr"),
+      "pub data CounterBox { cbN: Cell Int, cbName: Cell String }\n"
+      + "pub def mkCounter(n: Int, name: String): CounterBox = CounterBox { cbN: cell n, cbName: cell name }\n"
+    );
+    writeFileOrFail(
+      pathJoin(mcSrc, "main.sdr"),
+      "use std.str.intToStr\nuse sys.env.argCount\nuse std.vec.{Vec, vecNew, vecPush, vecGetOr}\n"
+      + "use p78_mcgu.types.{CounterBox, mkCounter}\n\n"
+      + "def gBox: CounterBox = mkCounter(5, \"glob\")\n"
+      + "def incBox(b: CounterBox, sfx: String): Int = { b.cbN <- @b.cbN + 1; b.cbName <- @b.cbName + sfx; @b.cbN }\n\n"
+      + "def main(): Void = {\n"
+      + "    let b = mkCounter(10, \"loc\");\n"
+      + "    let v: Vec Int = vecNew();\n"
+      + "    vecPush(v, incBox(gBox, \"!\"));\n"
+      + "    vecPush(v, incBox(b, \"#\"));\n"
+      + "    printLn(intToStr(vecGetOr(v, 0, 0)) + \":\" + @gBox.cbName + \"|\" + intToStr(vecGetOr(v, 1, 0)) + \":\" + @b.cbName)\n}\n"
+    );
+    let mcApp = exePath(mcDir, "app");
+    let mcAppWarm = exePath(mcDir, "app_warm");
+    let baseEnv = p78Env([("SIDRA_CACHE_DIR", mcCache)]);
+    match optOpt {
+      Some(_) -> {
+        let _ = mkdirAll(mcIrDir);
+        let wrapC = pathJoin(mcDir, "cc_wrap.c");
+        let wrapBin = exePath(mcDir, "cc_wrap");
+        writeFileOrFail(wrapC, ccWrapSource());
+        let wArgs = listAppend(hostCcTargetFlags(), ["-O2", wrapC, "-o", wrapBin]);
+        let wr = runCmd(cc, wArgs, None, baseEnv);
+        assertEqInt("cc_wrap_build_rc", 0, wr.rc);
+        let wrapEnv = p78Env([
+          ("SIDRA_CACHE_DIR", mcCache),
+          ("REAL_CC", cc),
+          ("P78_IR_LOG_DIR", mcIrDir),
+          ("CC", wrapBin),
+        ]);
+        let _ = runOkStdout("mcgu_cold", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), wrapEnv);
+        let llCount = cell 0;
+        match readDir(mcIrDir) {
+          Ok(entries) -> for name in entries {
+            if (strEndsWith(name, ".ll")) {
+              let full = pathJoin(mcIrDir, name);
+              if (!isDir(full)) {
+                verifyLlvmIrOrFail(full);
+                llCount <- @llCount + 1
+              }
+            }
+          },
+          Err(e) -> failTest("readDir failed for " + mcIrDir + ": " + e),
+        };
+        assertTrue("mcgu_captured_ir", @llCount >= 1, "expected cc_wrap to capture at least 1 .ll CGU");
+        assertEqCmdSubst("p78_mcgu_cold", "6:glob!|11:loc#", runOkStdout("mcgu_cold_run", mcApp, Nil, None, baseEnv));
+        let _ = runOkStdout("mcgu_warm", sidra, ["build", "-O2", "--runtime", rt, "-o", mcAppWarm], Some(mcDir), baseEnv);
+        assertEqCmdSubst("p78_mcgu_warm", "6:glob!|11:loc#", runOkStdout("mcgu_warm_run", mcAppWarm, Nil, None, baseEnv))
+      },
+      None -> {
+        let _ = runOkStdout("mcgu_cold", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), baseEnv);
+        assertEqCmdSubst("p78_mcgu_cold", "6:glob!|11:loc#", runOkStdout("mcgu_cold_run", mcApp, Nil, None, baseEnv))
+      },
+    };
+
+    // Freestanding mode verification
+    let fsC = pathJoin(tmp, "p78_fs_probe.c");
+    let fsSrc = pathJoin(tmp, "p78_fs.sdr");
+    let fsLl = pathJoin(tmp, "p78_fs.ll");
+    let fsBin = exePath(tmp, "p78_fs");
+    writeFileOrFail(
+      fsC,
+      "#include <stdio.h>\n#include <stdint.h>\n"
+      + "extern int64_t p78_fs_entry(int64_t x);\n"
+      + "int main(void) { printf(\"%lld\\n\", (long long)p78_fs_entry(7)); return 0; }\n"
+    );
+    writeFileOrFail(
+      fsSrc,
+      "pub extern \"p78_fs_entry\" def fsEntry(x: Int): Int = {\n"
+      + "    let c = for (c: Int = 10, i = 0) {\n"
+      + "        if (i < 4) { let c = c + i; continue(c, i + 1) } else c\n    };\n"
+      + "    c + x * 2\n}\n"
+    );
+    let _ = runOkStdout("fs_emit", sidra, ["--freestanding", "-e", fsSrc, "-o", fsLl], None, baseEnv);
+    verifyLlvmIrOrFail(fsLl);
+    let fsArgs = listAppend(hostCcTargetFlags(), ["-O2", "-Wno-override-module", "-x", "ir", fsLl, "-x", "c", fsC, "-o", fsBin]);
+    let fsLink = runCmd(cc, fsArgs, None, baseEnv);
+    assertEqInt("fs_link_rc", 0, fsLink.rc);
+    assertEqCmdSubst("p78_freestanding", "30", runOkStdout("fs_run", fsBin, Nil, None, baseEnv));
+
+    // Wave 3 regression: colliding local cell binder with `for (c = ...)` TmJoin parameter shadowing
+    let jSrc = pathJoin(tmp, "p78_join_cell_shadow.sdr");
+    let jLl = pathJoin(tmp, "p78_join_cell_shadow.ll");
+    let jO2 = exePath(tmp, "p78_join_cell_shadow_o2");
+    let jDev = exePath(tmp, "p78_join_cell_shadow_dev");
+    writeFileOrFail(
+      jSrc,
+      "use std.str.intToStr\n\n"
+      + "def compute(n: Int): Int = {\n"
+      + "    let c = cell 100;\n"
+      + "    let first = { let c = 5; c + 1 };\n"
+      + "    let loopSum = for (c = n, acc = 0) {\n"
+      + "        if (c > 0) {\n"
+      + "            let f = () -> c * 2;\n"
+      + "            continue(c - 1, acc + f())\n        } else acc\n    };\n"
+      + "    c <- @c + first + loopSum;\n    @c\n}\n\n"
+      + "def main(): Void = printLn(intToStr(compute(4)))\n"
+    );
+    let _ = runOkStdout("jcs_emit", sidra, ["-O2", "--no-cache", "-e", "-o", jLl, jSrc], None, baseEnv);
+    verifyLlvmIrOrFail(jLl);
+    linkLlvmIr(["-O2"], jLl, jO2);
+    assertEqCmdSubst("p78_join_cell_shadow_o2", "126", runOkStdout("jcs_o2_run", jO2, Nil, None, baseEnv));
+    let _ = runOkStdout("jcs_dev_build", sidra, ["--dev", "--no-cache", "--runtime", rt, "-o", jDev, jSrc], None, baseEnv);
+    assertEqCmdSubst("p78_join_cell_shadow_dev", "126", runOkStdout("jcs_dev_run", jDev, Nil, None, baseEnv))
+  })
+}

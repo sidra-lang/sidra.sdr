@@ -1,0 +1,700 @@
+// Migrated from tests/wave2a_perf_invariants.sh (Wave 5F).
+// Wave 2A compiler/runtime/stdlib optimizations: oversize 2-slot large cache reuse/zeroing/trim,
+// OS-zeroed ForeignPtr, Vec/Map fast/grow paths, Bytes/SIMD aliasing, --cpu profile & CC-spy
+// forwarding, Vec @llvm.assume + LLVM loop-vectorize remark + negative controls, __bytesWithSyncPtr
+// restriction, raw Ptr TBAA soundness, and cold Z3 proofs + 20 body-only negative mutants.
+// Note: Original .sh honors SIDRA_SKIP_VERIFY=1 to skip Z3 verification.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listAppend}
+use std.str.{strContains, strStartsWith, strSplitChar, strTrim}
+use std.path.{pathJoin}
+use sys.env.{hostOs, hostArch}
+use sys.proc.{InheritEnv, OverrideEnv, EnvMode}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
+  requireLlvmFnNamed, fnBodyAfterHeader, findSubstr, stripCr,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def w2aEnv(extra: List (String, String)): EnvMode = {
+  let base = if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
+  match listAppend(base, extra) {
+    Nil -> InheritEnv,
+    xs -> OverrideEnv(xs),
+  }
+}
+
+def isRegChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def readRegToken(s: String, start: Int): (String, Int) = {
+  let n = strLen(s);
+  if (start >= n || strByteAt(s, start) != 37) ("", start)
+  else {
+    let e = for (j = start + 1) {
+      if (j < n && isRegChar(strByteAt(s, j))) continue(j + 1) else j
+    };
+    if (e > start + 1) (strSlice(s, start, e), e) else ("", start)
+  }
+}
+
+def skipWs(s: String, start: Int): Int = {
+  let n = strLen(s);
+  for (i = start) {
+    if (i < n && (strByteAt(s, i) == 32 || strByteAt(s, i) == 9)) continue(i + 1) else i
+  }
+}
+
+def collectAssumeRegs(body: String): List String = {
+  let needle = "call void @llvm.assume(i1 ";
+  let nl = strLen(needle);
+  let out: Cell (List String) = cell Nil;
+  for raw in strSplitChar(stripCrBytes(body), '\n') {
+    let pos = findSubstr(raw, needle);
+    if (pos >= 0) {
+      let (reg, after) = readRegToken(raw, pos + nl);
+      if (strLen(reg) > 0 && after < strLen(raw) && strByteAt(raw, after) == 41) {
+        out <- Cons(reg, @out)
+      }
+    }
+  };
+  @out
+}
+
+def parseIcmpUleOperands(body: String, okReg: String): Option (String, String) = {
+  let found: Cell (Option (String, String)) = cell None;
+  for raw in strSplitChar(stripCrBytes(body), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      let line = strTrim(raw);
+      if (strStartsWith(line, okReg)) {
+        let p = skipWs(line, strLen(okReg));
+        if (p < strLen(line) && strByteAt(line, p) == 61) {
+          let rhs = strTrim(strSlice(line, p + 1, strLen(line)));
+          let prefix = "icmp ule i64 ";
+          if (strStartsWith(rhs, prefix)) {
+            let (lhs, afterLhs) = readRegToken(rhs, strLen(prefix));
+            if (strLen(lhs) > 0 && afterLhs < strLen(rhs) && strByteAt(rhs, afterLhs) == 44) {
+              let rhsStart = skipWs(rhs, afterLhs + 1);
+              let (capReg, _) = readRegToken(rhs, rhsStart);
+              if (strLen(capReg) > 0) found <- Some((lhs, capReg))
+            }
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def isLoadI64Ptr(rhs: String): Option String = {
+  if (!strStartsWith(rhs, "load i64,")) None
+  else {
+    let p1 = skipWs(rhs, 9);
+    if (!strStartsWith(strSlice(rhs, p1, strLen(rhs)), "ptr")) None
+    else {
+      let p2 = skipWs(rhs, p1 + 3);
+      let (ptrReg, _) = readRegToken(rhs, p2);
+      if (strLen(ptrReg) > 0) Some(ptrReg) else None
+    }
+  }
+}
+
+def hasInvariantArrayLenLoad(body: String, reg: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(body), '\n') {
+    if (!@found) {
+      let line = strTrim(raw);
+      if (strStartsWith(line, reg)) {
+        let p = skipWs(line, strLen(reg));
+        if (p < strLen(line) && strByteAt(line, p) == 61) {
+          let rhs = strTrim(strSlice(line, p + 1, strLen(line)));
+          match isLoadI64Ptr(rhs) {
+            Some(_) -> {
+              if (strContains(rhs, "!invariant.group") && strContains(rhs, "!tbaa")) {
+                let ig = findSubstr(rhs, "!invariant.group");
+                let tb = findSubstr(rhs, "!tbaa");
+                if (ig < tb) found <- true
+              }
+            },
+            None -> (),
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def findEntryFirstLoadI64Reg(body: String): Option String = {
+  let sep = findSubstr(stripCrBytes(body), "\n\n");
+  let entry = if (sep >= 0) strSlice(stripCrBytes(body), 0, sep) else stripCrBytes(body);
+  let found: Cell (Option String) = cell None;
+  for raw in strSplitChar(entry, '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      let line = strTrim(raw);
+      let (reg, afterReg) = readRegToken(line, 0);
+      if (strLen(reg) > 0) {
+        let p = skipWs(line, afterReg);
+        if (p < strLen(line) && strByteAt(line, p) == 61) {
+          let rhs = strTrim(strSlice(line, p + 1, strLen(line)));
+          match isLoadI64Ptr(rhs) {
+            Some(_) -> found <- Some(reg),
+            None -> (),
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def functionalSource(): String =
+  "use std.vec.{Vec, vecNew, vecWithCap, vecPush, vecPop, vecAt, vecSet, vecGet, vecGetOr, vecLen}\n"
+  + "use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapRemove, mapLen}\n"
+  + "use std.bytes.{Bytes, bytesZeroed, bytesLen, bytesGet, bytesSet, bytesReadI64Le}\n"
+  + "use std.simd.{U8x16, simdLoadBytes, simdStoreBytes, extract, splat}\n"
+  + "use std.option.{Option, Some, None}\n"
+  + "use std.str.intToStr\n"
+  + "use sys.rc.trim\n"
+  + "use sys.proc.exit\n\n"
+  + "def fail(code: Int): Void = exit(code)\n\n"
+  + "def checkLargeReuseZero(): Void = {\n"
+  + "    for (r = 0) {\n"
+  + "        if (r < 6) {\n"
+  + "            let a = arrayNew(250000, 123456789);\n"
+  + "            if (arrayGet(a, 0) != 123456789 || arrayGet(a, 249999) != 123456789) fail(10);\n"
+  + "            let z: MutArray Int = arrayNewZeroed(250000);\n"
+  + "            if (arrayGet(z, 0) != 0 || arrayGet(z, 123456) != 0 || arrayGet(z, 249999) != 0) fail(11);\n"
+  + "            arraySet(z, 0, 999);\n            arraySet(z, 249999, 888);\n"
+  + "            continue(r + 1)\n        }\n    };\n"
+  + "    trim();\n"
+  + "    let _ = {\n"
+  + "        let x1 = arrayNew(200000, 7);\n        let x2 = arrayNew(300000, 8);\n        let x3 = arrayNew(400000, 9);\n"
+  + "        arrayGet(x1, 0) + arrayGet(x2, 0) + arrayGet(x3, 0)\n    };\n    trim()\n}\n\n"
+  + "def checkBytesZeroAndTbaa(): Void = {\n"
+  + "    let sm = bytesZeroed(1024);\n    let lg = bytesZeroed(262144);\n"
+  + "    if (bytesGet(sm, 0) != 0 || bytesGet(sm, 1023) != 0) fail(20);\n"
+  + "    if (bytesGet(lg, 0) != 0 || bytesGet(lg, 65535) != 0 || bytesGet(lg, 262143) != 0) fail(21);\n"
+  + "    bytesSet(lg, 0, 0x11);\n    bytesSet(lg, 1, 0x22);\n    bytesSet(lg, 2, 0x33);\n    bytesSet(lg, 3, 0x44);\n"
+  + "    bytesSet(lg, 4, 0x55);\n    bytesSet(lg, 5, 0x66);\n    bytesSet(lg, 6, 0x77);\n    bytesSet(lg, 7, 0x01);\n"
+  + "    let v: U8x16 = simdLoadBytes(lg, 0);\n"
+  + "    if (extract(v, 0) != 0x11 || extract(v, 7) != 0x01) fail(22);\n"
+  + "    let w = bytesReadI64Le(lg, 0);\n"
+  + "    if (w != 0x0177665544332211) fail(23);\n"
+  + "    let fill: U8x16 = splat(0x5A);\n    simdStoreBytes(lg, 16, fill);\n"
+  + "    if (bytesGet(lg, 16) != 0x5A || bytesGet(lg, 31) != 0x5A) fail(24)\n}\n\n"
+  + "def checkVecAndMap(): Void = {\n"
+  + "    let v: Vec Int = vecNew();\n"
+  + "    for (i = 0) { if (i < 5000) { vecPush(v, i * 3 + 1); continue(i + 1) } };\n"
+  + "    if (vecLen(v) != 5000 || vecAt(v, 0) != 1 || vecAt(v, 4999) != 14998) fail(30);\n"
+  + "    vecSet(v, 100, 777);\n"
+  + "    if (vecGetOr(v, 100, -1) != 777 || vecGetOr(v, -1, -1) != -1 || vecGetOr(v, 5000, -1) != -1) fail(31);\n"
+  + "    match vecGet(v, 5000) { Some(_) -> fail(32), None -> () };\n"
+  + "    match vecPop(v) { Some(x) if (x == 14998) -> (), _ -> fail(33) };\n"
+  + "    if (vecLen(v) != 4999) fail(34);\n"
+  + "    let m: Map Int Int = mapNew();\n"
+  + "    for (i = 0) { if (i < 2000) { mapInsert(m, i, i * 10); continue(i + 1) } };\n"
+  + "    for (i = 0) { if (i < 500) { mapInsert(m, i, i * 20); continue(i + 1) } };\n"
+  + "    if (mapLen(m) != 2000) fail(35);\n"
+  + "    match mapGet(m, 42) { Some(x) if (x == 840) -> (), _ -> fail(36) };\n"
+  + "    for (i = 0) { if (i < 1000) { if (!mapRemove(m, i)) fail(37); continue(i + 1) } };\n"
+  + "    if (mapLen(m) != 1000) fail(38);\n"
+  + "    for (i = 0) { if (i < 1000) { mapInsert(m, i + 10000, i); continue(i + 1) } };\n"
+  + "    if (mapLen(m) != 2000) fail(39);\n"
+  + "    let m2: Map Int Int = mapWithCapacity(64);\n    mapInsert(m2, 7, 70);\n"
+  + "    if (!mapRemove(m2, 7) || mapRemove(m2, 7) || mapLen(m2) != 0) fail(40);\n"
+  + "    let vs: Vec String = vecNew();\n    let ms: Map String String = mapNew();\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 256) {\n"
+  + "            let k = \"k_\" + intToStr(i);\n            let val = \"v_\" + intToStr(i);\n"
+  + "            vecPush(vs, val);\n            mapInsert(ms, k, val);\n            continue(i + 1)\n        }\n    };\n"
+  + "    if (vecLen(vs) != 256 || mapLen(ms) != 256) fail(41);\n"
+  + "    mapInsert(ms, \"k_42\", \"updated_42\");\n"
+  + "    match mapGet(ms, \"k_42\") { Some(s) if (s == \"updated_42\") -> (), _ -> fail(42) };\n"
+  + "    if (!mapRemove(ms, \"k_42\") || mapLen(ms) != 255) fail(43)\n}\n\n"
+  + "def main(): Void = {\n"
+  + "    checkLargeReuseZero();\n    checkBytesZeroAndTbaa();\n    checkVecAndMap();\n"
+  + "    printLn(\"WAVE2A_FUNC_OK\")\n}\n"
+
+def ccSpySource(): String =
+  "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+  + "#ifdef _WIN32\n#include <process.h>\n"
+  + "static char *quote_win_arg(const char *s) {\n"
+  + "    int need = (*s == '\\0');\n"
+  + "    for (const char *p = s; *p; p++) { if (*p == ' ' || *p == '\\t' || *p == '\"') { need = 1; break; } }\n"
+  + "    if (!need) return _strdup(s);\n"
+  + "    char *out = (char *)malloc(strlen(s) * 2 + 4); char *w = out; *w++ = '\"';\n"
+  + "    for (const char *p = s; *p; p++) {\n"
+  + "        size_t bs = 0; while (*p == '\\\\') { bs++; p++; }\n"
+  + "        if (*p == '\\0') { for (size_t k = 0; k < bs * 2; k++) *w++ = '\\\\'; break; }\n"
+  + "        else if (*p == '\"') { for (size_t k = 0; k < bs * 2 + 1; k++) *w++ = '\\\\'; *w++ = '\"'; }\n"
+  + "        else { for (size_t k = 0; k < bs; k++) *w++ = '\\\\'; *w++ = *p; }\n"
+  + "    }\n    *w++ = '\"'; *w = '\\0'; return out;\n}\n"
+  + "#else\n#include <unistd.h>\n#endif\n"
+  + "int main(int argc, char **argv) {\n"
+  + "    const char *real_cc = getenv(\"SIDRA_CC_SPY_REAL\");\n"
+  + "    const char *log_path = getenv(\"SIDRA_CC_SPY_LOG\");\n"
+  + "    if (!real_cc || !*real_cc) return 127;\n"
+  + "    if (log_path && *log_path) {\n"
+  + "        FILE *f = fopen(log_path, \"a\");\n"
+  + "        if (f) {\n"
+  + "            for (int i = 1; i < argc; i++) { if (i > 1) fputc(' ', f); fputs(argv[i], f); }\n"
+  + "            fputc('\\n', f); fclose(f);\n        }\n    }\n"
+  + "#ifdef _WIN32\n"
+  + "    const char **qargv = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));\n"
+  + "    if (!qargv) return 126;\n"
+  + "    qargv[0] = quote_win_arg(real_cc);\n"
+  + "    for (int i = 1; i < argc; i++) qargv[i] = quote_win_arg(argv[i]);\n"
+  + "    qargv[argc] = NULL;\n"
+  + "    int rc = (int)_spawnvp(_P_WAIT, real_cc, (const char *const *)qargv);\n"
+  + "    return rc < 0 ? 127 : rc;\n"
+  + "#else\n"
+  + "    char **fwd = (char **)malloc((size_t)(argc + 1) * sizeof(char *));\n"
+  + "    if (!fwd) return 126;\n"
+  + "    fwd[0] = (char *)real_cc;\n"
+  + "    for (int i = 1; i < argc; i++) fwd[i] = argv[i];\n"
+  + "    fwd[argc] = NULL;\n    execvp(real_cc, fwd);\n    return 127;\n"
+  + "#endif\n}\n"
+
+def checkSpyCpuLog(label: String, logPath: String, expectedFlag: String, minHits: Int): Void / TestFail = {
+  let text = stripCrBytes(readFileOrFail(logPath));
+  let irHits = cell 0;
+  for raw in strSplitChar(text, '\n') {
+    let line = strTrim(raw);
+    if (strLen(line) > 0 && strContains(line, "-x ir")) {
+      assertContains(label + "_flag", line, expectedFlag);
+      irHits <- @irHits + 1
+    }
+  };
+  assertTrue(
+    label + "_min_hits",
+    @irHits >= minHits,
+    f"{label}: expected >= {minHits} IR clang calls, got {@irHits} in:\n{text}"
+  )
+}
+
+def extractBlock(src: String, sigPrefix: String): String / TestFail = {
+  let idx = findSubstr(src, sigPrefix);
+  if (idx < 0) failTest("anchor block not found: " + sigPrefix);
+  let rest = strSlice(src, idx, strLen(src));
+  let n = strLen(rest);
+  let endOff = for (i = 0) {
+    if (i + 1 >= n) n
+    else if (strByteAt(rest, i) == 10 && strByteAt(rest, i + 1) == 10) i
+    else continue(i + 1)
+  };
+  strSlice(rest, 0, endOff) + "\n"
+}
+
+def replaceOnce(src: String, old: String, repl: String): Result String String = {
+  let pos = findSubstr(src, old);
+  if (pos < 0) Err("anchor not found: " + old)
+  else Ok(strSlice(src, 0, pos) + repl + strSlice(src, pos + strLen(old), strLen(src)))
+}
+
+def checkMutant(
+  sidra: String,
+  tmp: String,
+  env: EnvMode,
+  name: String,
+  baseSrc: String,
+  old: String,
+  repl: String,
+  fnName: String,
+  extraArgs: List String
+): Void / TestFail = {
+  let mutSrc = match replaceOnce(baseSrc, old, repl) {
+    Ok(s) -> s,
+    Err(e) -> failTest("mutant " + name + ": " + e),
+  };
+  assertTrue("mut_changed_" + name, mutSrc != baseSrc, "mutation was a no-op");
+  let mutPath = pathJoin(tmp, "mut_" + name + ".sdr");
+  writeFileOrFail(mutPath, mutSrc);
+  let args = listAppend(["verify", "--no-project", "--no-cache"], listAppend(extraArgs, ["--fn", fnName, mutPath]));
+  let r = runCmd(sidra, args, None, env);
+  let comb = r.stdout + "\n" + r.stderr;
+  assertTrue("mut_fails_" + name, r.rc != 0, "mutant " + name + " unexpectedly passed verify!\n" + comb);
+  assertContains("mut_err_verify_" + name, comb, "error[verify]");
+  assertContains("mut_zero_unknown_" + name, comb, "0 unknown")
+}
+
+def test_wave2a_functional_and_oversize_probe(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("wave2a_func", tmp -> {
+    let env = w2aEnv(Nil);
+    let funcSrc = pathJoin(tmp, "functional.sdr");
+    let funcBin = exePath(tmp, "functional");
+    writeFileOrFail(funcSrc, functionalSource());
+    let _ = runOkStdout("w2a_func_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", funcBin, funcSrc], None, env);
+    assertEqCmdSubst("wave2a_functional", "WAVE2A_FUNC_OK", runOkStdout("w2a_func_run", funcBin, Nil, None, env));
+
+    let probeC = pathJoin(tmp, "oversize_probe.c");
+    let probeBin = exePath(tmp, "oversize_probe");
+    writeFileOrFail(
+      probeC,
+      "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+      + "extern void *rc_alloc_zeroed(int64_t payload_bytes, int64_t hdr_imm);\n"
+      + "extern void rc_free_large(void *payload);\n"
+      + "extern void rc_trim(void);\n"
+      + "extern int64_t rc_large_cache_bytes(void);\n"
+      + "static void check(int cond, int code) {\n"
+      + "    if (!cond) { fprintf(stderr, \"oversize_probe failed at step %d (cache_bytes=%lld)\\n\", code, (long long)rc_large_cache_bytes()); exit(code); }\n}\n"
+      + "int main(void) {\n"
+      + "    const int64_t m2 = 2*1024*1024, m3 = 3*1024*1024, m4 = 4*1024*1024, hdr = 32;\n"
+      + "    rc_trim(); check(rc_large_cache_bytes() == 0, 1);\n"
+      + "    uint8_t *p2 = (uint8_t *)rc_alloc_zeroed(m2 - hdr, 0);\n"
+      + "    uint8_t *p3 = (uint8_t *)rc_alloc_zeroed(m3 - hdr, 0);\n"
+      + "    uint8_t *p4 = (uint8_t *)rc_alloc_zeroed(m4 - hdr, 0);\n"
+      + "    check(p2 && p3 && p4, 2);\n"
+      + "    memset(p2, 0xA2, (size_t)(m2 - hdr));\n"
+      + "    memset(p3, 0xB3, (size_t)(m3 - hdr));\n"
+      + "    memset(p4, 0xC4, (size_t)(m4 - hdr));\n"
+      + "    rc_free_large(p2); check(rc_large_cache_bytes() == m2, 3);\n"
+      + "    rc_free_large(p3); check(rc_large_cache_bytes() == m2 + m3, 4);\n"
+      + "    rc_free_large(p4); check(rc_large_cache_bytes() == m2 + m3, 5);\n"
+      + "    uint8_t *q3 = (uint8_t *)rc_alloc_zeroed(m3 - hdr, 0);\n"
+      + "    check(q3 != NULL, 6); check(rc_large_cache_bytes() == m2, 7);\n"
+      + "    for (int64_t i = 0; i < m3 - hdr; i++) { if (q3[i] != 0) check(0, 8); }\n"
+      + "    uint8_t *q4 = (uint8_t *)rc_alloc_zeroed(m4 - hdr, 0);\n"
+      + "    check(q4 != NULL, 9); check(rc_large_cache_bytes() == m2, 10);\n"
+      + "    rc_free_large(q3); check(rc_large_cache_bytes() == m2 + m3, 11);\n"
+      + "    rc_free_large(q4); check(rc_large_cache_bytes() == m2 + m3, 12);\n"
+      + "    rc_trim(); check(rc_large_cache_bytes() == 0, 13);\n"
+      + "    uint8_t *r2 = (uint8_t *)rc_alloc_zeroed(m2 - hdr, 0);\n"
+      + "    check(r2 != NULL, 14); rc_free_large(r2); check(rc_large_cache_bytes() == m2, 15);\n"
+      + "    rc_trim(); check(rc_large_cache_bytes() == 0, 16);\n"
+      + "    printf(\"OVERSIZE_PROBE_OK\\n\"); return 0;\n}\n"
+    );
+    let pArgs = listAppend(hostCcTargetFlags(), listAppend(["-O2", probeC, rt], listAppend(hostCcLibsFlags(), listAppend(hostCcPthreadFlags(), ["-o", probeBin]))));
+    let pl = runCmd(cc, pArgs, None, env);
+    assertEqInt("oversize_link_rc", 0, pl.rc);
+    assertEqCmdSubst("wave2a_oversize_probe", "OVERSIZE_PROBE_OK", runOkStdout("oversize_run", probeBin, Nil, None, env))
+  })
+}
+
+def test_wave2a_cpu_modes_and_spy(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("wave2a_cpu", tmp -> {
+    let env = w2aEnv(Nil);
+    let funcSrc = pathJoin(tmp, "functional.sdr");
+    writeFileOrFail(funcSrc, functionalSource());
+    for mode in ["native", "v3", "v2", "portable", "x86-64-v3", "x86-64-v2"] {
+      let out = exePath(tmp, "cpu_" + mode);
+      let _ = runOkStdout("cpu_" + mode, sidra, ["build", "--no-project", "--no-cache", "-O2", "--cpu=" + mode, "--runtime", rt, "-o", out, funcSrc], None, env)
+    };
+    let cpuSep = exePath(tmp, "cpu_sep");
+    let _ = runOkStdout("cpu_sep", sidra, ["build", "--no-project", "--no-cache", "-O2", "--cpu", "native", "--runtime", rt, "-o", cpuSep, funcSrc], None, env);
+    assertEqCmdSubst("cpu_native_run", "WAVE2A_FUNC_OK", runOkStdout("cpu_nat_run", exePath(tmp, "cpu_native"), Nil, None, env));
+    assertEqCmdSubst("cpu_sep_run", "WAVE2A_FUNC_OK", runOkStdout("cpu_sep_run", cpuSep, Nil, None, env));
+
+    let badCpu = runCmd(sidra, ["build", "--no-project", "--cpu=invalid_isa", funcSrc], None, env);
+    assertTrue("wave2a_cpu_invalid", badCpu.rc != 0, "expected --cpu=invalid_isa to fail");
+    let missCpu = runCmd(sidra, ["build", "--no-project", "--cpu"], None, env);
+    assertTrue("wave2a_cpu_missing", missCpu.rc != 0, "expected bare --cpu to fail");
+
+    let arch = hostArch();
+    let expectedFlag = if (arch == "arm64" || arch == "aarch64") "-mcpu=native"
+      else if (arch == "x86_64" || arch == "amd64") "-march=native"
+      else "";
+    if (strLen(expectedFlag) > 0) {
+      let spyC = pathJoin(tmp, "cc_spy.c");
+      let spyBin = exePath(tmp, "cc_spy");
+      writeFileOrFail(spyC, ccSpySource());
+      let sArgs = listAppend(hostCcTargetFlags(), ["-O2", spyC, "-o", spyBin]);
+      let sl = runCmd(cc, sArgs, None, env);
+      assertEqInt("cc_spy_build_rc", 0, sl.rc);
+
+      let tiny = pathJoin(tmp, "cpu_tiny.sdr");
+      let ta = pathJoin(tmp, "test_a.sdr");
+      let tb = pathJoin(tmp, "test_b.sdr");
+      writeFileOrFail(tiny, "def main(): Void = printLn(\"CPU_TINY_OK\")\n");
+      writeFileOrFail(ta, "def test_a(): Void = if (1 + 1 != 2) panic(\"bad\") else ()\n");
+      writeFileOrFail(tb, "def test_b(): Void = if (2 + 2 != 4) panic(\"bad\") else ()\n");
+
+      let logObj = pathJoin(tmp, "spy_obj.log");
+      writeFileOrFail(logObj, "");
+      let eObj = w2aEnv([("CC", spyBin), ("SIDRA_CC_SPY_REAL", cc), ("SIDRA_CC_SPY_LOG", logObj)]);
+      let _ = runOkStdout("spy_obj", sidra, ["build", "--no-project", "--no-cache", "-O2", "--cpu=native", "-c", "-o", pathJoin(tmp, "cpu_tiny.o"), tiny], None, eObj);
+      checkSpyCpuLog("build -c", logObj, expectedFlag, 1);
+
+      let logBc = pathJoin(tmp, "spy_bc.log");
+      writeFileOrFail(logBc, "");
+      let eBc = w2aEnv([("CC", spyBin), ("SIDRA_CC_SPY_REAL", cc), ("SIDRA_CC_SPY_LOG", logBc)]);
+      let _ = runOkStdout("spy_bc", sidra, ["build", "--no-project", "--no-cache", "-O2", "--cpu=native", "--emit-bc", "-o", pathJoin(tmp, "cpu_tiny.bc"), tiny], None, eBc);
+      checkSpyCpuLog("build --emit-bc", logBc, expectedFlag, 1);
+
+      let logRung = pathJoin(tmp, "spy_rung.log");
+      writeFileOrFail(logRung, "");
+      let eRung = w2aEnv([("CC", spyBin), ("SIDRA_CC_SPY_REAL", cc), ("SIDRA_CC_SPY_LOG", logRung)]);
+      let rungOut = runOkStdout("spy_rung", sidra, ["run", "-g", "--no-project", "--no-cache", "--cpu=native", "--runtime", rt, tiny], None, eRung);
+      assertEqCmdSubst("wave2a_cpu_run_g", "CPU_TINY_OK", rungOut);
+      checkSpyCpuLog("run -g", logRung, expectedFlag, 1);
+
+      let logTestJ2 = pathJoin(tmp, "spy_testj2.log");
+      writeFileOrFail(logTestJ2, "");
+      let eJ2 = w2aEnv([("CC", spyBin), ("SIDRA_CC_SPY_REAL", cc), ("SIDRA_CC_SPY_LOG", logTestJ2)]);
+      let _ = runOkStdout("spy_testj2", sidra, ["test", "--no-run", "--no-cache", "--cpu=native", "-j2", "--runtime", rt, ta, tb], None, eJ2);
+      checkSpyCpuLog("test -j2", logTestJ2, expectedFlag, 2)
+    }
+  })
+}
+
+def test_wave2a_vec_assume_and_tbaa(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("wave2a_ir", tmp -> {
+    let env = w2aEnv(Nil);
+    // Vec @llvm.assume positive check + LLVM loop-vectorize remark
+    let avSrc = pathJoin(tmp, "vec_autovec.sdr");
+    let avLl = pathJoin(tmp, "vec_autovec.ll");
+    let avOpt = pathJoin(tmp, "vec_autovec.opt.ll");
+    writeFileOrFail(
+      avSrc,
+      "use std.vec.{Vec, vecLen, vecAt, vecSet, vecNew, vecPush}\n"
+      + "use std.str.floatToStr\n\n"
+      + "pub def addVecF64(a: Vec Float, b: Vec Float, out: Vec Float): Void = {\n"
+      + "    let n = vecLen(a);\n"
+      + "    if (n <= vecLen(b) && n <= vecLen(out)) {\n"
+      + "        for (i = 0) {\n"
+      + "            if (i < n) {\n"
+      + "                vecSet(out, i, vecAt(a, i) + vecAt(b, i));\n"
+      + "                continue(i + 1)\n            }\n        }\n    }\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let a: Vec Float = vecNew(); let b: Vec Float = vecNew(); let c: Vec Float = vecNew();\n"
+      + "    vecPush(a, 1.5); vecPush(b, 2.5); vecPush(c, 0.0);\n"
+      + "    addVecF64(a, b, c);\n    printLn(floatToStr(vecAt(c, 0)))\n}\n"
+    );
+    let _ = runOkStdout("av_emit", sidra, ["--no-project", "--export", "addVecF64", "-e", avSrc, "-O2", "-o", avLl], None, env);
+    let addBody = fnBodyAfterHeader(requireLlvmFnNamed(readFileOrFail(avLl), "addVecF64"));
+    let assumes = collectAssumeRegs(addBody);
+    let assumeCount = cell 0;
+    for okReg in assumes {
+      assumeCount <- @assumeCount + 1;
+      match parseIcmpUleOperands(addBody, okReg) {
+        Some((_, capReg)) -> assertTrue(
+          "assume_cap_inv_load_" + okReg,
+          hasInvariantArrayLenLoad(addBody, capReg),
+          "assume RHS " + capReg + " is not an invariant array-len load:\n" + addBody
+        ),
+        None -> failTest("assume operand " + okReg + " in addVecF64 is not icmp ule i64:\n" + addBody),
+      }
+    };
+    assertTrue("autovec_min_assumes", @assumeCount >= 3, f"expected >= 3 @llvm.assume calls in addVecF64, got {@assumeCount}");
+
+    let lvArgs = listAppend(
+      hostCcTargetFlags(),
+      ["-O2", "-Rpass=loop-vectorize", "-Rpass-missed=loop-vectorize", "-Wno-override-module", "-x", "ir", avLl, "-S", "-emit-llvm", "-o", avOpt]
+    );
+    let lvRes = runCmdMerged(cc, lvArgs, None, env);
+    assertContains("wave2a_vec_autovec", lvRes.output, "vectorized loop");
+    assertNotContains("wave2a_vec_autovec_missed", lvRes.output, "loop not vectorized");
+
+    // Negative controls 1-3: different Vecs, branch grow, loop back-edge grow
+    let negSrc = pathJoin(tmp, "vec_assume_neg.sdr");
+    let negLl = pathJoin(tmp, "vec_assume_neg.ll");
+    let negBin = exePath(tmp, "vec_assume_neg");
+    writeFileOrFail(
+      negSrc,
+      "use std.vec.{Vec, vecLen, vecAt, vecNew, vecPush}\n\n"
+      + "pub def negDiffVecs(a: Vec Int, b: Vec Int): Int = { let na = vecLen(a); na + vecAt(b, 0) }\n"
+      + "pub def negBranchGrow(v: Vec Int, cond: Bool): Int = { let n0 = vecLen(v); if (cond) { vecPush(v, 99) } else (); n0 + vecAt(v, 0) }\n"
+      + "pub def negLoopBackEdgeGrow(v: Vec Int, k: Int): Int = {\n"
+      + "    let n0 = vecLen(v);\n"
+      + "    let acc = for (s = 0, i = 0) {\n"
+      + "        if (i < k) { vecPush(v, i); continue(s + vecAt(v, i), i + 1) } else s\n    };\n"
+      + "    acc + n0\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let vi: Vec Int = vecNew(); let vb: Vec Int = vecNew(); vecPush(vb, 7);\n"
+      + "    let r1 = negBranchGrow(vi, true); let r2 = negLoopBackEdgeGrow(vi, 20); let r3 = negDiffVecs(vi, vb);\n"
+      + "    if (r1 != 99 || r2 < 0 || r3 != 28) panic(\"neg controls runtime mismatch\") else ()\n}\n"
+    );
+    let _ = runOkStdout("neg_emit", sidra, ["--no-project", "--export", "negDiffVecs", "--export", "negBranchGrow", "--export", "negLoopBackEdgeGrow", "-e", negSrc, "-O2", "-o", negLl], None, env);
+    let negIr = readFileOrFail(negLl);
+    for negFn in ["negDiffVecs", "negBranchGrow", "negLoopBackEdgeGrow"] {
+      let nBody = fnBodyAfterHeader(requireLlvmFnNamed(negIr, negFn));
+      let staleReg = match findEntryFirstLoadI64Reg(nBody) {
+        Some(r) -> r,
+        None -> failTest("expected entry-block len load in " + negFn),
+      };
+      for okReg in collectAssumeRegs(nBody) {
+        match parseIcmpUleOperands(nBody, okReg) {
+          Some((lhs, _)) -> assertTrue(
+            negFn + "_no_stale_" + okReg,
+            lhs != staleReg,
+            "stale/cross-container len " + staleReg + " erroneously paired in @llvm.assume inside " + negFn
+          ),
+          None -> failTest("assume operand " + okReg + " in " + negFn + " is not icmp ule i64"),
+        }
+      }
+    };
+    let _ = runOkStdout("neg_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", negBin, negSrc], None, env);
+    let _ = runOkStdout("neg_run", negBin, Nil, None, env);
+
+    // Negative control 4: user-shadowed `data Vec a`
+    let shSrc = pathJoin(tmp, "shadow_vec.sdr");
+    let shLl = pathJoin(tmp, "shadow_vec.ll");
+    let shBin = exePath(tmp, "shadow_vec");
+    writeFileOrFail(
+      shSrc,
+      "pub data Vec a { Vec { arr: Cell (MutArray a), len: Cell Int } }\n"
+      + "pub def readShadowVec(v: Vec Int): Int = match v {\n"
+      + "    Vec { arr: arrCell, len: lenCell } -> { let n = @lenCell; let a = @arrCell; n + arrayLen(a) },\n}\n"
+      + "def main(): Void = {\n"
+      + "    let v = Vec { arr: cell arrayNew(2, 0), len: cell 10 };\n"
+      + "    if (readShadowVec(v) != 12) panic(\"shadow mismatch\") else ()\n}\n"
+    );
+    let _ = runOkStdout("sh_emit", sidra, ["--no-project", "--export", "readShadowVec", "-e", shSrc, "-O2", "-o", shLl], None, env);
+    assertNotContains("shadow_vec_no_assume", fnBodyAfterHeader(requireLlvmFnNamed(readFileOrFail(shLl), "readShadowVec")), "@llvm.assume");
+    let _ = runOkStdout("sh_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", shBin, shSrc], None, env);
+    let _ = runOkStdout("sh_run", shBin, Nil, None, env);
+
+    // Internal __bytesWithSyncPtr restriction
+    let badSync = pathJoin(tmp, "bad_sync_ptr.sdr");
+    writeFileOrFail(
+      badSync,
+      "use std.bytes.{bytesZeroed, __bytesWithSyncPtr}\n"
+      + "def main(): Void = { let b = bytesZeroed(16); let _ = __bytesWithSyncPtr(b, (_, n) -> n); () }\n"
+    );
+    let badSyncRes = runCmd(sidra, ["check", "--no-project", badSync], None, env);
+    assertTrue("wave2a_sync_ptr_restrict", badSyncRes.rc != 0, "user code was allowed to call __bytesWithSyncPtr");
+
+    // functional.ll TBAA & alloc_fast noalias nonnull
+    let funcSrc = pathJoin(tmp, "functional.sdr");
+    let funcLl = pathJoin(tmp, "functional.ll");
+    writeFileOrFail(funcSrc, functionalSource());
+    let _ = runOkStdout("func_emit", sidra, ["--no-project", "-e", funcSrc, "-O2", "-o", funcLl], None, env);
+    let funcIr = readFileOrFail(funcLl);
+    assertNotContains("wave2a_tbaa_raw_ptr", funcIr, "sidra_raw_mem");
+    assertContains("wave2a_alloc_fast_noalias", funcIr, "noalias nonnull ptr @__sdr_rc_alloc_fast");
+
+    // C FFI same-address Cell Int + Ptr & MutArray Int + Ptr aliasing parity (-O0 vs -O2)
+    let ffiSrc = pathJoin(tmp, "ffi_ptr_alias.sdr");
+    let ffiLl = pathJoin(tmp, "ffi_ptr_alias.ll");
+    let ffiDrv = pathJoin(tmp, "ffi_ptr_driver.c");
+    writeFileOrFail(
+      ffiSrc,
+      "use sys.ffi.writeI64Le\n"
+      + "extern \"c_mutarr_elem0_ptr\" def cMutArrElem0Ptr(a: MutArray Int): Ptr\n"
+      + "pub def cell_ptr_alias_diff(c: Cell Int, p: Ptr): Int = { let before = @c; writeI64Le(p, 0, 42); let after = @c; after - before }\n"
+      + "pub def mutarr_ptr_alias_diff(): Int = {\n"
+      + "    let a = arrayNew(4, 7); let p = cMutArrElem0Ptr(a);\n"
+      + "    let before = arrayGet(a, 0); writeI64Le(p, 0, 42); let after = arrayGet(a, 0); after - before\n}\n"
+    );
+    writeFileOrFail(
+      ffiDrv,
+      "#include <stdint.h>\n#include <stdio.h>\n"
+      + "void *c_mutarr_elem0_ptr(void *arr) { return (void *)((char *)arr + 8); }\n"
+      + "extern int64_t cell_ptr_alias_diff(int64_t *c, void *p);\n"
+      + "extern int64_t mutarr_ptr_alias_diff(void);\n"
+      + "int main(void) {\n"
+      + "    int64_t v = 7; int64_t d1 = cell_ptr_alias_diff(&v, (void *)&v); int64_t d2 = mutarr_ptr_alias_diff();\n"
+      + "    printf(\"%lld %lld\\n\", (long long)d1, (long long)d2); return 0;\n}\n"
+    );
+    let _ = runOkStdout("ffi_emit", sidra, ["build", "--no-project", "--no-cache", "--no-main", "--export", "cell_ptr_alias_diff", "--export", "mutarr_ptr_alias_diff", "-e", "-O2", "-o", ffiLl, ffiSrc], None, env);
+    let ffiIr = readFileOrFail(ffiLl);
+    assertNotContains("ffi_no_sidra_raw_mem", ffiIr, "sidra_raw_mem");
+    let stCount = cell 0;
+    for raw in strSplitChar(stripCrBytes(ffiIr), '\n') {
+      let line = strTrim(raw);
+      if (strContains(line, "store i64 42,")) {
+        assertNotContains("ffi_store_no_tbaa", line, "!tbaa");
+        stCount <- @stCount + 1
+      }
+    };
+    assertTrue("ffi_min_stores", @stCount >= 2, f"expected >=2 raw Ptr i64 42 stores, got {@stCount}");
+    for optLvl in ["0", "2"] {
+      let obj = pathJoin(tmp, "ffi_ptr_O" + optLvl + ".o");
+      let bin = exePath(tmp, "ffi_ptr_O" + optLvl);
+      let _ = runOkStdout("ffi_obj_" + optLvl, sidra, ["build", "--no-project", "--no-cache", "--no-main", "--export", "cell_ptr_alias_diff", "--export", "mutarr_ptr_alias_diff", "-c", "-O" + optLvl, "-o", obj, ffiSrc], None, env);
+      let lArgs = listAppend(hostCcTargetFlags(), listAppend(["-O" + optLvl, ffiDrv, obj, rt], listAppend(hostCcLibsFlags(), listAppend(hostCcPthreadFlags(), ["-o", bin]))));
+      let lr = runCmd(cc, lArgs, None, env);
+      assertEqInt("ffi_link_O" + optLvl, 0, lr.rc);
+      assertEqCmdSubst("wave2a_ffi_ptr_alias_O" + optLvl, "35 35", stripCr(runOkStdout("ffi_run_O" + optLvl, bin, Nil, None, env)))
+    }
+  })
+}
+
+def test_wave2a_verify_mutants(): Void = {
+  if (!skipVerify()) {
+    let sidra = resolveSidraBin();
+    withTempDir("wave2a_z3", tmp -> {
+      let env = w2aEnv(Nil);
+      let _ = runOkStdout("z3_rt", sidra, [
+        "verify", "--freestanding", "--no-project", "--src-root", "runtime/src", "--no-cache",
+        "--fn", "rcLargeCacheClassify", "--fn", "rcLargeCacheCanAdmit", "--fn", "rcLargeCacheSubBytes",
+        "--fn", "rcAlignUp64", "--fn", "rcOversizePopStep", "--fn", "rcOversizePushStep", "--fn", "rcOversizeTrimStep",
+        "runtime/src/rc_types/kernel.sdr",
+      ], None, env);
+      let _ = runOkStdout("z3_vec", sidra, ["verify", "--no-project", "--no-cache", "--fn", "vecNextCap", "--fn", "vecPushPlan", "std.vec"], None, env);
+      let _ = runOkStdout("z3_map", sidra, ["verify", "--no-project", "--no-cache", "--fn", "mapInsertFastPlan", "std.map"], None, env);
+      let _ = runOkStdout("z3_tbaa", sidra, ["verify", "--no-project", "--no-cache", "--fn", "tbaaAllowsNarrowTag", "src/codegen/purity_kernel.sdr"], None, env);
+      let _ = runOkStdout("z3_assume", sidra, ["verify", "--no-cache", "--fn", "vecAssumeMatchEntry", "src/core/facts/env.sdr"], None, env);
+
+      let rtSrc = stripCrBytes(readFileOrFail("runtime/src/rc_types/kernel.sdr"));
+      let vecSrc = stripCrBytes(readFileOrFail("stdlib/std/vec.sdr"));
+      let mapSrc = stripCrBytes(readFileOrFail("stdlib/std/map.sdr"));
+      let tbaaSrc = stripCrBytes(readFileOrFail("src/codegen/purity_kernel.sdr"));
+      let factsEnvSrc = stripCrBytes(readFileOrFail("src/core/facts/env.sdr"));
+
+      let vecKernelsSrc = extractBlock(vecSrc, "pub verified def vecNextCap(")
+        + "\n" + extractBlock(vecSrc, "pub data VecPushAction {")
+        + "\n" + extractBlock(vecSrc, "pub verified def vecPushPlan(");
+      let mapKernelsSrc = extractBlock(mapSrc, "pub data MapInsertAction {")
+        + "\n" + extractBlock(mapSrc, "pub verified def mapInsertFastPlan(");
+      let vecAssumeSrc = extractBlock(factsEnvSrc, "pub data VecFieldKind {")
+        + "\n" + extractBlock(factsEnvSrc, "pub data VecAssumeMatch {")
+        + "\n" + extractBlock(factsEnvSrc, "pub verified def vecAssumeMatchEntry(");
+
+      for (fname, content, fnFlags) in [
+        ("vec_kernels_ok.sdr", vecKernelsSrc, ["--fn", "vecNextCap", "--fn", "vecPushPlan"]),
+        ("map_kernels_ok.sdr", mapKernelsSrc, ["--fn", "mapInsertFastPlan"]),
+        ("vec_assume_ok.sdr", vecAssumeSrc, ["--fn", "vecAssumeMatchEntry"]),
+      ] {
+        let p = pathJoin(tmp, fname);
+        writeFileOrFail(p, content);
+        let _ = runOkStdout("ok_" + fname, sidra, listAppend(["verify", "--no-project", "--no-cache"], listAppend(fnFlags, [p])), None, env)
+      };
+
+      let fsArgs = ["--freestanding", "--src-root", "runtime/src"];
+      // Runtime kernel mutants (9)
+      checkMutant(sidra, tmp, env, "classify_oversize_oob", rtSrc, "= if ((mapSize & 16383) != 0 || mapSize < 16384 || mapSize > 16777216) LctNone", "= if ((mapSize & 16383) != 0 || mapSize < 16384 || mapSize > 33554432) LctNone", "rcLargeCacheClassify", fsArgs);
+      checkMutant(sidra, tmp, env, "classify_wrong_tier", rtSrc, "else if (mapSize <= 1048576) LctBucket(rcLargeCacheBucket(mapSize))", "else if (mapSize < 1048576) LctBucket(rcLargeCacheBucket(mapSize))", "rcLargeCacheClassify", fsArgs);
+      checkMutant(sidra, tmp, env, "admit_off_by_one", rtSrc, "= mapSize <= limit && curBytes <= limit - mapSize", "= mapSize <= limit && curBytes <= limit - mapSize + 1", "rcLargeCacheCanAdmit", fsArgs);
+      checkMutant(sidra, tmp, env, "sub_underflow", rtSrc, "= if (curBytes >= mapSize) curBytes - mapSize else 0", "= curBytes - mapSize", "rcLargeCacheSubBytes", fsArgs);
+      checkMutant(sidra, tmp, env, "align64_overflow", rtSrc, "= if (sizeBytes > 9223372036854775744) 0", "= if (sizeBytes > 9223372036854775800) 0", "rcAlignUp64", fsArgs);
+      checkMutant(sidra, tmp, env, "align64_mask", rtSrc, "else (sizeBytes + 63) & (-64)", "else (sizeBytes + 62) & (-64)", "rcAlignUp64", fsArgs);
+      checkMutant(sidra, tmp, env, "oversize_pop_disable_slot1", rtSrc, "else if (s1 == reqSize) (1, s0, 0, rcLargeCacheSubBytes(curBytes, reqSize))", "else if (false) (1, s0, 0, rcLargeCacheSubBytes(curBytes, reqSize))", "rcOversizePopStep", fsArgs);
+      checkMutant(sidra, tmp, env, "oversize_push_ignore_full", rtSrc, "else if (s1 == 0) (1, s0, mapSize, curBytes + mapSize)", "else if (s1 >= 0) (1, s0, mapSize, curBytes + mapSize)", "rcOversizePushStep", fsArgs);
+      checkMutant(sidra, tmp, env, "oversize_trim_drop_s1", rtSrc, "= (0, 0, rcLargeCacheSubBytes(rcLargeCacheSubBytes(curBytes, s0), s1))", "= (0, 0, rcLargeCacheSubBytes(curBytes, s0))", "rcOversizeTrimStep", fsArgs);
+
+      // Stdlib std.vec kernel mutants (4)
+      checkMutant(sidra, tmp, env, "vec_next_cap_under_min", vecKernelsSrc, "if (curCap < 8) 8 else if (curCap >= halfMax) maxCap else curCap * 2", "if (curCap < 8) 4 else if (curCap >= halfMax) maxCap else curCap * 2", "vecNextCap", Nil);
+      checkMutant(sidra, tmp, env, "vec_next_cap_linear_growth", vecKernelsSrc, "if (curCap < 8) 8 else if (curCap >= halfMax) maxCap else curCap * 2", "if (curCap < 8) 8 else if (curCap >= halfMax) maxCap else curCap + 1", "vecNextCap", Nil);
+      checkMutant(sidra, tmp, env, "vec_push_fast_len_plus_two", vecKernelsSrc, "else if (curLen < curCap) (VpaWriteInPlace, curCap, curLen + 1)", "else if (curLen < curCap) (VpaWriteInPlace, curCap, curLen + 2)", "vecPushPlan", Nil);
+      checkMutant(sidra, tmp, env, "vec_push_grow_wrong_len", vecKernelsSrc, "(VpaGrow, vecNextCap(baseCap), curLen + 1)", "(VpaGrow, vecNextCap(baseCap), curLen)", "vecPushPlan", Nil);
+
+      // Stdlib std.map kernel mutants (2)
+      checkMutant(sidra, tmp, env, "map_insert_tombstone_bumps_used", mapKernelsSrc, "else if (!isFreshEmpty || used < limit) (MiaWriteSlot, len + 1, if (isFreshEmpty) used + 1 else used)", "else if (!isFreshEmpty || used < limit) (MiaWriteSlot, len + 1, used + 1)", "mapInsertFastPlan", Nil);
+      checkMutant(sidra, tmp, env, "map_insert_skip_grow_at_limit", mapKernelsSrc, "else if (!isFreshEmpty || used < limit) (MiaWriteSlot, len + 1, if (isFreshEmpty) used + 1 else used)", "else if (!isFreshEmpty || used <= limit) (MiaWriteSlot, len + 1, if (isFreshEmpty) used + 1 else used)", "mapInsertFastPlan", Nil);
+
+      // Codegen TBAA narrow-tag mutants (2)
+      checkMutant(sidra, tmp, env, "tbaa_raw_ptr_narrow_tag", tbaaSrc, "    TakRawPtr -> false,", "    TakRawPtr -> true,", "tbaaAllowsNarrowTag", Nil);
+      checkMutant(sidra, tmp, env, "tbaa_cell_freestanding_narrow_tag", tbaaSrc, "    TakCell -> !isFreestanding,", "    TakCell -> true,", "tbaaAllowsNarrowTag", Nil);
+
+      // Core facts Vec assume pairing/invalidation mutants (3)
+      checkMutant(sidra, tmp, env, "vec_assume_ignore_mut_epoch", vecAssumeSrc, "|| candMutCount != curMutCount || candScopeDepth > curScopeDepth) VamIgnore", "|| candScopeDepth > curScopeDepth) VamIgnore", "vecAssumeMatchEntry", Nil);
+      checkMutant(sidra, tmp, env, "vec_assume_ignore_scope_depth", vecAssumeSrc, "|| candMutCount != curMutCount || candScopeDepth > curScopeDepth) VamIgnore", "|| candMutCount != curMutCount) VamIgnore", "vecAssumeMatchEntry", Nil);
+      checkMutant(sidra, tmp, env, "vec_assume_ignore_vec_id", vecAssumeSrc, "= if (!candActive || candVecId < 0 || candVecId != curVecId", "= if (!candActive || candVecId < 0", "vecAssumeMatchEntry", Nil)
+    })
+  }
+}

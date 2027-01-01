@@ -1,0 +1,1217 @@
+// Migrated from tests/p8_6_ctfe_rodata.sh (Wave 5F).
+// Regression, adversarial & cross-backend test suite for P8.6:
+// Restricted CTFE & `.rodata` Static Data Baking, global init order, `.rodata` padding/ASan,
+// nominal immutability, fuel accounting, label CTFE, and Tarjan SCC deep immutability SSOT.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.list.{listRev, listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, strJoin, parseInt}
+use sys.env.{hostOs}
+use sys.fs.{fileExists, readDir, mkdirAll, chmod, removeFile}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  verifyLlvmIrOrFail, linkLlvmIr, requireLlvmFnExact, countIrCallsExact, countIrCallsSuffix,
+  findSubstr, strReplaceAll, parseStatsLastWinsAfterTag, statsLookupLast, resolveLockedPkgSrc,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def gvalHasKind(ir: String, suffix: String, expectedKind: String, allowHidden: Bool): Bool = {
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(rawLine, "@__gval_")) {
+      let eqPos = findSubstr(rawLine, "=");
+      if (eqPos > 0) {
+        let lhs = strTrim(strSlice(rawLine, 0, eqPos));
+        let rhs = strTrim(strSlice(rawLine, eqPos + 1, strLen(rawLine)));
+        let nameOk = if (suffix == "") true else strEndsWith(lhs, suffix);
+        let kindOk = strStartsWith(rhs, "internal " + expectedKind)
+          || (allowHidden && strStartsWith(rhs, "hidden " + expectedKind));
+        if (nameOk && kindOk) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def assertGvalGlobal(ir: String, name: String, allowHidden: Bool): Void / TestFail =
+  assertTrue("gval_global_" + name, gvalHasKind(ir, name, "global", allowHidden), name + " must remain writable global")
+
+def assertGvalConst(ir: String, name: String, allowHidden: Bool): Void / TestFail =
+  assertTrue("gval_const_" + name, gvalHasKind(ir, name, "constant", allowHidden), name + " must bake as constant")
+
+def hasRodataDefMatching(ir: String, exactZero: Bool): Bool = {
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(rawLine, "@.rodata.")) {
+      let eqPos = findSubstr(rawLine, "=");
+      if (eqPos > 9) {
+        let sym = strTrim(strSlice(rawLine, 0, eqPos));
+        let rhs = strTrim(strSlice(rawLine, eqPos + 1, strLen(rawLine)));
+        if (strStartsWith(rhs, "private unnamed_addr constant")) {
+          if (exactZero) {
+            if (sym == "@.rodata.0") found <- true
+          } else {
+            let numPart = strSlice(sym, 9, strLen(sym));
+            let dot = findSubstr(numPart, ".");
+            let digits = if (dot >= 0) strSlice(numPart, 0, dot) else numPart;
+            match parseInt(digits) {
+              Ok(k) if (k >= 1) -> found <- true,
+              _ -> (),
+            }
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def extractFirstLlvmType(sRaw: String): String = {
+  let s = strTrim(sRaw);
+  if (strStartsWith(s, "{")) {
+    let n = strLen(s);
+    let endIdx = for (i = 0, depth = 0) {
+      if (i >= n) n
+      else {
+        let b = strByteAt(s, i);
+        let d = if (b == 123) depth + 1 else if (b == 125) depth - 1 else depth;
+        if (d == 0) i + 1 else continue(i + 1, d)
+      }
+    };
+    strSlice(s, 0, endIdx)
+  } else {
+    let sp = findSubstr(s, " ");
+    if (sp >= 0) strSlice(s, 0, sp) else s
+  }
+}
+
+def llvmScalarSizeAlign(tRaw: String): (Int, Int) / TestFail = {
+  let t = strTrim(tRaw);
+  if (t == "i1" || t == "i8") (1, 1)
+  else if (t == "i16") (2, 2)
+  else if (t == "i32" || t == "float") (4, 4)
+  else if (t == "i64" || t == "double" || t == "ptr") (8, 8)
+  else if (strStartsWith(t, "[") && strEndsWith(t, "]")) {
+    let inner = strTrim(strSlice(t, 1, strLen(t) - 1));
+    let xPos = findSubstr(inner, " x ");
+    if (xPos <= 0) failTest("unexpected array type in .rodata: " + t);
+    let cnt = match parseInt(strTrim(strSlice(inner, 0, xPos))) {
+      Ok(k) -> k,
+      Err(_) -> failTest("bad array count in .rodata: " + t),
+    };
+    let (sz, al) = llvmScalarSizeAlign(strSlice(inner, xPos + 3, strLen(inner)));
+    (cnt * sz, al)
+  } else if (strStartsWith(t, "{") && strEndsWith(t, "}")) {
+    let inner = strTrim(strSlice(t, 1, strLen(t) - 1));
+    if (inner == "") (0, 1)
+    else {
+      let n = strLen(inner);
+      let start = cell 0;
+      let depth = cell 0;
+      let fieldsRev: Cell (List String) = cell Nil;
+      for (i = 0) {
+        if (i <= n) {
+          let atEnd = i == n;
+          if (!atEnd) {
+            let b = strByteAt(inner, i);
+            if (b == 123 || b == 91 || b == 60) depth <- @depth + 1
+            else if (b == 125 || b == 93 || b == 62) depth <- @depth - 1
+          };
+          if (atEnd || (@depth == 0 && strByteAt(inner, i) == 44)) {
+            fieldsRev <- Cons(strTrim(strSlice(inner, @start, i)), @fieldsRev);
+            start <- i + 1
+          };
+          continue(i + 1)
+        }
+      };
+      let off = cell 0;
+      let maxAl = cell 1;
+      for f in listRev(@fieldsRev) {
+        let (fsz, fal) = llvmScalarSizeAlign(f);
+        off <- ((@off + fal - 1) / fal) * fal + fsz;
+        if (fal > @maxAl) maxAl <- fal
+      };
+      (((@off + @maxAl - 1) / @maxAl) * @maxAl, @maxAl)
+    }
+  } else failTest("unexpected llvm type in .rodata: " + t)
+}
+
+def stripDerefAttrs(s: String): String = {
+  let out = cell s;
+  for needle in ["dereferenceable_or_null(", "dereferenceable("] {
+    for () {
+      let cur = @out;
+      let pos = findSubstr(cur, needle);
+      if (pos >= 0) {
+        let after = strSlice(cur, pos + strLen(needle), strLen(cur));
+        let closeP = findSubstr(after, ")");
+        if (closeP >= 0) {
+          let rest = strTrim(strSlice(after, closeP + 1, strLen(after)));
+          out <- strSlice(cur, 0, pos) + rest;
+          continue()
+        }
+      }
+    }
+  };
+  @out
+}
+
+def injectDerefOnReadFiveTiny(ir: String): String = {
+  let lines = strSplitChar(stripCrBytes(ir), '\n');
+  let outRev: Cell (List String) = cell Nil;
+  for ln in lines {
+    if (strStartsWith(ln, "define internal ") && strContains(ln, "readFiveTiny")) {
+      let ptrPos = findSubstr(ln, "(ptr ");
+      if (ptrPos >= 0) {
+        let prefix = strSlice(ln, 0, ptrPos + 1);
+        let rest = stripDerefAttrs(strSlice(ln, ptrPos + 5, strLen(ln)));
+        outRev <- Cons(prefix + "ptr readonly dereferenceable_or_null(8) align 8 " + rest, @outRev)
+      } else outRev <- Cons(ln, @outRev)
+    } else outRev <- Cons(ln, @outRev)
+  };
+  strJoin(listRev(@outRev), "\n")
+}
+
+def mkBinTreeExpr(depth: Int, negToggle: Bool): String =
+  if (depth <= 0) (if (negToggle) "(-x)" else "x")
+  else "(" + mkBinTreeExpr(depth - 1, false) + " + " + mkBinTreeExpr(depth - 1, !negToggle) + ")"
+
+def runPosAndGcStress(sidra: String, rt: String, tmp: String): Void / TestFail = {
+  let posSrc = pathJoin(tmp, "pos.sdr");
+  writeFileOrFail(
+    posSrc,
+    "use std.option.{Option, Some, None}\n"
+    + "use std.result.{Result, Ok, Err}\n"
+    + "use std.str.{intToStr, i32ToStr, boolToStr}\n"
+    + "use sys.gc.{trim as gcTrim}\n\n"
+    + "data Pair { Pair(Int, Int) }\n"
+    + "data Tree { Leaf, Branch(Tree, Int, Tree) }\n"
+    + "data Expr { EZero, EFlag(Bool, Int), ELit(Int), EAdd(Expr, Expr) }\n\n"
+    + "def fact(n: Int): Int = if (n <= 1) 1 else n * fact(n - 1)\n"
+    + "def fib(n: Int): Int = if (n <= 1) n else fib(n - 1) + fib(n - 2)\n"
+    + "def buildStaticListLoop(i: Int, n: Int): List Int = if (i >= n) Nil else Cons(i * 3 + 1, buildStaticListLoop(i + 1, n))\n"
+    + "def buildStaticList(n: Int): List Int = buildStaticListLoop(0, n)\n"
+    + "def evalExpr(e: Expr): Int = match e {\n"
+    + "    EZero -> 0, EFlag(b, x) if (b) -> x * 10, EFlag(_, x) -> x,\n"
+    + "    ELit(v) -> v, EAdd(a, b) -> evalExpr(a) + evalExpr(b),\n}\n"
+    + "def sumList(xs: List Int): Int = match xs { Nil -> 0, Cons(h, t) -> h + sumList(t) }\n"
+    + "def sumTree(t: Tree): Int = match t { Leaf -> 0, Branch(l, v, r) -> sumTree(l) + v + sumTree(r) }\n\n"
+    + "def cInt: Int = fact(10) + fib(12)\n"
+    + "def cInt32Wrap: Int32 = 2147483647i32 + 1i32\n"
+    + "def cInt32Ushr: Int32 = (-1i32) >>> 1\n"
+    + "def cInt64: Int64 = (1 << 40) + (255 >>> 2)\n"
+    + "def cBoolShortAnd: Bool = false && (1 / 0 == 0)\n"
+    + "def cBoolShortOr: Bool = true || (1 / 0 == 0)\n"
+    + "def cCharCode: Int = charToInt('Z')\n"
+    + "def cStrLit: String = strSlice(\"hello-sidra-ctfe\", 0, 11) + \"-ok\"\n"
+    + "def cStrByte: Int = strByteAt(cStrLit, 6)\n"
+    + "def cStrCmp: Bool = (\"alpha\" < \"beta\") && (\"gamma\" == \"gamma\")\n"
+    + "def cFloatVal: Float = 1.5 * 4.0 + 0.25\n"
+    + "def cFloat32Val: Float32 = 2.5f32 + 1.5f32\n"
+    + "def cUnitVal: Void = if (cBoolShortOr) () else ()\n\n"
+    + "def cDep: Int = cInt + strLen(cStrLit) + cStrByte\n"
+    + "def cPair: Pair = Pair(fib(8), fact(5))\n"
+    + "def cTuple: (Int, String, Option Int) = (cDep, cStrLit, Some(42))\n"
+    + "def cOptNone: Option String = None\n"
+    + "def cOptSome: Option String = Some(\"static-\" + \"opt\")\n"
+    + "def cOptList: Option (List Int) = Some(buildStaticList(4))\n"
+    + "def cResOk: Result Int String = Ok(evalExpr(EAdd(EFlag(true, 3), ELit(7))))\n"
+    + "def cResErr: Result Int String = Err(\"err-\" + strSlice(\"static-fail\", 0, 6))\n"
+    + "def cStaticList: List Int = buildStaticList(16)\n"
+    + "def cStaticTree: Tree = Branch(Branch(Leaf, 10, Leaf), 20, Branch(Leaf, 30, Leaf))\n"
+    + "def cStaticExpr: Expr = EAdd(EZero, EAdd(EFlag(false, 9), EFlag(true, 4)))\n\n"
+    + "def main(): Void = {\n"
+    + "    let pairSum = match cPair { Pair(a, b) -> a + b };\n"
+    + "    let (tupA, tupS, tupOpt) = cTuple;\n"
+    + "    let tupOptV = match tupOpt { Some(v) -> v, None -> 0 };\n"
+    + "    let optS = match cOptSome { Some(s) -> s, None -> \"\" };\n"
+    + "    let optN = match cOptNone { Some(s) -> s, None -> \"none\" };\n"
+    + "    let optListSum = match cOptList { Some(xs) -> sumList(xs), None -> -1 };\n"
+    + "    let resV = match cResOk { Ok(v) -> v, Err(_) -> -1 };\n"
+    + "    let errS = match cResErr { Ok(_) -> \"\", Err(s) -> s };\n"
+    + "    let exprV = evalExpr(cStaticExpr);\n"
+    + "    let acc = for (acc = 0, i = 0) {\n"
+    + "        if (i < 5000) {\n"
+    + "            let ext = Cons(i, cStaticList);\n"
+    + "            let tr = Branch(cStaticTree, i % 7, Leaf);\n"
+    + "            let acc = acc + sumList(ext) + sumTree(tr) - i;\n"
+    + "            if (i % 1000 == 0) gcTrim();\n"
+    + "            continue(acc, i + 1)\n"
+    + "        } else acc\n"
+    + "    };\n"
+    + "    let fOk = cFloatVal > 6.2 && cFloatVal < 6.3 && cFloat32Val > 3.9f32 && cFloat32Val < 4.1f32;\n"
+    + "    let _ = cUnitVal; let _ = cInt64;\n"
+    + "    printLn(\"int=\" + intToStr(cInt));\n"
+    + "    printLn(\"i32=\" + i32ToStr(cInt32Wrap) + \":\" + i32ToStr(cInt32Ushr));\n"
+    + "    printLn(\"bool=\" + boolToStr(cBoolShortAnd) + \":\" + boolToStr(cBoolShortOr) + \":\" + boolToStr(cStrCmp) + \":\" + boolToStr(fOk));\n"
+    + "    printLn(\"str=\" + cStrLit + \":\" + intToStr(cStrByte) + \":\" + intToStr(cCharCode));\n"
+    + "    printLn(\"dep=\" + intToStr(cDep) + \":\" + intToStr(pairSum) + \":\" + intToStr(tupA) + \":\" + tupS + \":\" + intToStr(tupOptV));\n"
+    + "    printLn(\"adt=\" + optS + \":\" + optN + \":\" + intToStr(optListSum) + \":\" + intToStr(resV) + \":\" + errS + \":\" + intToStr(exprV));\n"
+    + "    printLn(\"tree=\" + intToStr(sumList(cStaticList)) + \":\" + intToStr(sumTree(cStaticTree)) + \":\" + intToStr(acc))\n}\n"
+  );
+  let posLl = pathJoin(tmp, "pos.ll");
+  let emitRes = runCmd(sidra, ["-O2", "--no-cache", "-e", posSrc, "-o", posLl], None, OverrideEnv([("SIDRA_CTFE_STATS", "1")]));
+  assertEqInt("pos_emit_rc", 0, emitRes.rc);
+  verifyLlvmIrOrFail(posLl);
+
+  match parseStatsLastWinsAfterTag(emitRes.stderr, "[sidra-ctfe]") {
+    Err(e) -> failTest("pos ctfe stats parse failed: " + e + "\nstderr:\n" + emitRes.stderr),
+    Ok(kvs) -> {
+      let folded = match statsLookupLast(kvs, "globals_folded") { Some(v) -> v, None -> -1 };
+      let baked = match statsLookupLast(kvs, "rodata_baked") { Some(v) -> v, None -> -1 };
+      let nodes = match statsLookupLast(kvs, "const_nodes") { Some(v) -> v, None -> -1 };
+      assertTrue("ctfe_globals_folded", folded >= 15, f"expected >= 15 folded globals, got {folded}");
+      assertTrue("ctfe_rodata_baked", baked >= 18, f"expected >= 18 rodata baked, got {baked}");
+      assertTrue("ctfe_const_nodes", nodes >= 50, f"expected >= 50 const nodes, got {nodes}")
+    },
+  };
+
+  let ir = readFileOrFail(posLl);
+  assertTrue("pos_no_mut_gval", !gvalHasKind(ir, "", "global", false), "unexpected mutable internal global in pos.ll");
+  assertTrue("pos_has_const_gval", gvalHasKind(ir, "", "constant", false), "expected internal constant @__gval_* in pos.ll");
+  assertContains("pos_has_rodata", ir, "@.rodata.");
+  assertNotContains("pos_no_init_once", ir, "@__sdr_init_globals_once");
+  assertNotContains("pos_no_init_body", ir, "@__sdr_init_globals_body");
+  assertNotContains("pos_no_gc_root", ir, "call void @gc_register_root");
+  let mainFn = requireLlvmFnExact(ir, "__sidra_main");
+  assertNotContains("pos_main_no_buildStaticList", mainFn, "buildStaticList");
+  assertNotContains("pos_main_no_fact", mainFn, "@fact");
+  assertNotContains("pos_main_no_fib", mainFn, "@fib");
+
+  let posO2 = exePath(tmp, "pos_o2");
+  let posO0 = exePath(tmp, "pos_o0");
+  let posDbg = exePath(tmp, "pos_dbg");
+  linkLlvmIr(["-O2"], posLl, posO2);
+  let _ = runOkStdout("pos_build_o0", sidra, ["-O0", "--no-cache", "--runtime", rt, posSrc, "-o", posO0], None, InheritEnv);
+  let _ = runOkStdout("pos_build_dbg", sidra, ["-g", "--no-cache", "--runtime", rt, posSrc, "-o", posDbg], None, InheritEnv);
+
+  let expPos = "int=3628944\ni32=-2147483648:2147483647\nbool=false:true:true:true\nstr=hello-sidra-ok:115:90\ndep=3629073:141:3629073:hello-sidra-ok:42\nadt=static-opt:none:22:37:err-static:49\ntree=376:60:2194995";
+  assertEqCmdSubst("pos_o2", expPos, runOkStdout("run_pos_o2", posO2, Nil, None, InheritEnv));
+  assertEqCmdSubst("pos_o0", expPos, runOkStdout("run_pos_o0", posO0, Nil, None, InheritEnv));
+  assertEqCmdSubst("pos_dbg", expPos, runOkStdout("run_pos_dbg", posDbg, Nil, None, InheritEnv));
+  assertEqCmdSubst(
+    "pos_gc_stress", expPos,
+    runOkStdout("run_pos_stress", posO2, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1"), ("SIDRA_GC_POISON", "1"), ("SIDRA_GC_VERIFY_WB", "1")]))
+  );
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let js = pathJoin(tmp, "pos.mjs");
+      let wgc = pathJoin(tmp, "pos_wgc.wasm");
+      let wgcMjs = pathJoin(tmp, "pos_wgc.mjs");
+      let _ = runOkStdout("pos_build_js", sidra, ["-O2", "--target", "js", "-o", js, posSrc], None, InheritEnv);
+      assertEqCmdSubst("pos_js", expPos, runOkStdout("pos_run_js", nodeBin, [js], None, InheritEnv));
+      let _ = runOkStdout("pos_build_wgc", sidra, ["-O2", "--target", "wasm-gc", "-o", wgc, posSrc], None, InheritEnv);
+      assertEqCmdSubst("pos_wasmgc", expPos, runOkStdout("pos_run_wgc", nodeBin, [wgcMjs], None, InheritEnv))
+    },
+    None -> (),
+  }
+}
+
+def runNegativeRedlines(sidra: String, rt: String, tmp: String): Void / TestFail = {
+  let negSrc = pathJoin(tmp, "neg_safe.sdr");
+  writeFileOrFail(
+    negSrc,
+    "use std.str.{intToStr, boolToStr}\n"
+    + "use std.vec.{Vec, vecNew, vecPush, vecGet, vecLen}\n"
+    + "use std.map.{Map, mapNew, mapInsert, mapGet}\n\n"
+    + "data MutCellBox { MutCellBox(Cell Int) }\n"
+    + "def gCell: Cell Int = cell 10\n"
+    + "def gArr: MutArray Int = arrayNew(3, 7)\n"
+    + "def gVec: Vec Int = { let v = vecNew(); vecPush(v, 11); v }\n"
+    + "def gMap: Map String Int = { let m = mapNew(); mapInsert(m, \"k\", 22); m }\n"
+    + "def gMutBox: MutCellBox = MutCellBox(cell 33)\n"
+    + "def gSide1: Int = { printLn(\"side1\"); 100 }\n"
+    + "def gPureBetween: Int = 6 * 7\n"
+    + "def gDepOnSide: Int = gSide1 + 5\n"
+    + "def gSide2: Int = { printLn(\"side2\"); 200 }\n"
+    + "def sumDeep(n: Int): Int = if (n <= 0) 0 else n + sumDeep(n - 1)\n"
+    + "def gOverFuel: Int = sumDeep(5000)\n"
+    + "def gIntMinDiv: Int = ((-9223372036854775807) - 1) / (-1)\n"
+    + "def gIntMinRem: Int = ((-9223372036854775807) - 1) % (-1)\n"
+    + "def gI32MinDiv: Int32 = (-2147483648i32) / (-1i32)\n"
+    + "def gI32MinRem: Int32 = (-2147483648i32) % (-1i32)\n"
+    + "def gCondSafePanic: Int = if (false) panic(\"never\") else 77\n\n"
+    + "def main(): Void = {\n"
+    + "    gCell <- @gCell + 5; arraySet(gArr, 1, 99); vecPush(gVec, 12); mapInsert(gMap, \"k2\", 23);\n"
+    + "    match gMutBox { MutCellBox(c) -> c <- @c + 1 };\n"
+    + "    let vg1 = match vecGet(gVec, 1) { Some(v) -> v, None -> 0 };\n"
+    + "    let m1 = match mapGet(gMap, \"k\") { Some(v) -> v, None -> 0 };\n"
+    + "    let m2 = match mapGet(gMap, \"k2\") { Some(v) -> v, None -> 0 };\n"
+    + "    let b = match gMutBox { MutCellBox(c) -> @c };\n"
+    + "    let iMinOk = gIntMinDiv == ((-9223372036854775807) - 1) && gIntMinRem == 0;\n"
+    + "    let i32MinOk = i32ToInt(gI32MinDiv) == (-2147483648) && i32ToInt(gI32MinRem) == 0;\n"
+    + "    printLn(\"mut=\" + intToStr(@gCell) + \":\" + intToStr(arrayGet(gArr, 1)) + \":\" + intToStr(vg1) + \":\" + intToStr(vecLen(gVec)) + \":\" + intToStr(m1 + m2) + \":\" + intToStr(b));\n"
+    + "    printLn(\"vals=\" + intToStr(gPureBetween) + \":\" + intToStr(gDepOnSide) + \":\" + intToStr(gSide2) + \":\" + intToStr(gOverFuel) + \":\" + intToStr(gCondSafePanic));\n"
+    + "    printLn(\"ov=\" + boolToStr(iMinOk) + \":\" + boolToStr(i32MinOk))\n}\n"
+  );
+  let negLl = pathJoin(tmp, "neg_safe.ll");
+  let _ = runOkStdout("neg_emit", sidra, ["-O2", "--no-cache", "-e", negSrc, "-o", negLl], None, InheritEnv);
+  verifyLlvmIrOrFail(negLl);
+  let negIr = readFileOrFail(negLl);
+  for name in ["gCell", "gArr", "gVec", "gMap", "gMutBox", "gSide1", "gDepOnSide", "gSide2", "gOverFuel", "gIntMinDiv", "gI32MinDiv"] {
+    assertGvalGlobal(negIr, name, true)
+  };
+  for name in ["gPureBetween", "gCondSafePanic"] {
+    assertGvalConst(negIr, name, true)
+  };
+  let negBin = exePath(tmp, "neg_safe");
+  linkLlvmIr(["-O2"], negLl, negBin);
+  let expNeg = "side1\nside2\nmut=15:99:12:2:45:34\nvals=42:105:200:12502500:77\nov=true:true";
+  assertEqCmdSubst("neg_safe_o2", expNeg, runOkStdout("run_neg_o2", negBin, Nil, None, InheritEnv));
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let js = pathJoin(tmp, "neg_safe.mjs");
+      let wgc = pathJoin(tmp, "neg_safe_wgc.wasm");
+      let wgcMjs = pathJoin(tmp, "neg_safe_wgc.mjs");
+      let _ = runOkStdout("neg_js_build", sidra, ["-O2", "--target", "js", "-o", js, negSrc], None, InheritEnv);
+      assertEqCmdSubst("neg_safe_js", expNeg, runOkStdout("neg_js_run", nodeBin, [js], None, InheritEnv));
+      let _ = runOkStdout("neg_wgc_build", sidra, ["-O2", "--target", "wasm-gc", "-o", wgc, negSrc], None, InheritEnv);
+      assertEqCmdSubst("neg_safe_wasmgc", expNeg, runOkStdout("neg_wgc_run", nodeBin, [wgcMjs], None, InheritEnv))
+    },
+    None -> (),
+  };
+
+  // 2b. Runtime traps
+  let traps: List (String, String) = [
+    ("divz", "use std.str.intToStr\ndef gTrap: Int = 10 / 0\ndef main(): Void = { printLn(\"ok:\" + intToStr(gTrap)) }\n"),
+    ("oob", "use std.str.intToStr\ndef gTrap: Int = strByteAt(\"abc\", 9)\ndef main(): Void = { printLn(\"ok:\" + intToStr(gTrap)) }\n"),
+    ("panic", "use std.str.intToStr\ndef gTrap: Int = if (true) panic(\"runtime-boom\") else 1\ndef main(): Void = { printLn(\"ok:\" + intToStr(gTrap)) }\n"),
+  ];
+  for (cname, src) in traps {
+    let sp = pathJoin(tmp, "trap_" + cname + ".sdr");
+    let bp = exePath(tmp, "trap_" + cname);
+    writeFileOrFail(sp, src);
+    let _ = runOkStdout("trap_build_" + cname, sidra, ["-O2", "--no-cache", "--runtime", rt, sp, "-o", bp], None, InheritEnv);
+    let tr = runCmd(bp, Nil, None, InheritEnv);
+    assertTrue("trap_" + cname + "_nonzero", tr.rc != 0, f"expected non-zero exit at runtime for {cname}, got rc=0 out={tr.stdout}{tr.stderr}")
+  };
+
+  // 2c. Custom pub extern "memcmp"
+  let mcSrc = pathJoin(tmp, "memcmp_guard.sdr");
+  let mcLl = pathJoin(tmp, "memcmp_guard.ll");
+  let mcBin = exePath(tmp, "memcmp_guard");
+  writeFileOrFail(
+    mcSrc,
+    "use std.str.{intToStr, boolToStr}\n"
+    + "pub extern \"memcmp\" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = 1i32\n"
+    + "def gStrEq: Bool = \"abc\" == \"abc\"\n"
+    + "def gStrMatch: Int = match strSlice(\"xyz!\", 0, 3) { \"xyz\" -> 10, _ -> 20 }\n"
+    + "def gIntConst: Int = 21 * 2\n"
+    + "def main(): Void = printLn(boolToStr(gStrEq) + \":\" + intToStr(gStrMatch) + \":\" + intToStr(gIntConst))\n"
+  );
+  let _ = runOkStdout("mc_emit", sidra, ["-O2", "--no-cache", "-e", mcSrc, "-o", mcLl], None, InheritEnv);
+  verifyLlvmIrOrFail(mcLl);
+  let mcIr = readFileOrFail(mcLl);
+  assertGvalGlobal(mcIr, "gStrEq", false);
+  assertGvalGlobal(mcIr, "gStrMatch", false);
+  assertGvalConst(mcIr, "gIntConst", false);
+  linkLlvmIr(["-O2"], mcLl, mcBin);
+  assertEqCmdSubst("memcmp_guard_run", "true:20:42", runOkStdout("run_mc", mcBin, Nil, None, InheritEnv))
+}
+
+def runMultiCgu(sidra: String, rt: String, tmp: String): Void / TestFail = {
+  let mcgu = pathJoin(tmp, "mcgu");
+  let srcDir = pathJoin(mcgu, "src");
+  mkdirOrFail(srcDir);
+  writeFileOrFail(pathJoin(mcgu, "sidra.toml"), "name = \"p86_mcgu\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+  writeFileOrFail(
+    pathJoin(srcDir, "table.sdr"),
+    "use std.option.{Option, Some, None}\n"
+    + "def makeNums(n: Int): List Int = if (n <= 0) Nil else Cons(n * 10, makeNums(n - 1))\n"
+    + "pub def cBakedTable: List Int = makeNums(6)\n"
+    + "pub def cBakedPair: (Int, Option String) = (100 + 23, Some(\"mcgu\"))\n"
+    + "pub def gMutCounter: Cell Int = cell 5\n"
+    + "pub def sumBaked(): Int = {\n"
+    + "    let rec = (xs: List Int) -> match xs { Nil -> 0, Cons(h, t) -> h + rec(t) };\n"
+    + "    rec(cBakedTable)\n}\n"
+  );
+  for (k = 1) {
+    if (k <= 4) {
+      let sk = intToStr(k);
+      writeFileOrFail(
+        pathJoin(srcDir, "mod" + sk + ".sdr"),
+        "use table.{cBakedTable, cBakedPair, gMutCounter, sumBaked}\n"
+        + "def f" + sk + "_a(x: Int): Int = x + " + sk + "\n"
+        + "def f" + sk + "_b(x: Int): Int = f" + sk + "_a(x) * 2\n"
+        + "def f" + sk + "_c(x: Int): Int = f" + sk + "_b(x) + 1\n"
+        + "def f" + sk + "_d(x: Int): Int = f" + sk + "_c(x) - 1\n"
+        + "pub def readMod" + sk + "(): Int = {\n"
+        + "    let (n, opt) = cBakedPair;\n"
+        + "    let s = match opt { Some(_) -> 1, None -> 0 };\n"
+        + "    f" + sk + "_d(n) + s + sumBaked() + @gMutCounter\n}\n"
+      );
+      continue(k + 1)
+    }
+  };
+  let apis = cell "";
+  for (i = 1) {
+    if (i <= 16) {
+      apis <- @apis + "pub def api" + intToStr(i) + "(x: Int): Int = x + " + intToStr(i) + "\n";
+      continue(i + 1)
+    }
+  };
+  writeFileOrFail(
+    pathJoin(srcDir, "main.sdr"),
+    "use std.str.intToStr\nuse table.{cBakedPair, gMutCounter}\n"
+    + "use mod1.readMod1\nuse mod2.readMod2\nuse mod3.readMod3\nuse mod4.readMod4\n"
+    + "def main(): Void = {\n"
+    + "    gMutCounter <- @gMutCounter + 2;\n"
+    + "    let (n, _) = cBakedPair;\n"
+    + "    printLn(intToStr(n + readMod1() + readMod2() + readMod3() + readMod4()))\n}\n"
+    + @apis
+  );
+
+  let app = exePath(mcgu, "app");
+  let cacheDir = pathJoin(tmp, "mcgu_cache");
+  if (!isWinHost()) {
+    let shBin = match findTool("sh") { Some(p) -> p, None -> failTest("missing sh") };
+    let mkdirBin = match findTool("mkdir") { Some(p) -> p, None -> failTest("missing mkdir") };
+    let cpBin = match findTool("cp") { Some(p) -> p, None -> failTest("missing cp") };
+    let catBin = match findTool("cat") { Some(p) -> p, None -> failTest("missing cat") };
+    let dateBin = match findTool("date") { Some(p) -> p, None -> failTest("missing date") };
+    let realCc = resolveCc();
+    let irDir = pathJoin(tmp, "mcgu_irs");
+    mkdirOrFail(irDir);
+    let wrap = pathJoin(tmp, "mcgu_cc_wrap.sh");
+    writeFileOrFail(
+      wrap,
+      "#!" + shBin + "\n"
+      + "is_ir=0\nir_src=\"\"\n"
+      + "for arg in \"$@\"; do\n"
+      + "    if [ \"$is_ir\" -eq 1 ]; then ir_src=\"$arg\"; is_ir=0\n"
+      + "    elif [ \"$arg\" = \"ir\" ]; then is_ir=1; fi\n"
+      + "done\n"
+      + "if [ -n \"$ir_src\" ] && [ -n \"${P86_IR_LOG_DIR:-}\" ]; then\n"
+      + "    \"" + mkdirBin + "\" -p \"$P86_IR_LOG_DIR\"\n"
+      + "    tmp_ir=\"$P86_IR_LOG_DIR/cgu_$$_$(\"" + dateBin + "\" +%s).ll\"\n"
+      + "    if [ \"$ir_src\" = \"-\" ]; then \"" + catBin + "\" > \"$tmp_ir\"; exec \"$REAL_CC\" \"$@\" < \"$tmp_ir\"\n"
+      + "    elif [ -f \"$ir_src\" ]; then \"" + cpBin + "\" \"$ir_src\" \"$tmp_ir\"; fi\n"
+      + "fi\n"
+      + "exec \"$REAL_CC\" \"$@\"\n"
+    );
+    match chmod(wrap, 493) { Ok(()) -> (), Err(e) -> failTest("chmod mcgu_cc_wrap failed: " + e) };
+    let _ = runOkStdout(
+      "mcgu_build_o2", sidra, ["build", "-O2", "--runtime", rt, "-o", app], Some(mcgu),
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", cacheDir), ("REAL_CC", realCc), ("P86_IR_LOG_DIR", irDir), ("CC", wrap)])
+    );
+    let entries = match readDir(irDir) { Ok(xs) -> xs, Err(e) -> failTest("readDir mcgu_irs: " + e) };
+    let llCount = cell 0;
+    let bootLl = cell "";
+    let nonBootAll = cell "";
+    for name in entries {
+      if (strEndsWith(name, ".ll")) {
+        let p = pathJoin(irDir, name);
+        verifyLlvmIrOrFail(p);
+        let txt = readFileOrFail(p);
+        llCount <- @llCount + 1;
+        if (strContains(name, "__boot") || strContains(txt, "@__sidra_main")) bootLl <- txt
+        else nonBootAll <- @nonBootAll + "\n" + txt
+      }
+    };
+    assertTrue("mcgu_ll_count", @llCount >= 2, f"expected >=2 multi-CGU IR files, got {@llCount}");
+    assertTrue("mcgu_has_boot", strLen(@bootLl) > 0, "missing boot CGU");
+    let boot = @bootLl;
+    let nb = @nonBootAll;
+    assertTrue("mcgu_boot_table", gvalHasKind(boot, "cBakedTable", "constant", true) && !gvalHasKind(boot, "cBakedTable", "internal", false), "boot CGU must emit hidden constant for cBakedTable");
+    assertTrue("mcgu_boot_pair", gvalHasKind(boot, "cBakedPair", "constant", true), "boot CGU must emit hidden constant for cBakedPair");
+    assertTrue("mcgu_boot_mut", gvalHasKind(boot, "gMutCounter", "global", true), "boot CGU must emit hidden global for gMutCounter");
+    assertTrue("mcgu_nonboot_pair", gvalHasKind(nb, "cBakedPair", "external hidden constant", true) || strContains(nb, "cBakedPair = external hidden constant"), "non-boot CGU must declare external hidden constant for cBakedPair");
+    assertTrue("mcgu_nonboot_mut", strContains(nb, "gMutCounter = external hidden global"), "non-boot CGU must declare external hidden global for gMutCounter")
+  } else {
+    let _ = runOkStdout(
+      "mcgu_build_o2_win", sidra, ["build", "-O2", "--runtime", rt, "-o", app], Some(mcgu),
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", cacheDir)])
+    )
+  };
+  assertEqCmdSubst("mcgu_o2", "1999", runOkStdout("mcgu_run_o2", app, Nil, None, InheritEnv));
+  let appDbg = exePath(mcgu, "app_dbg");
+  let _ = runOkStdout("mcgu_build_dbg", sidra, ["build", "-g", "--no-cache", "--runtime", rt, "-o", appDbg], Some(mcgu), OverrideEnv([("SIDRA_JOBS", "4")]));
+  assertEqCmdSubst("mcgu_dbg", "1999", runOkStdout("mcgu_run_dbg", appDbg, Nil, None, InheritEnv))
+}
+
+def runTinyRodataAndAsan(sidra: String, tmp: String): Void / TestFail = {
+  let src = pathJoin(tmp, "tiny_rodata.sdr");
+  writeFileOrFail(
+    src,
+    "use std.str.{intToStr, i32ToStr, boolToStr}\n"
+    + "use sys.gc.{trim as gcTrim}\n\n"
+    + "data TinyOpt { TNone, TSome(Bool) }\n"
+    + "data TinyI32Opt { INone, ISome(Int32) }\n"
+    + "data FiveTiny { FT0, FTBool(Bool), FTI32(Int32), FT3, FTBig(Int, Int, Int, Int) }\n\n"
+    + "def gTinyNone: TinyOpt = TNone\n"
+    + "def gTinyTrue: TinyOpt = TSome(true)\n"
+    + "def gTinyFalse: TinyOpt = TSome(false)\n"
+    + "def gI32None: TinyI32Opt = INone\n"
+    + "def gI32Pos: TinyI32Opt = ISome(42i32)\n"
+    + "def gI32Neg: TinyI32Opt = ISome(-7i32)\n"
+    + "def gFiveBool: FiveTiny = FTBool(true)\n"
+    + "def gFiveI32: FiveTiny = FTI32(42i32)\n\n"
+    + "def readTinyBool(opt: TinyOpt): Int = match opt { TNone -> -1, TSome(b) -> if (b) 1 else 0 }\n"
+    + "def readTinyI32(opt: TinyI32Opt): Int32 = match opt { INone -> -1i32, ISome(v) -> v }\n"
+    + "def readFiveTiny(ft: FiveTiny): Int = match ft {\n"
+    + "    FT0 -> 0, FTBool(b) -> if (b) 10 else 1, FTI32(v) -> i32ToInt(v), FT3 -> 3, FTBig(a, _, _, _) -> a,\n}\n\n"
+    + "def main(): Void = {\n"
+    + "    let acc = for (acc = 0, i = 0) {\n"
+    + "        if (i < 500) {\n"
+    + "            let a = readTinyBool(if (i % 3 == 0) gTinyNone else if (i % 2 == 0) gTinyTrue else gTinyFalse);\n"
+    + "            let b = i32ToInt(readTinyI32(if (i % 5 == 0) gI32None else if (i % 2 == 0) gI32Pos else gI32Neg));\n"
+    + "            let c = readFiveTiny(if (i % 2 == 0) gFiveBool else gFiveI32);\n"
+    + "            let acc = acc + a + b + c;\n"
+    + "            if (i % 100 == 0) gcTrim();\n"
+    + "            continue(acc, i + 1)\n"
+    + "        } else acc\n"
+    + "    };\n"
+    + "    printLn(intToStr(readTinyBool(gTinyNone)) + \":\" + intToStr(readTinyBool(gTinyTrue)) + \":\" + intToStr(readTinyBool(gTinyFalse))\n"
+    + "        + \"|\" + i32ToStr(readTinyI32(gI32None)) + \":\" + i32ToStr(readTinyI32(gI32Pos)) + \":\" + i32ToStr(readTinyI32(gI32Neg))\n"
+    + "        + \"|\" + intToStr(readFiveTiny(gFiveBool)) + \":\" + intToStr(readFiveTiny(gFiveI32))\n"
+    + "        + \"|\" + intToStr(acc))\n}\n"
+  );
+  let ll = pathJoin(tmp, "tiny_rodata.ll");
+  let _ = runOkStdout("tiny_emit", sidra, ["-O2", "--no-cache", "-e", src, "-o", ll], None, InheritEnv);
+  verifyLlvmIrOrFail(ll);
+  let ir = readFileOrFail(ll);
+  for name in ["gTinyNone", "gTinyTrue", "gTinyFalse", "gI32None", "gI32Pos", "gI32Neg", "gFiveBool", "gFiveI32"] {
+    assertGvalConst(ir, name, true)
+  };
+  let roCount = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(ir), '\n') {
+    if (strStartsWith(rawLine, "@.rodata.") && strContains(rawLine, "= private unnamed_addr constant") && strEndsWith(strTrim(rawLine), ", align 8")) {
+      let tagPos = findSubstr(rawLine, "private unnamed_addr constant");
+      let after = strSlice(rawLine, tagPos + 29, strLen(rawLine));
+      let ty = extractFirstLlvmType(after);
+      let (sz, _) = llvmScalarSizeAlign(ty);
+      assertTrue("rodata_min_8b", sz >= 8, f"rodata constant has unsafe size {sz} < 8 ({ty}): {rawLine}");
+      roCount <- @roCount + 1
+    }
+  };
+  assertTrue("rodata_count_five_tiny", @roCount >= 2, f"expected >=2 .rodata constants for FiveTiny, got {@roCount}");
+
+  let derefLl = pathJoin(tmp, "tiny_rodata.ll.deref.ll");
+  writeFileOrFail(derefLl, injectDerefOnReadFiveTiny(ir));
+  verifyLlvmIrOrFail(derefLl);
+  let tinyBin = exePath(tmp, "tiny_rodata");
+  linkLlvmIr(["-O2"], derefLl, tinyBin);
+  let expTiny = "-1:1:0|-1:42:-7|10:42|19899";
+  assertEqCmdSubst(
+    "tiny_rodata_gc_stress", expTiny,
+    runOkStdout("run_tiny_stress", tinyBin, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1"), ("SIDRA_GC_POISON", "1"), ("SIDRA_GC_VERIFY_WB", "1")]))
+  );
+
+  // ASan check (when POSIX & runtime/src/runtime.sdr exists & clang supports ASan+UBSan)
+  if (!isWinHost() && fileExists("runtime/src/runtime.sdr")) {
+    let cc = resolveCc();
+    let probeSrc = pathJoin(tmp, "asan_probe.c");
+    let probeBin = pathJoin(tmp, "asan_probe");
+    writeFileOrFail(probeSrc, "int main(void) { return 0; }\n");
+    let asanBase = listAppend(
+      hostCcTargetFlags(),
+      ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fsanitize-address-use-after-return=never", "-fno-sanitize-recover=all"]
+    );
+    let probeRes = runCmd(cc, listAppend(asanBase, [probeSrc, "-o", probeBin]), None, InheritEnv);
+    if (probeRes.rc == 0) {
+      let arBin = match findTool("ar") { Some(p) -> p, None -> failTest("missing ar for ASan archive") };
+      let objs: Cell (List String) = cell Nil;
+      for rmod in ["runtime", "conc", "sys_fs"] {
+        let rtLl = pathJoin(tmp, "p86_rt_" + rmod + ".ll");
+        let rtAsanLl = pathJoin(tmp, "p86_rt_" + rmod + "_asan.ll");
+        let rtObj = pathJoin(tmp, "p86_asan_" + rmod + ".o");
+        let _ = runOkStdout(
+          "asan_emit_" + rmod, sidra,
+          ["--freestanding", "--no-project", "--src-root", "runtime/src", "-e", "runtime/src/" + rmod + ".sdr", "-o", rtLl],
+          None, InheritEnv
+        );
+        let rtLines = strSplitChar(stripCrBytes(readFileOrFail(rtLl)), '\n');
+        let patchedRev: Cell (List String) = cell Nil;
+        for ln in rtLines {
+          if (strStartsWith(ln, "define ") && strEndsWith(ln, " nounwind {")) {
+            patchedRev <- Cons(strSlice(ln, 0, strLen(ln) - 10) + " nounwind sanitize_address {", @patchedRev)
+          } else patchedRev <- Cons(ln, @patchedRev)
+        };
+        writeFileOrFail(rtAsanLl, strJoin(listRev(@patchedRev), "\n"));
+        let cr = runCmd(cc, listAppend(asanBase, ["-Wno-override-module", "-x", "ir", "-c", rtAsanLl, "-o", rtObj]), None, InheritEnv);
+        assertEqInt("asan_cc_" + rmod, 0, cr.rc);
+        objs <- Cons(rtObj, @objs)
+      };
+      for cmod in ["sdr_pal", "sdr_os_fs", "sdr_os_net", "sdr_os_poll", "sdr_os_proc"] {
+        let cObj = pathJoin(tmp, "p86_asan_" + cmod + ".o");
+        let cr = runCmd(cc, listAppend(asanBase, ["-Iruntime/include", "-c", "runtime/" + cmod + ".c", "-o", cObj]), None, InheritEnv);
+        assertEqInt("asan_c_" + cmod, 0, cr.rc);
+        objs <- Cons(cObj, @objs)
+      };
+      let rtLib = pathJoin(tmp, "p86_libsidra_rt_asan.a");
+      let _ = removeFile(rtLib);
+      let arRes = runCmd(arBin, listAppend(["rcs", rtLib], listRev(@objs)), None, InheritEnv);
+      assertEqInt("asan_ar", 0, arRes.rc);
+
+      let asanLl = pathJoin(tmp, "tiny_rodata_asan.ll");
+      let tLines = strSplitChar(stripCrBytes(readFileOrFail(derefLl)), '\n');
+      let tRev: Cell (List String) = cell Nil;
+      for ln in tLines {
+        let trimmed = strTrim(ln);
+        if (strStartsWith(ln, "define ") && strEndsWith(trimmed, "{")) {
+          let bracePos = for (i = strLen(ln) - 1) {
+            if (i >= 0 && strByteAt(ln, i) == 123) i
+            else if (i > 0) continue(i - 1)
+            else -1
+          };
+          if (bracePos >= 0) tRev <- Cons(strSlice(ln, 0, bracePos) + "sanitize_address {", @tRev)
+          else tRev <- Cons(ln, @tRev)
+        } else tRev <- Cons(ln, @tRev)
+      };
+      writeFileOrFail(asanLl, strJoin(listRev(@tRev), "\n"));
+      let asanBin = exePath(tmp, "tiny_rodata_asan");
+      let lr = runCmd(
+        cc,
+        listAppend(
+          asanBase,
+          listAppend(
+            ["-Wno-override-module"],
+            listAppend(
+              hostCcPthreadFlags(),
+              listAppend(["-x", "ir", asanLl, "-x", "none", rtLib], listAppend(hostCcLibsFlags(), ["-o", asanBin]))
+            )
+          )
+        ),
+        None, InheritEnv
+      );
+      if (lr.rc != 0) failTest(f"FAIL [asan_link]: rc={lr.rc}\n{lr.stdout}{lr.stderr}");
+      let asanOut = runOkStdout(
+        "tiny_rodata_asan_run", asanBin, Nil, None,
+        OverrideEnv([
+          ("ASAN_OPTIONS", "detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1"),
+          ("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"),
+        ])
+      );
+      assertEqCmdSubst("tiny_rodata_asan", expTiny, asanOut)
+    }
+  }
+}
+
+def runPolyFuelOrderClashFlipWide(sidra: String, rt: String, tmp: String): Void / TestFail = {
+  // 6. Nominal Type Immutability
+  let polySrc = pathJoin(tmp, "poly_nominal.sdr");
+  writeFileOrFail(
+    polySrc,
+    "use std.str.intToStr\n"
+    + "data D12 a { D12Stop(Int), D12(a) }\n"
+    + "data D11 a { D11Stop(Int), D11(D12 (a, a)) }\n"
+    + "data D10 a { D10Stop(Int), D10(D11 (a, a)) }\n"
+    + "data D9 a  { D9Stop(Int),  D9(D10 (a, a)) }\n"
+    + "data D8 a  { D8Stop(Int),  D8(D9 (a, a)) }\n"
+    + "data D7 a  { D7Stop(Int),  D7(D8 (a, a)) }\n"
+    + "data D6 a  { D6Stop(Int),  D6(D7 (a, a)) }\n"
+    + "data D5 a  { D5Stop(Int),  D5(D6 (a, a)) }\n"
+    + "data D4 a  { D4Stop(Int),  D4(D5 (a, a)) }\n"
+    + "data D3 a  { D3Stop(Int),  D3(D4 (a, a)) }\n"
+    + "data D2 a  { D2Stop(Int),  D2(D3 (a, a)) }\n"
+    + "data D1 a  { D1Stop(Int),  D1(D2 (a, a)) }\n"
+    + "data NonReg a { NR(a, List (NonReg (a, a))) }\n"
+    + "data BadPoly a { BLeaf(a), BStep(MutArray Int, BadPoly a) }\n"
+    + "def sumNonReg(n: NonReg Int): Int = match n { NR(v, Cons(NR((a, b), _), _)) -> v + a + b, NR(v, _) -> v }\n"
+    + "def gD1Val: D1 Int = D1(D2(D3Stop(19)))\n"
+    + "def gD12Val: D12 Int = D12(23)\n"
+    + "def gNonRegCtfe: Int = sumNonReg(NR(4, Cons(NR((2, 4), Nil), Nil)))\n"
+    + "def gBadPoly: BadPoly Int = BLeaf(7)\n"
+    + "def main(): Void = {\n"
+    + "    let d1v = match gD1Val { D1Stop(x) -> x, D1(d2) -> match d2 { D2Stop(x) -> x, D2(d3) -> match d3 { D3Stop(x) -> x, D3(_) -> -1 } } };\n"
+    + "    let d12v = match gD12Val { D12Stop(x) -> x, D12(x) -> x };\n"
+    + "    let badv = match gBadPoly { BLeaf(x) -> x, BStep(_, _) -> -1 };\n"
+    + "    printLn(intToStr(d1v) + \":\" + intToStr(d12v) + \":\" + intToStr(gNonRegCtfe) + \":\" + intToStr(badv))\n}\n"
+  );
+  let polyLl = pathJoin(tmp, "poly_nominal.ll");
+  let _ = runOkStdout("poly_emit", sidra, ["-O2", "--no-cache", "-e", polySrc, "-o", polyLl], None, InheritEnv);
+  verifyLlvmIrOrFail(polyLl);
+  let polyIr = readFileOrFail(polyLl);
+  assertGvalConst(polyIr, "gD1Val", true);
+  assertGvalConst(polyIr, "gD12Val", true);
+  assertGvalConst(polyIr, "gNonRegCtfe", true);
+  assertGvalGlobal(polyIr, "gBadPoly", true);
+  let polyBin = exePath(tmp, "poly_nominal");
+  linkLlvmIr(["-O2"], polyLl, polyBin);
+  assertEqCmdSubst("poly_nominal_o2", "19:23:10:7", runOkStdout("run_poly", polyBin, Nil, None, InheritEnv));
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let js = pathJoin(tmp, "poly_nominal.mjs");
+      let wgc = pathJoin(tmp, "poly_nominal_wgc.wasm");
+      let _ = runOkStdout("poly_js_build", sidra, ["-O2", "--target", "js", "-o", js, polySrc], None, InheritEnv);
+      assertEqCmdSubst("poly_nominal_js", "19:23:10:7", runOkStdout("poly_js_run", nodeBin, [js], None, InheritEnv));
+      let _ = runOkStdout("poly_wgc_build", sidra, ["-O2", "--target", "wasm-gc", "-o", wgc, polySrc], None, InheritEnv);
+      assertEqCmdSubst("poly_nominal_wasmgc", "19:23:10:7", runOkStdout("poly_wgc_run", nodeBin, [pathJoin(tmp, "poly_nominal_wgc.mjs")], None, InheritEnv))
+    },
+    None -> (),
+  };
+
+  // 7. TmBin / TmUn Fuel Accounting (8192 Budget)
+  let fuelSrc = pathJoin(tmp, "bin_fuel.sdr");
+  writeFileOrFail(
+    fuelSrc,
+    "use std.str.intToStr\n"
+    + "def ctfeSeed(n: Int): Int = if (n <= 0) 1 else ctfeSeed(n - 1)\n"
+    + "def mkStrAcc(n: Int, acc: String): String = if (n <= 0) acc else mkStrAcc(n - 1, acc + \"0123456789abcdef\")\n"
+    + "def gBinFit: Int = { let x = ctfeSeed(4); " + mkBinTreeExpr(10, false) + " }\n"
+    + "def gBinOver: Int = { let x = ctfeSeed(4); " + mkBinTreeExpr(14, false) + " }\n"
+    + "def gStrBudgetFit: Int = strLen(mkStrAcc(20, \"\"))\n"
+    + "def gStrBudgetOver: Int = strLen(mkStrAcc(95, \"\"))\n"
+    + "def main(): Void = printLn(intToStr(gBinFit) + \":\" + intToStr(gBinOver) + \":\" + intToStr(gStrBudgetFit) + \":\" + intToStr(gStrBudgetOver))\n"
+  );
+  let fuelLl = pathJoin(tmp, "bin_fuel.ll");
+  let _ = runOkStdout("fuel_emit", sidra, ["-O2", "--no-cache", "-e", fuelSrc, "-o", fuelLl], None, InheritEnv);
+  verifyLlvmIrOrFail(fuelLl);
+  let fuelIr = readFileOrFail(fuelLl);
+  assertGvalConst(fuelIr, "gBinFit", true);
+  assertGvalConst(fuelIr, "gStrBudgetFit", true);
+  assertGvalGlobal(fuelIr, "gBinOver", true);
+  assertGvalGlobal(fuelIr, "gStrBudgetOver", true);
+  let fuelBin = exePath(tmp, "bin_fuel");
+  linkLlvmIr(["-O2"], fuelLl, fuelBin);
+  assertEqCmdSubst("bin_fuel_o2", "342:5462:320:1520", runOkStdout("run_fuel", fuelBin, Nil, None, InheritEnv));
+
+  // 8. Global Init Order Preservation
+  let ordSrc = pathJoin(tmp, "init_order.sdr");
+  writeFileOrFail(
+    ordSrc,
+    "use std.str.intToStr\n"
+    + "def readLater(): Int = later\n"
+    + "def observeLater(): Int = { let a = readLater(); printLn(intToStr(a)); a }\n"
+    + "def gObserve: Int = observeLater()\n"
+    + "def later: Int = 42\n"
+    + "def gAfterSafe: Int = later + 8\n"
+    + "def main(): Void = printLn(intToStr(gObserve) + \":\" + intToStr(readLater()) + \":\" + intToStr(gAfterSafe))\n"
+  );
+  let ordLl = pathJoin(tmp, "init_order.ll");
+  let _ = runOkStdout("ord_emit", sidra, ["-O2", "--no-cache", "-e", ordSrc, "-o", ordLl], None, InheritEnv);
+  verifyLlvmIrOrFail(ordLl);
+  let ordIr = readFileOrFail(ordLl);
+  assertGvalGlobal(ordIr, "gObserve", true);
+  assertGvalGlobal(ordIr, "later", true);
+  assertGvalConst(ordIr, "gAfterSafe", true);
+  let ordO2 = exePath(tmp, "init_order_o2");
+  let ordO0 = exePath(tmp, "init_order_o0");
+  linkLlvmIr(["-O2"], ordLl, ordO2);
+  let _ = runOkStdout("ord_build_o0", sidra, ["-O0", "--no-cache", "--runtime", rt, ordSrc, "-o", ordO0], None, InheritEnv);
+  assertEqCmdSubst("init_order_o2", "0\n0:42:50", runOkStdout("run_ord_o2", ordO2, Nil, None, InheritEnv));
+  assertEqCmdSubst("init_order_o0", "0\n0:42:50", runOkStdout("run_ord_o0", ordO0, Nil, None, InheritEnv));
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let wgc = pathJoin(tmp, "init_order_wgc.wasm");
+      let _ = runOkStdout("ord_wgc_build", sidra, ["-O2", "--target", "wasm-gc", "-o", wgc, ordSrc], None, InheritEnv);
+      assertEqCmdSubst("init_order_wasmgc", "0\n0:42:50", runOkStdout("ord_wgc_run", nodeBin, [pathJoin(tmp, "init_order_wgc.mjs")], None, InheritEnv))
+    },
+    None -> (),
+  };
+
+  let obSrc = pathJoin(tmp, "init_order_boxed.sdr");
+  let obLl = pathJoin(tmp, "init_order_boxed.ll");
+  let obO2 = exePath(tmp, "init_order_boxed_o2");
+  let obO0 = exePath(tmp, "init_order_boxed_o0");
+  writeFileOrFail(
+    obSrc,
+    "use std.str.intToStr\n"
+    + "def sumList(xs: List Int): Int = match xs { Nil -> 0, Cons(h, t) -> h + sumList(t) }\n"
+    + "def readList(): Int = sumList(laterList)\n"
+    + "def gObs: Int = readList()\n"
+    + "def laterList: List Int = [10, 20, 30]\n"
+    + "def main(): Void = printLn(intToStr(gObs) + \":\" + intToStr(readList()))\n"
+  );
+  let _ = runOkStdout("ob_emit", sidra, ["-O2", "--no-cache", "-e", obSrc, "-o", obLl], None, InheritEnv);
+  verifyLlvmIrOrFail(obLl);
+  assertGvalGlobal(readFileOrFail(obLl), "laterList", true);
+  linkLlvmIr(["-O2"], obLl, obO2);
+  let _ = runOkStdout("ob_build_o0", sidra, ["-O0", "--no-cache", "--runtime", rt, obSrc, "-o", obO0], None, InheritEnv);
+  assertEqCmdSubst("init_order_boxed_o2", "0:60", runOkStdout("run_ob_o2", obO2, Nil, None, InheritEnv));
+  assertEqCmdSubst("init_order_boxed_o0", "0:60", runOkStdout("run_ob_o0", obO0, Nil, None, InheritEnv));
+
+  let oeSrc = pathJoin(tmp, "init_order_extern.sdr");
+  let oeLl = pathJoin(tmp, "init_order_extern.ll");
+  writeFileOrFail(
+    oeSrc,
+    "use std.str.intToStr\n"
+    + "pub extern \"p86_ext_cb_check\" def extCheck(): Int\n"
+    + "pub extern \"p86_read_cb_later\" def readCbLater(): Int = cbLater\n"
+    + "def gExtFirst: Int = extCheck()\n"
+    + "def cbLater: Int = 77\n"
+    + "def main(): Void = printLn(intToStr(gExtFirst) + \":\" + intToStr(cbLater))\n"
+  );
+  let _ = runOkStdout("oe_emit", sidra, ["-O2", "--no-cache", "-e", oeSrc, "-o", oeLl], None, InheritEnv);
+  verifyLlvmIrOrFail(oeLl);
+  assertGvalGlobal(readFileOrFail(oeLl), "cbLater", true);
+
+  let osSrc = pathJoin(tmp, "init_order_spawn.sdr");
+  let osLl = pathJoin(tmp, "init_order_spawn.ll");
+  let osO2 = exePath(tmp, "init_order_spawn_o2");
+  let osO0 = exePath(tmp, "init_order_spawn_o0");
+  writeFileOrFail(
+    osSrc,
+    "use std.str.intToStr\nuse std.conc.{spawn, await}\n"
+    + "def observeLater(): Int = later\n"
+    + "def first: Int = await(spawn(() -> observeLater()))\n"
+    + "def later: Int = 42\n"
+    + "def main(): Void = printLn(intToStr(first) + \":\" + intToStr(later))\n"
+  );
+  let _ = runOkStdout("os_emit", sidra, ["-O2", "--no-cache", "-e", osSrc, "-o", osLl], None, InheritEnv);
+  verifyLlvmIrOrFail(osLl);
+  assertGvalGlobal(readFileOrFail(osLl), "later", true);
+  linkLlvmIr(["-O2"], osLl, osO2);
+  let _ = runOkStdout("os_build_o0", sidra, ["-O0", "--no-cache", "--runtime", rt, osSrc, "-o", osO0], None, InheritEnv);
+  assertEqCmdSubst("init_order_spawn_o2", "0:42", runOkStdout("run_os_o2", osO2, Nil, None, InheritEnv));
+  assertEqCmdSubst("init_order_spawn_o0", "0:42", runOkStdout("run_os_o0", osO0, Nil, None, InheritEnv));
+
+  // 9. @.rodata.0 collision avoidance
+  let rcSrc = pathJoin(tmp, "rodata_clash.sdr");
+  let rcLl = pathJoin(tmp, "rodata_clash.ll");
+  let rcStubLl = pathJoin(tmp, "rodata_ext_stub.ll");
+  let rcStubO = pathJoin(tmp, "rodata_ext_stub.o");
+  let rcBin = exePath(tmp, "rodata_clash");
+  writeFileOrFail(
+    rcSrc,
+    "use std.str.intToStr\n"
+    + "pub extern \".rodata.0\" def cExtRodataZero(n: Int): Int\n"
+    + "data BoxTree { BTZero, BTNode(Int, BoxTree, BoxTree) }\n"
+    + "def gBoxTree: BoxTree = BTNode(5, BTNode(2, BTZero, BTZero), BTZero)\n"
+    + "def sumTree(t: BoxTree): Int = match t { BTZero -> 0, BTNode(v, l, r) -> v + sumTree(l) + sumTree(r) }\n"
+    + "def main(): Void = printLn(intToStr(cExtRodataZero(sumTree(gBoxTree))))\n"
+  );
+  writeFileOrFail(rcStubLl, "define i64 @.rodata.0(i64 %n) {\n  %r = add i64 %n, 100\n  ret i64 %r\n}\n");
+  let cc = resolveCc();
+  let stubRes = runCmd(cc, listAppend(hostCcTargetFlags(), ["-O2", "-Wno-override-module", "-x", "ir", "-c", rcStubLl, "-o", rcStubO]), None, InheritEnv);
+  assertEqInt("rodata_stub_cc", 0, stubRes.rc);
+  let _ = runOkStdout("rc_emit", sidra, ["-O2", "--no-cache", "-e", rcSrc, "-o", rcLl], None, InheritEnv);
+  verifyLlvmIrOrFail(rcLl);
+  let rcIr = readFileOrFail(rcLl);
+  assertContains("rc_extern_decl", rcIr, "declare i64 @.rodata.0(");
+  assertTrue("rc_no_zero_clash", !hasRodataDefMatching(rcIr, true), "@.rodata.0 collided with extern symbol");
+  assertTrue("rc_has_nonzero_rodata", hasRodataDefMatching(rcIr, false), "expected non-colliding @.rodata.N (>= 1)");
+  let rcLink = runCmd(
+    cc,
+    listAppend(
+      hostCcTargetFlags(),
+      listAppend(["-O2", "-Wno-override-module"], listAppend(hostCcPthreadFlags(), listAppend(["-x", "ir", rcLl, "-x", "none", rcStubO, rt], listAppend(hostCcLibsFlags(), ["-o", rcBin]))))
+    ),
+    None, InheritEnv
+  );
+  assertEqInt("rodata_clash_link", 0, rcLink.rc);
+  assertEqCmdSubst("rodata_clash_o2", "107", runOkStdout("run_rc", rcBin, Nil, None, InheritEnv));
+
+  // 11. Incremental CGU Pre-Cache Invalidation on Global Baked <-> Runtime Flip
+  let flipDir = pathJoin(tmp, "cgu_flip");
+  let flipSrc = pathJoin(flipDir, "src");
+  let flipCache = pathJoin(tmp, "cgu_flip_cache");
+  mkdirOrFail(flipSrc);
+  writeFileOrFail(pathJoin(flipDir, "sidra.toml"), "[package]\nname = \"cgu_flip\"\nversion = \"0.1.0\"\n");
+  writeFileOrFail(pathJoin(flipSrc, "reader.sdr"), "use defs.{gSharedVal}\npub def readPlus(x: Int): Int = gSharedVal + x\n");
+  writeFileOrFail(pathJoin(flipSrc, "defs.sdr"), "pub def gSharedVal: Int = 42\n");
+  writeFileOrFail(pathJoin(flipSrc, "main.sdr"), "use std.str.intToStr\nuse reader.readPlus\ndef main(): Void = printLn(intToStr(readPlus(8)))\n");
+  let flipApp1 = exePath(flipDir, "app1");
+  let flipApp2 = exePath(flipDir, "app2");
+  let flipEnv = OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", flipCache)]);
+  let _ = runOkStdout("cgu_flip_b1", sidra, ["build", "-O2", "--runtime", rt, "-o", flipApp1], Some(flipDir), flipEnv);
+  assertEqCmdSubst("cgu_flip_1", "50", runOkStdout("cgu_flip_r1", flipApp1, Nil, None, InheritEnv));
+  writeFileOrFail(pathJoin(flipSrc, "defs.sdr"), "pub def gSharedVal: Int = {\n    printLn(\"init-rt\");\n    99\n}\n");
+  let _ = runOkStdout("cgu_flip_b2", sidra, ["build", "-O2", "--runtime", rt, "-o", flipApp2], Some(flipDir), flipEnv);
+  assertEqCmdSubst("cgu_flip_2", "init-rt\n107", runOkStdout("cgu_flip_r2", flipApp2, Nil, None, InheritEnv));
+
+  // 12. 600-Element Wide Tuple Intermediate -> Scalar Int Aborts (>512 Nodes)
+  let wideSrc = pathJoin(tmp, "wide_tuple_budget.sdr");
+  let wideLl = pathJoin(tmp, "wide_tuple_budget.ll");
+  let wideBin = exePath(tmp, "wide_tuple_budget");
+  let n = 600;
+  let tysRev: Cell (List String) = cell Nil;
+  let patsRev: Cell (List String) = cell Nil;
+  let valsRev: Cell (List String) = cell Nil;
+  for (i = 0) {
+    if (i < n) {
+      tysRev <- Cons("Int", @tysRev);
+      patsRev <- Cons(if (i == 0) "x0" else if (i == n - 1) "xLast" else "_", @patsRev);
+      valsRev <- Cons(intToStr(i + 1), @valsRev);
+      continue(i + 1)
+    }
+  };
+  writeFileOrFail(
+    wideSrc,
+    "use std.str.intToStr\n"
+    + "def sumWideEnds(step: Int, t: (" + strJoin(listRev(@tysRev), ", ") + ")): Int = "
+    + "if (step <= 0) match t { (" + strJoin(listRev(@patsRev), ", ") + ") -> x0 + xLast } "
+    + "else sumWideEnds(step - 1, t)\n"
+    + "def gWideTupleScalar: Int = sumWideEnds(1, (" + strJoin(listRev(@valsRev), ", ") + "))\n"
+    + "def main(): Void = printLn(intToStr(gWideTupleScalar))\n"
+  );
+  let _ = runOkStdout("wide_emit", sidra, ["-O2", "--no-cache", "-e", wideSrc, "-o", wideLl], None, InheritEnv);
+  verifyLlvmIrOrFail(wideLl);
+  assertGvalGlobal(readFileOrFail(wideLl), "gWideTupleScalar", true);
+  linkLlvmIr(["-O2"], wideLl, wideBin);
+  assertEqCmdSubst("wide_tuple_budget_o2", "601", runOkStdout("run_wide", wideBin, Nil, None, InheritEnv))
+}
+
+def runLabelsAndWave3Ssot(sidra: String, rt: String, tmp: String): Void / TestFail = {
+  // Label CTFE (tests/ctfe_labels.sdr)
+  for jobs in ["1", "4"] {
+    let ll = pathJoin(tmp, "labels_j" + jobs + ".ll");
+    let bin = exePath(tmp, "labels_j" + jobs);
+    let _ = runOkStdout(
+      "labels_emit_" + jobs, sidra,
+      ["build", "--no-project", "--no-cache", "-O2", "-e", "tests/ctfe_labels.sdr", "-o", ll],
+      None, OverrideEnv([("SIDRA_JOBS", jobs)])
+    );
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+    assertEqInt("label_no_classId_" + jobs, 0, countIrCallsSuffix(ir, "classId"));
+    assertEqInt("label_no_str_eq_len_" + jobs, 0, countIrCallsExact(ir, "__sdr_str_eq_len"));
+    linkLlvmIr(["-O2"], ll, bin);
+    assertEqCmdSubst("label_ctfe_jobs_" + jobs, "B0C11E2F3A4D5G6H7", runOkStdout("labels_run_" + jobs, bin, Nil, None, InheritEnv))
+  };
+
+  let leSrc = pathJoin(tmp, "label_effects.sdr");
+  let leBin = exePath(tmp, "label_effects");
+  writeFileOrFail(
+    leSrc,
+    "use std.str.intToStr\n"
+    + "def log: Cell String = cell \"\"\n"
+    + "def next(): String = { log <- @log + \"a\"; \"B\" }\n"
+    + "def effect(s: String): Int = if (s == \"A\") { log <- @log + \"b\"; 1 } else 2\n"
+    + "def classify(s: String): Int =\n"
+    + "    if (s == \"A\") 1 else if (s == \"B\") 2 else if (s == \"C\") 3\n"
+    + "    else if (s == \"D\") 4 else if (s == \"E\") 5 else if (s == \"F\") 6 else 7\n"
+    + "def read(input: Option String): Int = {\n"
+    + "    let name = \"A\"; let saved = classify(name);\n"
+    + "    match input { Some(name) if (effect(\"A\") == 1) -> saved + classify(name), _ -> 0 }\n}\n"
+    + "def main(): Void = {\n"
+    + "    let result = read(Some(next())); let value = classify(next());\n"
+    + "    printLn(@log + \"|\" + intToStr(result) + \"|\" + intToStr(value))\n}\n"
+  );
+  let _ = runOkStdout("le_build", sidra, ["build", "--no-cache", "-O2", "--runtime", rt, leSrc, "-o", leBin], None, InheritEnv);
+  assertEqCmdSubst("label_effects", "aba|3|2", runOkStdout("le_run", leBin, Nil, None, InheritEnv));
+
+  let lsSrc = pathJoin(tmp, "label_shadow.sdr");
+  let lsLl = pathJoin(tmp, "label_shadow.ll");
+  writeFileOrFail(
+    lsSrc,
+    "pub extern \"memcmp\" def customMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = 1i32\n" + readFileOrFail("tests/ctfe_labels.sdr")
+  );
+  let _ = runOkStdout("ls_emit", sidra, ["build", "--no-cache", "--no-project", "-O2", "-e", lsSrc, "-o", lsLl], None, InheritEnv);
+  assertTrue("label_shadow_calls_classId", countIrCallsSuffix(readFileOrFail(lsLl), "classId") >= 1, "expected runtime classifier call with custom memcmp");
+
+  // Wave 3 DAG order independence
+  for (swap, tag) in [(false, "a"), (true, "b")] {
+    let lines = cell "use std.str.intToStr\ndata D0 { v0: Int }\n";
+    for (i = 1) {
+      if (i <= 18) {
+        let si = intToStr(i);
+        let sp = intToStr(i - 1);
+        lines <- @lines + (if (swap) f"data D{si} {{ r{si}: D{sp}, l{si}: D{sp} }}\n" else f"data D{si} {{ l{si}: D{sp}, r{si}: D{sp} }}\n");
+        continue(i + 1)
+      }
+    };
+    lines <- @lines + "data Simd a { slot: Cell a }\ndef mkLeaf(n: Int): D0 = D0 { v0: n }\ndef mkDag(): D6 = {\n    let d0 = mkLeaf(7);\n";
+    for (i = 1) {
+      if (i <= 6) {
+        let si = intToStr(i);
+        let sp = intToStr(i - 1);
+        lines <- @lines + f"    let d{si} = D{si} {{ l{si}: d{sp}, r{si}: d{sp} }};\n";
+        continue(i + 1)
+      }
+    };
+    lines <- @lines + "    d6\n}\ndef mkDeepOpt(): Option D18 = None\n";
+    if (swap) {
+      lines <- @lines + "def gUserSimd: Simd Int = Simd { slot: cell 9 }\ndef gDeepOpt: Option D18 = mkDeepOpt()\ndef gDag: D6 = mkDag()\n"
+    } else {
+      lines <- @lines + "def gDag: D6 = mkDag()\ndef gDeepOpt: Option D18 = mkDeepOpt()\ndef gUserSimd: Simd Int = Simd { slot: cell 9 }\n"
+    };
+    lines <- @lines
+      + "verified def dagCheck(x: Int): Int\n    requires x == 7\n    ensures r -> r == 16\n= x + 9\n"
+      + "def main(): Void = {\n"
+      + "    let leaf = gDag.l6.r5.l4.r3.l2.r1.v0;\n"
+      + "    let optBonus = match gDeepOpt { None -> 0, Some(_) -> 1 };\n"
+      + "    gUserSimd.slot <- @gUserSimd.slot + leaf + optBonus;\n"
+      + "    printLn(intToStr(dagCheck(leaf)) + \":\" + intToStr(@gUserSimd.slot))\n}\n";
+    let dagSrc = pathJoin(tmp, "w3_dag_" + tag + ".sdr");
+    writeFileOrFail(dagSrc, @lines);
+    let _ = runOkStdout("dag_check_" + tag, sidra, ["check", "--no-project", dagSrc], None, InheritEnv);
+    if (!skipVerify() && match findTool("z3") { Some(_) -> true, None -> false }) {
+      let _ = runOkStdout("dag_verify_" + tag, sidra, ["verify", "--no-project", "--fn", "dagCheck", dagSrc], None, InheritEnv)
+    };
+    for jobs in ["1", "4"] {
+      let dagLl = pathJoin(tmp, "w3_dag_" + tag + "_j" + jobs + ".ll");
+      let _ = runOkStdout("dag_emit_" + tag + "_" + jobs, sidra, ["-O2", "--no-cache", "-e", dagSrc, "-o", dagLl], None, OverrideEnv([("SIDRA_JOBS", jobs)]));
+      verifyLlvmIrOrFail(dagLl);
+      let dIr = readFileOrFail(dagLl);
+      assertGvalConst(dIr, "gDag", true);
+      assertGvalGlobal(dIr, "gUserSimd", true)
+    };
+    let dagBin = exePath(tmp, "w3_dag_" + tag);
+    linkLlvmIr(["-O2"], pathJoin(tmp, "w3_dag_" + tag + "_j4.ll"), dagBin);
+    assertEqCmdSubst("w3_dag_" + tag, "16:16", runOkStdout("dag_run_" + tag, dagBin, Nil, None, InheritEnv))
+  };
+
+  // Wave 3 Tarjan SCC T29/T30/T31 depth boundary
+  for depth in [29, 30, 31] {
+    let wantDeep = depth <= 30;
+    let tStr = for (i = 0, acc = "Int") {
+      if (i < depth) continue(i + 1, "ImmArray (" + acc + ")") else acc
+    };
+    let sd = intToStr(depth);
+    let ctAb = cell false;
+    let ctBa = cell false;
+    let rcAb = cell "";
+    let rcBa = cell "";
+    for (tag, fields) in [("ab", "A, B"), ("ba", "B, A")] {
+      let ctSrc = pathJoin(tmp, f"w3_scc_ct_{sd}_{tag}.sdr");
+      let rcSrc = pathJoin(tmp, f"w3_scc_rc_{sd}_{tag}.sdr");
+      let ctLl = pathJoin(tmp, f"w3_scc_ct_{sd}_{tag}.ll");
+      let rcLl = pathJoin(tmp, f"w3_scc_rc_{sd}_{tag}.ll");
+      writeFileOrFail(
+        ctSrc,
+        "use std.str.intToStr\n"
+        + f"data Root {{ Leaf(Int), Pair({fields}) }}\n"
+        + f"data A {{ NodeA(B, {tStr}) }}\n"
+        + "data B { NodeB(A, Root) }\n"
+        + "def build(n: Int): Root = if (n <= 0) Leaf(7) else build(n - 1)\n"
+        + "def g: Root = build(3)\n"
+        + "def main(): Void = match g { Leaf(x) -> printLn(intToStr(x)), Pair(_, _) -> printLn(\"0\") }\n"
+      );
+      writeFileOrFail(
+        rcSrc,
+        "use std.str.intToStr\nuse std.conc.{mvarNew, mvarTake}\n"
+        + f"data Root {{ Leaf(Int), Pair({fields}) }}\n"
+        + f"data A {{ NodeA(B, {tStr}) }}\n"
+        + "data B { NodeB(A, Root) }\n"
+        + "def build(n: Int): Root = if (n <= 0) Leaf(7) else build(n - 1)\n"
+        + "def g: Root = build(mvarTake(mvarNew(3)))\n"
+        + "def main(): Void = match g { Leaf(x) -> printLn(intToStr(x)), Pair(_, _) -> printLn(\"0\") }\n"
+      );
+      let _ = runOkStdout(f"scc_ct_emit_{sd}_{tag}", sidra, ["-O2", "--no-project", "--no-cache", "-e", ctSrc, "-o", ctLl], None, InheritEnv);
+      verifyLlvmIrOrFail(ctLl);
+      let _ = runOkStdout(f"scc_rc_emit_{sd}_{tag}", sidra, ["-O2", "--no-project", "--no-cache", "-e", rcSrc, "-o", rcLl], None, InheritEnv);
+      verifyLlvmIrOrFail(rcLl);
+      let isBaked = gvalHasKind(readFileOrFail(ctLl), "g", "constant", true);
+      let rcIr = readFileOrFail(rcLl);
+      let hasDeep = countIrCallsExact(rcIr, "rc_mark_immortal") > 0;
+      let hasShell = countIrCallsExact(rcIr, "rc_mark_shell_immortal") > 0;
+      let rcSig = (if (hasDeep) "D" else "-") + (if (hasShell) "S" else "-");
+      if (tag == "ab") { ctAb <- isBaked; rcAb <- rcSig } else { ctBa <- isBaked; rcBa <- rcSig }
+    };
+    assertTrue(f"scc_ct_T{sd}", @ctAb == @ctBa && @ctAb == wantDeep, f"CTFE order/boundary mismatch at T{sd}");
+    assertEqExact(f"scc_rc_parity_T{sd}", @rcAb, @rcBa);
+    let wantRc = if (wantDeep) "D-" else "-S";
+    assertEqExact(f"scc_rc_kind_T{sd}", wantRc, @rcAb)
+  };
+
+  // 30 overlapping-cycle ADTs + production typeIsDeeplyImmutablePureWith probe
+  for (swapFwd, tag) in [(false, "a"), (true, "b")] {
+    let body = cell "use std.str.intToStr\n";
+    for (i = 0) {
+      if (i < 30) {
+        let fRev: Cell (List String) = cell Nil;
+        if (i > 0) fRev <- Cons("D" + intToStr(i - 1), @fRev);
+        let fwd1 = if (i + 1 < 30) Some("D" + intToStr(i + 1)) else None;
+        let fwd2 = if (i + 2 < 30) Some("D" + intToStr(i + 2)) else None;
+        if (!swapFwd) {
+          match fwd1 { Some(s) -> fRev <- Cons(s, @fRev), None -> () };
+          match fwd2 { Some(s) -> fRev <- Cons(s, @fRev), None -> () }
+        } else {
+          match fwd2 { Some(s) -> fRev <- Cons(s, @fRev), None -> () };
+          match fwd1 { Some(s) -> fRev <- Cons(s, @fRev), None -> () }
+        };
+        let si = intToStr(i);
+        body <- @body + f"data D{si} {{ Z{si}, N{si}(" + strJoin(listRev(@fRev), ", ") + ") }\n";
+        continue(i + 1)
+      }
+    };
+    body <- @body + "pub def f(x: D0): Int = match x { Z0 -> 7, N0(_, _) -> 0 }\ndef main(): Void = printLn(intToStr(f(Z0)))\n";
+    let ovSrc = pathJoin(tmp, "w3_overlap30_" + tag + ".sdr");
+    let ovLl = pathJoin(tmp, "w3_overlap30_" + tag + ".ll");
+    let ovBin = exePath(tmp, "w3_overlap30_" + tag);
+    writeFileOrFail(ovSrc, @body);
+    let _ = runOkStdout("ov30_emit_" + tag, sidra, ["-O2", "--no-project", "--no-cache", "-e", ovSrc, "-o", ovLl], None, InheritEnv);
+    verifyLlvmIrOrFail(ovLl);
+    linkLlvmIr(["-O2"], ovLl, ovBin);
+    assertEqCmdSubst("w3_overlap30_" + tag, "7", runOkStdout("ov30_run_" + tag, ovBin, Nil, None, InheritEnv))
+  };
+
+  let probeSrc = pathJoin(tmp, "w3_overlap30_probe.sdr");
+  writeFileOrFail(
+    probeSrc,
+    "use std.str.intToStr\nuse std.option.{Some, None}\nuse std.map.{Map, mapNew, mapInsert}\n"
+    + "use ast.{Type, TyCon, ScmMono}\nuse infer.{AdtInfo, VariantInfo}\nuse core.purity.typeIsDeeplyImmutablePureWith\n"
+    + "def mkOverlapReg(n: Int, swapFwd: Bool): Map String AdtInfo = {\n"
+    + "    let reg: Map String AdtInfo = mapNew();\n"
+    + "    for (i = 0) {\n"
+    + "        if (i >= n) reg else {\n"
+    + "            let nm = \"D\" + intToStr(i);\n"
+    + "            let f2: List Type = if (i + 2 < n) Cons(TyCon(\"D\" + intToStr(i + 2)), Nil) else Nil;\n"
+    + "            let fwd: List Type = if (!swapFwd) { if (i + 1 < n) Cons(TyCon(\"D\" + intToStr(i + 1)), f2) else f2 }\n"
+    + "                else { let f1: List Type = if (i + 1 < n) Cons(TyCon(\"D\" + intToStr(i + 1)), Nil) else Nil;\n"
+    + "                       if (i + 2 < n) Cons(TyCon(\"D\" + intToStr(i + 2)), f1) else f1 };\n"
+    + "            let fields: List Type = if (i > 0) Cons(TyCon(\"D\" + intToStr(i - 1)), fwd) else fwd;\n"
+    + "            let v = VariantInfo { vname: \"N\" + intToStr(i), tag: 0, fieldNames: None, fieldTypes: fields, ctorScm: ScmMono(TyCon(nm)) };\n"
+    + "            mapInsert(reg, nm, AdtInfo { adtName: nm, typeParams: Nil, variants: Cons(v, Nil), isCStruct: false, isOpaque: false });\n"
+    + "            continue(i + 1)\n        }\n    }\n}\n"
+    + "def main(): Void = {\n"
+    + "    let regA = mkOverlapReg(30, false); let regB = mkOverlapReg(30, true);\n"
+    + "    let cA = cell 0; let cB = cell 0;\n"
+    + "    let rA = typeIsDeeplyImmutablePureWith(regA, Some((t, _) -> { cA <- @cA + 1; t }), TyCon(\"D0\"));\n"
+    + "    let rB = typeIsDeeplyImmutablePureWith(regB, Some((t, _) -> { cB <- @cB + 1; t }), TyCon(\"D0\"));\n"
+    + "    let ok = rA && rB && @cA <= 200 && @cB <= 200 && @cA == @cB;\n"
+    + "    printLn((if (ok) \"OK\" else \"BAD\") + \":\" + intToStr(@cA) + \":\" + intToStr(@cB))\n}\n"
+  );
+  let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+  let probeBin = exePath(tmp, "w3_overlap30_probe");
+  let _ = runOkStdout(
+    "ov30_probe_build", sidra,
+    ["build", "--dev", "--no-project", "--no-cache", "--src-root", "src", "--pkg", "parsec=" + parsecSrc, "--runtime", rt, probeSrc, "-o", probeBin],
+    None, InheritEnv
+  );
+  let probeOut = runOkStdout("ov30_probe_run", probeBin, Nil, None, InheritEnv);
+  assertTrue("w3_overlap30_probe", strStartsWith(probeOut, "OK:"), "expected OK:... from overlap30 probe, got: " + probeOut);
+
+  // Label-folding string-literal comparison budget parity (16384 folds, 16385 stays runtime)
+  let mkA = (n: Int) -> {
+    let chunk = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (rem = n, acc = "") {
+      if (rem >= 64) continue(rem - 64, acc + chunk)
+      else if (rem > 0) continue(rem - 1, acc + "a")
+      else acc
+    }
+  };
+  for (len, shouldFold) in [(16384, true), (16385, false)] {
+    let sl = intToStr(len);
+    let lSrc = pathJoin(tmp, "w3_label_" + sl + ".sdr");
+    let lLl = pathJoin(tmp, "w3_label_" + sl + ".ll");
+    let big = mkA(len);
+    writeFileOrFail(
+      lSrc,
+      "use std.str.intToStr\n"
+      + "def classify(s: String): Int = if (s == \"" + big + "\") 1 else if (s == \"B\") 2 else if (s == \"C\") 3 else if (s == \"D\") 4 else if (s == \"E\") 5 else if (s == \"F\") 6 else 7\n"
+      + "def main(): Void = printLn(intToStr(classify(\"C\")))\n"
+    );
+    let _ = runOkStdout("w3_label_emit_" + sl, sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", lSrc, "-o", lLl], None, InheritEnv);
+    verifyLlvmIrOrFail(lLl);
+    let hasClassify = strContains(readFileOrFail(lLl), "__sdr_fn_classify(");
+    if (shouldFold) assertTrue("w3_label_16384", !hasClassify, "16384-byte comparison literal should fold")
+    else assertTrue("w3_label_16385", hasClassify, "16385-byte comparison literal must exceed ctfeMaxStrBytes and stay runtime")
+  }
+}
+
+def test_p8_6_ctfe_rodata(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("p8_6_ctfe_rodata", tmp -> {
+    runPosAndGcStress(sidra, rt, tmp);
+    runNegativeRedlines(sidra, rt, tmp);
+    runMultiCgu(sidra, rt, tmp);
+    runTinyRodataAndAsan(sidra, tmp);
+    runPolyFuelOrderClashFlipWide(sidra, rt, tmp);
+    runLabelsAndWave3Ssot(sidra, rt, tmp)
+  })
+}

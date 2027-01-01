@@ -1,0 +1,745 @@
+// Migrated from tests/simd_byte_scan.sh (Wave 5F).
+// High-level SIMD ByteScan API regression suite:
+//   1. ByteScan concept + UFCS across String / Bytes / ImmBytes / Mmap (scalar oracle 0..257B + bit 63)
+//   2. Portable 3-backend (Native / JS / WasmGC) parity
+//   3. Cold Z3 verification (--check-wired), strict private wiring/orphan probes,
+//      and 22 body-only negative mutants for all 11 new std.simd verified kernels.
+
+use std.list.{listAppend}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.result.{Ok, Err}
+use std.str.{strContains, strJoin, strSplitChar, strStartsWith}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsInt, jsonAsArr, jsonAsStr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  skipVerify, withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout, runWgc,
+  strReplaceAll, findSubstr, assertEqInt, assertEqCmdSubst, assertTrue,
+}
+
+def scanEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(Cons(("SIDRA_CACHE_DIR", cacheDir), extra))
+
+def extractFnStartingWith(src: String, marker: String): String / TestFail = {
+  let idx = findSubstr(src, marker);
+  if (idx < 0) failTest("marker not found in std.simd: " + marker);
+  let rest = strSlice(src, idx, strLen(src));
+  let lines = strSplitChar(stripCrBytes(rest), '\n');
+  let outRev: Cell (List String) = cell Nil;
+  let stop = cell false;
+  let idxLine = cell 0;
+  for line in lines {
+    if (!@stop) {
+      if (@idxLine > 0 && line == "") stop <- true
+      else outRev <- Cons(line, @outRev);
+      idxLine <- @idxLine + 1
+    }
+  };
+  let out = cell Nil;
+  for l in @outRev { out <- Cons(l, @out) };
+  strJoin(@out, "\n")
+}
+
+def extractProdFn(simdSrc: String, fnName: String): String / TestFail =
+  extractFnStartingWith(simdSrc, "pub verified def " + fnName + "(")
+
+def findBodyEqIdx(block: String): Int / TestFail = {
+  let n = strLen(block);
+  for (i = 0) {
+    if (i >= n) failTest("body separator '\\n[ \\t]*= ' not found in:\n" + block)
+    else if (strByteAt(block, i) == 10) {
+      let j = for (k = i + 1) {
+        if (k < n && (strByteAt(block, k) == 32 || strByteAt(block, k) == 9)) continue(k + 1) else k
+      };
+      if (j + 2 <= n && strByteAt(block, j) == 61 && strByteAt(block, j + 1) == 32) i
+      else continue(i + 1)
+    } else continue(i + 1)
+  }
+}
+
+def replaceOnce(hay: String, needle: String, repl: String): String / TestFail = {
+  let pos = findSubstr(hay, needle);
+  if (pos < 0) failTest("mutant needle '" + needle + "' not found in:\n" + hay);
+  let out = strSlice(hay, 0, pos) + repl + strSlice(hay, pos + strLen(needle), strLen(hay));
+  if (out == hay) failTest("mutant replacement made no change for '" + needle + "'");
+  out
+}
+
+def makeMutant(simdSrc: String, fnName: String, oldBody: String, newBody: String, prefix: String): String / TestFail = {
+  let block = extractProdFn(simdSrc, fnName);
+  let eqIdx = findBodyEqIdx(block);
+  let hdr = strSlice(block, 0, eqIdx);
+  let body = strSlice(block, eqIdx, strLen(block));
+  let mutBody = replaceOnce(body, oldBody, newBody);
+  let full = if (strLen(prefix) > 0) prefix + "\n" + hdr + mutBody else hdr + mutBody;
+  full + "\n"
+}
+
+def nativeByteScanSrc(): String =
+  "use sys.fs.{\n"
+  + "    writeFileBytes, removeFile, withMmap, mmapBytes,\n"
+  + "    mmapFindByte, mmapFindAny2, mmapFindAny3, mmapFindByteLt, mmapFindByteGe,\n"
+  + "    mmapFindNotByte, mmapFindByteSet16, mmapFindNotByteSet, mmapFindByteRev,\n"
+  + "    mmapFindBytes, mmapSkipWhileByte, mmapSkipWhileByteSet\n"
+  + "}\n"
+  + "use sys.env.getEnv\n"
+  + "use std.bytes.{\n"
+  + "    Bytes, ImmBytes, bytesZeroed, bytesLen, bytesGet, bytesSet,\n"
+  + "    bytesToString, bytesToImm\n"
+  + "}\n"
+  + "use std.simd.{\n"
+  + "    ByteScan, SimdByteSet, byteSetEmpty, byteSetAdd, byteSetAddRange, byteSetFromStr, byteSetInvert, byteSetContains,\n"
+  + "    findByte, findAny2, findAny3, findByteLt, findByteGe,\n"
+  + "    findNotByte, findByteSet, findNotByteSet, findByteRev, findBytes,\n"
+  + "    countByte, findNthByte, skipWhileByte, skipWhileByteSet\n"
+  + "}\n\n"
+  + "def clampPos(pos: Int, len: Int): Int =\n"
+  + "    if (pos <= 0) 0 else if (pos >= len) len else pos\n\n"
+  + "def scalarFindByte(b: Bytes, start: Int, target: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    if (target < 0 || target > 255 || s0 >= n) -1\n"
+  + "    else for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (bytesGet(b, i) == target) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindAny2(b: Bytes, start: Int, b1: Int, b2: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            let c = bytesGet(b, i);\n"
+  + "            if (c == b1 || c == b2) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindAny3(b: Bytes, start: Int, b1: Int, b2: Int, b3: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            let c = bytesGet(b, i);\n"
+  + "            if (c == b1 || c == b2 || c == b3) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindByteLt(b: Bytes, start: Int, bound: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (bytesGet(b, i) < bound) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindByteGe(b: Bytes, start: Int, bound: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (bytesGet(b, i) >= bound) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindNotByte(b: Bytes, start: Int, target: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (bytesGet(b, i) != target) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindByteSet(b: Bytes, start: Int, bs: SimdByteSet): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (byteSetContains(bs, bytesGet(b, i))) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindNotByteSet(b: Bytes, start: Int, bs: SimdByteSet): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s0 = clampPos(start, n);\n"
+  + "    for (i = s0) {\n"
+  + "        if (i < n) {\n"
+  + "            if (!byteSetContains(bs, bytesGet(b, i))) i else continue(i + 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindByteRev(b: Bytes, end: Int, target: Int): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let e0 = clampPos(end, n);\n"
+  + "    if (target < 0 || target > 255 || e0 <= 0) -1\n"
+  + "    else for (i = e0 - 1) {\n"
+  + "        if (i >= 0) {\n"
+  + "            if (bytesGet(b, i) == target) i else continue(i - 1)\n"
+  + "        } else -1\n"
+  + "    }\n}\n\n"
+  + "def scalarFindBytes(b: Bytes, start: Int, needle: String): Int = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let nl = strLen(needle);\n"
+  + "    if (start > n) -1\n"
+  + "    else {\n"
+  + "        let s0 = clampPos(start, n);\n"
+  + "        if (nl == 0) s0\n"
+  + "        else if (nl > n - s0) -1\n"
+  + "        else {\n"
+  + "            let maxPos = n - nl;\n"
+  + "            for (p = s0) {\n"
+  + "                if (p <= maxPos) {\n"
+  + "                    let ok = for (j = 0) {\n"
+  + "                        if (j < nl) {\n"
+  + "                            if (bytesGet(b, p + j) != strByteAt(needle, j)) false\n"
+  + "                            else continue(j + 1)\n"
+  + "                        } else true\n"
+  + "                    };\n"
+  + "                    if (ok) p else continue(p + 1)\n"
+  + "                } else -1\n"
+  + "            }\n"
+  + "        }\n"
+  + "    }\n}\n\n"
+  + "def (ByteScan a) => genericScanDigest(src: a, wsSet: SimdByteSet): Int = {\n"
+  + "    let p0 = src.skipWhileByteSet(0, wsSet);\n"
+  + "    let p1 = src.findAny2(p0, 10, 13);\n"
+  + "    let p2 = src.findAny3(0, 34, 92, 10);\n"
+  + "    let p3 = src.findByteLt(0, 32);\n"
+  + "    let p4 = src.findByteGe(0, 128);\n"
+  + "    let p5 = src.findBytes(0, \"ab\");\n"
+  + "    let p6 = src.countByte(10);\n"
+  + "    let p7 = src.findNthByte(10, 0);\n"
+  + "    p0 + p1 * 3 + p2 * 5 + p3 * 7 + p4 * 11 + p5 * 13 + p6 * 17 + p7 * 19\n}\n\n"
+  + "def assertEqInt(label: String, expected: Int, actual: Int): Void =\n"
+  + "    if (expected != actual) panic(f\"MISMATCH [{label}]: expected {expected}, got {actual}\")\n"
+  + "    else ()\n\n"
+  + "def makePatternBytes(n: Int): Bytes = {\n"
+  + "    let b = bytesZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let v =\n"
+  + "                if (i == 0 && n > 0) 32\n"
+  + "                else if (i % 73 == 63) 10\n"
+  + "                else if (i % 59 == 15) 0x80\n"
+  + "                else if (i % 97 == 64) 0xFF\n"
+  + "                else if (i % 41 == 17) 34\n"
+  + "                else if (i % 43 == 19) 92\n"
+  + "                else if (i % 37 == 5) 7\n"
+  + "                else 65 + (i % 26);\n"
+  + "            bytesSet(b, i, v);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    b\n}\n\n"
+  + "def checkAllScans(path: String, b: Bytes, wsSet: SimdByteSet, hiSet: SimdByteSet, jsonStop: SimdByteSet): Void = {\n"
+  + "    let n = bytesLen(b);\n"
+  + "    let s = bytesToString(b);\n"
+  + "    let ib = bytesToImm(b);\n"
+  + "    match writeFileBytes(path, b) { Err(e) -> panic(\"writeFileBytes failed: \" + e), Ok(_) -> () };\n"
+  + "    let mmIb = match mmapBytes(path) { Err(e) -> panic(\"mmapBytes failed: \" + e), Ok(x) -> x };\n"
+  + "    let dS = genericScanDigest(s, wsSet);\n"
+  + "    assertEqInt(\"genericDigest B\", dS, genericScanDigest(b, wsSet));\n"
+  + "    assertEqInt(\"genericDigest I\", dS, genericScanDigest(ib, wsSet));\n"
+  + "    assertEqInt(\"genericDigest M\", dS, genericScanDigest(mmIb, wsSet));\n"
+  + "    let starts = [-3, 0, 1, 15, 16, 63, 64, n / 2, n, n + 2];\n"
+  + "    match withMmap(path, mm -> {\n"
+  + "        for st in starts {\n"
+  + "            for target in [-1, 0, 10, 32, 34, 128, 255, 256] {\n"
+  + "                let exp = scalarFindByte(b, st, target);\n"
+  + "                assertEqInt(\"findByte S\", exp, s.findByte(st, target));\n"
+  + "                assertEqInt(\"findByte B\", exp, b.findByte(st, target));\n"
+  + "                assertEqInt(\"findByte I\", exp, ib.findByte(st, target));\n"
+  + "                assertEqInt(\"findByte M\", exp, mmapFindByte(mm, st, target))\n"
+  + "            };\n"
+  + "            for (b1, b2) in [(10, 13), (34, 92), (128, 255), (10, 10), (10, -1), (-1, 34), (256, 92), (-1, 256)] {\n"
+  + "                let exp = scalarFindAny2(b, st, b1, b2);\n"
+  + "                assertEqInt(\"findAny2 S\", exp, s.findAny2(st, b1, b2));\n"
+  + "                assertEqInt(\"findAny2 B\", exp, b.findAny2(st, b1, b2));\n"
+  + "                assertEqInt(\"findAny2 I\", exp, ib.findAny2(st, b1, b2));\n"
+  + "                assertEqInt(\"findAny2 M\", exp, mmapFindAny2(mm, st, b1, b2))\n"
+  + "            };\n"
+  + "            for (b1, b2, b3) in [(34, 92, 10), (128, 255, 7), (10, 10, 34), (10, -1, 256), (-1, 256, 300), (92, 92, 92)] {\n"
+  + "                let exp = scalarFindAny3(b, st, b1, b2, b3);\n"
+  + "                assertEqInt(\"findAny3 S\", exp, s.findAny3(st, b1, b2, b3));\n"
+  + "                assertEqInt(\"findAny3 B\", exp, b.findAny3(st, b1, b2, b3));\n"
+  + "                assertEqInt(\"findAny3 I\", exp, ib.findAny3(st, b1, b2, b3));\n"
+  + "                assertEqInt(\"findAny3 M\", exp, mmapFindAny3(mm, st, b1, b2, b3))\n"
+  + "            };\n"
+  + "            for bound in [-1, 0, 1, 32, 127, 128, 255, 256] {\n"
+  + "                let expLt = scalarFindByteLt(b, st, bound);\n"
+  + "                assertEqInt(\"findByteLt S\", expLt, s.findByteLt(st, bound));\n"
+  + "                assertEqInt(\"findByteLt B\", expLt, b.findByteLt(st, bound));\n"
+  + "                assertEqInt(\"findByteLt I\", expLt, ib.findByteLt(st, bound));\n"
+  + "                assertEqInt(\"findByteLt M\", expLt, mmapFindByteLt(mm, st, bound));\n"
+  + "                let expGe = scalarFindByteGe(b, st, bound);\n"
+  + "                assertEqInt(\"findByteGe S\", expGe, s.findByteGe(st, bound));\n"
+  + "                assertEqInt(\"findByteGe B\", expGe, b.findByteGe(st, bound));\n"
+  + "                assertEqInt(\"findByteGe I\", expGe, ib.findByteGe(st, bound));\n"
+  + "                assertEqInt(\"findByteGe M\", expGe, mmapFindByteGe(mm, st, bound))\n"
+  + "            };\n"
+  + "            for target in [-1, 0, 32, 65, 255, 256] {\n"
+  + "                let exp = scalarFindNotByte(b, st, target);\n"
+  + "                let expSkip = if (exp < 0) n else exp;\n"
+  + "                assertEqInt(\"findNotByte S\", exp, s.findNotByte(st, target));\n"
+  + "                assertEqInt(\"findNotByte B\", exp, b.findNotByte(st, target));\n"
+  + "                assertEqInt(\"findNotByte I\", exp, ib.findNotByte(st, target));\n"
+  + "                assertEqInt(\"findNotByte M\", exp, mmapFindNotByte(mm, st, target));\n"
+  + "                assertEqInt(\"skipWhileByte S\", expSkip, s.skipWhileByte(st, target));\n"
+  + "                assertEqInt(\"skipWhileByte B\", expSkip, b.skipWhileByte(st, target));\n"
+  + "                assertEqInt(\"skipWhileByte I\", expSkip, ib.skipWhileByte(st, target));\n"
+  + "                assertEqInt(\"skipWhileByte M\", expSkip, mmapSkipWhileByte(mm, st, target))\n"
+  + "            };\n"
+  + "            for bs in [wsSet, hiSet, jsonStop, byteSetEmpty(), byteSetInvert(byteSetEmpty())] {\n"
+  + "                let expIn = scalarFindByteSet(b, st, bs);\n"
+  + "                assertEqInt(\"findByteSet S\", expIn, s.findByteSet(st, bs));\n"
+  + "                assertEqInt(\"findByteSet B\", expIn, b.findByteSet(st, bs));\n"
+  + "                assertEqInt(\"findByteSet I\", expIn, ib.findByteSet(st, bs));\n"
+  + "                assertEqInt(\"findByteSet M\", expIn, mmapFindByteSet16(mm, st, bs));\n"
+  + "                let expNot = scalarFindNotByteSet(b, st, bs);\n"
+  + "                let expSkip = if (expNot < 0) n else expNot;\n"
+  + "                assertEqInt(\"findNotByteSet S\", expNot, s.findNotByteSet(st, bs));\n"
+  + "                assertEqInt(\"findNotByteSet B\", expNot, b.findNotByteSet(st, bs));\n"
+  + "                assertEqInt(\"findNotByteSet I\", expNot, ib.findNotByteSet(st, bs));\n"
+  + "                assertEqInt(\"findNotByteSet M\", expNot, mmapFindNotByteSet(mm, st, bs));\n"
+  + "                assertEqInt(\"skipWhileByteSet S\", expSkip, s.skipWhileByteSet(st, bs));\n"
+  + "                assertEqInt(\"skipWhileByteSet B\", expSkip, b.skipWhileByteSet(st, bs));\n"
+  + "                assertEqInt(\"skipWhileByteSet I\", expSkip, ib.skipWhileByteSet(st, bs));\n"
+  + "                assertEqInt(\"skipWhileByteSet M\", expSkip, mmapSkipWhileByteSet(mm, st, bs))\n"
+  + "            };\n"
+  + "            for target in [-1, 10, 32, 34, 128, 255, 256] {\n"
+  + "                let exp = scalarFindByteRev(b, st, target);\n"
+  + "                assertEqInt(\"findByteRev S\", exp, s.findByteRev(st, target));\n"
+  + "                assertEqInt(\"findByteRev B\", exp, b.findByteRev(st, target));\n"
+  + "                assertEqInt(\"findByteRev I\", exp, ib.findByteRev(st, target));\n"
+  + "                assertEqInt(\"findByteRev M\", exp, mmapFindByteRev(mm, st, target))\n"
+  + "            };\n"
+  + "            for needle in [\"\", \"A\", \"BC\", \"BCD\", \"EFGHI\", \"ZZZ\"] {\n"
+  + "                let exp = scalarFindBytes(b, st, needle);\n"
+  + "                assertEqInt(\"findBytes S\", exp, s.findBytes(st, needle));\n"
+  + "                assertEqInt(\"findBytes B\", exp, b.findBytes(st, needle));\n"
+  + "                assertEqInt(\"findBytes I\", exp, ib.findBytes(st, needle));\n"
+  + "                assertEqInt(\"findBytes M\", exp, mmapFindBytes(mm, st, needle))\n"
+  + "            }\n"
+  + "        }\n"
+  + "    }) { Err(e) -> panic(\"withMmap failed in checkAllScans: \" + e), Ok(_) -> () }\n}\n\n"
+  + "def checkMemmemAndBit63Edges(path: String): Void = {\n"
+  + "    let b = bytesZeroed(140);\n"
+  + "    for (i = 0) { if (i < 140) { bytesSet(b, i, 120); continue(i + 1) } };\n"
+  + "    bytesSet(b, 0, 97); bytesSet(b, 1, 88); bytesSet(b, 2, 88); bytesSet(b, 3, 88); bytesSet(b, 4, 98);\n"
+  + "    bytesSet(b, 15, 97); bytesSet(b, 16, 89); bytesSet(b, 17, 89); bytesSet(b, 18, 89); bytesSet(b, 19, 98);\n"
+  + "    bytesSet(b, 48, 97); bytesSet(b, 49, 87); bytesSet(b, 50, 87); bytesSet(b, 51, 87); bytesSet(b, 52, 98);\n"
+  + "    bytesSet(b, 63, 97); bytesSet(b, 64, 90); bytesSet(b, 65, 90); bytesSet(b, 66, 90); bytesSet(b, 67, 98);\n"
+  + "    bytesSet(b, 72, 97); bytesSet(b, 73, 81); bytesSet(b, 74, 81); bytesSet(b, 75, 81); bytesSet(b, 76, 98);\n"
+  + "    bytesSet(b, 138, 13); bytesSet(b, 139, 10);\n"
+  + "    let s = bytesToString(b);\n"
+  + "    let ib = bytesToImm(b);\n"
+  + "    match writeFileBytes(path, b) { Err(e) -> panic(e), Ok(_) -> () };\n"
+  + "    match withMmap(path, mm -> {\n"
+  + "        assertEqInt(\"memmem bit63 S\", 63, s.findBytes(0, \"aZZZb\"));\n"
+  + "        assertEqInt(\"memmem bit63 B\", 63, b.findBytes(0, \"aZZZb\"));\n"
+  + "        assertEqInt(\"memmem bit63 I\", 63, ib.findBytes(0, \"aZZZb\"));\n"
+  + "        assertEqInt(\"memmem bit63 M\", 63, mmapFindBytes(mm, 0, \"aZZZb\"));\n"
+  + "        assertEqInt(\"memmem bit63-fp-drain S\", 72, s.findBytes(0, \"aQQQb\"));\n"
+  + "        assertEqInt(\"memmem bit63-fp-drain B\", 72, b.findBytes(0, \"aQQQb\"));\n"
+  + "        assertEqInt(\"memmem bit63-fp-drain I\", 72, ib.findBytes(0, \"aQQQb\"));\n"
+  + "        assertEqInt(\"memmem bit63-fp-drain M\", 72, mmapFindBytes(mm, 0, \"aQQQb\"));\n"
+  + "        assertEqInt(\"memmem tail2 S\", 138, s.findBytes(0, \"\\r\\n\"));\n"
+  + "        assertEqInt(\"memmem tail2 B\", 138, b.findBytes(0, \"\\r\\n\"));\n"
+  + "        assertEqInt(\"memmem tail2 I\", 138, ib.findBytes(0, \"\\r\\n\"));\n"
+  + "        assertEqInt(\"memmem tail2 M\", 138, mmapFindBytes(mm, 0, \"\\r\\n\"));\n"
+  + "        assertEqInt(\"memmem exact S\", 0, s.findBytes(0, s));\n"
+  + "        assertEqInt(\"memmem exact B\", 0, b.findBytes(0, s));\n"
+  + "        assertEqInt(\"memmem exact I\", 0, ib.findBytes(0, s));\n"
+  + "        assertEqInt(\"memmem exact M\", 0, mmapFindBytes(mm, 0, s));\n"
+  + "        assertEqInt(\"rev bit63 S\", 63, s.findByteRev(64, 97));\n"
+  + "        assertEqInt(\"rev bit63 B\", 63, b.findByteRev(64, 97));\n"
+  + "        assertEqInt(\"rev bit63 I\", 63, ib.findByteRev(64, 97));\n"
+  + "        assertEqInt(\"rev bit63 M\", 63, mmapFindByteRev(mm, 64, 97));\n"
+  + "        let ov = \"xxaaaaab\";\n"
+  + "        assertEqInt(\"memmem overlap\", 4, ov.findBytes(0, \"aaab\"));\n"
+  + "        let sp = bytesZeroed(131);\n"
+  + "        for (i = 0) { if (i < 131) { bytesSet(sp, i, 32); continue(i + 1) } };\n"
+  + "        let spS = bytesToString(sp);\n"
+  + "        let spI = bytesToImm(sp);\n"
+  + "        assertEqInt(\"all-space findNotByte S\", -1, spS.findNotByte(0, 32));\n"
+  + "        assertEqInt(\"all-space skipWhileByte S\", 131, spS.skipWhileByte(0, 32));\n"
+  + "        assertEqInt(\"all-space findNotByte B\", -1, sp.findNotByte(0, 32));\n"
+  + "        assertEqInt(\"all-space skipWhileByte B\", 131, sp.skipWhileByte(0, 32));\n"
+  + "        assertEqInt(\"all-space findNotByte I\", -1, spI.findNotByte(0, 32));\n"
+  + "        assertEqInt(\"all-space skipWhileByte I\", 131, spI.skipWhileByte(0, 32));\n"
+  + "        let b65 = bytesZeroed(65);\n"
+  + "        for (i = 0) { if (i < 64) { bytesSet(b65, i, 126); continue(i + 1) } };\n"
+  + "        bytesSet(b65, 64, 97);\n"
+  + "        assertEqInt(\"fwd 64B boundary S\", 64, bytesToString(b65).findByte(0, 97));\n"
+  + "        assertEqInt(\"fwd 64B boundary B\", 64, b65.findByte(0, 97));\n"
+  + "        assertEqInt(\"fwd 64B boundary I\", 64, bytesToImm(b65).findByte(0, 97));\n"
+  + "        let bDrain = bytesZeroed(66);\n"
+  + "        for (i = 0) { if (i < 66) { bytesSet(bDrain, i, 126); continue(i + 1) } };\n"
+  + "        bytesSet(bDrain, 0, 97); bytesSet(bDrain, 1, 120); bytesSet(bDrain, 2, 98);\n"
+  + "        bytesSet(bDrain, 3, 97); bytesSet(bDrain, 4, 97); bytesSet(bDrain, 5, 98);\n"
+  + "        assertEqInt(\"same-block drain S\", 3, bytesToString(bDrain).findBytes(0, \"aab\"));\n"
+  + "        assertEqInt(\"same-block drain B\", 3, bDrain.findBytes(0, \"aab\"));\n"
+  + "        assertEqInt(\"same-block drain I\", 3, bytesToImm(bDrain).findBytes(0, \"aab\"));\n"
+  + "        bytesSet(sp, 130, 33);\n"
+  + "        let spS2 = bytesToString(sp);\n"
+  + "        assertEqInt(\"tail-diff findNotByte S\", 130, spS2.findNotByte(0, 32));\n"
+  + "        assertEqInt(\"tail-diff skipWhileByte S\", 130, spS2.skipWhileByte(0, 32));\n"
+  + "        assertEqInt(\"tail-diff findNotByte B\", 130, sp.findNotByte(0, 32));\n"
+  + "        assertEqInt(\"tail-diff skipWhileByte B\", 130, sp.skipWhileByte(0, 32))\n"
+  + "    }) { Err(e) -> panic(\"withMmap failed in checkMemmemAndBit63Edges: \" + e), Ok(_) -> () }\n}\n\n"
+  + "pub def main(): Void = {\n"
+  + "    let path = match getEnv(\"SIDRA_SCAN_TEST_FILE\") {\n"
+  + "        Some(p) -> p,\n"
+  + "        None -> panic(\"missing SIDRA_SCAN_TEST_FILE\"),\n"
+  + "    };\n"
+  + "    let wsSet = byteSetFromStr(\" \\t\\n\\r\");\n"
+  + "    let hiSet = byteSetAdd(byteSetAdd(byteSetEmpty(), 0x80), 0xFF);\n"
+  + "    let jsonStop = byteSetAdd(byteSetAdd(byteSetAddRange(byteSetEmpty(), 0, 31), 34), 92);\n"
+  + "    let lens = [0, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 79, 80, 81, 127, 128, 129, 193, 257];\n"
+  + "    for n in lens { checkAllScans(path, makePatternBytes(n), wsSet, hiSet, jsonStop) };\n"
+  + "    checkMemmemAndBit63Edges(path);\n"
+  + "    for totalLen in [4, 19, 68] {\n"
+  + "        let bm = bytesZeroed(totalLen);\n"
+  + "        for (i = 0) { if (i < totalLen) { bytesSet(bm, i, 126); continue(i + 1) } };\n"
+  + "        bytesSet(bm, 0, 97); bytesSet(bm, 1, 98); bytesSet(bm, 2, 120); bytesSet(bm, 3, 100);\n"
+  + "        let sm = bytesToString(bm); let im = bytesToImm(bm);\n"
+  + "        match writeFileBytes(path, bm) { Err(e) -> panic(e), Ok(_) -> () };\n"
+  + "        match withMmap(path, mm -> {\n"
+  + "            assertEqInt(f\"mid-mismatch({totalLen}) S\", -1, sm.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-mismatch({totalLen}) B\", -1, bm.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-mismatch({totalLen}) I\", -1, im.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-mismatch({totalLen}) M\", -1, mmapFindBytes(mm, 0, \"abcd\"))\n"
+  + "        }) { Err(e) -> panic(\"withMmap failed in mid-mismatch: \" + e), Ok(_) -> () };\n"
+  + "        bytesSet(bm, 2, 99);\n"
+  + "        let sm2 = bytesToString(bm); let im2 = bytesToImm(bm);\n"
+  + "        match writeFileBytes(path, bm) { Err(e) -> panic(e), Ok(_) -> () };\n"
+  + "        match withMmap(path, mm -> {\n"
+  + "            assertEqInt(f\"mid-match({totalLen}) S\", 0, sm2.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-match({totalLen}) B\", 0, bm.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-match({totalLen}) I\", 0, im2.findBytes(0, \"abcd\"));\n"
+  + "            assertEqInt(f\"mid-match({totalLen}) M\", 0, mmapFindBytes(mm, 0, \"abcd\"))\n"
+  + "        }) { Err(e) -> panic(\"withMmap failed in mid-match: \" + e), Ok(_) -> () }\n"
+  + "    };\n"
+  + "    let _ = removeFile(path);\n"
+  + "    printLn(\"NATIVE_BYTE_SCAN_OK\")\n}\n"
+
+def portableByteScanSrc(): String =
+  "use std.bytes.{Bytes, ImmBytes, bytesZeroed, bytesSet, bytesToString, bytesToImm}\n"
+  + "use std.simd.{\n"
+  + "    ByteScan, SimdByteSet, byteSetEmpty, byteSetAdd, byteSetAddRange, byteSetFromStr,\n"
+  + "    findByte, findAny2, findAny3, findByteLt, findByteGe,\n"
+  + "    findNotByte, findByteSet, findNotByteSet, findByteRev, findBytes,\n"
+  + "    countByte, findNthByte, skipWhileByte, skipWhileByteSet\n"
+  + "}\n\n"
+  + "def (ByteScan a) => runSuite(src: a, wsSet: SimdByteSet, hiSet: SimdByteSet, jsonStop: SimdByteSet): String = {\n"
+  + "    let r1 = src.findByte(0, 10);\n"
+  + "    let r2 = src.findAny2(0, 34, 92);\n"
+  + "    let r3 = src.findAny2(0, -1, 256);\n"
+  + "    let r4 = src.findAny3(0, 256, 34, 10);\n"
+  + "    let r5 = src.findByteLt(0, 32);\n"
+  + "    let r6 = src.findByteLt(0, 0);\n"
+  + "    let r7 = src.findByteLt(0, 256);\n"
+  + "    let r8 = src.findByteGe(0, 128);\n"
+  + "    let r9 = src.findByteGe(0, 0);\n"
+  + "    let r10 = src.findByteGe(0, 256);\n"
+  + "    let r11 = src.findNotByte(0, 32);\n"
+  + "    let r12 = src.skipWhileByte(0, 32);\n"
+  + "    let r13 = src.findByteSet(0, jsonStop);\n"
+  + "    let r14 = src.findNotByteSet(0, wsSet);\n"
+  + "    let r15 = src.skipWhileByteSet(0, wsSet);\n"
+  + "    let r16 = src.findByteSet(0, hiSet);\n"
+  + "    let r17 = src.findNotByteSet(70, hiSet);\n"
+  + "    let r18 = src.findByteRev(64, 97);\n"
+  + "    let r19 = src.findByteRev(200, 10);\n"
+  + "    let r20 = src.findBytes(0, \"aZZZb\");\n"
+  + "    let r20b = src.findBytes(0, \"aQQQb\");\n"
+  + "    let r21 = src.findBytes(0, \"\\r\\n\");\n"
+  + "    let r22 = src.findBytes(0, \"\");\n"
+  + "    let r23 = src.findBytes(200, \"\");\n"
+  + "    let r24 = src.countByte(10);\n"
+  + "    let r25 = src.findNthByte(10, 0);\n"
+  + "    f\"{r1},{r2},{r3},{r4},{r5},{r6},{r7},{r8},{r9},{r10},{r11},{r12},{r13},{r14},{r15},{r16},{r17},{r18},{r19},{r20},{r20b},{r21},{r22},{r23},{r24},{r25}\"\n"
+  + "}\n\n"
+  + "pub def main(): Void = {\n"
+  + "    let b = bytesZeroed(140);\n"
+  + "    for (i = 0) { if (i < 140) { bytesSet(b, i, 120); continue(i + 1) } };\n"
+  + "    for (i = 0) { if (i < 17) { bytesSet(b, i, 32); continue(i + 1) } };\n"
+  + "    bytesSet(b, 17, 9);\n"
+  + "    bytesSet(b, 18, 9);\n"
+  + "    bytesSet(b, 20, 97); bytesSet(b, 21, 88); bytesSet(b, 22, 88); bytesSet(b, 23, 88); bytesSet(b, 24, 98);\n"
+  + "    bytesSet(b, 35, 34);\n"
+  + "    bytesSet(b, 42, 92);\n"
+  + "    bytesSet(b, 63, 97); bytesSet(b, 64, 90); bytesSet(b, 65, 90); bytesSet(b, 66, 90); bytesSet(b, 67, 98);\n"
+  + "    bytesSet(b, 75, 97); bytesSet(b, 76, 81); bytesSet(b, 77, 81); bytesSet(b, 78, 81); bytesSet(b, 79, 98);\n"
+  + "    bytesSet(b, 70, 0x80);\n"
+  + "    bytesSet(b, 71, 0xFF);\n"
+  + "    bytesSet(b, 100, 10);\n"
+  + "    bytesSet(b, 138, 13);\n"
+  + "    bytesSet(b, 139, 10);\n"
+  + "    let s = bytesToString(b);\n"
+  + "    let ib = bytesToImm(b);\n"
+  + "    let wsSet = byteSetFromStr(\" \\t\\n\\r\");\n"
+  + "    let hiSet = byteSetAdd(byteSetAdd(byteSetEmpty(), 0x80), 0xFF);\n"
+  + "    let jsonStop = byteSetAdd(byteSetAdd(byteSetAddRange(byteSetEmpty(), 0, 31), 34), 92);\n"
+  + "    let outS = runSuite(s, wsSet, hiSet, jsonStop);\n"
+  + "    let outB = runSuite(b, wsSet, hiSet, jsonStop);\n"
+  + "    let outI = runSuite(ib, wsSet, hiSet, jsonStop);\n"
+  + "    if (outS != outB || outS != outI) panic(f\"PARITY MISMATCH:\\nS={outS}\\nB={outB}\\nI={outI}\")\n"
+  + "    else printLn(outS)\n}\n"
+
+def verifyJsonBool(jsonText: String, key: String): Option Bool = match parseJson(jsonText) {
+  Ok(v) -> match jsonObjGet(v, key) {
+    Some(bv) -> jsonAsBool(bv),
+    None -> None,
+  },
+  Err(_) -> None,
+}
+
+def verifyJsonInt(jsonText: String, key: String): Option Int = match parseJson(jsonText) {
+  Ok(v) -> match jsonObjGet(v, key) {
+    Some(iv) -> jsonAsInt(iv),
+    None -> None,
+  },
+  Err(_) -> None,
+}
+
+def hasRefutedEnsuresFor(jsonText: String, fnName: String): Bool = match parseJson(jsonText) {
+  Err(_) -> false,
+  Ok(doc) -> match jsonObjGet(doc, "obligations") {
+    Some(arr) -> match jsonAsArr(arr) {
+      Some(items) -> {
+        let hit = cell false;
+        for ob in items {
+          if (!@hit) {
+            let fnOk = match jsonObjGet(ob, "fn") { Some(v) -> jsonAsStr(v) == Some(fnName), None -> false };
+            let kindOk = match jsonObjGet(ob, "kind") { Some(v) -> jsonAsStr(v) == Some("ensures"), None -> false };
+            let vOk = match jsonObjGet(ob, "verdict") { Some(v) -> jsonAsStr(v) == Some("refuted"), None -> false };
+            if (fnOk && kindOk && vOk) hit <- true
+          }
+        };
+        @hit
+      },
+      None -> false,
+    },
+    None -> false,
+  },
+}
+
+def test_simd_byte_scan(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let nodeOpt = findTool("node");
+  withTempDir("simd_byte_scan", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+
+    // 1. Native scalar-oracle equivalence across String / Bytes / ImmBytes / Mmap
+    let scanSrc = pathJoin(tmp, "test_byte_scan.sdr");
+    let scanBin = exePath(tmp, "test_byte_scan");
+    let probeBin = pathJoin(tmp, "scan_probe.bin");
+    writeFileOrFail(scanSrc, nativeByteScanSrc());
+    let _ = runOkStdout(
+      "build_byte_scan",
+      sidra,
+      ["build", "--no-project", "-O2", "--runtime", rt, "-o", scanBin, scanSrc],
+      None,
+      scanEnv(cacheDir, [("CC", cc)])
+    );
+    let natOut = runOkStdout("run_byte_scan", scanBin, Nil, None, scanEnv(cacheDir, [("SIDRA_SCAN_TEST_FILE", probeBin)]));
+    assertEqCmdSubst("native_byte_scan", "NATIVE_BYTE_SCAN_OK", natOut);
+
+    // 2. Portable 3-backend (Native / JS / WasmGC) parity
+    let portSrc = pathJoin(tmp, "test_portable.sdr");
+    let portBin = exePath(tmp, "test_portable");
+    writeFileOrFail(portSrc, portableByteScanSrc());
+    let _ = runOkStdout(
+      "build_portable_native",
+      sidra,
+      ["build", "--no-project", "--contracts=check", "-O2", "--runtime", rt, "-o", portBin, portSrc],
+      None,
+      scanEnv(cacheDir, [("CC", cc)])
+    );
+    let natPort = runOkStdout("run_portable_native", portBin, Nil, None, OverrideEnv(Nil));
+
+    match nodeOpt {
+      None -> (),
+      Some(nodeBin) -> {
+        let portMjs = pathJoin(tmp, "test_portable_js.mjs");
+        let _ = runOkStdout(
+          "build_portable_js",
+          sidra,
+          ["build", "--no-project", "--contracts=check", "--target", "js", "-o", portMjs, portSrc],
+          None,
+          scanEnv(cacheDir, Nil)
+        );
+        let jsPort = runOkStdout("run_portable_js", nodeBin, [portMjs], None, OverrideEnv(Nil));
+        assertEqCmdSubst("js_parity", natPort, jsPort);
+
+        let portWasm = pathJoin(tmp, "test_portable_gc.wasm");
+        let portWmjs = pathJoin(tmp, "test_portable_gc.mjs");
+        let _ = runOkStdout(
+          "build_portable_wgc",
+          sidra,
+          ["build", "--no-project", "--contracts=check", "--target", "wasm-gc", "-o", portWasm, portSrc],
+          None,
+          scanEnv(cacheDir, Nil)
+        );
+        let rWgc = runWgc(nodeBin, portWasm, portWmjs);
+        assertEqInt("wasmgc_parity_rc", 0, rWgc.rc);
+        assertEqCmdSubst("wasmgc_parity", natPort, rWgc.stdout)
+      },
+    };
+
+    // 3. Cold Z3 verification (--check-wired) + private wiring/orphan probes + 22 body-only mutants
+    if (!skipVerify()) {
+      let z3Bin = match findTool("z3") {
+        Some(p) -> p,
+        None -> failTest("z3 not found on PATH"),
+      };
+      let simdSrc = readFileOrFail("stdlib/std/simd.sdr");
+      let newFns = [
+        "simdClampCursor",
+        "simdForwardStep",
+        "simdSelectFirst4x16",
+        "simdSelectLast4x16",
+        "simdDrainMask64Step",
+        "simdRevStepBase",
+        "simdThresholdClass",
+        "simdNormalizeAny3",
+        "simdMemmemPlan",
+        "simdMemmemBlockValid",
+        "simdMemmemBlockStep",
+      ];
+      let fnArgs = cell Nil;
+      for fn in newFns {
+        fnArgs <- listAppend(@fnArgs, ["--fn", fn])
+      };
+      let vArgs = listAppend(
+        ["verify", "--no-cache", "--timeout", "15000", "--check-wired", "--allow-pub-unwired", "--json", "--solver", z3Bin],
+        listAppend(@fnArgs, ["std.simd"])
+      );
+      let vOut = runOkStdout("cold_verify_std_simd", sidra, vArgs, None, scanEnv(cacheDir, Nil));
+      assertTrue("cold_verify_ok", verifyJsonBool(vOut, "ok") == Some(true), vOut);
+      assertEqInt("cold_verify_failed", 0, match verifyJsonInt(vOut, "failed") { Some(n) -> n, None -> -1 });
+      assertEqInt("cold_verify_unknown", 0, match verifyJsonInt(vOut, "unknown") { Some(n) -> n, None -> -1 });
+      assertEqInt("cold_verify_orphans", 0, match verifyJsonInt(vOut, "orphans") { Some(n) -> n, None -> 0 });
+
+      // 3b. Strict private-wiring probe & orphan-detection probe
+      let privHeader =
+        "use std.bits.{popCount, trailingZeros, leadingZeros}\n"
+        + "use std.bytes.bytesRangeValid\n"
+        + "use std.simd.{\n"
+        + "    U8x16, SimdByteSet, splat, bitmask, any, firstTrue, lastTrue,\n"
+        + "    simdLoadStr, simdPack4U16ToI64, simdBitmask64,\n"
+        + "    matchByteSet16, byteSetContains, (==~), (!=~), (<~), (>=~)\n"
+        + "}\n\n";
+      let privKernelsRev = cell Nil;
+      for fn in newFns {
+        let k = strReplaceAll(extractProdFn(simdSrc, fn), "pub verified def " + fn + "(", "verified def " + fn + "(");
+        privKernelsRev <- Cons(k, @privKernelsRev)
+      };
+      let privKernels = cell Nil;
+      for k in @privKernelsRev { privKernels <- Cons(k, @privKernels) };
+      let hostPrefixes = [
+        "pub def strFindByte(",
+        "pub def strFindByteSet16(",
+        "def strFindAny2Core(",
+        "def strFindAny2(",
+        "def strFindAny3(",
+        "def strFindByteLt(",
+        "def strFindByteGe(",
+        "def strFindNotByte(",
+        "def strFindNotByteSet16(",
+        "def strFindByteRev(",
+        "def strEqStrMiddle(",
+        "def strFindBytes(",
+      ];
+      let hostsRev = cell Nil;
+      for pfx in hostPrefixes {
+        hostsRev <- Cons(extractFnStartingWith(simdSrc, pfx), @hostsRev)
+      };
+      let hosts = cell Nil;
+      for h in @hostsRev { hosts <- Cons(h, @hosts) };
+      let privMain =
+        "\npub def main(s: String, bs: SimdByteSet): Int =\n"
+        + "    strFindByte(s, 0, 10) + strFindByteSet16(s, 0, bs)\n"
+        + "    + strFindAny2(s, 0, 34, 92) + strFindAny3(s, 0, 34, 92, 10)\n"
+        + "    + strFindByteLt(s, 0, 32) + strFindByteGe(s, 0, 128)\n"
+        + "    + strFindNotByte(s, 0, 32) + strFindNotByteSet16(s, 0, bs)\n"
+        + "    + strFindByteRev(s, 64, 10) + strFindBytes(s, 0, \"abcd\")\n";
+      let privSrc = privHeader + strJoin(@privKernels, "\n\n") + "\n\n" + strJoin(@hosts, "\n\n") + "\n" + privMain;
+      let privPath = pathJoin(tmp, "simd_priv_wiring.sdr");
+      writeFileOrFail(privPath, privSrc);
+      let pvOut = runOkStdout(
+        "priv_wiring_verify",
+        sidra,
+        ["verify", "--no-project", "--timeout", "15000", "--check-wired", "--json", "--solver", z3Bin, privPath],
+        None,
+        scanEnv(cacheDir, Nil)
+      );
+      assertTrue("priv_wiring_ok", verifyJsonBool(pvOut, "ok") == Some(true), pvOut);
+      assertEqInt("priv_wiring_failed", 0, match verifyJsonInt(pvOut, "failed") { Some(n) -> n, None -> -1 });
+      assertEqInt("priv_wiring_unknown", 0, match verifyJsonInt(pvOut, "unknown") { Some(n) -> n, None -> -1 });
+      assertEqInt("priv_wiring_orphans", 0, match verifyJsonInt(pvOut, "orphans") { Some(n) -> n, None -> -1 });
+
+      let orphanSrc = strReplaceAll(privSrc, "simdDrainMask64Step(bits)", "(trailingZeros(bits), bits & (bits - 1))");
+      assertTrue("orphan_src_changed", orphanSrc != privSrc, "failed to disconnect simdDrainMask64Step");
+      let orphanPath = pathJoin(tmp, "simd_priv_orphan.sdr");
+      writeFileOrFail(orphanPath, orphanSrc);
+      let rOrph = runCmd(
+        sidra,
+        ["verify", "--no-project", "--timeout", "15000", "--check-wired", "--json", "--solver", z3Bin, orphanPath],
+        None,
+        scanEnv(cacheDir, Nil)
+      );
+      assertTrue("orphan_rc_nonzero", rOrph.rc != 0, "disconnected private kernel unexpectedly passed:\n" + rOrph.stdout);
+      assertTrue(
+        "orphan_count_ge1",
+        (match verifyJsonInt(rOrph.stdout, "orphans") { Some(n) -> n, None -> 0 }) >= 1,
+        rOrph.stdout
+      );
+      assertTrue("orphan_names_drain", strContains(rOrph.stdout, "simdDrainMask64Step"), rOrph.stdout);
+
+      // 3c. 22 body-only negative mutants (exact production contract headers preserved)
+      let pFirst = "use std.bits.trailingZeros\nuse std.simd.simdPack4U16ToI64";
+      let pLast = "use std.bits.leadingZeros\nuse std.simd.simdPack4U16ToI64";
+      let pDrain = "use std.bits.{popCount, trailingZeros}";
+      let pPlan = "use std.simd.simdClampCursor";
+      let pBlk = "use std.bytes.bytesRangeValid";
+      let pMstep = "use std.bytes.bytesRangeValid\nuse std.simd.simdMemmemBlockValid";
+      let mutants = [
+        ("mut_clamp_neg", "simdClampCursor", "if (pos <= 0) 0", "if (pos <= 0) -1", ""),
+        ("mut_clamp_hi", "simdClampCursor", "else if (pos >= len) len", "else if (pos > len) pos", ""),
+        ("mut_fwd_step_skip65", "simdForwardStep", "(true, off + width)", "(true, off + width + 1)", pBlk),
+        ("mut_fwd_step_strict_lt", "simdForwardStep", "if (off <= len - width)", "if (off < len - width)", pBlk),
+        ("mut_sel_first_plus1", "simdSelectFirst4x16", "else trailingZeros(p64)", "else trailingZeros(p64) + 1", pFirst),
+        ("mut_sel_first_zero", "simdSelectFirst4x16", "if (p64 == 0) -1", "if (p64 == 0) 0", pFirst),
+        ("mut_sel_last_off1", "simdSelectLast4x16", "63 - leadingZeros(p64)", "62 - leadingZeros(p64)", pLast),
+        ("mut_sel_last_tz", "simdSelectLast4x16", "63 - leadingZeros(p64)", "trailingZeros(p64)", "use std.bits.{leadingZeros, trailingZeros}\nuse std.simd.simdPack4U16ToI64"),
+        ("mut_drain64_zero_rem", "simdDrainMask64Step", "bits & (bits - 1)", "0", pDrain),
+        ("mut_drain64_plus1", "simdDrainMask64Step", "trailingZeros(bits)", "trailingZeros(bits) + 1", pDrain),
+        ("mut_rev_strict_gt", "simdRevStepBase", "if (curEnd >= width)", "if (curEnd > width)", ""),
+        ("mut_rev_plus1", "simdRevStepBase", "(true, curEnd - width)", "(true, curEnd - width + 1)", ""),
+        ("mut_thresh_zero", "simdThresholdClass", "if (bound <= 0)", "if (bound < 0)", ""),
+        ("mut_thresh_255", "simdThresholdClass", "else if (bound > 255)", "else if (bound >= 255)", ""),
+        ("mut_norm3_drop_b3", "simdNormalizeAny3", "else if (d3) (2, b1, b3, 0)", "else if (d3) (1, b1, 0, 0)", ""),
+        ("mut_norm3_no_dedup", "simdNormalizeAny3", "let d2 = v2 && b2 != b1;", "let d2 = v2;", ""),
+        ("mut_memmem_plan_oob", "simdMemmemPlan", "if (needleLen < 0 || start > hayLen)", "if (needleLen < 0)", pPlan),
+        ("mut_memmem_plan_shift0", "simdMemmemPlan", "(0, s0, s0)", "(0, hayLen, hayLen)", pPlan),
+        ("mut_memmem_plan_shift1", "simdMemmemPlan", "(1, s0, hayLen - 1)", "(1, hayLen - 1, hayLen - 1)", pPlan),
+        ("mut_memmem_plan_shift2", "simdMemmemPlan", "(2, s0, hayLen - needleLen)", "(2, hayLen - needleLen, hayLen - needleLen)", pPlan),
+        ("mut_memmem_blk_oob", "simdMemmemBlockValid", "(blockWidth - 1) <= (hayLen - needleLen) - off", "(blockWidth - 2) <= (hayLen - needleLen) - off", pBlk),
+        ("mut_memmem_step_skip", "simdMemmemBlockStep", "(true, off + blockWidth)", "(true, off + blockWidth + 1)", pMstep),
+      ];
+      for (mName, fn, oldB, newB, pfx) in mutants {
+        let mSrc = makeMutant(simdSrc, fn, oldB, newB, pfx);
+        let mPath = pathJoin(tmp, mName + ".sdr");
+        writeFileOrFail(mPath, mSrc);
+        let rm = runCmd(
+          sidra,
+          ["verify", "--no-project", "--no-cache", "--json", "--solver", z3Bin, mPath],
+          None,
+          scanEnv(cacheDir, Nil)
+        );
+        assertTrue(mName + "_rc", rm.rc != 0, "mutant " + mName + " unexpectedly verified:\n" + rm.stdout);
+        assertTrue(mName + "_refuted", hasRefutedEnsuresFor(rm.stdout, fn), "mutant " + mName + " did not refute ensures of " + fn + ":\n" + rm.stdout)
+      }
+    }
+  })
+}

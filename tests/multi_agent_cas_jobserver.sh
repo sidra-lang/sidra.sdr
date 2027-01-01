@@ -1233,11 +1233,11 @@ with tempfile.TemporaryDirectory(prefix="sidra_ma_cas_js_") as tmp_s:
         f"(all={len(all_titles)}, combined={len(combined)}, unique={len(set(combined))})"
     )
 
-    # (10c) Stale-IR rejection guards in stack_lifetime_ir_tv.sh and lexical_boundary_let_else.sh
-    for script_name in ("stack_lifetime_ir_tv.sh", "lexical_boundary_let_else.sh"):
-        sc_txt = (repo_root_dir / "tests" / script_name).read_text(encoding="utf-8")
-        assert "SIDRA_REJECT_STALE_STAGE2_LL" in sc_txt and "-nt" in sc_txt, (
-            f"{script_name} missing unified stale-IR rejection guard"
+    # (10c) Stale-IR rejection guards in stack_lifetime_ir_tv.sdr and lexical_boundary_let_else.sdr
+    for suite_name in ("stack_lifetime_ir_tv.sdr", "lexical_boundary_let_else.sdr"):
+        sc_txt = (repo_root_dir / "tests" / "suites" / suite_name).read_text(encoding="utf-8")
+        assert "SIDRA_REJECT_STALE_STAGE2_LL" in sc_txt and "fileIsNewerOrSame" in sc_txt, (
+            f"{suite_name} missing unified stale-IR rejection guard"
         )
     stale_probe_dir = tmp / "ir_stale_probe"
     (stale_probe_dir / "build").mkdir(parents=True)

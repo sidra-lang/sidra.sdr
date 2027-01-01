@@ -1,0 +1,957 @@
+// Migrated from tests/wave_e0_l1_spec.sh (Wave 5F).
+// Wave E0 regression suite: L1 static handler specialization & `$EffRec$*` evidence unpacking.
+// Covers:
+//   1. Deep cross-function L1 State/Ask loop, inline closure loop, 0-FV Logger, multi-effect L1+L2
+//   2. Pure L1 effect loop inside real `std.conc` Fiber program
+//   3. Cross-module L1 effect calls (`sidra.toml`, `SIDRA_JOBS=1` vs `4`, `.sdri` cache hit)
+//   4. Bounded specialization budget stress (12 distinct handlers, <= 8 specs) + order independence
+//   5. Hybrid L1/L3 `$ev$heap$` preservation across specialization & suspension (`SIDRA_GC_STRESS=1`)
+//   6. Recursive L1 handler specialization & closure unpacking (`e0_rec_l1_o2.sdr`)
+//   7. Round 1 regressions: local L2 budget guard & `eff_op_l3` outer fn name marker
+//   8. Round 2 regressions: captured-closure local L2 & legal module path `review.inner.closure.eff_op_l31`
+//   9. PR #397 Round 1 fixes: direct/CPS adapters, indirect/direct/chosen/big_pure, parallel merge, opaque C FFI
+//  10. L1 context-effect codegen: polymorphic Reader, wide record, `withForeignPtr` guard, deferred closure env, SCC cache guard
+
+use std.option.{Option, Some, None}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesToString}
+use std.list.{listRev}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, verifyLlvmIrOrFail,
+  fnHeaderLine, fnBodyAfterHeader, isIrCallOrInvokeRhs, stripIrAssignLhs,
+  countSubstr, findSubstr, assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def pushStr(b: Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) { if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) } }
+}
+
+def makeArms(count: Int, addB: Int): String = {
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < count) {
+      pushStr(b, f"        {i} -> (tag + {i}) * (tag + {i + addB}),\n");
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def isHws(b: Int): Bool = b == 32 || b == 9
+
+def isIdentChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+  || b == 95 || b == 46 || b == 36
+
+def skipHws(s: String, idx: Int): Int = {
+  let n = strLen(s);
+  for (i = idx) { if (i < n && isHws(strByteAt(s, i))) continue(i + 1) else i }
+}
+
+def readWord(s: String, start: Int): (String, Int) = {
+  let n = strLen(s);
+  let i = skipHws(s, start);
+  let e = for (j = i) { if (j < n && !isHws(strByteAt(s, j))) continue(j + 1) else j };
+  (strSlice(s, i, e), e)
+}
+
+/// Find all LLVM IR `define` blocks matching `pred(sym)`.
+def findFnsPred(ir: String, pred: String -> Bool): List (String, String) = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let outRev: Cell (List (String, String)) = cell Nil;
+  for (sym, body) in blocks {
+    if (pred(sym)) outRev <- Cons((sym, body), @outRev)
+  };
+  listRev(@outRev)
+}
+
+def findSpecsWithPrefix(ir: String, fnPrefix: String): List (String, String) = {
+  let p1 = "__sdr_fn_" + fnPrefix + "$effspec$";
+  findFnsPred(ir, sym -> strStartsWith(sym, p1))
+}
+
+def findExactFn(ir: String, fnName: String): Option String = {
+  let target = "__sdr_fn_" + fnName;
+  let blocks = extractLlvmFnBlocks(ir);
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in blocks {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (sym == target) found <- Some(body)
+    }
+  };
+  @found
+}
+
+def countExactFn(ir: String, fnName: String): Int = {
+  let target = "__sdr_fn_" + fnName;
+  let c = cell 0;
+  for (sym, _) in extractLlvmFnBlocks(ir) {
+    if (sym == target) c <- @c + 1
+  };
+  @c
+}
+
+def listLenAny(xs: List a): Int =
+  for (cur = xs, n = 0) {
+    match cur { Nil -> n, Cons(_, rest) -> continue(rest, n + 1) }
+  }
+
+/// True when `line` is an indirect `call`/`invoke` to a local `%...(` callee.
+/// When `onlyI64OrVoid` is true, matches Python `call (?:i64|void) %[\w.]+\(`.
+def isIndirectCallLine(rawLine: String, onlyI64OrVoid: Bool): Bool = {
+  let trimmed = strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) false
+  else {
+    let rhs = stripIrAssignLhs(trimmed);
+    if (!isIrCallOrInvokeRhs(rhs)) false
+    else {
+      // Find first token after call/invoke (+ optional tail/musttail/notail)
+      let (w1, e1) = readWord(rhs, 0);
+      let (_, eCall) = if (w1 == "tail" || w1 == "musttail" || w1 == "notail") readWord(rhs, e1) else (w1, e1);
+      let afterCall = strTrim(strSlice(rhs, eCall, strLen(rhs)));
+      let retOk = if (!onlyI64OrVoid) true
+      else {
+        let (rw, _) = readWord(afterCall, 0);
+        rw == "i64" || rw == "void"
+      };
+      if (!retOk) false
+      else {
+        // Strip inline comment `;` and scan for `%ident(`
+        let semi = findSubstr(afterCall, ";");
+        let code = if (semi >= 0) strSlice(afterCall, 0, semi) else afterCall;
+        let n = strLen(code);
+        for (i = 0) {
+          if (i >= n) false
+          else if (strByteAt(code, i) == 37) {
+            let j = for (k = i + 1) {
+              if (k < n && isIdentChar(strByteAt(code, k))) continue(k + 1) else k
+            };
+            if (j > i + 1 && j < n && strByteAt(code, j) == 40) true
+            else continue(j)
+          } else continue(i + 1)
+        }
+      }
+    }
+  }
+}
+
+def countIndirectCalls(fnBlock: String, onlyI64OrVoid: Bool): Int = {
+  let c = cell 0;
+  for raw in strSplitChar(stripCrBytes(fnBodyAfterHeader(fnBlock)), '\n') {
+    if (isIndirectCallLine(raw, onlyI64OrVoid)) c <- @c + 1
+  };
+  @c
+}
+
+/// True when `line` contains a heap alloc call (`@rc_alloc`, `@rc_alloc_small`, `@rc_alloc_large`)
+/// excluding dynamic noscan String concats (`@rc_alloc(<dyn_len>, i64 1)`).
+def extractRcAllocCall(rawLine: String): Option String = {
+  let trimmed = strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) None
+  else {
+    let idx = findSubstr(trimmed, "call ptr @rc_alloc");
+    if (idx < 0) None
+    else {
+      let rest = strSlice(trimmed, idx, strLen(trimmed));
+      // Check for @rc_alloc(<arg>, i64 1)
+      let isNoscanDyn = if (strContains(rest, "@rc_alloc(")) {
+        let lp = findSubstr(rest, "@rc_alloc(");
+        let rp = findSubstr(strSlice(rest, lp, strLen(rest)), ")");
+        if (rp > 0) {
+          let argsStr = strSlice(rest, lp + 10, lp + rp);
+          let comma = findSubstr(argsStr, ",");
+          if (comma >= 0) strTrim(strSlice(argsStr, comma + 1, strLen(argsStr))) == "i64 1"
+          else false
+        } else false
+      } else false;
+      if (isNoscanDyn) None else Some(rest)
+    }
+  }
+}
+
+def strStartsWithAny(s: String, pfxs: List String): Bool = match pfxs {
+  Nil -> false,
+  Cons(p, rest) -> if (strContains(s, p)) true else strStartsWithAny(s, rest),
+}
+
+def checkZeroClsAndInd(
+  fnBlock: String,
+  label: String,
+  allowCellAlloc: Bool,
+  checkNoEffRecParam: Bool,
+  allowedSigs: Option (List String)
+): Void / TestFail = {
+  let hdr = fnHeaderLine(fnBlock);
+  if (checkNoEffRecParam) {
+    assertNotContains(label + "_no_effrec_param", hdr, "{ ptr, ptr }")
+  };
+  let body = fnBodyAfterHeader(fnBlock);
+  assertNotContains(label + "_no_stack_cls", body, "alloca { ptr,");
+  assertNotContains(label + "_no_store_fn_ptr", body, "store ptr @__sdr_fn_");
+  assertNotContains(label + "_no_store_qfn_ptr", body, "store ptr @\"__sdr_fn_");
+  for raw in strSplitChar(stripCrBytes(body), '\n') {
+    match extractRcAllocCall(raw) {
+      None -> (),
+      Some(callTxt) -> match allowedSigs {
+        Some(sigs) -> assertTrue(label + "_allowed_alloc", strStartsWithAny(callTxt, sigs), "unexpected heap alloc: " + callTxt),
+        None -> if (allowCellAlloc) {
+          assertContains(label + "_cell_alloc_only", callTxt, "@rc_alloc_small(i64 0,")
+        } else {
+          failTest(f"FAIL [{label}]: unexpected heap alloc: {callTxt}")
+        },
+      },
+    }
+  };
+  assertEqInt(label + "_zero_ind", 0, countIndirectCalls(fnBlock, false))
+}
+
+def assertCleanPureSpec(ir: String, fnPrefix: String, wantCount: Int, label: String): Void / TestFail = {
+  let specs = findSpecsWithPrefix(ir, fnPrefix);
+  assertEqInt(label + "_spec_count", wantCount, listLenAny(specs));
+  for (_, fn) in specs {
+    assertNotContains(label + "_no_effrec", fnHeaderLine(fn), "{ ptr, ptr }");
+    assertNotContains(label + "_no_alloca_cls", fn, "alloca { ptr,");
+    assertNotContains(label + "_no_rc_alloc", fn, "@rc_alloc");
+    assertEqInt(label + "_zero_ind", 0, countIndirectCalls(fn, false))
+  }
+}
+
+def test_e0_core_ir_positive(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("e0_core", dir -> {
+    let ll = pathJoin(dir, "e0_core.ll");
+    let r = runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, "tests/cases/migrated/wave_e0_l1_spec/e0_core_o2.sdr"], None, InheritEnv);
+    assertEqInt("e0_core_build_rc", 0, r.rc);
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+
+    // 1a. layer3Loop$effspec$*
+    let l3Specs = findSpecsWithPrefix(ir, "layer3Loop");
+    assertTrue("1a_l3_nonempty", listLenAny(l3Specs) >= 1, "expected layer3Loop$effspec$");
+    for (_, fn) in l3Specs {
+      assertNotContains("1a_no_effrec", fnHeaderLine(fn), "{ ptr, ptr }");
+      assertEqInt("1a_no_ind", 0, countIndirectCalls(fn, true));
+      assertNotContains("1a_no_poll", fn, "@.poll()")
+    };
+
+    // 1b. testDeepHot: no stack/heap closure alloc (allow only rc_alloc_small(i64 0, i64 1)), calls layer1$effspec$
+    let dh = match findExactFn(ir, "testDeepHot") { Some(b) -> b, None -> failTest("missing testDeepHot") };
+    assertNotContains("1b_no_stack_cls", dh, "alloca { ptr,");
+    for raw in strSplitChar(stripCrBytes(fnBodyAfterHeader(dh)), '\n') {
+      let line = strTrim(raw);
+      if (!strStartsWith(line, ";")) {
+        assertNotContains("1b_no_rc_alloc", line, "@rc_alloc(");
+        if (strContains(line, "@rc_alloc_small(")) {
+          assertContains("1b_only_cell_int", line, "@rc_alloc_small(i64 0, i64 1)")
+        }
+      }
+    };
+    assertContains("1b_calls_layer1_spec", dh, "layer1$effspec$");
+
+    // 1c. testInlineLoop
+    let il = match findExactFn(ir, "testInlineLoop") { Some(b) -> b, None -> failTest("missing testInlineLoop") };
+    assertNotContains("1c_no_stack_cls", il, "alloca { ptr,");
+    let ilSpecs = findFnsPred(ir, sym -> strStartsWith(sym, "__sdr_fn_testInlineLoop.inner.closure") && strContains(sym, "$effspec$"));
+    assertTrue("1c_il_specs", listLenAny(ilSpecs) >= 1, "expected testInlineLoop.inner.closure*$effspec$");
+    for (_, fn) in ilSpecs {
+      assertEqInt("1c_no_ind", 0, countIndirectCalls(fn, true));
+      assertNotContains("1c_no_poll", fn, "@.poll()")
+    };
+
+    // 1d. logLoop$effspec$* (0-FV Logger unpacked to 1-arg i64)
+    let zlSpecs = findSpecsWithPrefix(ir, "logLoop");
+    assertTrue("1d_zl_specs", listLenAny(zlSpecs) >= 1, "expected logLoop$effspec$");
+    for (_, fn) in zlSpecs {
+      assertContains("1d_1arg_i64", fnHeaderLine(fn), "(i64 noundef %arg0)");
+      assertEqInt("1d_no_ind", 0, countIndirectCalls(fn, true));
+      assertNotContains("1d_no_poll", fn, "@.poll()")
+    };
+
+    // 1e. multiEffWork$effspec$*: at least one fully unpacked (<= 1 indirect call for L2 Fail)
+    let meSpecs = findSpecsWithPrefix(ir, "multiEffWork");
+    assertTrue("1e_me_specs", listLenAny(meSpecs) >= 1, "expected multiEffWork$effspec$");
+    let foundFull = cell false;
+    for (_, fn) in meSpecs {
+      if (!strContains(fnHeaderLine(fn), "{ ptr, ptr }") && countIndirectCalls(fn, false) <= 1) {
+        foundFull <- true
+      }
+    };
+    assertTrue("1e_fully_unpacked", @foundFull, "expected fully-unpacked multiEffWork$effspec$ with <=1 indirect call")
+  })
+}
+
+def test_e0_fiber_l1_loop(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("e0_fiber", dir -> {
+    let sdr = pathJoin(dir, "e0_fiber.sdr");
+    let ll = pathJoin(dir, "e0_fiber.ll");
+    let exe = exePath(dir, "e0_fiber");
+    writeFileOrFail(
+      sdr,
+      "use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}\n"
+      + "use std.eff.{State, Ask, runState, runAsk}\n"
+      + "use std.str.intToStr\n\n"
+      + "def fiberHotLoop(n: Int): Int / {State Int, Ask Int} = {\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < n) {\n"
+      + "            let cur = State.get();\n"
+      + "            State.put(cur + i * Ask.ask());\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    State.get()\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let total = fiberScope(s -> {\n"
+      + "        let f1 = scopeSpawn(s, () -> {\n"
+      + "            fiberYield();\n"
+      + "            let (r, st) = runState(0, () -> runAsk(3, () -> fiberHotLoop(200)));\n"
+      + "            r + st\n"
+      + "        });\n"
+      + "        let f2 = scopeSpawn(s, () -> {\n"
+      + "            fiberYield();\n"
+      + "            let (r, st) = runState(10, () -> runAsk(5, () -> fiberHotLoop(100)));\n"
+      + "            r + st\n"
+      + "        });\n"
+      + "        fiberAwait(f1) + fiberAwait(f2)\n"
+      + "    });\n"
+      + "    printLn(intToStr(total))\n"
+      + "}\n"
+    );
+    assertEqInt("e0_fiber_ir_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, sdr], None, InheritEnv).rc);
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+    let fns = findSpecsWithPrefix(ir, "fiberHotLoop");
+    assertEqInt("e0_fiber_one_spec", 1, listLenAny(fns));
+    match fns {
+      Cons((_, fn), Nil) -> {
+        assertNotContains("e0_fiber_no_effrec", fnHeaderLine(fn), "{ ptr, ptr }");
+        assertEqInt("e0_fiber_no_ind", 0, countIndirectCalls(fn, true));
+        assertNotContains("e0_fiber_no_poll", fn, "@.poll()")
+      },
+      _ -> failTest("expected 1 fiberHotLoop$effspec$"),
+    };
+    assertEqInt("e0_fiber_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exe, sdr], None, InheritEnv).rc);
+    let rr = runCmd(exe, Nil, None, InheritEnv);
+    assertEqInt("e0_fiber_run_rc", 0, rr.rc);
+    assertEqCmdSubst("e0_fiber_l1_loop", "168920", rr.stdout)
+  })
+}
+
+def test_e0_cross_module_and_sdri_cache(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("e0_xmod", dir -> {
+    let xmod = pathJoin(dir, "xmod");
+    let srcDir = pathJoin(xmod, "src");
+    let cache = pathJoin(dir, "xmod_cache");
+    let _ = mkdirAll(srcDir);
+    writeFileOrFail(pathJoin(xmod, "sidra.toml"), "[package]\nname = \"xmod\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(srcDir, "effs.sdr"),
+      "pub effect Counter {\n    def cur(): Int,\n    def add(d: Int): Void,\n}\n\n"
+      + "pub def runCounter(init: Int, body: () -> a / {Counter | e}): (a, Int) / e = {\n"
+      + "    let c = cell init;\n"
+      + "    let r = match body() {\n"
+      + "        effect Counter.cur() -> resume(@c),\n"
+      + "        effect Counter.add(d) -> { c <- @c + d; resume(()) },\n"
+      + "    };\n"
+      + "    (r, @c)\n"
+      + "}\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "work.sdr"),
+      "use effs.Counter\n\npub def workLoop(n: Int): Int / Counter = {\n"
+      + "    for (i = 0) {\n        if (i < n) {\n            Counter.add(i + 1);\n            continue(i + 1)\n        }\n    };\n"
+      + "    Counter.cur()\n}\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "main.sdr"),
+      "use std.str.intToStr\nuse effs.runCounter\nuse work.workLoop\n\ndef main(): Void = {\n"
+      + "    let (r, st) = runCounter(5, () -> workLoop(100));\n    printLn(intToStr(r) + \":\" + intToStr(st))\n}\n"
+    );
+    let j1 = pathJoin(dir, "xmod_j1.ll");
+    let j4 = pathJoin(dir, "xmod_j4.ll");
+    assertEqInt("xmod_j1_rc", 0, runCmd(sidra, ["build", "--no-cache", "-O2", "-e", "-o", j1], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "1")])).rc);
+    assertEqInt("xmod_j4_rc", 0, runCmd(sidra, ["build", "--no-cache", "-O2", "-e", "-o", j4], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")])).rc);
+    let ir1 = readFileOrFail(j1);
+    let ir4 = readFileOrFail(j4);
+    assertEqExact("xmod_j1_eq_j4", ir1, ir4);
+    let wSpecs = findSpecsWithPrefix(ir1, "work.workLoop");
+    match wSpecs {
+      Cons((_, fn), _) -> {
+        assertEqInt("xmod_no_ind", 0, countIndirectCalls(fn, true));
+        assertNotContains("xmod_no_poll", fn, "@.poll()")
+      },
+      Nil -> failTest("expected work.workLoop$effspec$"),
+    };
+    let missR = runCmd(sidra, ["check"], Some(xmod), OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+    let hitR = runCmd(sidra, ["check"], Some(xmod), OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+    assertEqInt("xmod_miss_rc", 0, missR.rc);
+    assertEqInt("xmod_hit_rc", 0, hitR.rc);
+    assertContains("xmod_check_miss", missR.stdout + missR.stderr, "check=miss");
+    assertContains("xmod_check_hit", hitR.stdout + hitR.stderr, "check=hit");
+    let exe1 = exePath(dir, "xmod_bin");
+    assertEqInt("xmod_build_rc", 0, runCmd(sidra, ["build", "--runtime", rt, "-O2", "-o", exe1], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache)])).rc);
+    let rr1 = runCmd(exe1, Nil, None, InheritEnv);
+    assertEqInt("xmod_run_rc", 0, rr1.rc);
+    assertEqCmdSubst("e0_cross_module_cold", "5055:5055", rr1.stdout);
+
+    writeFileOrFail(
+      pathJoin(srcDir, "main.sdr"),
+      "use std.str.intToStr\nuse effs.runCounter\nuse work.workLoop\n\ndef main(): Void = {\n"
+      + "    let (r, st) = runCounter(7, () -> workLoop(100));\n    printLn(intToStr(r) + \":\" + intToStr(st))\n}\n"
+    );
+    let sdriR = runCmd(sidra, ["check"], Some(xmod), OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", "4")]));
+    assertEqInt("xmod_sdri_rc", 0, sdriR.rc);
+    assertContains("xmod_sdri_hit", sdriR.stdout + sdriR.stderr, "check=sdri_hit");
+    let warmLl = pathJoin(dir, "xmod_warm.ll");
+    let cold2Ll = pathJoin(dir, "xmod_cold2.ll");
+    assertEqInt("xmod_warm_ll_rc", 0, runCmd(sidra, ["build", "-O2", "-e", "-o", warmLl], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache)])).rc);
+    assertEqInt("xmod_cold2_ll_rc", 0, runCmd(sidra, ["build", "--no-cache", "-O2", "-e", "-o", cold2Ll], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache)])).rc);
+    assertEqExact("xmod_cold2_eq_warm", readFileOrFail(cold2Ll), readFileOrFail(warmLl));
+    let exe2 = exePath(dir, "xmod_bin2");
+    assertEqInt("xmod_build2_rc", 0, runCmd(sidra, ["build", "--runtime", rt, "-O2", "-o", exe2], Some(xmod), OverrideEnv([("SIDRA_CACHE_DIR", cache)])).rc);
+    let rr2 = runCmd(exe2, Nil, None, InheritEnv);
+    assertEqInt("xmod_run2_rc", 0, rr2.rc);
+    assertEqCmdSubst("e0_cross_module_sdri_hit", "5057:5057", rr2.stdout)
+  })
+}
+
+def test_e0_budget_and_hybrid_ev_heap(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("e0_budget_heap", dir -> {
+    let handlers = (rev: Bool) -> {
+      let b = bytesNew();
+      for (k = 0) {
+        if (k < 12) {
+          let i = if (rev) 12 - k else k + 1;
+          pushStr(b, f"def h{i}(n: Int): Int = match recApply(n, 0) {{ effect Step.step(x) -> resume(x + {i}) }}\n");
+          continue(k + 1)
+        }
+      };
+      bytesToString(b)
+    };
+    let recDef = "def recApply(n: Int, acc: Int): Int / Step =\n    if (n <= 0) acc\n    else recApply(n - 1, acc + Step.step(n))\n";
+    let mainDef = "def main(): Void = {\n    let s = h1(4) + h2(4) + h3(4) + h4(4) + h5(4) + h6(4)\n          + h7(4) + h8(4) + h9(4) + h10(4) + h11(4) + h12(4);\n    printLn(intToStr(s))\n}\n";
+    let bA = pathJoin(dir, "e0_budget_a.sdr");
+    let bB = pathJoin(dir, "e0_budget_b.sdr");
+    writeFileOrFail(bA, "use std.str.intToStr\neffect Step { def step(x: Int): Int, }\n" + recDef + handlers(false) + mainDef);
+    writeFileOrFail(bB, "use std.str.intToStr\neffect Step { def step(x: Int): Int, }\n" + handlers(true) + recDef + mainDef);
+    let bALl = pathJoin(dir, "e0_budget_a.ll");
+    assertEqInt("budget_a_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", bALl, bA], None, InheritEnv).rc);
+    let irA = readFileOrFail(bALl);
+    let nSpecs = listLenAny(findSpecsWithPrefix(irA, "recApply"));
+    assertTrue("budget_bounded", nSpecs >= 1 && nSpecs <= 8, f"expected 1..8 recApply$effspec$, got {nSpecs}");
+    assertEqInt("budget_fallback_exists", 1, countExactFn(irA, "recApply"));
+    let exeA = exePath(dir, "e0_budget_a");
+    let exeB = exePath(dir, "e0_budget_b");
+    assertEqInt("budget_a_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exeA, bA], None, InheritEnv).rc);
+    assertEqInt("budget_b_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exeB, bB], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_budget_a", "432", runCmd(exeA, Nil, None, InheritEnv).stdout);
+    assertEqCmdSubst("e0_budget_b", "432", runCmd(exeB, Nil, None, InheritEnv).stdout);
+
+    // 5. Hybrid L1/L3 $ev$heap$ preservation
+    let evSdr = pathJoin(dir, "e0_ev_heap.sdr");
+    let evLl = pathJoin(dir, "e0_ev_heap.ll");
+    let evExe = exePath(dir, "e0_ev_heap");
+    writeFileOrFail(
+      evSdr,
+      "use std.option.{Option, Some, None}\nuse std.eff.Yield\nuse std.str.intToStr\n\n"
+      + "effect Reader {\n    def ask1(): Int,\n    def ask2(): Int,\n}\n\n"
+      + "def runReaderHO(baseVal: Int, body: () -> Int / Reader): Int = {\n"
+      + "    let c1 = cell baseVal;\n    let c2 = cell (baseVal + 10);\n"
+      + "    match body() {\n        effect Reader.ask1() -> resume(@c1),\n        effect Reader.ask2() -> resume(@c2),\n    }\n}\n\n"
+      + "def hybridWorker(saved: Cell (Option (Resume Void Int Reader)), cbCell: Cell (() -> Int / Reader), tag: Int): Int / Reader = {\n"
+      + "    let extra = match tag { 0 -> 1, 1 -> 2, 2 -> 3, 3 -> 4, 4 -> 5, 5 -> 6, 6 -> 7, _ -> 8, };\n"
+      + "    match {\n        let a = Reader.ask1();\n        Yield.yield(a);\n        let f = @cbCell;\n        a + extra + f()\n    } {\n"
+      + "        v -> v,\n        effect Yield.yield(_), k -> { saved <- Some(k); 0 },\n    }\n}\n\n"
+      + "pub def captureSpecHeap(saved: Cell (Option (Resume Void Int Reader)), cbCell: Cell (() -> Int / Reader), baseVal: Int): Int =\n"
+      + "    runReaderHO(baseVal, () -> hybridWorker(saved, cbCell, 2))\n\n"
+      + "def clobberStack(n: Int): Int =\n    if (n <= 0) 0 else { let a = n * 3 + 1; let b = a ^ 0x5555; clobberStack(n - 1) + (b & 1) }\n\n"
+      + "def main(): Void = {\n"
+      + "    let saved: Cell (Option (Resume Void Int Reader)) = cell None;\n"
+      + "    let cbCell: Cell (() -> Int / Reader) = cell (() -> Reader.ask1() + Reader.ask2());\n"
+      + "    let _ = captureSpecHeap(saved, cbCell, 40);\n    let _ = clobberStack(200);\n"
+      + "    let res = match @saved {\n"
+      + "        Some(k) -> match resumeWith(k, ()) {\n"
+      + "            effect Reader.ask1() -> resume(999),\n            effect Reader.ask2() -> resume(999),\n        },\n"
+      + "        None -> -1,\n    };\n    printLn(intToStr(res))\n}\n"
+    );
+    assertEqInt("ev_heap_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", evLl, evSdr], None, InheritEnv).rc);
+    let evIr = readFileOrFail(evLl);
+    match findSpecsWithPrefix(evIr, "hybridWorker") {
+      Cons((_, fn), _) -> {
+        assertNotContains("ev_heap_no_stack_cls", fn, "alloca { ptr,");
+        assertTrue("ev_heap_rc_alloc_small_ge2", countSubstr(fn, "@rc_alloc_small") >= 2, "expected >= 2 @rc_alloc_small in hybridWorker$effspec$")
+      },
+      Nil -> failTest("expected hybridWorker$effspec$"),
+    };
+    assertEqInt("ev_heap_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", evExe, evSdr], None, InheritEnv).rc);
+    let evRun = runCmd(evExe, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1")]));
+    assertEqInt("ev_heap_run_rc", 0, evRun.rc);
+    assertEqCmdSubst("e0_hybrid_ev_heap_gc_verify", "133", evRun.stdout)
+  })
+}
+
+def test_e0_rec_l1_zero_alloc_zero_indirect(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("e0_rec_l1", dir -> {
+    let ll = pathJoin(dir, "e0_rec_l1.ll");
+    let r = runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, "tests/cases/migrated/wave_e0_l1_spec/e0_rec_l1_o2.sdr"], None, InheritEnv);
+    assertEqInt("e0_rec_l1_rc", 0, r.rc);
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+
+    // 6a. lintRoot18 + lintTerm18 / lintBlock18 / checkJumpArgs / listForEachLoop
+    let lr = match findExactFn(ir, "lintRoot18") { Some(b) -> b, None -> failTest("missing lintRoot18") };
+    checkZeroClsAndInd(lr, "lintRoot18", true, true, None);
+    for (nm, allowed) in [
+      ("lintTerm18", Some(["@rc_alloc_small(i64 1,", "@rc_alloc_small(i64 3,"])),
+      ("lintBlock18", None),
+      ("checkJumpArgs", None),
+    ] {
+      let specs = findSpecsWithPrefix(ir, nm);
+      assertTrue("6a_" + nm, listLenAny(specs) >= 1, "missing spec for " + nm);
+      for (_, fn) in specs { checkZeroClsAndInd(fn, nm + "$effspec$", false, true, allowed) }
+    };
+    let feSpecs = findFnsPred(ir, sym ->
+      strStartsWith(sym, "__sdr_fn_std.control.listForEachLoop_")
+      && strContains(sym, "DiagSink")
+      && strContains(sym, "$effspec$")
+    );
+    assertTrue("6a_foreach_specs", listLenAny(feSpecs) >= 1, "missing listForEachLoop DiagSink $effspec$");
+    for (_, fn) in feSpecs { checkZeroClsAndInd(fn, "listForEachLoop$effspec$", false, true, None) };
+
+    // 6b. collectWrites / queryWrites / checkWritesCTerm / anyCTermChild
+    let cw = match findExactFn(ir, "collectWrites") { Some(b) -> b, None -> failTest("missing collectWrites") };
+    checkZeroClsAndInd(cw, "collectWrites", true, false, None);
+    assertContains("6b_cw_calls_spec", cw, "checkWritesCTerm$effspec$");
+    let qw = match findExactFn(ir, "queryWrites") { Some(b) -> b, None -> failTest("missing queryWrites") };
+    checkZeroClsAndInd(qw, "queryWrites", false, false, None);
+    assertContains("6b_qw_calls_spec", qw, "checkWritesCTerm$effspec$");
+    let cwSpecs = findSpecsWithPrefix(ir, "checkWritesCTerm");
+    assertTrue("6b_cw_specs", listLenAny(cwSpecs) >= 1, "missing checkWritesCTerm$effspec$");
+    for (_, fn) in cwSpecs { checkZeroClsAndInd(fn, "checkWritesCTerm$effspec$", false, false, Some(["@rc_alloc_small(i64 1,"])) };
+    let anySpecs = findFnsPred(ir, sym ->
+      strStartsWith(sym, "__sdr_fn_anyCTermChild_CalleeWriteCheck$spec$") && strContains(sym, "$effspec$")
+    );
+    assertTrue("6b_any_specs", listLenAny(anySpecs) >= 1, "missing anyCTermChild_CalleeWriteCheck $effspec$");
+    for (_, fn) in anySpecs { checkZeroClsAndInd(fn, "anyCTermChild$effspec$", false, false, None) };
+
+    // 6c. Mutual recursion (mutA <-> mutB)
+    let rm = match findExactFn(ir, "runMutual") { Some(b) -> b, None -> failTest("missing runMutual") };
+    checkZeroClsAndInd(rm, "runMutual", true, true, None);
+    let mutA = findSpecsWithPrefix(ir, "mutA");
+    let mutB = findSpecsWithPrefix(ir, "mutB");
+    assertTrue("6c_mut_a_nonempty", listLenAny(mutA) >= 1 && listLenAny(mutA) <= 2, "expected 1..2 mutA$effspec$");
+    assertTrue("6c_mut_b_nonempty", listLenAny(mutB) >= 1 && listLenAny(mutB) <= 2, "expected 1..2 mutB$effspec$");
+    for (_, fn) in mutA { checkZeroClsAndInd(fn, "mutA$effspec$", false, true, None) };
+    for (_, fn) in mutB { checkZeroClsAndInd(fn, "mutB$effspec$", false, true, None) }
+  })
+}
+
+def test_e0_r1_r2_guards_and_adapters(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let arms48 = makeArms(48, 3);
+  let arms16 = makeArms(16, 3);
+  withTempDir("e0_r1_r2", dir -> {
+    // 7a. Local L2 budget guard
+    let s7a = pathJoin(dir, "e0_l2_budget_guard.sdr");
+    let l7a = pathJoin(dir, "e0_l2_budget_guard.ll");
+    let e7a = exePath(dir, "e0_l2_budget_guard");
+    writeFileOrFail(
+      s7a,
+      "use std.str.intToStr\neffect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+      + "def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n\n"
+      + "def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag,\n    };\n"
+      + "    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + (match localStop(n) { v -> v, effect Stop.stop() -> 7, }) + Step.step(n))\n}\n"
+      + "def zPure(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms16 + "        _ -> tag,\n    };\n"
+      + "    if (n <= 0) acc + bias else zPure(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + 1) }\n"
+      + "pub def runPure(n: Int, t: Int): Int = match zPure(n, t, 0) { effect Step.step(x) -> resume(x + 7) }\n"
+      + "def main(): Void = printLn(intToStr(runMixed(4, 1)) + \":\" + intToStr(runPure(4, 1)))\n"
+    );
+    assertEqInt("7a_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", l7a, s7a], None, InheritEnv).rc);
+    let ir7a = readFileOrFail(l7a);
+    assertEqInt("7a_no_mixed", 0, listLenAny(findSpecsWithPrefix(ir7a, "aMixed")));
+    assertCleanPureSpec(ir7a, "zPure", 1, "7a_zpure");
+    assertEqInt("7a_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", e7a, s7a], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_l2_budget_guard", "342:348", runCmd(e7a, Nil, None, InheritEnv).stdout);
+
+    // 7b. Outer fn name containing eff_op_l3
+    let s7b = pathJoin(dir, "e0_ns_marker.sdr");
+    let l7b = pathJoin(dir, "e0_ns_marker.ll");
+    let e7b = exePath(dir, "e0_ns_marker");
+    writeFileOrFail(
+      s7b,
+      "use std.str.intToStr\neffect Step { def step(x: Int): Int }\n"
+      + "def recApply(n: Int, acc: Int): Int / Step = if (n <= 0) acc else recApply(n - 1, acc + Step.step(n))\n"
+      + "pub def run_eff_op_l3_probe(n: Int, bias: Int): Int = match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }\n"
+      + "def main(): Void = printLn(intToStr(run_eff_op_l3_probe(4, 3)))\n"
+    );
+    assertEqInt("7b_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", l7b, s7b], None, InheritEnv).rc);
+    assertCleanPureSpec(readFileOrFail(l7b), "recApply", 1, "7b_ns_marker");
+    assertEqInt("7b_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", e7b, s7b], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_ns_marker", "22", runCmd(e7b, Nil, None, InheritEnv).stdout);
+
+    // 8a. Captured closure with local L2
+    let s8a = pathJoin(dir, "e0_r2_lifted.sdr");
+    let l8a = pathJoin(dir, "e0_r2_lifted.ll");
+    let e8a = exePath(dir, "e0_r2_lifted");
+    writeFileOrFail(
+      s8a,
+      "use std.str.intToStr\neffect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+      + "def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n\n"
+      + "def aMixed000(n: Int, tag: Int, acc: Int): (Int -> Int) / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) (x: Int) -> acc + bias + (match localStop(x) { v -> v, effect Stop.stop() -> 7, })\n"
+      + "    else aMixed000(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "def zPure(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms16 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else zPure(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "pub def wrapMixed(n: Int, t: Int): Int = { let finish = match aMixed000(n, t, 0) { effect Step.step(x) -> resume(x + 1) }; finish(n) }\n"
+      + "pub def zPureRun(n: Int, t: Int): Int = match zPure(n, t, 0) { effect Step.step(x) -> resume(x + 7) }\n"
+      + "def main(): Void = printLn(intToStr(wrapMixed(4, 1)) + \":\" + intToStr(zPureRun(4, 1)))\n"
+    );
+    assertEqInt("8a_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", l8a, s8a], None, InheritEnv).rc);
+    let ir8a = readFileOrFail(l8a);
+    assertEqInt("8a_no_mixed", 0, listLenAny(findSpecsWithPrefix(ir8a, "aMixed000")));
+    assertCleanPureSpec(ir8a, "zPure", 1, "8a_zpure");
+    assertEqInt("8a_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", e8a, s8a], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r2_lifted", "331:348", runCmd(e8a, Nil, None, InheritEnv).stdout);
+
+    // 8b. Legal module path review.inner.closure.eff_op_l31
+    let r2mod = pathJoin(dir, "r2mod");
+    let _ = mkdirAll(pathJoin(r2mod, "review/inner/closure"));
+    writeFileOrFail(
+      pathJoin(r2mod, "review/inner/closure/eff_op_l31.sdr"),
+      "effect Step { def step(x: Int): Int }\ndef recApply(n: Int, acc: Int): Int / Step = if (n <= 0) acc else recApply(n - 1, acc + Step.step(n))\n"
+      + "pub def runProbe(n: Int, bias: Int): Int = match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }\n"
+    );
+    writeFileOrFail(pathJoin(r2mod, "main.sdr"), "use std.str.intToStr\nuse review.inner.closure.eff_op_l31.runProbe\ndef main(): Void = printLn(intToStr(runProbe(4, 3)))\n");
+    let r2j1 = pathJoin(dir, "r2mod_j1.ll");
+    let r2j4 = pathJoin(dir, "r2mod_j4.ll");
+    let r2bin = exePath(dir, "r2mod_bin");
+    assertEqInt("8b_j1_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", r2mod, "-O2", "-e", "-o", r2j1, pathJoin(r2mod, "main.sdr")], None, OverrideEnv([("SIDRA_JOBS", "1")])).rc);
+    assertEqInt("8b_j4_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", r2mod, "-O2", "-e", "-o", r2j4, pathJoin(r2mod, "main.sdr")], None, OverrideEnv([("SIDRA_JOBS", "4")])).rc);
+    assertEqExact("8b_j1_eq_j4", readFileOrFail(r2j1), readFileOrFail(r2j4));
+    assertCleanPureSpec(readFileOrFail(r2j1), "review.inner.closure.eff_op_l31.recApply", 1, "8b_mod_marker");
+    assertEqInt("8b_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", r2mod, "--runtime", rt, "-O2", "-o", r2bin, pathJoin(r2mod, "main.sdr")], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r2_module_marker", "22", runCmd(r2bin, Nil, None, InheritEnv).stdout);
+
+    // 9a. Direct L1-over-L1 adapter & CPS adapter
+    let s9a = pathJoin(dir, "e0_r1_adapter.sdr");
+    let l9a = pathJoin(dir, "e0_r1_adapter.ll");
+    let e9a = exePath(dir, "e0_r1_adapter");
+    writeFileOrFail(
+      s9a,
+      "use std.str.intToStr\neffect Step { def step(n: Int): Int }\neffect Boost { def boost(n: Int): Int }\n"
+      + "def recStep(n: Int, acc: Int): Int / Step = if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))\n"
+      + "pub def runStep(n: Int, bias: Int): Int / Boost = match recStep(n, 0) { effect Step.step(x) -> resume(Boost.boost(x) + bias) }\n"
+      + "pub def runBoth(n: Int, bias: Int): Int = match runStep(n, bias) { effect Boost.boost(x) -> resume(x * 2) }\n"
+      + "def main(): Void = printLn(intToStr(runBoth(4, 3)))\n"
+    );
+    assertEqInt("9a_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", l9a, s9a], None, InheritEnv).rc);
+    let r9aSpecs = findSpecsWithPrefix(readFileOrFail(l9a), "recStep");
+    let foundScalar = cell false;
+    for (_, fn) in r9aSpecs {
+      if (!strContains(fnHeaderLine(fn), "{ ptr, ptr }") && countIndirectCalls(fn, false) == 0) foundScalar <- true
+    };
+    assertTrue("9a_scalarized", @foundScalar, "expected at least one fully scalarized recStep$effspec$");
+    assertEqInt("9a_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", e9a, s9a], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r1_adapter", "32", runCmd(e9a, Nil, None, InheritEnv).stdout);
+
+    let s9aCps = pathJoin(dir, "e0_r1_cps_adapter.sdr");
+    let e9aCps = exePath(dir, "e0_r1_cps_adapter");
+    writeFileOrFail(
+      s9aCps,
+      "use std.str.intToStr\neffect Step { def step(n: Int): Int }\neffect Fork { def fork(n: Int): Int }\n"
+      + "def recStep(n: Int, acc: Int): Int / Step = if (n <= 0) acc else recStep(n - 1, acc + Step.step(n))\n"
+      + "pub def runStepCps(n: Int): Int / Fork = match recStep(n, 0) { effect Step.step(x) -> resume(Fork.fork(x)) }\n"
+      + "pub def runFork(n: Int): Int = match runStepCps(n) { effect Fork.fork(x), k -> resumeWith(k, x) + 1 }\n"
+      + "def main(): Void = printLn(intToStr(runFork(2)))\n"
+    );
+    assertEqInt("9a_cps_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", e9aCps, s9aCps], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r1_cps_adapter", "5", runCmd(e9aCps, Nil, None, InheritEnv).stdout)
+  })
+}
+
+def test_e0_r1_probes_parmerge_and_opaque(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let arms48 = makeArms(48, 3);
+  let arms16 = makeArms(16, 3);
+  withTempDir("e0_r1_probes", dir -> {
+    let hdr = "use std.str.intToStr\neffect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+      + "def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n\n"
+      + "pub def finishL2(n: Int): Int = match localStop(n) { v -> v, effect Stop.stop() -> 7, }\n";
+    let zPure = "def zPure(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms16 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else zPure(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "pub def runPure(n: Int, t: Int): Int = match zPure(n, t, 0) { effect Step.step(x) -> resume(x + 7) }\n";
+
+    let probes = [
+      ("indirect", hdr + "def aMixed(n: Int, tag: Int, acc: Int, f: Int -> Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + f(n) + Step.step(n), f)\n}\n" + zPure + "pub def runMixed(n: Int, t: Int, f: Int -> Int): Int = match aMixed(n, t, 0, f) { effect Step.step(x) -> resume(x + 1) }\ndef main(): Void = printLn(intToStr(runMixed(4, 1, finishL2)) + \":\" + intToStr(runPure(4, 1)))\n"),
+      ("direct", hdr + "def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + finishL2(n) + Step.step(n))\n}\n" + zPure + "pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + 1) }\ndef main(): Void = printLn(intToStr(runMixed(4, 1)) + \":\" + intToStr(runPure(4, 1)))\n"),
+      ("chosen", hdr + "def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n" + zPure + "pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + t + (match localStop(x) { v -> v, effect Stop.stop() -> 7, })), }\ndef main(): Void = printLn(intToStr(runMixed(4, 1)) + \":\" + intToStr(runPure(4, 1)))\n"),
+    ];
+    for (name, src) in probes {
+      let sdr = pathJoin(dir, "e0_r1_" + name + ".sdr");
+      let ll = pathJoin(dir, "e0_r1_" + name + ".ll");
+      let exe = exePath(dir, "e0_r1_" + name);
+      writeFileOrFail(sdr, src);
+      assertEqInt(name + "_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, sdr], None, InheritEnv).rc);
+      let ir = readFileOrFail(ll);
+      assertEqInt(name + "_no_mixed", 0, listLenAny(findSpecsWithPrefix(ir, "aMixed")));
+      assertCleanPureSpec(ir, "zPure", 1, name + "_zpure");
+      assertEqInt(name + "_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exe, sdr], None, InheritEnv).rc);
+      assertEqCmdSubst("e0_r1_" + name, "342:348", runCmd(exe, Nil, None, InheritEnv).stdout)
+    };
+
+    // 9b-4: positive control bigPure
+    let bpSdr = pathJoin(dir, "e0_r1_big_pure.sdr");
+    let bpLl = pathJoin(dir, "e0_r1_big_pure.ll");
+    let bpExe = exePath(dir, "e0_r1_big_pure");
+    writeFileOrFail(
+      bpSdr,
+      "use std.str.intToStr\neffect Step { def step(x: Int): Int }\n"
+      + "def bigPure(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else bigPure(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "pub def runBigPure(n: Int, t: Int): Int = match bigPure(n, t, 0) { effect Step.step(x) -> resume(x + 7) }\n"
+      + "def main(): Void = printLn(intToStr(runBigPure(4, 1)))\n"
+    );
+    assertEqInt("big_pure_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", bpLl, bpSdr], None, InheritEnv).rc);
+    assertCleanPureSpec(readFileOrFail(bpLl), "bigPure", 1, "big_pure");
+    assertEqInt("big_pure_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bpExe, bpSdr], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r1_big_pure", "348", runCmd(bpExe, Nil, None, InheritEnv).stdout);
+
+    // 9c. Parallel worker lowering (66 pads)
+    let pm = pathJoin(dir, "parmerge");
+    let _ = mkdirAll(pm);
+    let padsBuf = bytesNew();
+    for (i = 0) {
+      if (i < 66) {
+        let p = if (i < 10) "0" + intToStr(i) else intToStr(i);
+        pushStr(padsBuf, f"pub def pad{p}(x: Int): Int = x + {i}\n");
+        continue(i + 1)
+      }
+    };
+    writeFileOrFail(
+      pathJoin(pm, "worker_ops.sdr"),
+      "effect Step { def step(x: Int): Int }\neffect Fork { def fork(x: Int): Int }\n"
+      + "def recApply(n: Int, acc: Int): Int / Step = if (n <= 0) acc else recApply(n - 1, acc + Step.step(n))\n"
+      + "def recFork(n: Int, acc: Int): Int / Fork = if (n <= 0) acc else recFork(n - 1, acc + Fork.fork(n))\n"
+      + "pub def runL1(n: Int, bias: Int): Int = match recApply(n, 0) { effect Step.step(x) -> resume(x + bias) }\n"
+      + "pub def runL3(n: Int): Int = match recFork(n, 0) { effect Fork.fork(x), k -> resumeWith(k, x) + 1 }\n"
+      + bytesToString(padsBuf)
+    );
+    writeFileOrFail(pathJoin(pm, "main.sdr"), "use std.str.intToStr\nuse worker_ops.{runL1, runL3, pad65}\ndef main(): Void = printLn(intToStr(runL1(4, 3)) + \":\" + intToStr(runL3(2)) + \":\" + intToStr(pad65(1)))\n");
+    let pmJ1 = pathJoin(dir, "parmerge_j1.ll");
+    let pmJ4 = pathJoin(dir, "parmerge_j4.ll");
+    let pmExe = exePath(dir, "parmerge_bin");
+    assertEqInt("pm_j1_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", pm, "-O2", "-e", "-o", pmJ1, pathJoin(pm, "main.sdr")], None, OverrideEnv([("SIDRA_JOBS", "1")])).rc);
+    assertEqInt("pm_j4_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", pm, "-O2", "-e", "-o", pmJ4, pathJoin(pm, "main.sdr")], None, OverrideEnv([("SIDRA_JOBS", "4")])).rc);
+    let pmIr = readFileOrFail(pmJ1);
+    assertEqExact("pm_j1_eq_j4", pmIr, readFileOrFail(pmJ4));
+    assertCleanPureSpec(pmIr, "worker_ops.recApply", 1, "pm_l1");
+    assertEqInt("pm_no_l3_spec", 0, listLenAny(findSpecsWithPrefix(pmIr, "worker_ops.recFork")));
+    assertEqInt("pm_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--src-root", pm, "--runtime", rt, "-O2", "-o", pmExe, pathJoin(pm, "main.sdr")], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_r1_parmerge", "22:5:66", runCmd(pmExe, Nil, None, InheritEnv).stdout);
+
+    // 9d. Opaque C FFI callback into exported L2 function
+    let oh = pathJoin(dir, "opaque_helper");
+    let _ = mkdirAll(oh);
+    writeFileOrFail(pathJoin(oh, "sidra.toml"), "name = \"opaque_helper\"\nversion = \"0.1.0\"\nentry = \"main.sdr\"\n[target.native]\nc_sources = [\"shim.c\"]\n");
+    writeFileOrFail(pathJoin(oh, "shim.c"), "#include <stdint.h>\nextern int64_t r2_finish_l2(int64_t n);\nint64_t r2_opaque(int64_t n) { return r2_finish_l2(n); }\n");
+    writeFileOrFail(
+      pathJoin(oh, "main.sdr"),
+      "use std.str.intToStr\neffect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+      + "def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n\n"
+      + "pub extern \"r2_finish_l2\" def finishL2(n: Int): Int = match localStop(n) { v -> v, effect Stop.stop() -> 7, }\n"
+      + "extern \"r2_opaque\" def opaqueHelper(n: Int): Int\n"
+      + "def aMixed(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + opaqueHelper(n) + Step.step(n))\n}\n"
+      + zPure
+      + "pub def runMixed(n: Int, t: Int): Int = match aMixed(n, t, 0) { effect Step.step(x) -> resume(x + 1) }\n"
+      + "def main(): Void = printLn(intToStr(runMixed(4, 1)) + \":\" + intToStr(runPure(4, 1)))\n"
+    );
+    let ohLl = pathJoin(dir, "e0_r2_opaque.ll");
+    let ohExe = exePath(dir, "e0_r2_opaque");
+    assertEqInt("oh_ll_rc", 0, runCmd(sidra, ["build", "--no-cache", "-O2", "-e", "-o", ohLl], Some(oh), InheritEnv).rc);
+    let ohIr = readFileOrFail(ohLl);
+    assertEqInt("oh_no_mixed", 0, listLenAny(findSpecsWithPrefix(ohIr, "aMixed")));
+    assertCleanPureSpec(ohIr, "zPure", 1, "oh_zpure");
+    assertEqInt("oh_build_rc", 0, runCmd(sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", ohExe], Some(oh), InheritEnv).rc);
+    assertEqCmdSubst("e0_r2_opaque_ffi", "342:348", runCmd(ohExe, Nil, None, InheritEnv).stdout)
+  })
+}
+
+def test_e0_ctx_reader_and_withfp_guard(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let wideFields = bytesNew();
+  let wideInit = bytesNew();
+  for (i = 0) {
+    if (i < 40) {
+      pushStr(wideFields, f"    w{i}: Int,\n");
+      if (i > 0) pushStr(wideInit, ", ");
+      pushStr(wideInit, f"w{i}: base + {i}");
+      continue(i + 1)
+    }
+  };
+  let arms44 = makeArms(44, 2);
+  let arms48 = makeArms(48, 3);
+  let arms16 = makeArms(16, 3);
+  withTempDir("e0_ctx_reader", dir -> {
+    let sdr = pathJoin(dir, "e0_ctx_reader.sdr");
+    writeFileOrFail(
+      sdr,
+      "use std.str.intToStr\nuse std.bytes.{Bytes, bytesNew, bytesPushStr, bytesLen}\n\n"
+      + "data WideCtx {\n" + bytesToString(wideFields) + "    wBuf: Bytes,\n}\n"
+      + "data FnCtx { fScale: Int, }\n"
+      + "effect EmitMod { def modCtx(): WideCtx }\neffect EmitFn { def fnCtx(): FnCtx }\n"
+      + "def withMod(m: WideCtx, body: () -> a / {EmitMod | e}): a / e = match body() { effect EmitMod.modCtx() -> resume(m) }\n"
+      + "def withFn(f: FnCtx, body: () -> a / {EmitFn | e}): a / e = match body() { effect EmitFn.fnCtx() -> resume(f) }\n"
+      + "def withCtx(m: WideCtx, f: FnCtx, body: () -> a / {EmitMod, EmitFn | e}): a / e = withMod(m, () -> withFn(f, body))\n"
+      + "def readWideSum(n: Int, acc: Int): Int / {EmitMod, EmitFn} =\n"
+      + "    if (n <= 0) acc else { let m = EmitMod.modCtx(); let f = EmitFn.fnCtx(); readWideSum(n - 1, acc + m.w0 + m.w17 + m.w39 + f.fScale) }\n"
+      + "def emitFnOnlyHelper(n: Int): Int / EmitFn = if (n <= 0) 0 else EmitFn.fnCtx().fScale + emitFnOnlyHelper(n - 1)\n"
+      + "def largePureL1Ctx(n: Int, tag: Int, acc: Int): Int / {EmitMod, EmitFn} = {\n"
+      + "    let bias = match tag {\n" + arms44 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) { let m = EmitMod.modCtx(); bytesPushStr(m.wBuf, \"ok\"); acc + bias + bytesLen(m.wBuf) }\n"
+      + "    else { let m = EmitMod.modCtx(); let f = EmitFn.fnCtx(); let sub = withCtx(m, f, () -> emitFnOnlyHelper(2)); largePureL1Ctx(n - 1, tag + 1, acc + bias + sub + m.w20) }\n}\n"
+      + "pub def runInt(base: Int, scale: Int): Int = { let m = WideCtx { " + bytesToString(wideInit) + ", wBuf: bytesNew() }; let f = FnCtx { fScale: scale }; withCtx(m, f, () -> readWideSum(3, 0) + largePureL1Ctx(3, 1, 0)) }\n"
+      + "pub def runStr(base: Int, scale: Int): String = { let m = WideCtx { " + bytesToString(wideInit) + ", wBuf: bytesNew() }; let f = FnCtx { fScale: scale }; withCtx(m, f, () -> intToStr(readWideSum(2, 0))) }\n"
+      + "def main(): Void = printLn(intToStr(runInt(1, 5)) + \":\" + runStr(2, 3))\n"
+    );
+    let j1 = pathJoin(dir, "ctx_j1.ll");
+    let j4 = pathJoin(dir, "ctx_j4.ll");
+    let exe = exePath(dir, "ctx_exe");
+    assertEqInt("ctx_j1_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", j1, sdr], None, OverrideEnv([("SIDRA_JOBS", "1")])).rc);
+    assertEqInt("ctx_j4_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", j4, sdr], None, OverrideEnv([("SIDRA_JOBS", "4")])).rc);
+    let ir = readFileOrFail(j1);
+    assertEqExact("ctx_j1_eq_j4", ir, readFileOrFail(j4));
+    assertCleanPureSpec(ir, "readWideSum", 1, "ctx_read_wide");
+    let lSpecs = findSpecsWithPrefix(ir, "largePureL1Ctx");
+    assertEqInt("ctx_large_count", 1, listLenAny(lSpecs));
+    match lSpecs {
+      Cons((_, fn), Nil) -> {
+        assertNotContains("ctx_large_no_effrec", fnHeaderLine(fn), "{ ptr, ptr }");
+        assertEqInt("ctx_large_no_ind", 0, countIndirectCalls(fn, false))
+      },
+      _ -> failTest("expected 1 largePureL1Ctx$effspec$"),
+    };
+    assertEqInt("ctx_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exe, sdr], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_ctx_reader_o2", "447:130", runCmd(exe, Nil, None, InheritEnv).stdout);
+
+    // 10c negative soundness guard: withForeignPtr with unknown callback
+    let fpSdr = pathJoin(dir, "e0_withfp_guard.sdr");
+    let fpLl = pathJoin(dir, "e0_withfp_guard.ll");
+    let fpExe = exePath(dir, "e0_withfp_guard");
+    writeFileOrFail(
+      fpSdr,
+      "use std.str.intToStr\nuse sys.ffi.{foreignAlloc, withForeign}\n"
+      + "effect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+      + "def localStop(n: Int): Int / Stop = if (n % 2 == 0) Stop.stop() else n\n"
+      + "def callFpCb(fp: ForeignPtr, cb: (local Ptr) ->[local] Int): Int = withForeign(fp, cb)\n"
+      + "def aMixedFp(n: Int, tag: Int, acc: Int, fp: ForeignPtr, cb: (local Ptr) ->[local] Int): Int / Step = {\n"
+      + "    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else aMixedFp(n - 1, tag + 1, acc + bias + callFpCb(fp, cb) + Step.step(n), fp, cb)\n}\n"
+      + "def zPure(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms16 + "        _ -> tag + 1,\n    };\n"
+      + "    if (n <= 0) acc + bias else zPure(n - 1, tag + 1, acc + bias + Step.step(n))\n}\n"
+      + "pub def runMixed(n: Int, t: Int): Int = { let fp = foreignAlloc(8); let cb = (_p: local Ptr) -> match localStop(n) { v -> v, effect Stop.stop() -> 7, }; match aMixedFp(n, t, 0, fp, cb) { effect Step.step(x) -> resume(x + 1) } }\n"
+      + "pub def runPure(n: Int, t: Int): Int = match zPure(n, t, 0) { effect Step.step(x) -> resume(x + 7) }\n"
+      + "def main(): Void = printLn(intToStr(runMixed(4, 1)) + \":\" + intToStr(runPure(4, 1)))\n"
+    );
+    assertEqInt("fp_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", fpLl, fpSdr], None, InheritEnv).rc);
+    let fpIr = readFileOrFail(fpLl);
+    assertEqInt("fp_no_mixed", 0, listLenAny(findSpecsWithPrefix(fpIr, "aMixedFp")));
+    assertEqInt("fp_one_zpure", 1, listLenAny(findSpecsWithPrefix(fpIr, "zPure")));
+    assertEqInt("fp_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", fpExe, fpSdr], None, InheritEnv).rc);
+    assertEqCmdSubst("e0_withfp_guard", "352:348", runCmd(fpExe, Nil, None, InheritEnv).stdout)
+  })
+}
+
+def test_e0_defcls_env_and_scc_l2_guards(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let arms48 = makeArms(48, 3);
+  let arms46 = makeArms(46, 3);
+  withTempDir("e0_defcls_scc", dir -> {
+    // 10d. Deferred closure capture-env visited-key tests
+    let a = "wrapper(n, x -> x + n)";
+    let b = "wrapper(n, f)";
+    let cases = [
+      ("direct", "", "    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> cb(Step.step(n));\n    g() + g() + a", "400", "396", "472", "472"),
+      ("invoke_fwd", "def invoke(n: Int, body: () -> Int / Step): Int / Step = if (n > 0) body() + body() else body()", "    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> cb(Step.step(n));\n    invoke(n, g) + a", "400", "396", "472", "472"),
+      ("with_foreign", "", "    let fp = foreignAlloc(8);\n    let a = match n { 0 -> (n + 0) * (n + 3), _ -> 7 };\n    let g = () -> withForeign(fp, _p -> cb(n)) + Step.step(n);\n    g() + g() + a", "420", "416", "512", "512"),
+    ];
+    for (tag, extra, wbody, vA, vB, vAB, vBA) in cases {
+      let variants = [("A", a, 1, vA), ("B", b, 0, vB), ("AB", a + " + " + b, 0, vAB), ("BA", b + " + " + a, 0, vBA)];
+      for (label, calls, expSpecs, expVal) in variants {
+        let sdr = pathJoin(dir, tag + "_" + label + ".sdr");
+        let ll = pathJoin(dir, tag + "_" + label + ".ll");
+        let exe = exePath(dir, tag + "_" + label);
+        writeFileOrFail(
+          sdr,
+          "use std.str.intToStr\nuse sys.ffi.{foreignAlloc, withForeign}\n"
+          + "effect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+          + "def localStop(n: Int): Int / Stop = if (n < 0) localStop(n + 1) else if (n % 2 == 0) Stop.stop() else n\n"
+          + "pub def finishL2(n: Int): Int = match localStop(n) { v -> v, effect Stop.stop() -> 7, }\n"
+          + extra + "\n"
+          + "def wrapper(n: Int, cb: Int -> Int): Int / Step = {\n" + wbody + "\n}\n"
+          + "def aMixed(n: Int, tag: Int, acc: Int, f: Int -> Int): Int / Step = {\n    let bias = match tag {\n" + arms48 + "        _ -> tag + 1,\n    };\n"
+          + "    if (n <= 0) acc + bias else aMixed(n - 1, tag + 1, acc + bias + " + calls + " + Step.step(n), f)\n}\n"
+          + "pub def runMixed(n: Int, t: Int, f: Int -> Int): Int = match aMixed(n, t, 0, f) { effect Step.step(x) -> resume(x + 1) }\n"
+          + "def main(): Void = printLn(intToStr(runMixed(4, 1, finishL2)))\n"
+        );
+        let id = tag + "_" + label;
+        assertEqInt(id + "_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, sdr], None, InheritEnv).rc);
+        assertEqInt(id + "_specs", expSpecs, listLenAny(findSpecsWithPrefix(readFileOrFail(ll), "aMixed")));
+        assertEqInt(id + "_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exe, sdr], None, InheritEnv).rc);
+        assertEqCmdSubst(id + "_out", expVal, runCmd(exe, Nil, None, InheritEnv).stdout)
+      }
+    };
+
+    // 10e. SCC closed cache guard
+    let sccCases = [
+      ("l2_A", "finishL2(n)", "bigA(n, t, 0)", 0, 0, "352"),
+      ("l2_B", "finishL2(n)", "bigB(n, t, 0)", 0, 0, "352"),
+      ("l2_AB", "finishL2(n)", "bigA(n, t, 0) + bigB(n, t, 0)", 0, 0, "704"),
+      ("l2_BA", "finishL2(n)", "bigB(n, t, 0) + bigA(n, t, 0)", 0, 0, "704"),
+      ("pure_AB", "7", "bigA(n, t, 0) + bigB(n, t, 0)", 1, 1, "704"),
+    ];
+    for (tag, leafExpr, bodyExpr, expA, expB, expOut) in sccCases {
+      let sdr = pathJoin(dir, "scc_" + tag + ".sdr");
+      let ll = pathJoin(dir, "scc_" + tag + ".ll");
+      let exe = exePath(dir, "scc_" + tag);
+      writeFileOrFail(
+        sdr,
+        "use std.str.intToStr\neffect Step { def step(x: Int): Int }\neffect Stop { def stop(): Never }\n"
+        + "def localStop(n: Int): Int / Stop = if (n < 0) localStop(n + 1) else if (n % 2 == 0) Stop.stop() else n\n"
+        + "pub def finishL2(n: Int): Int = match localStop(n) { v -> v, effect Stop.stop() -> 7, }\n"
+        + "def cycleA(n: Int): Int = if (n > 0) cycleB(n - 1) else " + leafExpr + "\n"
+        + "def cycleB(n: Int): Int = if (n > 0) cycleA(n - 1) else 0\n"
+        + "def bigA(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms46 + "        _ -> tag + 1,\n    };\n"
+        + "    if (n <= 0) acc + bias else bigA(n - 1, tag + 1, acc + bias + cycleA(2) + Step.step(n))\n}\n"
+        + "def bigB(n: Int, tag: Int, acc: Int): Int / Step = {\n    let bias = match tag {\n" + arms46 + "        _ -> tag + 1,\n    };\n"
+        + "    if (n <= 0) acc + bias else bigB(n - 1, tag + 1, acc + bias + cycleB(3) + Step.step(n))\n}\n"
+        + "pub def runEntry(n: Int, t: Int): Int = match (" + bodyExpr + ") { effect Step.step(x) -> resume(x + 1) }\n"
+        + "def main(): Void = printLn(intToStr(runEntry(4, 1)))\n"
+      );
+      assertEqInt("scc_" + tag + "_ll_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", ll, sdr], None, InheritEnv).rc);
+      let ir = readFileOrFail(ll);
+      assertEqInt("scc_" + tag + "_bigA", expA, listLenAny(findSpecsWithPrefix(ir, "bigA")));
+      assertEqInt("scc_" + tag + "_bigB", expB, listLenAny(findSpecsWithPrefix(ir, "bigB")));
+      assertEqInt("scc_" + tag + "_build_rc", 0, runCmd(sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", exe, sdr], None, InheritEnv).rc);
+      assertEqCmdSubst("scc_" + tag + "_out", expOut, runCmd(exe, Nil, None, InheritEnv).stdout)
+    }
+  })
+}

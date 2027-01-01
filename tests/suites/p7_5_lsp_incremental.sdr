@@ -1,0 +1,1321 @@
+// Migrated from tests/p7_5_lsp_incremental.sh (Wave 5F).
+// P7.5: End-to-end tests for LSP in-memory incremental frontend, PkgSpec cache invalidation,
+// burst didChange coalescing, red-light nav degradation, and multi-diagnostic publishing.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{Value, VNull}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesToString}
+use std.list.{listRev, listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr, strContains, strStartsWith, strSplitChar, parseInt, isDigitByte}
+use sys.fs.{mkdirAll, chmod, removeFile, readFile}
+use sys.proc.{InheritEnv, OverrideEnv, pipeWrite}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr}
+use suites.harness.{
+  TestFail, failTest, LspSession, resolveSidraBin, findTool, fileUriOf,
+  withTempDir, writeFileOrFail, runCmd, withLspSessionExpectExit, lspEncodeFrame, lspSend, lspReadFrame,
+  findSubstr, assertEqInt, assertEqExact, assertTrue, assertContains, assertNotContains,
+}
+
+def pushStr(b: Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def jsonEscape(s: String): String = {
+  let b = bytesNew();
+  bytesPushByte(b, 34);
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) { bytesPushByte(b, 92); bytesPushByte(b, 34) }
+      else if (c == 92) { bytesPushByte(b, 92); bytesPushByte(b, 92) }
+      else if (c == 10) { bytesPushByte(b, 92); bytesPushByte(b, 110) }
+      else if (c == 13) { bytesPushByte(b, 92); bytesPushByte(b, 114) }
+      else if (c == 9) { bytesPushByte(b, 92); bytesPushByte(b, 116) }
+      else if (c < 32) {
+        let hex = "0123456789abcdef";
+        pushStr(b, "\\u00");
+        bytesPushByte(b, strByteAt(hex, (c >>> 4) & 0xF));
+        bytesPushByte(b, strByteAt(hex, c & 0xF))
+      } else bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  bytesPushByte(b, 34);
+  bytesToString(b)
+}
+
+def parseJsonOrFail(label: String, raw: String): Value / TestFail =
+  match parseJson(raw) {
+    Ok(v) -> v,
+    Err(e) -> failTest(f"FAIL [{label}]: invalid JSON ({e}): {raw}"),
+  }
+
+def isJsonNull(v: Value): Bool = match v { VNull -> true, _ -> false }
+
+def listLenAny(xs: List a): Int =
+  for (cur = xs, n = 0) {
+    match cur { Nil -> n, Cons(_, rest) -> continue(rest, n + 1) }
+  }
+
+def lspReq(
+  sess: LspSession,
+  nextId: Cell Int,
+  notifs: Cell (List String),
+  method: String,
+  paramsJson: Option String
+): Value / TestFail = {
+  let rid = @nextId;
+  nextId <- rid + 1;
+  let paramsPart = match paramsJson {
+    Some(p) -> ",\"params\":" + p,
+    None -> "",
+  };
+  lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":" + intToStr(rid) + ",\"method\":" + jsonEscape(method) + paramsPart + "}");
+  lspWaitRespVal(sess, notifs, rid)
+}
+
+def lspWaitRespVal(sess: LspSession, notifs: Cell (List String), rid: Int): Value / TestFail =
+  for (step = 0) {
+    if (step > 500) failTest(f"lspWaitRespVal: exceeded 500 frames waiting for id {rid}");
+    match lspReadFrame(sess.pout) {
+      Err(e) -> failTest("lspWaitRespVal read failed: " + e),
+      Ok(body) -> {
+        let v = parseJsonOrFail("lsp_frame", body);
+        match jsonObjGet(v, "id") {
+          Some(idVal) -> match jsonAsInt(idVal) {
+            Some(k) if (k == rid) -> v,
+            _ -> continue(step + 1),
+          },
+          None -> {
+            notifs <- listAppend(@notifs, [body]);
+            continue(step + 1)
+          },
+        }
+      },
+    }
+  }
+
+def lspNotifyRaw(sess: LspSession, method: String, paramsJson: Option String): Void / TestFail = {
+  let paramsPart = match paramsJson {
+    Some(p) -> ",\"params\":" + p,
+    None -> "",
+  };
+  lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":" + jsonEscape(method) + paramsPart + "}")
+}
+
+def filterNotDiagNotifs(xs: List String): List String = match xs {
+  Nil -> Nil,
+  Cons(body, rest) -> {
+    let keep = match parseJson(body) {
+      Ok(v) -> match jsonObjGet(v, "method") {
+        Some(mv) -> match jsonAsStr(mv) { Some("textDocument/publishDiagnostics") -> false, _ -> true },
+        None -> true,
+      },
+      Err(_) -> true,
+    };
+    if (keep) Cons(body, filterNotDiagNotifs(rest)) else filterNotDiagNotifs(rest)
+  },
+}
+
+def lspSync(sess: LspSession, nextId: Cell Int, notifs: Cell (List String)): Void / TestFail = {
+  let _ = lspReq(sess, nextId, notifs, "workspace/symbol", Some("{\"query\":\"__sync__\"}"));
+  ()
+}
+
+def lspSyncClear(sess: LspSession, nextId: Cell Int, notifs: Cell (List String)): Void / TestFail = {
+  lspSync(sess, nextId, notifs);
+  notifs <- Nil
+}
+
+def lspNotify(
+  sess: LspSession,
+  nextId: Cell Int,
+  notifs: Cell (List String),
+  method: String,
+  paramsJson: Option String
+): Void / TestFail = {
+  if (method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/didClose") {
+    lspSync(sess, nextId, notifs);
+    notifs <- filterNotDiagNotifs(@notifs)
+  };
+  lspNotifyRaw(sess, method, paramsJson)
+}
+
+def lspSendBurst(sess: LspSession, msgs: List String): Void / TestFail = {
+  let b = bytesNew();
+  for m in msgs {
+    pushStr(b, lspEncodeFrame(m))
+  };
+  match pipeWrite(sess.pin, bytesToString(b)) {
+    Ok(()) -> (),
+    Err(e) -> failTest("lspSendBurst pipeWrite failed: " + e),
+  }
+}
+
+def extractDiagIfUri(raw: String, wantUri: String): Option (List Value) =
+  match parseJson(raw) {
+    Ok(v) -> match jsonObjGet(v, "method") {
+      Some(mv) -> match jsonAsStr(mv) {
+        Some("textDocument/publishDiagnostics") -> match jsonObjGet(v, "params") {
+          Some(p) -> match jsonObjGet(p, "uri") {
+            Some(uv) -> match jsonAsStr(uv) {
+              Some(u) if (u == wantUri) -> match jsonObjGet(p, "diagnostics") {
+                Some(dv) -> jsonAsArr(dv),
+                None -> None,
+              },
+              _ -> None,
+            },
+            None -> None,
+          },
+          None -> None,
+        },
+        _ -> None,
+      },
+      None -> None,
+    },
+    Err(_) -> None,
+  }
+
+def popDiagFromList(xs: List String, wantUri: String): (Option (List Value), List String) = match xs {
+  Nil -> (None, Nil),
+  Cons(h, rest) -> match extractDiagIfUri(h, wantUri) {
+    Some(ds) -> (Some(ds), rest),
+    None -> {
+      let (found, rem) = popDiagFromList(rest, wantUri);
+      (found, Cons(h, rem))
+    },
+  },
+}
+
+def lspWaitDiagFor(sess: LspSession, notifs: Cell (List String), wantUri: String): List Value / TestFail = {
+  let (hit, rem) = popDiagFromList(@notifs, wantUri);
+  match hit {
+    Some(ds) -> {
+      notifs <- rem;
+      ds
+    },
+    None -> for (step = 0) {
+      if (step > 500) failTest("lspWaitDiagFor: exceeded 500 frames waiting for " + wantUri);
+      match lspReadFrame(sess.pout) {
+        Err(e) -> failTest("lspWaitDiagFor read failed for " + wantUri + ": " + e),
+        Ok(body) -> match extractDiagIfUri(body, wantUri) {
+          Some(ds) -> ds,
+          None -> {
+            notifs <- listAppend(@notifs, [body]);
+            continue(step + 1)
+          },
+        },
+      }
+    },
+  }
+}
+
+def lspDiagsFor(notifs: Cell (List String), wantUri: String): List (List Value) = {
+  let outRev: Cell (List (List Value)) = cell Nil;
+  for raw in @notifs {
+    match extractDiagIfUri(raw, wantUri) {
+      Some(ds) -> outRev <- Cons(ds, @outRev),
+      None -> (),
+    }
+  };
+  listRev(@outRev)
+}
+
+def diagSeverity(d: Value): Int = match jsonObjGet(d, "severity") {
+  Some(v) -> match jsonAsInt(v) { Some(n) -> n, None -> -1 },
+  None -> -1,
+}
+
+def diagCode(d: Value): String = match jsonObjGet(d, "code") {
+  Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" },
+  None -> "",
+}
+
+def diagMsg(d: Value): String = match jsonObjGet(d, "message") {
+  Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" },
+  None -> "",
+}
+
+def diagStartLine(d: Value): Int = match jsonObjGet(d, "range") {
+  Some(r) -> match jsonObjGet(r, "start") {
+    Some(st) -> match jsonObjGet(st, "line") {
+      Some(lv) -> match jsonAsInt(lv) { Some(n) -> n, None -> -1 },
+      None -> -1,
+    },
+    None -> -1,
+  },
+  None -> -1,
+}
+
+def respHoverText(resp: Value): Option String = match jsonObjGet(resp, "result") {
+  Some(r) -> match jsonObjGet(r, "contents") {
+    Some(c) -> match jsonObjGet(c, "value") {
+      Some(vv) -> jsonAsStr(vv),
+      None -> None,
+    },
+    None -> None,
+  },
+  None -> None,
+}
+
+def respDefUri(resp: Value): Option String = match jsonObjGet(resp, "result") {
+  Some(r) -> match jsonObjGet(r, "uri") {
+    Some(uv) -> jsonAsStr(uv),
+    None -> None,
+  },
+  None -> None,
+}
+
+def respDefStartLine(resp: Value): Int = match jsonObjGet(resp, "result") {
+  Some(r) -> match jsonObjGet(r, "range") {
+    Some(rg) -> match jsonObjGet(rg, "start") {
+      Some(st) -> match jsonObjGet(st, "line") {
+        Some(lv) -> match jsonAsInt(lv) { Some(n) -> n, None -> -1 },
+        None -> -1,
+      },
+      None -> -1,
+    },
+    None -> -1,
+  },
+  None -> -1,
+}
+
+def hasDiagSeverity(ds: List Value, want: Int): Bool = match ds {
+  Nil -> false,
+  Cons(d, rest) -> if (diagSeverity(d) == want) true else hasDiagSeverity(rest, want),
+}
+
+def hasDiagLine(ds: List Value, want: Int): Bool = match ds {
+  Nil -> false,
+  Cons(d, rest) -> if (diagStartLine(d) == want) true else hasDiagLine(rest, want),
+}
+
+def allDiagsSeverity(ds: List Value, want: Int): Bool = match ds {
+  Nil -> true,
+  Cons(d, rest) -> if (diagSeverity(d) == want) allDiagsSeverity(rest, want) else false,
+}
+
+def anyDiagMsgContains(ds: List Value, needle: String): Bool = match ds {
+  Nil -> false,
+  Cons(d, rest) -> if (strContains(diagMsg(d), needle)) true else anyDiagMsgContains(rest, needle),
+}
+
+def didOpenParams(uri: String, version: Int, text: String): String =
+  "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"languageId\":\"sidra\",\"version\":" + intToStr(version) + ",\"text\":" + jsonEscape(text) + "}}"
+
+def didChangeParams(uri: String, version: Int, text: String): String =
+  "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"version\":" + intToStr(version) + "},\"contentChanges\":[{\"text\":" + jsonEscape(text) + "}]}"
+
+def didChangeMsg(uri: String, version: Int, text: String): String =
+  "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":" + didChangeParams(uri, version, text) + "}"
+
+def posParams(uri: String, line: Int, col: Int): String =
+  "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":{\"line\":" + intToStr(line) + ",\"character\":" + intToStr(col) + "}}"
+
+def runCliCheckJson(sidra: String, cwd: String, entry: Option String, srcRoot: Option String): Value / TestFail = {
+  let args0 = ["check", "--no-cache", "--json"];
+  let args1 = match srcRoot { Some(sr) -> listAppend(args0, ["--src-root", sr]), None -> args0 };
+  let args2 = match entry { Some(e) -> listAppend(args1, [e]), None -> args1 };
+  let r = runCmd(sidra, args2, Some(cwd), InheritEnv);
+  parseJsonOrFail("cli_check_json", r.stdout)
+}
+
+def extractSyntaxLine(errText: String): Int / TestFail = {
+  let idx = findSubstr(errText, ": error[syntax]");
+  let idx2 = if (idx >= 0) idx else findSubstr(errText, ":error[syntax]");
+  if (idx2 < 0) failTest("missing ': error[syntax]' in CLI error: " + errText);
+  // Walk backward across :col and :line
+  let colColon = for (i = idx2 - 1) {
+    if (i < 0) -1
+    else if (strByteAt(errText, i) == 58) i
+    else continue(i - 1)
+  };
+  if (colColon <= 0) failTest("missing column colon before error[syntax]: " + errText);
+  let lineColon = for (i = colColon - 1) {
+    if (i < 0) -1
+    else if (strByteAt(errText, i) == 58) i
+    else continue(i - 1)
+  };
+  let lineStr = strSlice(errText, lineColon + 1, colColon);
+  match parseInt(lineStr) {
+    Ok(n) -> n,
+    Err(_) -> failTest("failed to parse syntax error line '" + lineStr + "' from: " + errText),
+  }
+}
+
+def tryMakeSymlink(target: String, linkPath: String): Bool / TestFail =
+  if (isWinHost()) false
+  else match findTool("ln") {
+    None -> false,
+    Some(lnBin) -> runCmd(lnBin, ["-s", target, linkPath], None, InheritEnv).rc == 0,
+  }
+
+def nthLine(text: String, wantIdx: Int): String = {
+  let lines = strSplitChar(text, '\n');
+  for (cur = lines, i = 0) {
+    match cur {
+      Nil -> "",
+      Cons(h, rest) -> if (i == wantIdx) h else continue(rest, i + 1),
+    }
+  }
+}
+
+def toPosixSlash(p: String): String = {
+  let b = bytesNew();
+  let n = strLen(p);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(p, i);
+      bytesPushByte(b, if (c == 92) 47 else c);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def test_p75_lsp_incremental(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p75_lsp", root -> {
+    let proj = pathJoin(root, "multi_proj");
+    let projSrc = pathJoin(proj, "src");
+    let _ = mkdirAll(projSrc);
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "name = \"multi_proj\"\nversion = \"0.1.0\"\n");
+
+    let coreP = pathJoin(projSrc, "core.sdr");
+    let midP = pathJoin(projSrc, "mid.sdr");
+    let appP = pathJoin(projSrc, "app.sdr");
+    let unrelP = pathJoin(projSrc, "unrelated.sdr");
+
+    let coreV1 = "/// Compute incremented integer.\npub def calc(x: Int): Int = x + 1\n";
+    let midV1 = "use core.calc\npub def relay(x: Int) = calc(x)\n";
+    let appV1 = "use mid.relay\nuse core.calc\n/// Helper doc.\npub def helperFn(n: Int): Int = calc(n)\npub def main(): Int = relay(10) + helperFn(2)\n";
+    let unrelV1 = "pub def standalone(): Int = 99\n";
+
+    writeFileOrFail(coreP, coreV1);
+    writeFileOrFail(midP, midV1);
+    writeFileOrFail(appP, appV1);
+    writeFileOrFail(unrelP, unrelV1);
+
+    let coreU = fileUriOf(coreP);
+    let midU = fileUriOf(midP);
+    let appU = fileUriOf(appP);
+    let unrelU = fileUriOf(unrelP);
+
+    withLspSessionExpectExit(sidra, proj, 15000, sess -> {
+      let nextId = cell 1;
+      let notifs: Cell (List String) = cell Nil;
+
+      let initResp = lspReq(sess, nextId, notifs, "initialize", Some("{\"rootUri\":" + jsonEscape(fileUriOf(proj)) + "}"));
+      let srvName = match jsonObjGet(initResp, "result") {
+        Some(r) -> match jsonObjGet(r, "serverInfo") {
+          Some(si) -> match jsonObjGet(si, "name") { Some(nv) -> match jsonAsStr(nv) { Some(s) -> s, None -> "" }, None -> "" },
+          None -> "",
+        },
+        None -> "",
+      };
+      assertEqExact("init_server_name", "sidra-lsp", srvName);
+      lspNotifyRaw(sess, "initialized", Some("{}"));
+
+      for (u, txt) in [(coreU, coreV1), (midU, midV1), (appU, appV1), (unrelU, unrelV1)] {
+        lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(u, 1, txt)));
+        assertEqInt("open_clean", 0, listLenAny(lspWaitDiagFor(sess, notifs, u)))
+      };
+
+      // 1a. Safe body-only didChange in core.sdr
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 2, "/// Compute incremented integer.\npub def calc(x: Int): Int = x + 2\n")));
+      assertEqInt("1a_core", 0, listLenAny(lspWaitDiagFor(sess, notifs, coreU)));
+      assertEqInt("1a_mid", 0, listLenAny(lspWaitDiagFor(sess, notifs, midU)));
+      assertEqInt("1a_app", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+      lspSync(sess, nextId, notifs);
+      assertEqInt("1a_unrel_untouched", 0, listLenAny(lspDiagsFor(notifs, unrelU)));
+
+      // 1b. Red-light syntax error in core.sdr -> parity with CLI
+      lspSyncClear(sess, nextId, notifs);
+      let coreSyn = "pub def calc(x: Int): Int = (\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 3, coreSyn)));
+      let dSyn = lspWaitDiagFor(sess, notifs, coreU);
+      assertEqInt("1b_syn_len", 1, listLenAny(dSyn));
+      match dSyn {
+        Cons(d0, _) -> {
+          assertEqInt("1b_syn_sev", 1, diagSeverity(d0));
+          assertEqExact("1b_syn_code", "syntax", diagCode(d0));
+          assertEqInt("1b_app_empty", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+          writeFileOrFail(coreP, coreSyn);
+          let cliSyn = runCliCheckJson(sidra, proj, Some(coreP), None);
+          let cliOk = match jsonObjGet(cliSyn, "ok") { Some(v) -> match jsonAsBool(v) { Some(b) -> b, None -> true }, None -> true };
+          let cliErr = match jsonObjGet(cliSyn, "error") { Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" }, None -> "" };
+          assertTrue("1b_cli_not_ok", !cliOk && strContains(cliErr, "syntax"), "expected CLI syntax error: " + cliErr);
+          assertEqInt("1b_cli_line_parity", extractSyntaxLine(cliErr), diagStartLine(d0) + 1);
+          writeFileOrFail(coreP, coreV1)
+        },
+        Nil -> failTest("1b_syn empty"),
+      };
+
+      // 1c. Red-light type error + warning in same file
+      lspSyncClear(sess, nextId, notifs);
+      let coreErrWarn = "data LegacyBox { MkLegacyBox(Int) }\npub def calc(x: Int): Int = \"not_int\"\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 4, coreErrWarn)));
+      let dEw = lspWaitDiagFor(sess, notifs, coreU);
+      assertTrue("1c_err_and_warn", hasDiagSeverity(dEw, 1) && hasDiagSeverity(dEw, 2), "expected both severity 1 and 2");
+      let hasLine1Err = cell false;
+      for d in dEw {
+        if (diagSeverity(d) == 1 && diagStartLine(d) == 1) hasLine1Err <- true
+      };
+      assertTrue("1c_line1_err", @hasLine1Err, "expected error on line 1");
+
+      // Restore core_v1 -> clears all errors & warnings
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 5, coreV1)));
+      assertEqInt("1c_rest_core", 0, listLenAny(lspWaitDiagFor(sess, notifs, coreU)));
+      assertEqInt("1c_rest_mid", 0, listLenAny(lspWaitDiagFor(sess, notifs, midU)));
+      assertEqInt("1c_rest_app", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+
+      // 1d. Cross-module interface change -> BFS cascade breaks app.sdr
+      lspSyncClear(sess, nextId, notifs);
+      let coreIfaceChg = "/// Compute string.\npub def calc(x: Int): String = \"bad\"\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 6, coreIfaceChg)));
+      assertEqInt("1d_core", 0, listLenAny(lspWaitDiagFor(sess, notifs, coreU)));
+      assertEqInt("1d_mid", 0, listLenAny(lspWaitDiagFor(sess, notifs, midU)));
+      let appErr = lspWaitDiagFor(sess, notifs, appU);
+      assertTrue("1d_app_err", listLenAny(appErr) >= 1 && allDiagsSeverity(appErr, 1) && anyDiagMsgContains(appErr, "String"), "expected String type error in app.sdr");
+      writeFileOrFail(coreP, coreIfaceChg);
+      let cliAppErr = runCliCheckJson(sidra, proj, Some(appP), Some(projSrc));
+      let cliAppOk = match jsonObjGet(cliAppErr, "ok") { Some(v) -> match jsonAsBool(v) { Some(b) -> b, None -> true }, None -> true };
+      let cliAppErrTxt = match jsonObjGet(cliAppErr, "error") { Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" }, None -> "" };
+      assertTrue("1d_cli_app_err", !cliAppOk && strContains(cliAppErrTxt, "error[type]"), "expected CLI error[type]: " + cliAppErrTxt);
+      writeFileOrFail(coreP, coreV1);
+
+      // 1e. Recover core.sdr
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(coreU, 7, coreV1)));
+      assertEqInt("1e_core", 0, listLenAny(lspWaitDiagFor(sess, notifs, coreU)));
+      assertEqInt("1e_mid", 0, listLenAny(lspWaitDiagFor(sess, notifs, midU)));
+      assertEqInt("1e_app", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+
+      // 2a. Cross-module definition & hover
+      lspSyncClear(sess, nextId, notifs);
+      let appV2 = "use mid.relay\nuse core.calc\n/// Helper doc.\npub def helperFn(n: Int): Int = calc(n + 1)\npub def main(): Int = relay(10) + helperFn(2)\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(appU, 2, appV2)));
+      assertEqInt("2a_app_clean", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+      let defCross = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(appU, 3, 33)));
+      assertTrue("2a_def_cross", respDefUri(defCross) == Some(coreU), "expected cross-module def to core.sdr");
+      let hovCross = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(appU, 3, 33)));
+      match respHoverText(hovCross) {
+        Some(t) -> assertContains("2a_hov_doc", t, "Compute incremented integer"),
+        None -> failTest("2a_hov missing hover text"),
+      };
+
+      // 2b. Red-light graceful degradation + fix with shifted lines
+      lspSyncClear(sess, nextId, notifs);
+      let appRed = "use mid.relay\nuse core.calc\npub def helperFn(n: Int): Int = \"broken\"\npub def main(): Int = relay(10) + helperFn(2)\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(appU, 3, appRed)));
+      assertTrue("2b_app_red", listLenAny(lspWaitDiagFor(sess, notifs, appU)) >= 1, "expected red diag on app.sdr");
+      let hovRed = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(appU, 3, 35)));
+      assertTrue("2b_hov_red_has_result", match jsonObjGet(hovRed, "result") { Some(_) -> true, None -> false }, "missing result on red hover");
+      let defRed = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(appU, 3, 35)));
+      assertTrue("2b_def_red_has_result", match jsonObjGet(defRed, "result") { Some(_) -> true, None -> false }, "missing result on red def");
+      let compRed = lspReq(sess, nextId, notifs, "textDocument/completion", Some(posParams(appU, 3, 24)));
+      let compOk = match jsonObjGet(compRed, "result") {
+        Some(r) -> match jsonObjGet(r, "items") { Some(_) -> true, None -> false },
+        None -> false,
+      };
+      assertTrue("2b_comp_red_items", compOk, "missing result.items on red completion");
+
+      lspSyncClear(sess, nextId, notifs);
+      let appV3 = "use mid.relay\nuse core.calc\n\n// shifted down 2 lines with new signature\npub def helperFn(n: Int, bonus: Int): Int = calc(n) + bonus\npub def main(): Int = relay(10) + helperFn(2, 3)\n";
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(appU, 4, appV3)));
+      assertEqInt("2b_app_fixed", 0, listLenAny(lspWaitDiagFor(sess, notifs, appU)));
+      let hovFixed = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(appU, 5, 35)));
+      match respHoverText(hovFixed) {
+        Some(t) -> assertContains("2b_hov_sig", t, "(Int, Int) -> Int"),
+        None -> failTest("2b_hov_fixed missing hover text"),
+      };
+      let defFixed = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(appU, 5, 35)));
+      assertEqInt("2b_def_line", 4, respDefStartLine(defFixed));
+
+      // 3. Modifying sidra.toml invalidates PkgSpec cache
+      let extDep = pathJoin(root, "extra_dep");
+      let _ = mkdirAll(pathJoin(extDep, "src"));
+      writeFileOrFail(pathJoin(extDep, "sidra.toml"), "name = \"extra_dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(extDep, "src/extra_dep.sdr"), "pub def magic(): Int = 777\n");
+      let pkgProj = pathJoin(root, "pkg_inv_proj");
+      let _ = mkdirAll(pathJoin(pkgProj, "src"));
+      let tomlP = pathJoin(pkgProj, "sidra.toml");
+      writeFileOrFail(tomlP, "name = \"pkg_inv_proj\"\nversion = \"0.1.0\"\n");
+      let mainP = pathJoin(pkgProj, "src/main.sdr");
+      let mainSrc = "use extra_dep.magic\ndef main(): Int = magic()\n";
+      writeFileOrFail(mainP, mainSrc);
+      let mainU = fileUriOf(mainP);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(mainU, 1, mainSrc)));
+      let dMiss = lspWaitDiagFor(sess, notifs, mainU);
+      assertTrue("3_miss_extra_dep", listLenAny(dMiss) == 1 && anyDiagMsgContains(dMiss, "extra_dep"), "expected missing extra_dep");
+      writeFileOrFail(tomlP, "name = \"pkg_inv_proj\"\nversion = \"0.1.0\"\n\n[deps]\nextra_dep = { path = \"" + toPosixSlash(extDep) + "\" }\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(mainU, 2, mainSrc + "// touched\n")));
+      assertEqInt("3_toml_invalidation", 0, listLenAny(lspWaitDiagFor(sess, notifs, mainU)));
+
+      // 4. Burst coalescing: 5 consecutive didChanges coalesce to 1 check
+      let burstDir = pathJoin(root, "burst_proj");
+      let _ = mkdirAll(burstDir);
+      let burstP = pathJoin(burstDir, "burst.sdr");
+      let burstInit = "pub def f(x: Int): Int = x\n";
+      writeFileOrFail(burstP, burstInit);
+      let burstU = fileUriOf(burstP);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(burstU, 1, burstInit)));
+      assertEqInt("4_open_clean", 0, listLenAny(lspWaitDiagFor(sess, notifs, burstU)));
+
+      lspSyncClear(sess, nextId, notifs);
+      lspSendBurst(sess, [
+        didChangeMsg(burstU, 2, "pub def f(x: Int): Int = \"e2\"\n"),
+        didChangeMsg(burstU, 3, "pub def f(x: Int): Int = \"e3\"\n"),
+        didChangeMsg(burstU, 4, "pub def f(x: Int): Int = \"e4\"\n"),
+        didChangeMsg(burstU, 5, "pub def f(x: Int): Int = \"e5\"\n"),
+        didChangeMsg(burstU, 6, "\n\n\npub def f(x: Int): Int = \"final_e6\"\n"),
+      ]);
+      let finalD = lspWaitDiagFor(sess, notifs, burstU);
+      lspSync(sess, nextId, notifs);
+      assertEqInt("4a_coalesced_count", 0, listLenAny(lspDiagsFor(notifs, burstU)));
+      assertTrue("4a_v6_line3", listLenAny(finalD) == 1 && hasDiagLine(finalD, 3), "expected v6 line 3 error");
+
+      // 4b. Burst didChanges + immediate hover in same write
+      lspSyncClear(sess, nextId, notifs);
+      let hoverId = @nextId;
+      nextId <- hoverId + 1;
+      lspSendBurst(sess, [
+        didChangeMsg(burstU, 7, "pub def f(x: Int): Int = \"e7\"\n"),
+        didChangeMsg(burstU, 8, "pub def f(x: Int): String = \"ok8\"\n"),
+        "{\"jsonrpc\":\"2.0\",\"id\":" + intToStr(hoverId) + ",\"method\":\"textDocument/hover\",\"params\":" + posParams(burstU, 0, 8) + "}",
+      ]);
+      let hovBurst = lspWaitRespVal(sess, notifs, hoverId);
+      match respHoverText(hovBurst) {
+        Some(t) -> assertContains("4b_hover_sig", t, "(Int) -> String"),
+        None -> failTest("4b_hover missing"),
+      };
+      assertEqInt("4b_diag_clean", 0, listLenAny(lspWaitDiagFor(sess, notifs, burstU)));
+
+      // 5. Stale foreign diagnostic clears
+      let ghostDir = pathJoin(root, "ghost_proj");
+      let _ = mkdirAll(ghostDir);
+      let depP = pathJoin(ghostDir, "dep.sdr");
+      let callerP = pathJoin(ghostDir, "caller.sdr");
+      writeFileOrFail(depP, "pub def g(): Int = \"bad\"\n");
+      let callerSrc = "use dep.g\ndef main(): Int = g()\n";
+      writeFileOrFail(callerP, callerSrc);
+      let depU = fileUriOf(depP);
+      let callerU = fileUriOf(callerP);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(callerU, 1, callerSrc)));
+      assertEqInt("5_dep_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, depU)));
+      assertEqInt("5_caller_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, callerU)));
+      writeFileOrFail(depP, "pub def g(): Int = 1\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(callerU, 2, callerSrc + "\n")));
+      assertEqInt("5_caller_ok2", 0, listLenAny(lspWaitDiagFor(sess, notifs, callerU)));
+      assertEqInt("5_dep_cleared", 0, listLenAny(lspWaitDiagFor(sess, notifs, depU)));
+
+      // 6. P1 #1: Path dep manifest src_dir flip & new candidate dep/lib dir
+      let pDepMf = pathJoin(root, "p1_dep_manifest");
+      let _ = mkdirAll(pathJoin(pDepMf, "app/src"));
+      let _ = mkdirAll(pathJoin(pDepMf, "dep/layout/old"));
+      let _ = mkdirAll(pathJoin(pDepMf, "dep/layout/new"));
+      writeFileOrFail(pathJoin(pDepMf, "app/sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\n\n[deps]\ndep = { path = \"../dep\" }\n");
+      let depToml = pathJoin(pDepMf, "dep/sidra.toml");
+      writeFileOrFail(depToml, "name = \"dep\"\nversion = \"0.1.0\"\nsrc_dir = \"layout/old\"\n");
+      writeFileOrFail(pathJoin(pDepMf, "dep/layout/old/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pDepMf, "dep/layout/new/lib.sdr"), "pub def compute(): Int = \"BAD\"\n");
+      let appMfP = pathJoin(pDepMf, "app/src/main.sdr");
+      let appMfSrc = "use dep.lib.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(appMfP, appMfSrc);
+      let appMfU = fileUriOf(appMfP);
+      let newLibU = fileUriOf(pathJoin(pDepMf, "dep/layout/new/lib.sdr"));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(appMfU, 1, appMfSrc)));
+      assertEqInt("6a_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, appMfU)));
+      writeFileOrFail(depToml, "name = \"dep\"\nversion = \"0.1.0\"\nsrc_dir = \"layout/new\"\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(appMfU, 2, appMfSrc + "\n")));
+      let newLibDiags = lspWaitDiagFor(sess, notifs, newLibU);
+      match newLibDiags {
+        Cons(d0, Nil) -> assertEqExact("6a_new_lib_type", "type", diagCode(d0)),
+        _ -> failTest("6a expected 1 type diag on layout/new/lib.sdr"),
+      };
+      assertEqInt("6a_app_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, appMfU)));
+
+      let pDepDir = pathJoin(root, "p1_dep_dir");
+      let _ = mkdirAll(pathJoin(pDepDir, "app/src"));
+      let _ = mkdirAll(pathJoin(pDepDir, "dep/src"));
+      writeFileOrFail(pathJoin(pDepDir, "app/sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\n\n[deps]\ndep = { path = \"../dep\" }\n");
+      writeFileOrFail(pathJoin(pDepDir, "dep/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pDepDir, "dep/src/lib.sdr"), "pub def compute(): Int = 1\n");
+      let appDdP = pathJoin(pDepDir, "app/src/main.sdr");
+      let appDdSrc = "use dep.lib.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(appDdP, appDdSrc);
+      let appDdU = fileUriOf(appDdP);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(appDdU, 1, appDdSrc)));
+      assertEqInt("6b_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, appDdU)));
+      let _ = mkdirAll(pathJoin(pDepDir, "dep/lib"));
+      writeFileOrFail(pathJoin(pDepDir, "dep/lib/helper.sdr"), "pub def val(): Int = 0\n");
+      let appDdV2 = "use dep.helper.val\ndef main(): Int = val()\n";
+      writeFileOrFail(appDdP, appDdV2);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(appDdU, 2, appDdV2)));
+      assertEqInt("6b_dep_lib_resolved", 0, listLenAny(lspWaitDiagFor(sess, notifs, appDdU)));
+
+      // 7. P1 #2: Negative probe overlay, didChangeWatchedFiles & disk shared didSave
+      let pNeg = pathJoin(root, "p1_neg");
+      let _ = mkdirAll(pathJoin(pNeg, "src"));
+      let _ = mkdirAll(pathJoin(pNeg, "scripts"));
+      writeFileOrFail(pathJoin(pNeg, "sidra.toml"), "name = \"neg_proj\"\nversion = \"0.1.0\"\nentry = \"scripts/main.sdr\"\n");
+      writeFileOrFail(pathJoin(pNeg, "scripts/dep.sdr"), "pub def compute(): Int = 1\n");
+      let negMainP = pathJoin(pNeg, "scripts/main.sdr");
+      let negMainSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(negMainP, negMainSrc);
+      let negMainU = fileUriOf(negMainP);
+      let negHigherU = fileUriOf(pathJoin(pNeg, "src/dep.sdr"));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(negMainU, 1, negMainSrc)));
+      assertEqInt("7a_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, negMainU)));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(negHigherU, 1, "pub def compute(): String = \"new\"\n")));
+      assertEqInt("7a_higher_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, negHigherU)));
+      match lspWaitDiagFor(sess, notifs, negMainU) {
+        Cons(d0, Nil) -> assertEqExact("7a_neg_type", "type", diagCode(d0)),
+        _ -> failTest("7a expected 1 type diag on neg_main"),
+      };
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didClose", Some("{\"textDocument\":{\"uri\":" + jsonEscape(negHigherU) + "}}"));
+      assertEqInt("7a_closed_recovered", 0, listLenAny(lspWaitDiagFor(sess, notifs, negMainU)));
+
+      let pDisk = pathJoin(root, "p1_disk_shared");
+      let _ = mkdirAll(pDisk);
+      let diskDep = pathJoin(pDisk, "dep.sdr");
+      writeFileOrFail(diskDep, "pub def compute(): Int = 1\n");
+      let diskA = pathJoin(pDisk, "a.sdr");
+      let diskB = pathJoin(pDisk, "b.sdr");
+      let diskASrc = "use dep.compute\ndef main(): Int = { let _ = compute(); 0 }\n";
+      let diskBSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(diskA, diskASrc);
+      writeFileOrFail(diskB, diskBSrc);
+      let diskDepU = fileUriOf(diskDep);
+      let diskAU = fileUriOf(diskA);
+      let diskBU = fileUriOf(diskB);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(diskAU, 1, diskASrc)));
+      assertEqInt("7b_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, diskAU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(diskBU, 1, diskBSrc)));
+      assertEqInt("7b_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, diskBU)));
+      writeFileOrFail(diskDep, "pub def compute(): String = \"new\"\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didSave", Some("{\"textDocument\":{\"uri\":" + jsonEscape(diskAU) + "}}"));
+      assertEqInt("7b_save_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, diskAU)));
+      match lspWaitDiagFor(sess, notifs, diskBU) {
+        Cons(d0, Nil) -> assertEqExact("7b_save_refreshes_b", "type", diagCode(d0)),
+        _ -> failTest("7b expected didSave(a) to refresh b.sdr"),
+      };
+      writeFileOrFail(diskDep, "pub def compute(): Int = \"BAD\"\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(diskDepU) + ",\"type\":2}]}"));
+      match lspWaitDiagFor(sess, notifs, diskDepU) {
+        Cons(d0, Nil) -> assertEqExact("7b_watched_dep", "type", diagCode(d0)),
+        _ -> failTest("7b expected 1 type diag on watched dep"),
+      };
+      assertEqInt("7b_watched_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, diskAU)));
+      assertEqInt("7b_watched_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, diskBU)));
+
+      // 8 & 11. P1 #3, P1 #4 & P2 #7: Clean-root SdriHitOk nav & warnings + red-light dep sync
+      let pClean = pathJoin(root, "p1_clean_nav_warn");
+      let _ = mkdirAll(pClean);
+      let cDep = pathJoin(pClean, "dep.sdr");
+      let cApp = pathJoin(pClean, "app.sdr");
+      let cDepV1 = "/// doc of compute.\npub def compute(): Int = { let target = 1; target }\n";
+      let cDepV2 = "/// doc of compute.\npub def compute(): Int = { let localVar = 9; localVar }\n";
+      let cDepV3 = "\n\n/// Updated docs.\npub def compute(): Int = { let localVar = 9; localVar }\n";
+      let cAppSrc = "use dep.compute\ndef main(): Int = i64ToInt(intToI64(compute()))\n";
+      writeFileOrFail(cDep, cDepV1);
+      writeFileOrFail(cApp, cAppSrc);
+      let cDepU = fileUriOf(cDep);
+      let cAppU = fileUriOf(cApp);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(cDepU, 1, cDepV1)));
+      assertEqInt("8_open_dep", 0, listLenAny(lspWaitDiagFor(sess, notifs, cDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(cAppU, 1, cAppSrc)));
+      let cWarnsInit = lspWaitDiagFor(sess, notifs, cAppU);
+      assertTrue("8_init_warns", listLenAny(cWarnsInit) == 2 && allDiagsSeverity(cWarnsInit, 2), "expected 2 warnings on app");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(cDepU, 2, cDepV2)));
+      assertEqInt("8_dep_v2", 0, listLenAny(lspWaitDiagFor(sess, notifs, cDepU)));
+      let cWarnsAfter = lspWaitDiagFor(sess, notifs, cAppU);
+      assertTrue("8_warns_preserved", listLenAny(cWarnsAfter) == 2 && allDiagsSeverity(cWarnsAfter, 2), "expected clean root warnings preserved");
+      let defCol = findSubstr(nthLine(cAppSrc, 1), "compute") + 1;
+      let defClean = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(cAppU, 1, defCol)));
+      assertTrue("8_def_clean", respDefUri(defClean) == Some(cDepU) && respDefStartLine(defClean) == 1, "expected clean def in dep.sdr:1");
+      let hovClean = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(cAppU, 1, defCol)));
+      match respHoverText(hovClean) {
+        Some(t) -> assertContains("8_hov_clean", t, "doc of compute."),
+        None -> failTest("8_hov_clean missing"),
+      };
+      let symClean = lspReq(sess, nextId, notifs, "textDocument/documentSymbol", Some("{\"textDocument\":{\"uri\":" + jsonEscape(cAppU) + "}}"));
+      match jsonObjGet(symClean, "result") {
+        Some(r) -> match jsonAsArr(r) {
+          Some(Cons(s0, Nil)) -> match jsonObjGet(s0, "name") {
+            Some(nv) -> assertEqExact("8_sym_main", "main", match jsonAsStr(nv) { Some(s) -> s, None -> "" }),
+            None -> failTest("8_sym missing name"),
+          },
+          _ -> failTest("8_sym expected 1 symbol"),
+        },
+        None -> failTest("8_sym missing result"),
+      };
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(cAppU, 2, cAppSrc + "def broken(): Int = (\n")));
+      assertTrue("11_app_broken", listLenAny(lspWaitDiagFor(sess, notifs, cAppU)) >= 1, "expected broken app diag");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(cDepU, 3, cDepV3)));
+      assertEqInt("11_dep_v3", 0, listLenAny(lspWaitDiagFor(sess, notifs, cDepU)));
+      lspSync(sess, nextId, notifs);
+      let defRedMoved = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(cAppU, 1, defCol)));
+      assertTrue("11_def_moved", respDefUri(defRedMoved) == Some(cDepU) && respDefStartLine(defRedMoved) == 3, "expected red def moved to line 3");
+      let hovRedMoved = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(cAppU, 1, defCol)));
+      match respHoverText(hovRedMoved) {
+        Some(t) -> assertContains("11_hov_moved", t, "Updated docs."),
+        None -> failTest("11_hov_moved missing"),
+      };
+
+      // 9. P1 #5: CLI/LSP warm .sdri exact warning prefix
+      let pWarnPfx = pathJoin(root, "p1_warn_prefix");
+      let _ = mkdirAll(pathJoin(pWarnPfx, "src"));
+      writeFileOrFail(pathJoin(pWarnPfx, "sidra.toml"), "name = \"warn_pfx\"\nversion = \"0.1.0\"\n");
+      let wpDep = pathJoin(pWarnPfx, "src/dep.sdr");
+      let wpLib = pathJoin(pWarnPfx, "src/lib.sdr");
+      let wpMain = pathJoin(pWarnPfx, "src/main.sdr");
+      writeFileOrFail(wpDep, "pub def compute(): Int = 1\n");
+      writeFileOrFail(wpLib, "pub def val(x: Int): Int = i64ToInt(intToI64(x)) // " + wpDep + "\n");
+      writeFileOrFail(wpMain, "use lib.val\nuse dep.compute\ndef main(): Int = val(2) + compute()\n");
+      let isoHome = pathJoin(root, "isolated_home");
+      let wpColdInit = runCmd(sidra, ["check", "--json"], Some(pWarnPfx), OverrideEnv([("SIDRA_HOME", isoHome)]));
+      assertEqInt("9_cold_init_rc", 0, wpColdInit.rc);
+      writeFileOrFail(wpDep, "pub def compute(): Int = \"BAD\"\n");
+      let wpWarmErr = runCmd(sidra, ["check", "--json"], Some(pWarnPfx), OverrideEnv([("SIDRA_HOME", isoHome)]));
+      assertTrue("9_warm_err_nonzero", wpWarmErr.rc != 0, "expected nonzero rc on dirty dep");
+      let wpWarmJson = parseJsonOrFail("9_warm_json", wpWarmErr.stdout);
+      let nWarns = match jsonObjGet(wpWarmJson, "warnings") {
+        Some(wv) -> match jsonAsArr(wv) { Some(xs) -> listLenAny(xs), None -> 0 },
+        None -> 0,
+      };
+      assertEqInt("9_clean_lib_warnings_kept", 2, nWarns);
+
+      // 10. P1 #6: Burst open-doc ownership
+      let pOwn = pathJoin(root, "p1_ownership");
+      let _ = mkdirAll(pOwn);
+      let ownDep = pathJoin(pOwn, "dep.sdr");
+      let ownApp = pathJoin(pOwn, "app.sdr");
+      writeFileOrFail(ownDep, "pub def compute(): Int = 1\n");
+      let ownAppSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(ownApp, ownAppSrc);
+      let ownDepU = fileUriOf(ownDep);
+      let ownAppU = fileUriOf(ownApp);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(ownDepU, 1, "pub def compute(): Int = 1\n")));
+      assertEqInt("10_open_dep", 0, listLenAny(lspWaitDiagFor(sess, notifs, ownDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(ownAppU, 1, ownAppSrc)));
+      assertEqInt("10_open_app", 0, listLenAny(lspWaitDiagFor(sess, notifs, ownAppU)));
+      lspSyncClear(sess, nextId, notifs);
+      lspSendBurst(sess, [
+        didChangeMsg(ownDepU, 2, "pub data MkLegacy { MkLegacy }\npub def compute(): Int = \"WRONG\"\n"),
+        didChangeMsg(ownAppU, 2, ownAppSrc + "\n"),
+      ]);
+      let ownDepDiags = lspWaitDiagFor(sess, notifs, ownDepU);
+      assertTrue("10_dep_err_and_warn", listLenAny(ownDepDiags) == 2 && hasDiagSeverity(ownDepDiags, 1) && hasDiagSeverity(ownDepDiags, 2), "expected sev 1 & 2 on dep");
+      assertEqInt("10_app_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, ownAppU)));
+      lspSync(sess, nextId, notifs);
+      assertEqInt("10_dep_not_overwritten", 0, listLenAny(lspDiagsFor(notifs, ownDepU)));
+
+      // 12. R3 P1 #1: Contextual error on open consumer + merged multi-owner foreign diags
+      let pCtx = pathJoin(root, "r3_contextual");
+      let _ = mkdirAll(pCtx);
+      writeFileOrFail(pathJoin(pCtx, "shapes.sdr"), "pub data Primary { reviewAmount: Int }\n");
+      let ctxOtherV1 = "pub data Other { loneField: Int }\npub def alive(): Int = 0\n";
+      let ctxOtherV2 = "pub data Other { reviewAmount: Int }\npub def alive(): Int = 0\n";
+      let ctxOther = pathJoin(pCtx, "other.sdr");
+      writeFileOrFail(ctxOther, ctxOtherV1);
+      let ctxConsumer = pathJoin(pCtx, "consumer.sdr");
+      let ctxConsumerSrc = "use shapes.Primary\npub def consume(): Int = {\n    let _ = x -> x.reviewAmount;\n    7\n}\n";
+      writeFileOrFail(ctxConsumer, ctxConsumerSrc);
+      let ctxApp = pathJoin(pCtx, "app.sdr");
+      let ctxAppSrc = "use other.alive\nuse consumer.consume\ndef main(): Int = alive() + consume()\n";
+      writeFileOrFail(ctxApp, ctxAppSrc);
+      let ctxOtherU = fileUriOf(ctxOther);
+      let ctxConsumerU = fileUriOf(ctxConsumer);
+      let ctxAppU = fileUriOf(ctxApp);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(ctxConsumerU, 1, ctxConsumerSrc)));
+      assertEqInt("12a_open_consumer", 0, listLenAny(lspWaitDiagFor(sess, notifs, ctxConsumerU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(ctxAppU, 1, ctxAppSrc)));
+      assertEqInt("12a_open_app", 0, listLenAny(lspWaitDiagFor(sess, notifs, ctxAppU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(ctxOtherU, 1, ctxOtherV1)));
+      assertEqInt("12a_open_other", 0, listLenAny(lspWaitDiagFor(sess, notifs, ctxOtherU)));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(ctxOtherU, 2, ctxOtherV2)));
+      assertEqInt("12a_other_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, ctxOtherU)));
+      match lspWaitDiagFor(sess, notifs, ctxConsumerU) {
+        Cons(d0, Nil) -> assertEqExact("12a_contextual_type", "type", diagCode(d0)),
+        _ -> failTest("12a expected 1 contextual type error on consumer"),
+      };
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(ctxOtherU, 3, ctxOtherV1)));
+      assertEqInt("12a_consumer_cleared", 0, listLenAny(lspWaitDiagFor(sess, notifs, ctxConsumerU)));
+
+      let pThree = pathJoin(root, "r3_three_owners");
+      let _ = mkdirAll(pThree);
+      writeFileOrFail(pathJoin(pThree, "shapes.sdr"), "pub data Primary { one: Int, two: Int }\n");
+      let tDep = pathJoin(pThree, "dep.sdr");
+      writeFileOrFail(tDep, "use shapes.Primary\npub def first(): Int = {\n    let _ = x -> x.one;\n    7\n}\npub def second(): Int = {\n    let _ = x -> x.two;\n    8\n}\n");
+      writeFileOrFail(pathJoin(pThree, "extra_a.sdr"), "pub data Alpha { one: Int }\npub def alive(): Int = 1\n");
+      writeFileOrFail(pathJoin(pThree, "extra_b.sdr"), "pub data Beta { two: Int }\npub def alive(): Int = 1\n");
+      let tA = pathJoin(pThree, "a.sdr");
+      let tB = pathJoin(pThree, "b.sdr");
+      let tC = pathJoin(pThree, "c.sdr");
+      let tASrc = "use extra_a.alive\nuse dep.first\ndef main(): Int = alive() + first()\n";
+      let tBSrc = "use extra_b.alive\nuse dep.second\ndef main(): Int = alive() + second()\n";
+      writeFileOrFail(tA, tASrc);
+      writeFileOrFail(tB, tBSrc);
+      writeFileOrFail(tC, tBSrc);
+      let tDepU = fileUriOf(tDep);
+      let tAU = fileUriOf(tA);
+      let tBU = fileUriOf(tB);
+      let tCU = fileUriOf(tC);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(tBU, 1, tBSrc)));
+      assertEqInt("12b_b_dep", 1, listLenAny(lspWaitDiagFor(sess, notifs, tDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(tCU, 1, tBSrc)));
+      assertEqInt("12b_c_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, tCU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(tAU, 1, tASrc)));
+      match lspWaitDiagFor(sess, notifs, tDepU) {
+        Cons(d0, Cons(d1, Nil)) -> {
+          assertEqInt("12b_line2", 2, diagStartLine(d0));
+          assertEqInt("12b_line6", 6, diagStartLine(d1))
+        },
+        _ -> failTest("12b expected 2 merged diags at lines 2 & 6"),
+      };
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(tAU, 2, "def main(): Int = \"wrong\"\n")));
+      assertEqInt("12b_a_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, tAU)));
+      match lspWaitDiagFor(sess, notifs, tDepU) {
+        Cons(d0, Nil) -> assertEqInt("12b_rem_line6", 6, diagStartLine(d0)),
+        _ -> failTest("12b expected only line 6 diag remaining"),
+      };
+
+      // 13. R3 P1 #2: Path dep symlink retarget & unlink
+      let pSym = pathJoin(root, "r3_symlink");
+      let _ = mkdirAll(pathJoin(pSym, "proj/src"));
+      let _ = mkdirAll(pathJoin(pSym, "old/src"));
+      let _ = mkdirAll(pathJoin(pSym, "new/src"));
+      writeFileOrFail(pathJoin(pSym, "proj/sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\n\n[deps]\ndep = { path = \"../linked-dep\" }\n");
+      writeFileOrFail(pathJoin(pSym, "old/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pSym, "new/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pSym, "old/src/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pSym, "new/src/lib.sdr"), "pub def compute(): String = \"new\"\n");
+      let symMain = pathJoin(pSym, "proj/src/main.sdr");
+      let symMainSrc = "use dep.lib.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(symMain, symMainSrc);
+      let symMainU = fileUriOf(symMain);
+      let symAlias = pathJoin(pSym, "linked-dep");
+      if (tryMakeSymlink(pathJoin(pSym, "old"), symAlias)) {
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(symMainU, 1, symMainSrc)));
+        assertEqInt("13_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, symMainU)));
+        let _ = removeFile(symAlias);
+        assertTrue("13_relink", tryMakeSymlink(pathJoin(pSym, "new"), symAlias), "failed to retarget symlink");
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(symMainU, 2, symMainSrc + "\n")));
+        match lspWaitDiagFor(sess, notifs, symMainU) {
+          Cons(d0, Nil) -> assertEqExact("13_retarget_type", "type", diagCode(d0)),
+          _ -> failTest("13 expected 1 type diag after symlink retarget"),
+        };
+        let _ = removeFile(symAlias);
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(symMainU, 3, symMainSrc + "// unlinked\n")));
+        assertEqInt("13_unlink_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, symMainU)))
+      };
+
+      // 14. R3 P1 #3: Manifest watcher refreshes all healthy tabs in project
+      let pMw = pathJoin(root, "r3_manifest_watch");
+      let _ = mkdirAll(pathJoin(pMw, "proj/src"));
+      let _ = mkdirAll(pathJoin(pMw, "old/src"));
+      let _ = mkdirAll(pathJoin(pMw, "new/src"));
+      writeFileOrFail(pathJoin(pMw, "old/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pMw, "new/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pMw, "old/src/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pMw, "new/src/lib.sdr"), "pub def compute(): String = \"new\"\n");
+      let mwToml = pathJoin(pMw, "proj/sidra.toml");
+      writeFileOrFail(mwToml, "name = \"app\"\nversion = \"0.1.0\"\n\n[deps]\ndep = { path = \"../old\" }\n");
+      let mwSrc = "use dep.lib.compute\ndef main(): Int = compute()\n";
+      let mwA = pathJoin(pMw, "proj/src/main.sdr");
+      let mwB = pathJoin(pMw, "proj/src/other_main.sdr");
+      writeFileOrFail(mwA, mwSrc);
+      writeFileOrFail(mwB, mwSrc);
+      let mwTomlU = fileUriOf(mwToml);
+      let mwAU = fileUriOf(mwA);
+      let mwBU = fileUriOf(mwB);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(mwAU, 1, mwSrc)));
+      assertEqInt("14_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, mwAU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(mwBU, 1, mwSrc)));
+      assertEqInt("14_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, mwBU)));
+      writeFileOrFail(mwToml, "name = \"app\"\nversion = \"0.1.0\"\n\n[deps]\ndep = { path = \"../new\" }\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(mwTomlU) + ",\"type\":2}]}"));
+      assertEqInt("14_a_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, mwAU)));
+      assertEqInt("14_b_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, mwBU)));
+
+      // 15. R3 P1 #4: didSave propagates deleted dep & higher-priority probe hit
+      let pDel = pathJoin(root, "r3_disk_delete");
+      let _ = mkdirAll(pDel);
+      let delDep = pathJoin(pDel, "dep.sdr");
+      let delA = pathJoin(pDel, "a.sdr");
+      let delB = pathJoin(pDel, "b.sdr");
+      let delSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(delDep, "pub def compute(): Int = 1\n");
+      writeFileOrFail(delA, delSrc);
+      writeFileOrFail(delB, delSrc);
+      let delAU = fileUriOf(delA);
+      let delBU = fileUriOf(delB);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(delAU, 1, delSrc)));
+      assertEqInt("15a_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, delAU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(delBU, 1, delSrc)));
+      assertEqInt("15a_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, delBU)));
+      let _ = removeFile(delDep);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didSave", Some("{\"textDocument\":{\"uri\":" + jsonEscape(delAU) + "}}"));
+      assertEqInt("15a_a_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, delAU)));
+      assertEqInt("15a_b_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, delBU)));
+
+      let pHi = pathJoin(root, "r3_higher_save");
+      let _ = mkdirAll(pathJoin(pHi, "src"));
+      let _ = mkdirAll(pathJoin(pHi, "scripts"));
+      writeFileOrFail(pathJoin(pHi, "sidra.toml"), "name = \"hi\"\nversion = \"0.1.0\"\nentry = \"scripts/a.sdr\"\n");
+      writeFileOrFail(pathJoin(pHi, "scripts/dep.sdr"), "pub def compute(): Int = 1\n");
+      let hiSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      let hiA = pathJoin(pHi, "scripts/a.sdr");
+      let hiB = pathJoin(pHi, "scripts/b.sdr");
+      writeFileOrFail(hiA, hiSrc);
+      writeFileOrFail(hiB, hiSrc);
+      let hiAU = fileUriOf(hiA);
+      let hiBU = fileUriOf(hiB);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(hiAU, 1, hiSrc)));
+      assertEqInt("15b_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, hiAU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(hiBU, 1, hiSrc)));
+      assertEqInt("15b_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, hiBU)));
+      writeFileOrFail(pathJoin(pHi, "src/dep.sdr"), "pub def compute(): String = \"new\"\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didSave", Some("{\"textDocument\":{\"uri\":" + jsonEscape(hiAU) + "}}"));
+      assertEqInt("15b_a_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, hiAU)));
+      assertEqInt("15b_b_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, hiBU)));
+
+      // 16. R3 P1 #5: Downstream doc with own warnings keeps warnings when dep fails
+      let pOw = pathJoin(root, "r3_own_warn_red_dep");
+      let _ = mkdirAll(pOw);
+      let owDep = pathJoin(pOw, "dep.sdr");
+      let owA = pathJoin(pOw, "a.sdr");
+      writeFileOrFail(owDep, "pub def compute(): Int = 1\n");
+      let owASrc = "use dep.compute\ndata Legacy { MkLegacy(Int) }\ndef main(): Int = compute()\n";
+      writeFileOrFail(owA, owASrc);
+      let owDepU = fileUriOf(owDep);
+      let owAU = fileUriOf(owA);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(owDepU, 1, "pub def compute(): Int = 1\n")));
+      assertEqInt("16_open_dep", 0, listLenAny(lspWaitDiagFor(sess, notifs, owDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(owAU, 1, owASrc)));
+      match lspWaitDiagFor(sess, notifs, owAU) {
+        Cons(d0, Nil) -> assertEqInt("16_init_warn", 2, diagSeverity(d0)),
+        _ -> failTest("16 expected 1 warning initially"),
+      };
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(owDepU, 2, "pub def compute(): Int = \"WRONG\"\n")));
+      assertEqInt("16_dep_err", 1, listLenAny(lspWaitDiagFor(sess, notifs, owDepU)));
+      match lspWaitDiagFor(sess, notifs, owAU) {
+        Cons(d0, Nil) -> assertEqInt("16_warn_kept", 2, diagSeverity(d0)),
+        _ -> failTest("16 expected own warning retained when dep fails"),
+      };
+
+      // 17. R3 P2: Red-light nav returns null / no stale docs when symbol removed
+      let pRem = pathJoin(root, "r3_red_removed");
+      let _ = mkdirAll(pRem);
+      let remDep = pathJoin(pRem, "dep.sdr");
+      let remA = pathJoin(pRem, "a.sdr");
+      writeFileOrFail(remDep, "/// Deprecated identity docs.\npub def compute(): Int = 1\n");
+      let remASrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(remA, remASrc);
+      let remDepU = fileUriOf(remDep);
+      let remAU = fileUriOf(remA);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(remDepU, 1, "/// Deprecated identity docs.\npub def compute(): Int = 1\n")));
+      assertEqInt("17_open_dep", 0, listLenAny(lspWaitDiagFor(sess, notifs, remDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(remAU, 1, remASrc)));
+      assertEqInt("17_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, remAU)));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(remAU, 2, remASrc + "def broken(): Int = (\n")));
+      assertTrue("17_a_broken", listLenAny(lspWaitDiagFor(sess, notifs, remAU)) >= 1, "expected broken diag");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(remDepU, 2, "\n\n/// Different declaration.\npub def replacement(): Int = 9\n")));
+      assertEqInt("17_dep_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, remDepU)));
+      lspSync(sess, nextId, notifs);
+      let remCol = findSubstr(nthLine(remASrc, 1), "compute") + 1;
+      let remDef = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(remAU, 1, remCol)));
+      assertTrue("17_def_null", match jsonObjGet(remDef, "result") { Some(v) -> isJsonNull(v), None -> false }, "expected null definition for removed symbol");
+      let remHov = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(remAU, 1, remCol)));
+      match respHoverText(remHov) {
+        Some(t) -> assertNotContains("17_no_stale_doc", t, "Deprecated identity docs."),
+        None -> (),
+      };
+
+      // 18. R4 P1 #1: Transitive root override symlink retarget
+      let pTrans = pathJoin(root, "r4_transitive_override");
+      let _ = mkdirAll(pathJoin(pTrans, "app/src"));
+      let _ = mkdirAll(pathJoin(pTrans, "layout/mid/src"));
+      let _ = mkdirAll(pathJoin(pTrans, "old/src"));
+      let _ = mkdirAll(pathJoin(pTrans, "new/src"));
+      writeFileOrFail(pathJoin(pTrans, "app/sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\n[deps]\nmid = { path = \"../layout/mid\" }\n");
+      writeFileOrFail(pathJoin(pTrans, "app/sidra.local.toml"), "[overrides]\nleaf = { path = \"../linked\" }\n");
+      writeFileOrFail(pathJoin(pTrans, "layout/mid/sidra.toml"), "name = \"mid\"\nversion = \"0.1.0\"\n[deps]\nleaf = { path = \"../unused\" }\n");
+      writeFileOrFail(pathJoin(pTrans, "layout/mid/src/lib.sdr"), "use leaf.lib.compute\npub def relay() = compute()\n");
+      writeFileOrFail(pathJoin(pTrans, "old/sidra.toml"), "name = \"leaf\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pTrans, "new/sidra.toml"), "name = \"leaf\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pTrans, "old/src/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pTrans, "new/src/lib.sdr"), "pub def compute(): String = \"new\"\n");
+      let transMain = pathJoin(pTrans, "app/src/main.sdr");
+      let transSrc = "use mid.lib.relay\ndef main(): Int = relay()\n";
+      writeFileOrFail(transMain, transSrc);
+      let transMainU = fileUriOf(transMain);
+      let transLink = pathJoin(pTrans, "layout/linked");
+      if (tryMakeSymlink(pathJoin(pTrans, "old"), transLink)) {
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(transMainU, 1, transSrc)));
+        assertEqInt("18_open", 0, listLenAny(lspWaitDiagFor(sess, notifs, transMainU)));
+        let _ = removeFile(transLink);
+        assertTrue("18_relink", tryMakeSymlink(pathJoin(pTrans, "new"), transLink), "failed to retarget transLink");
+        // Keep raw symlink path URI (without resolving target) matching Python's trans_link.as_uri()
+        let transLinkUri = "file://" + toPosixSlash(transLink);
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(transLinkUri) + ",\"type\":2}]}"));
+        match lspWaitDiagFor(sess, notifs, transMainU) {
+          Cons(d0, Nil) -> assertEqExact("18_trans_type", "type", diagCode(d0)),
+          _ -> failTest("18 expected transitive override symlink watch error"),
+        }
+      };
+
+      // 19. R4 P1 #2: Manifest delete + recreate refreshes healthy sibling
+      let pMrec = pathJoin(root, "r4_manifest_recreate_healthy");
+      let _ = mkdirAll(pathJoin(pMrec, "scripts"));
+      let _ = mkdirAll(pathJoin(pMrec, "src"));
+      let _ = mkdirAll(pathJoin(pMrec, "layout/replacement"));
+      let mrecToml = pathJoin(pMrec, "sidra.toml");
+      writeFileOrFail(mrecToml, "name = \"app\"\nversion = \"0.1.0\"\nentry = \"scripts/a.sdr\"\nsrc_dir = \"src\"\n");
+      writeFileOrFail(pathJoin(pMrec, "scripts/dep.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pMrec, "src/dep.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pMrec, "layout/replacement/dep.sdr"), "pub def compute(): String = \"new\"\n");
+      let mrecSrc = "use dep.compute\ndef main(): Int = compute()\n";
+      let mrecA = pathJoin(pMrec, "scripts/a.sdr");
+      let mrecB = pathJoin(pMrec, "scripts/b.sdr");
+      writeFileOrFail(mrecA, mrecSrc);
+      writeFileOrFail(mrecB, mrecSrc);
+      let mrecTomlU = fileUriOf(mrecToml);
+      let mrecAU = fileUriOf(mrecA);
+      let mrecBU = fileUriOf(mrecB);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(mrecAU, 1, mrecSrc)));
+      assertEqInt("19_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, mrecAU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(mrecBU, 1, mrecSrc)));
+      assertEqInt("19_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, mrecBU)));
+      let _ = removeFile(mrecToml);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(mrecTomlU) + ",\"type\":3}]}"));
+      assertEqInt("19_del_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, mrecAU)));
+      assertEqInt("19_del_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, mrecBU)));
+      writeFileOrFail(mrecToml, "name = \"app\"\nversion = \"0.1.0\"\nentry = \"scripts/a.sdr\"\nsrc_dir = \"layout/replacement\"\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(mrecTomlU) + ",\"type\":1}]}"));
+      assertEqInt("19_rec_a", 1, listLenAny(lspWaitDiagFor(sess, notifs, mrecAU)));
+      assertEqInt("19_rec_b", 1, listLenAny(lspWaitDiagFor(sess, notifs, mrecBU)));
+
+      // 20. R4 P2: Same short name replacement across declaration kinds returns null
+      let pKind = pathJoin(root, "r4_kind_replace");
+      let _ = mkdirAll(pKind);
+      let kdDep = pathJoin(pKind, "dep.sdr");
+      let kdA = pathJoin(pKind, "a.sdr");
+      writeFileOrFail(kdDep, "/// Original fn docs.\npub def compute(): Int = 1\n");
+      let kdASrc = "use dep.compute\ndef main(): Int = compute()\n";
+      writeFileOrFail(kdA, kdASrc);
+      let kdDepU = fileUriOf(kdDep);
+      let kdAU = fileUriOf(kdA);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(kdDepU, 1, "/// Original fn docs.\npub def compute(): Int = 1\n")));
+      assertEqInt("20_open_dep", 0, listLenAny(lspWaitDiagFor(sess, notifs, kdDepU)));
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(kdAU, 1, kdASrc)));
+      assertEqInt("20_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, kdAU)));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(kdAU, 2, kdASrc + "def broken(): Int = (\n")));
+      assertTrue("20_a_broken", listLenAny(lspWaitDiagFor(sess, notifs, kdAU)) >= 1, "expected broken diag");
+      let kdRepl = "\n\n/// Concept method docs.\npub concept HasCompute a { def compute(x: a): String }\n";
+      writeFileOrFail(kdDep, kdRepl);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didChange", Some(didChangeParams(kdDepU, 2, kdRepl)));
+      assertEqInt("20_dep_ok", 0, listLenAny(lspWaitDiagFor(sess, notifs, kdDepU)));
+      lspSync(sess, nextId, notifs);
+      let kdCol = findSubstr(nthLine(kdASrc, 1), "compute") + 1;
+      let kdDef = lspReq(sess, nextId, notifs, "textDocument/definition", Some(posParams(kdAU, 1, kdCol)));
+      assertTrue("20_def_null", match jsonObjGet(kdDef, "result") { Some(v) -> isJsonNull(v), None -> false }, "expected null definition when def replaced by concept method");
+      let kdHov = lspReq(sess, nextId, notifs, "textDocument/hover", Some(posParams(kdAU, 1, kdCol)));
+      match respHoverText(kdHov) {
+        Some(t) -> {
+          assertNotContains("20_no_concept_doc", t, "Concept method docs.");
+          assertNotContains("20_no_orig_doc", t, "Original fn docs.")
+        },
+        None -> (),
+      };
+
+      // 21. P7.4 integration: True multi-error publishing in a single file
+      let pMe = pathJoin(root, "r4_multi_err");
+      let _ = mkdirAll(pMe);
+      let meF = pathJoin(pMe, "multi.sdr");
+      let meSrc = "def f1(): Int = \"e1\"\ndef f2(): Bool = 42\n";
+      writeFileOrFail(meF, meSrc);
+      let meU = fileUriOf(meF);
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(meU, 1, meSrc)));
+      let meDiags = lspWaitDiagFor(sess, notifs, meU);
+      assertTrue("21_multi_err", listLenAny(meDiags) == 2 && hasDiagLine(meDiags, 0) && hasDiagLine(meDiags, 1), "expected 2 error diags on lines 0 and 1");
+
+      // 22. R5 P1 #1: Warm .sdri earlyParseErr preserves multi-error syntax records
+      let pWsyn = pathJoin(root, "r5_warm_multi_syntax");
+      let _ = mkdirAll(pathJoin(pWsyn, "src"));
+      writeFileOrFail(pathJoin(pWsyn, "sidra.toml"), "name = \"wsyn\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      let wsUses = bytesNew();
+      let wsCalls = bytesNew();
+      for (n = 0) {
+        if (n < 12) {
+          writeFileOrFail(pathJoin(pWsyn, f"src/m{n}.sdr"), f"pub def f{n}(): Int = {n}\n");
+          pushStr(wsUses, f"use m{n}.f{n}\n");
+          if (n > 0) pushStr(wsCalls, " + ");
+          pushStr(wsCalls, f"f{n}()");
+          continue(n + 1)
+        }
+      };
+      let wsMain = pathJoin(pWsyn, "src/main.sdr");
+      let wsSrc = bytesToString(wsUses) + "def main(): Int = " + bytesToString(wsCalls) + "\n";
+      writeFileOrFail(wsMain, wsSrc);
+      let wsMainU = fileUriOf(wsMain);
+      let wsM0U = fileUriOf(pathJoin(pWsyn, "src/m0.sdr"));
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(wsMainU, 1, wsSrc)));
+      assertEqInt("22_open_main", 0, listLenAny(lspWaitDiagFor(sess, notifs, wsMainU)));
+      writeFileOrFail(pathJoin(pWsyn, "src/m0.sdr"), "pub def f0(): Int = 0\ndef b1(: Int): Int = 0\ndef b2(: Int): Int = 0\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didSave", Some("{\"textDocument\":{\"uri\":" + jsonEscape(wsMainU) + "}}"));
+      assertEqInt("22_save_main", 0, listLenAny(lspWaitDiagFor(sess, notifs, wsMainU)));
+      let wsM0Diags = lspWaitDiagFor(sess, notifs, wsM0U);
+      assertTrue("22_m0_multi_syn", listLenAny(wsM0Diags) == 2 && hasDiagLine(wsM0Diags, 1) && hasDiagLine(wsM0Diags, 2), "expected 2 syntax diags on lines 1 and 2");
+      writeFileOrFail(pathJoin(pWsyn, "src/m0.sdr"), "pub def f0(): Int = 0\n");
+      lspSyncClear(sess, nextId, notifs);
+      lspNotify(sess, nextId, notifs, "textDocument/didSave", Some("{\"textDocument\":{\"uri\":" + jsonEscape(wsMainU) + "}}"));
+      assertEqInt("22_save_main2", 0, listLenAny(lspWaitDiagFor(sess, notifs, wsMainU)));
+      assertEqInt("22_m0_cleared", 0, listLenAny(lspWaitDiagFor(sess, notifs, wsM0U)));
+
+      // 23. R5 P1 #2: Dep symlink delete & recreate recovers
+      let pLrec = pathJoin(root, "r5_link_recovery");
+      let _ = mkdirAll(pathJoin(pLrec, "app/src/dep"));
+      let _ = mkdirAll(pathJoin(pLrec, "old/src"));
+      let _ = mkdirAll(pathJoin(pLrec, "new/src"));
+      writeFileOrFail(pathJoin(pLrec, "app/sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\n[deps]\ndep = { path = \"../linked\" }\n");
+      writeFileOrFail(pathJoin(pLrec, "app/src/dep/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pLrec, "old/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pLrec, "new/sidra.toml"), "name = \"dep\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(pLrec, "old/src/lib.sdr"), "pub def compute(): Int = 1\n");
+      writeFileOrFail(pathJoin(pLrec, "new/src/lib.sdr"), "pub def compute(): String = \"new\"\n");
+      let lrSrc = "use dep.lib.compute\ndef main(): Int = compute()\n";
+      let lrA = pathJoin(pLrec, "app/src/main.sdr");
+      let lrB = pathJoin(pLrec, "app/src/other.sdr");
+      writeFileOrFail(lrA, lrSrc);
+      writeFileOrFail(lrB, lrSrc);
+      let lrAU = fileUriOf(lrA);
+      let lrBU = fileUriOf(lrB);
+      let lrLink = pathJoin(pLrec, "linked");
+      if (tryMakeSymlink(pathJoin(pLrec, "old"), lrLink)) {
+        let lrLinkUri = "file://" + toPosixSlash(lrLink);
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(lrAU, 1, lrSrc)));
+        assertEqInt("23_open_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, lrAU)));
+        lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(lrBU, 1, lrSrc)));
+        assertEqInt("23_open_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, lrBU)));
+        let _ = removeFile(lrLink);
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(lrLinkUri) + ",\"type\":3}]}"));
+        assertEqInt("23_del_a", 0, listLenAny(lspWaitDiagFor(sess, notifs, lrAU)));
+        assertEqInt("23_del_b", 0, listLenAny(lspWaitDiagFor(sess, notifs, lrBU)));
+        assertTrue("23_relink", tryMakeSymlink(pathJoin(pLrec, "new"), lrLink), "failed to recreate symlink");
+        lspSyncClear(sess, nextId, notifs);
+        lspNotify(sess, nextId, notifs, "workspace/didChangeWatchedFiles", Some("{\"changes\":[{\"uri\":" + jsonEscape(lrLinkUri) + ",\"type\":1}]}"));
+        assertEqInt("23_rec_a", 1, listLenAny(lspWaitDiagFor(sess, notifs, lrAU)));
+        assertEqInt("23_rec_b", 1, listLenAny(lspWaitDiagFor(sess, notifs, lrBU)))
+      };
+
+      // 24. R5 P2: Preserve unspanned errors in any position alongside spanned errors
+      let pUnsp = pathJoin(root, "r5_unspanned_second");
+      let _ = mkdirAll(pathJoin(pUnsp, "src"));
+      writeFileOrFail(pathJoin(pUnsp, "sidra.toml"), "name = \"unsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      let unA = pathJoin(pUnsp, "src/a.sdr");
+      let unB = pathJoin(pUnsp, "src/b.sdr");
+      let unM = pathJoin(pUnsp, "src/main.sdr");
+      writeFileOrFail(unA, "pub def x(): Int = 1\n");
+      writeFileOrFail(unB, "pub def y(: Int): Int = 2\n");
+      let unMSrc = "use b.y\nuse a.x\ndef main(): Int = x() + y()\n";
+      writeFileOrFail(unM, unMSrc);
+      let unBU = fileUriOf(unB);
+      let unMU = fileUriOf(unM);
+      if (!isWinHost()) {
+        let _ = chmod(unA, 0);
+        let aUnreadable = match readFile(unA) { Err(_) -> true, Ok(_) -> false };
+        let res24: Result Void String = if (aUnreadable) {
+          match {
+            lspSyncClear(sess, nextId, notifs);
+            lspNotify(sess, nextId, notifs, "textDocument/didOpen", Some(didOpenParams(unMU, 1, unMSrc)));
+            let mDiags = lspWaitDiagFor(sess, notifs, unMU);
+            let bDiags = lspWaitDiagFor(sess, notifs, unBU);
+            assertTrue("24_unspanned_main", listLenAny(mDiags) == 1 && anyDiagMsgContains(mDiags, "failed to open"), "expected unspanned error on main.sdr");
+            match bDiags {
+              Cons(d0, Nil) -> assertEqExact("24_b_syn", "syntax", diagCode(d0)),
+              _ -> failTest("24 expected 1 syntax diag on b.sdr"),
+            }
+          } {
+            v -> Ok(v),
+            effect TestFail.fail(msg) -> Err(msg),
+          }
+        } else Ok(());
+        let _ = chmod(unA, 0o644);
+        match res24 {
+          Ok(()) -> (),
+          Err(msg) -> failTest(msg),
+        }
+      };
+
+      // Clean shutdown + exit
+      let shut = lspReq(sess, nextId, notifs, "shutdown", None);
+      assertTrue("shutdown_null", match jsonObjGet(shut, "result") { Some(v) -> isJsonNull(v), None -> false }, "expected null shutdown result");
+      lspNotifyRaw(sess, "exit", None)
+    })
+  })
+}
