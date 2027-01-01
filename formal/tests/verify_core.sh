@@ -701,7 +701,7 @@ echo "PASS [deeply_nested_region_layout]"
     --dump-core "$TMP_DIR/region_contracts.sdrcore" src/scope_region.sdr
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.sdrcore"
 
-sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.sdr > "$TMP_DIR/region_bad_align.sdr"
+sed 's@^\([[:space:]]*\)= (bytes + 7) / 8$@\1= bytes / 8@' src/scope_region.sdr > "$TMP_DIR/region_bad_align.sdr"
 if cmp -s src/scope_region.sdr "$TMP_DIR/region_bad_align.sdr"; then
     echo "FAIL [region_contract_align_sed]: mutation did not modify src/scope_region.sdr" >&2
     exit 1

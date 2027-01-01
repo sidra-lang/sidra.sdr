@@ -99,6 +99,9 @@ You **MUST** in the same commit / PR:
   - Verifies every `stdlib/{std,sys}/*.sdr` module is registered in `scripts/gen_stdlib.py` and indexed in `AGENT_GUIDE.md`.
   - Verifies every CLI subcommand in `src/sidra.sdr` (`isSubcommandWord`) is documented in `printUsage()` and `AGENT_GUIDE.md`.
   - On Pull Requests (`--diff`), requires `AGENT_GUIDE.md` to be updated whenever language-surface files change, unless the commit/PR message explicitly contains `[docs-exempt]` for pure internal refactors or bugfixes with no user-visible change.
+- `scripts/check_fmt.py` runs `sidra fmt --check` in `make fmt-check` and GitHub Actions CI (`test-linux-x86_64-shard` shard 1, gated by required check `Bootstrap & Test (linux-x86_64)`):
+  - Covers `src/` (excluding auto-generated `src/{stdlib_bundle,guide_bundle,stdlib_sdri_bundle}.sdr`), `stdlib/`, `runtime/`, `verify/`, `tools/`, `scripts/`, `tests/suites/`, and top-level `tests/*.sdr`.
+  - Excludes `tests/cases/` (negative/diagnostic fixtures and line-pinned assertions) and `tests/fixtures/`. Run `make fmt` (or `python3 scripts/check_fmt.py --write`) to auto-format.
 
 ## Sidra Taste (Idiom Iron Laws)
 
