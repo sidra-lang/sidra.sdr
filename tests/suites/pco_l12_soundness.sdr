@@ -1,0 +1,643 @@
+// Migrated from tests/pco_l12_soundness.sh (Wave 5F).
+// Proof-Carrying Optimization (PCO) Layer 1-2 soundness, IR checks (!range, @llvm.assume, udiv/urem,
+// OOB/None pruning, $pco_fast routing), formal parameter shadowing, FQN whitelist, IEEE-754 Float NaN
+// & signed-zero isolation, Cell/container side-effect & eval-order probes, Layer 2 eligibility gates,
+// multi-CGU incremental cache invalidation (J=1 vs J=4), compound/merge/short-circuit/null-niche/
+// __sdr_res regressions, and cold Z3 proofs + 16 body-only negative mutants.
+// Note: Original .sh skips section 9 when SIDRA_SKIP_VERIFY=1 or z3 is unavailable.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.codec.{VInt}
+use std.list.{listAppend, listRev}
+use std.str.{strContains, strStartsWith, strSplitChar, strTrim}
+use std.path.{pathJoin}
+use sys.env.{hostOs, hostArch}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv, EnvMode}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runCmdStdin, runOkStdout,
+  requireLlvmFnExact, findSubstr, stripCr,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def pcoEnv(extra: List (String, String)): EnvMode = {
+  let base = if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
+  match listAppend(base, extra) {
+    Nil -> InheritEnv,
+    xs -> OverrideEnv(xs),
+  }
+}
+
+def isDarwinArm64(): Bool =
+  hostOs() == "macos" && (hostArch() == "arm64" || hostArch() == "aarch64")
+
+def expectContractFail(
+  sidra: String,
+  rt: String,
+  tmp: String,
+  env: EnvMode,
+  name: String,
+  srcPath: String,
+  wantSubstr: String
+): Void / TestFail = {
+  let bin = exePath(tmp, name + "_check");
+  let _ = runOkStdout("build_" + name, sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", bin, srcPath], None, env);
+  let r = runCmdMerged(bin, Nil, None, env);
+  assertTrue("fail_rc_" + name, r.rc != 0, f"expected non-zero contract check exit under --contracts=check, got rc=0 out='{r.output}'");
+  assertContains("fail_msg_" + name, r.output, wantSubstr)
+}
+
+def findLinesMatchingCall(fnBlock: String, needle: String): List String = {
+  let rev: Cell (List String) = cell Nil;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    let line = strTrim(raw);
+    if (strContains(line, needle)) rev <- Cons(line, @rev)
+  };
+  listRev(@rev)
+}
+
+def listLenStr(xs: List String): Int = match xs {
+  Nil -> 0,
+  Cons(_, r) -> 1 + listLenStr(r),
+}
+
+def findBodySep(fnBlock: String): Int = {
+  let n = strLen(fnBlock);
+  let found = cell -1;
+  for (i = 0) {
+    if (i + 2 < n && @found < 0) {
+      if (strByteAt(fnBlock, i) == 10) {
+        let j = for (k = i + 1) {
+          if (k < n && (strByteAt(fnBlock, k) == 32 || strByteAt(fnBlock, k) == 9)) continue(k + 1) else k
+        };
+        if (j + 1 < n && strByteAt(fnBlock, j) == 61 && strByteAt(fnBlock, j + 1) == 32) {
+          found <- i
+        }
+      };
+      continue(i + 1)
+    }
+  };
+  @found
+}
+
+def test_pco_e2e_ir_and_shadow(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("pco_e2e", tmp -> {
+    let env = pcoEnv(Nil);
+    let src = pathJoin(tmp, "pco_e2e.sdr");
+    let eraseLl = pathJoin(tmp, "pco_erase.ll");
+    let checkLl = pathJoin(tmp, "pco_check.ll");
+    let eraseBin = exePath(tmp, "pco_erase");
+    let checkBin = exePath(tmp, "pco_check");
+    writeFileOrFail(
+      src,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\n\n"
+      + "extern \"labs\" def extAbs(x: Int): Int\n\n"
+      + "def opaqueInt(x: Int): Int = {\n"
+      + "    let acc = cell x;\n    for (i = 0) { if (i < 1) { acc <- @acc + 0; continue(i + 1) } };\n    @acc\n}\n\n"
+      + "pub verified def clampNonNeg(x: Int): Int\n    ensures r -> r >= 0\n= {\n"
+      + "    let a = if (x < 0) 0 else x;\n    let b = if (a > 1000000) 1000000 else a;\n"
+      + "    let c = if (b < 0) 0 else b;\n    let d = if (c > 500000) 500000 else c;\n    if (d < 0) 0 else d\n}\n\n"
+      + "pub verified def clampIdx(x: Int, n: Int): Int\n    requires n > 0\n    ensures r -> r >= 0 && r < n\n= {\n"
+      + "    let a = if (x < 0) 0 else x;\n    let b = if (a >= n) n - 1 else a;\n"
+      + "    let c = if (b < 0) 0 else b;\n    if (c >= n) n - 1 else c\n}\n\n"
+      + "pub verified def clampPosSafe(x: Int): Int\n    requires x >= 0 && x <= 1000000\n    ensures r -> r >= 1\n= {\n"
+      + "    let a = if (x < 0) 0 else x;\n    let b = if (a > 1000000) 1000000 else a;\n"
+      + "    let c = if (b < 0) 0 else b;\n    let d = if (c > 1000000) 1000000 else c;\n    d + 1\n}\n\n"
+      + "pub verified def alwaysSome(x: Int): Option Int\n    ensures r -> match r { Some(_) -> true, None -> false }\n= {\n"
+      + "    let a = if (x < 0) 0 else x;\n    let b = if (a > 1000000) 1000000 else a;\n"
+      + "    let c = if (b < 0) 0 else b;\n    let d = if (c > 500000) 500000 else c;\n    Some(d + 1)\n}\n\n"
+      + "pub verified def unprovedEnsures(x: Int): Int\n    ensures r -> r >= 0\n= {\n"
+      + "    let a = if (x == 999999) x else x;\n    let b = if (a == 888888) a else a;\n"
+      + "    let c = if (b == 777777) b else b;\n    let d = if (c == 666666) c else c;\n    d\n}\n\n"
+      + "pub verified def assumeGuarded(x: Int): Int\n    ensures r -> r >= 0\n= {\n"
+      + "    assume(x >= 0);\n"
+      + "    let a = if (x < 0) 0 else x;\n    let b = if (a > 1000000) 1000000 else a;\n"
+      + "    let c = if (b < 0) 0 else b;\n    let d = if (c > 500000) 500000 else c;\n    d\n}\n\n"
+      + "pub verified def externBacked(x: Int): Int\n    ensures r -> r >= 0\n= {\n"
+      + "    let a = extAbs(x);\n"
+      + "    let b = if (a < 0) 0 else a;\n    let c = if (b > 1000000) 1000000 else b;\n"
+      + "    let d = if (c < 0) 0 else c;\n    d\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let arr = arrayNewZeroed(4);\n"
+      + "    arraySet(arr, 0, 10); arraySet(arr, 1, 20); arraySet(arr, 2, 30); arraySet(arr, 3, 40);\n"
+      + "    let a = opaqueInt(17); let b = opaqueInt(4);\n"
+      + "    let x = clampNonNeg(a); let b0 = clampIdx(b, 100); let y = clampPosSafe(b0);\n"
+      + "    let q = x / y + x % y;\n"
+      + "    let n = arrayLen(arr);\n"
+      + "    let elem = if (n > 0) { let idx = clampIdx(opaqueInt(2), n); arrayGet(arr, idx) } else 0;\n"
+      + "    let ov = match alwaysSome(opaqueInt(5)) { Some(v) -> v, None -> panic(\"unreachable_none_marker\") };\n"
+      + "    let ux = unprovedEnsures(opaqueInt(10)); let uy = unprovedEnsures(opaqueInt(3));\n"
+      + "    let uq = if (uy > 0) ux / uy else 0;\n"
+      + "    let ax = assumeGuarded(opaqueInt(10)); let ay = assumeGuarded(opaqueInt(3));\n"
+      + "    let aq = if (ay > 0) ax / ay else 0;\n"
+      + "    let ex = externBacked(opaqueInt(-10)); let ey = externBacked(opaqueInt(3));\n"
+      + "    let eq = if (ey > 0) ex / ey else 0;\n"
+      + "    let unp = clampPosSafe(opaqueInt(7)); let unpDiv = x / unp;\n"
+      + "    printLn(intToStr(q + elem + ov + uq + aq + eq + unp + unpDiv))\n}\n"
+    );
+    let _ = runOkStdout("e2e_erase_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--emit-llvm", "-o", eraseLl, src], None, env);
+    let _ = runOkStdout("e2e_check_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--emit-llvm", "-o", checkLl, src], None, env);
+    let _ = runOkStdout("e2e_erase_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", eraseBin, src], None, env);
+    let _ = runOkStdout("e2e_check_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", checkBin, src], None, env);
+    assertEqCmdSubst("pco_e2e_erase", "60", stripCr(runOkStdout("e2e_erase_run", eraseBin, Nil, None, env)));
+    assertEqCmdSubst("pco_e2e_check", "60", stripCr(runOkStdout("e2e_check_run", checkBin, Nil, None, env)));
+
+    if (isDarwinArm64()) {
+      let natBin = exePath(tmp, "pco_native");
+      let natChk = exePath(tmp, "pco_native_chk");
+      let _ = runOkStdout("e2e_nat_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--backend=native", "--runtime", rt, "-o", natBin, src], None, env);
+      let _ = runOkStdout("e2e_nat_c", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--backend=native", "--runtime", rt, "-o", natChk, src], None, env);
+      assertEqCmdSubst("pco_e2e_native", "60", stripCr(runOkStdout("e2e_nat_r", natBin, Nil, None, env)));
+      assertEqCmdSubst("pco_e2e_native_chk", "60", stripCr(runOkStdout("e2e_nat_cr", natChk, Nil, None, env)))
+    };
+
+    let eraseIr = readFileOrFail(eraseLl);
+    let checkIr = readFileOrFail(checkLl);
+    for (mode, ir) in [("erase", eraseIr), ("check", checkIr)] {
+      let mainFn = requireLlvmFnExact(ir, "__sidra_main");
+      let cnnCalls = findLinesMatchingCall(mainFn, "call fastcc i64 @__sdr_fn_clampNonNeg(");
+      let hasCnnRange = cell false;
+      for ln in cnnCalls { if (strContains(ln, ", !range !")) hasCnnRange <- true };
+      assertTrue(mode + "_clampNonNeg_range", @hasCnnRange, f"[{mode}] missing !range on clampNonNeg");
+      assertContains(mode + "_llvm_assume", mainFn, "call void @llvm.assume(");
+      assertContains(mode + "_udiv", mainFn, "udiv i64 ");
+      assertContains(mode + "_urem", mainFn, "urem i64 ");
+      assertNotContains(mode + "_no_oob", mainFn, "arr.oob_trap");
+      assertNotContains(mode + "_no_none_marker", ir, "unreachable_none_marker");
+      for bad in ["unprovedEnsures", "assumeGuarded", "externBacked"] {
+        for ln in findLinesMatchingCall(mainFn, "@__sdr_fn_" + bad + "(") {
+          assertNotContains(mode + "_no_range_" + bad, ln, "!range")
+        }
+      };
+      let unpCalls = findLinesMatchingCall(mainFn, "call fastcc i64 @__sdr_fn_clampPosSafe(");
+      if (mode == "erase") {
+        assertEqInt("erase_clampPosSafe_count", 2, listLenStr(unpCalls));
+        match unpCalls {
+          Cons(c0, Cons(c1, Nil)) -> {
+            assertContains("erase_clampPosSafe_0_range", c0, "!range !");
+            assertNotContains("erase_clampPosSafe_1_no_range", c1, "!range")
+          },
+          _ -> failTest("unexpected unpCalls list"),
+        }
+      } else {
+        assertEqInt("check_clampPosSafe_count", 1, listLenStr(unpCalls));
+        match unpCalls {
+          Cons(c0, Nil) -> assertNotContains("check_clampPosSafe_0_no_range", c0, "!range"),
+          _ -> failTest("unexpected check unpCalls list"),
+        }
+      }
+    };
+    let checkMain = requireLlvmFnExact(checkIr, "__sidra_main");
+    assertContains("check_clampIdx_fast", checkMain, "clampIdx$pco_fast");
+    assertContains("check_clampPosSafe_fast", checkMain, "clampPosSafe$pco_fast");
+    assertContains("check_clampPosSafe_checked", checkMain, "@__sdr_fn_clampPosSafe(");
+    assertNotContains("erase_no_pco_fast", eraseIr, "$pco_fast");
+
+    // 2. Formal parameter shadowing (let / match / rebind)
+    let shSrc = pathJoin(tmp, "shadow_rebind.sdr");
+    let shLl = pathJoin(tmp, "shadow_erase.ll");
+    let shErase = exePath(tmp, "shadow_erase");
+    let shCheck = exePath(tmp, "shadow_check");
+    let shCode = "use std.option.{Option, Some, None}\nuse std.str.intToStr\n\n"
+      + "pub verified def shadowLet(x: Int): Int\n    ensures r -> r < 0\n= {\n"
+      + "    let a = if (x < 0) 1 else 2; let b = if (a < 2) 3 else 4;\n"
+      + "    let c = if (b < 4) 5 else 6; let d = if (c < 6) 7 else 8;\n"
+      + "    let x = 0 - d; x\n}\n\n"
+      + "pub verified def shadowMatch(x: Int, o: Option Int): Int =\n"
+      + "    match o { Some(x) -> 0 - x, None -> x }\n\n"
+      + "pub verified def shadowInc(x: Int): Int\n    requires x >= 0 && x <= 100\n= {\n"
+      + "    let x = x + 1; x\n}\n\n"
+      + "def main(): Void = {\n"
+      + "    let r1 = shadowLet(2); let r2 = shadowMatch(10, Some(3)); let r3 = shadowInc(5);\n"
+      + "    printLn(intToStr(r1) + \":\" + intToStr(r2) + \":\" + intToStr(r3))\n}\n";
+    writeFileOrFail(shSrc, shCode);
+    let _ = runOkStdout("sh_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--emit-llvm", "-o", shLl, shSrc], None, env);
+    let _ = runOkStdout("sh_e", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", shErase, shSrc], None, env);
+    let _ = runOkStdout("sh_c", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", shCheck, shSrc], None, env);
+    assertEqCmdSubst("shadow_rebind_erase", "-8:-3:6", stripCr(runOkStdout("sh_er", shErase, Nil, None, env)));
+    assertEqCmdSubst("shadow_rebind_check", "-8:-3:6", stripCr(runOkStdout("sh_cr", shCheck, Nil, None, env)));
+    let shEval = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, shCode);
+    assertEqInt("sh_eval_rc", 0, shEval.rc);
+    assertEqCmdSubst("shadow_rebind_eval", "-8:-3:6", stripCr(shEval.stdout));
+    if (isDarwinArm64()) {
+      let shNat = exePath(tmp, "shadow_native");
+      let _ = runOkStdout("sh_nb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--backend=native", "--runtime", rt, "-o", shNat, shSrc], None, env);
+      assertEqCmdSubst("shadow_rebind_native", "-8:-3:6", stripCr(runOkStdout("sh_nr", shNat, Nil, None, env)))
+    };
+    assertNotContains("shadow_no_assume", requireLlvmFnExact(readFileOrFail(shLl), "__sidra_main"), "call void @llvm.assume(")
+  })
+}
+
+def test_pco_fqn_float_and_eval_order_probes(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("pco_probes", tmp -> {
+    let env = pcoEnv(Nil);
+
+    // 3. Strict FQN whitelist vs user-defined same-name functions
+    let shIs = pathJoin(tmp, "shadow_issome_fail.sdr");
+    writeFileOrFail(
+      shIs,
+      "use std.option.{Option, Some, None}\nuse std.option.isSome as stdIsSome\nuse std.str.intToStr\n"
+      + "def isSome(o: Option Int): Bool = true\n"
+      + "pub verified def needSome(o: Option Int): Int\n    requires stdIsSome(o)\n= match o { Some(v) -> v, None -> 0 }\n"
+      + "def main(): Void = { let o: Option Int = None; if (isSome(o)) { printLn(intToStr(needSome(o))) } }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "shadow_issome_fail", shIs, "requires violated");
+
+    let genIs = pathJoin(tmp, "genuine_issome_fast.sdr");
+    let genLl = pathJoin(tmp, "genuine_issome.ll");
+    let genBin = exePath(tmp, "genuine_issome");
+    writeFileOrFail(
+      genIs,
+      "use std.option.{Option, Some, None, isSome}\nuse std.str.intToStr\n"
+      + "def opaqueOpt(flag: Int): Option Int = { let c = cell flag; for (i = 0) { if (i < 1) { c <- @c + 0; continue(i + 1) } }; if (@c > 0) Some(@c) else None }\n"
+      + "pub verified def needSome(o: Option Int): Int\n    requires isSome(o)\n= match o { Some(v) -> v + 1, None -> 0 }\n"
+      + "def main(): Void = { let o = opaqueOpt(41); if (isSome(o)) { printLn(intToStr(needSome(o))) } }\n"
+    );
+    let _ = runOkStdout("gen_is_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--emit-llvm", "-o", genLl, genIs], None, env);
+    let _ = runOkStdout("gen_is_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", genBin, genIs], None, env);
+    assertEqCmdSubst("genuine_issome", "42", stripCr(runOkStdout("gen_is_run", genBin, Nil, None, env)));
+    assertContains("genuine_issome_fast", readFileOrFail(genLl), "needSome$pco_fast");
+
+    let shVl = pathJoin(tmp, "shadow_veclen_fail.sdr");
+    writeFileOrFail(
+      shVl,
+      "use std.vec.{Vec, vecNew}\nuse std.vec.vecLen as stdVecLen\nuse std.str.intToStr\n"
+      + "def vecLen(v: Vec Int): Int = 99\n"
+      + "pub verified def needNonEmpty(v: Vec Int): Int\n    requires stdVecLen(v) > 0\n= 1\n"
+      + "def main(): Void = { let v: Vec Int = vecNew(); if (vecLen(v) > 0) { printLn(intToStr(needNonEmpty(v))) } }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "shadow_veclen_fail", shVl, "requires violated");
+
+    // 4. IEEE-754 Float / Float32 NaN and signed-zero isolation
+    let nanRefl = pathJoin(tmp, "float_nan_refl.sdr");
+    writeFileOrFail(
+      nanRefl,
+      "use std.str.intToStr\npub verified def requireEqSelf(x: Float): Int\n    requires x == x\n= 1\n"
+      + "def opaqueZero(): Float = { let c = cell 0.0; for (i = 0) { if (i < 1) { c <- @c + 0.0; continue(i + 1) } }; @c }\n"
+      + "def main(): Void = { let nan = opaqueZero() / opaqueZero(); printLn(intToStr(requireEqSelf(nan))) }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "float_nan_refl", nanRefl, "requires violated");
+
+    let nanTri = pathJoin(tmp, "float_nan_trichotomy.sdr");
+    writeFileOrFail(
+      nanTri,
+      "use std.str.intToStr\npub verified def requireNonNegF(x: Float): Int\n    requires x >= 0.0\n= 1\n"
+      + "def opaqueZero(): Float = { let c = cell 0.0; for (i = 0) { if (i < 1) { c <- @c + 0.0; continue(i + 1) } }; @c }\n"
+      + "def main(): Void = { let nan = opaqueZero() / opaqueZero(); if (!(nan < 0.0)) { printLn(intToStr(requireNonNegF(nan))) } }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "float_nan_trichotomy", nanTri, "requires violated");
+
+    let fsz = pathJoin(tmp, "float_signed_zero.sdr");
+    let fszE = exePath(tmp, "fsz_e");
+    let fszC = exePath(tmp, "fsz_c");
+    writeFileOrFail(
+      fsz,
+      "use std.str.intToStr\n"
+      + "def opaqueNegZero(): Float = { let c = cell 0.0; for (i = 0) { if (i < 1) { c <- @c + 0.0; continue(i + 1) } }; (-1.0) * @c }\n"
+      + "pub verified def checkZeroSign(x: Float): Int = if (x == 0.0) { if ((1.0 / x) < 0.0) -1 else 1 } else 0\n"
+      + "def main(): Void = { let nz = opaqueNegZero(); printLn(intToStr(checkZeroSign(nz))) }\n"
+    );
+    let _ = runOkStdout("fsz_eb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", fszE, fsz], None, env);
+    let _ = runOkStdout("fsz_cb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", fszC, fsz], None, env);
+    assertEqCmdSubst("float_signed_zero_e", "-1", stripCr(runOkStdout("fsz_er", fszE, Nil, None, env)));
+    assertEqCmdSubst("float_signed_zero_c", "-1", stripCr(runOkStdout("fsz_cr", fszC, Nil, None, env)));
+
+    // 5. Cell / Mutable Container Side Effects & Evaluation-Order Probes
+    let pArgs = pathJoin(tmp, "probe_args.sdr");
+    writeFileOrFail(pArgs, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell (-7); printLn(intToStr(accept(@c, { c <- 4; 0 }))) }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_args", pArgs, "requires violated");
+
+    let pErase = pathJoin(tmp, "probe_erase.sdr");
+    let pEraseBin = exePath(tmp, "probe_erase");
+    writeFileOrFail(pErase, "use std.str.intToStr\npub verified def lower(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r >= 0\n= { let a = if (x >= 5) 5 else x; let b = if (a >= 4) 4 else a; let d = if (b >= 3) 3 else b; let e = if (d >= 2) 2 else d; if (e >= 1) 1 else e }\ndef main(): Void = { let c = cell (-7); let v = lower(@c, { c <- 4; 0 }); printLn(intToStr(v) + \":\" + intToStr(v / 2)) }\n");
+    let _ = runOkStdout("pe_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", pEraseBin, pErase], None, env);
+    assertEqCmdSubst("probe_erase", "-7:-3", stripCr(runOkStdout("pe_r", pEraseBin, Nil, None, env)));
+
+    let pBranch = pathJoin(tmp, "probe_branch.sdr");
+    writeFileOrFail(pBranch, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell 4; if (@c > 0) { c <- -7 }; printLn(intToStr(accept(@c, 0))) }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_branch", pBranch, "requires violated");
+
+    let pLetW = pathJoin(tmp, "probe_letwrite.sdr");
+    writeFileOrFail(pLetW, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell 4; { let k = @c; c <- 0 - k }; printLn(intToStr(accept(@c, 0))) }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_letwrite", pLetW, "requires violated");
+
+    let pGuard = pathJoin(tmp, "probe_guard.sdr");
+    writeFileOrFail(pGuard, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell 4; match 1 { a if ({ c <- -7; false }) -> (), _ -> printLn(intToStr(accept(@c, 0))) } }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_guard", pGuard, "requires violated");
+
+    let pGuardL = pathJoin(tmp, "probe_guard_lit.sdr");
+    writeFileOrFail(pGuardL, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell 4; match @c { a if ({ c <- -7; false }) -> (), 4 -> printLn(intToStr(accept(@c, 0))), _ -> () } }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_guard_lit", pGuardL, "requires violated");
+
+    let pShort = pathJoin(tmp, "probe_short.sdr");
+    writeFileOrFail(pShort, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell (-7); let _b = @c >= 0 && { c <- 4; true }; printLn(intToStr(accept(@c, 0))) }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_short", pShort, "requires violated");
+
+    let pLoops = pathJoin(tmp, "probe_loops.sdr");
+    writeFileOrFail(pLoops, "use std.str.intToStr\npub verified def accept(x: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = { let c = cell 5; for (i = 0) { if (i < 2) { printLn(intToStr(accept(@c))); c <- -7; continue(i + 1) } } }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_loops", pLoops, "requires violated");
+
+    let pAlias = pathJoin(tmp, "probe_alias.sdr");
+    writeFileOrFail(pAlias, "use std.vec.{Vec, vecNew, vecLen, vecClear, vecPush}\nuse std.str.intToStr\npub verified def need(v: Vec Int): Int\n    requires vecLen(v) > 0\n= 1\ndef main(): Void = { let v: Vec Int = vecNew(); vecPush(v, 7); let u = v; if (vecLen(v) > 0) { vecClear(u); printLn(intToStr(need(v))) } }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_alias", pAlias, "requires violated");
+
+    let pAliasA = pathJoin(tmp, "probe_alias_arg.sdr");
+    writeFileOrFail(pAliasA, "use std.vec.{Vec, vecNew, vecLen, vecClear, vecPush}\nuse std.str.intToStr\npub verified def need2(v: Vec Int, k: Int): Int\n    requires vecLen(v) > 0\n= k\ndef main(): Void = { let v: Vec Int = vecNew(); vecPush(v, 7); let u = v; if (vecLen(v) > 0) { printLn(intToStr(need2(v, { vecClear(u); 1 }))) } }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_alias_arg", pAliasA, "requires violated")
+  })
+}
+
+def test_pco_fast_entry_cgu_and_regressions(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("pco_reg", tmp -> {
+    let env = pcoEnv(Nil);
+
+    // 6. Layer 2 $pco_fast preservation of ensures / nested / decreases / assert / eligibility gates
+    let pNested = pathJoin(tmp, "probe_nested_ensures.sdr");
+    writeFileOrFail(pNested, "use std.option.{Option, Some, None}\npub verified def wrap(x: Int): Option Int\n    requires x >= 0\n    ensures r -> match r { Some(0) -> true, _ -> false }\n= Some(x)\ndef main(): Void = { let _ = wrap(4); printLn(\"returned\") }\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_nested_ensures", pNested, "ensures violated");
+
+    let pDec = pathJoin(tmp, "probe_decreases.sdr");
+    writeFileOrFail(pDec, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    decreases x - 10\n    ensures r -> r == x\n= x\ndef main(): Void = printLn(intToStr(accept(4, 0)))\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_decreases", pDec, "decreases");
+
+    let pAssert = pathJoin(tmp, "probe_assert.sdr");
+    writeFileOrFail(pAssert, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= { assert(x != 4); x }\ndef main(): Void = printLn(intToStr(accept(4, 0)))\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_assert", pAssert, "assert violated");
+
+    let pPub = pathJoin(tmp, "probe_public.sdr");
+    writeFileOrFail(pPub, "use std.str.intToStr\npub verified def accept(x: Int, y: Int): Int\n    requires x >= 0\n    ensures r -> r == x\n= x\ndef main(): Void = printLn(intToStr(accept(-7, 0)))\n");
+    expectContractFail(sidra, rt, tmp, env, "probe_public", pPub, "requires violated");
+
+    let pInelig = pathJoin(tmp, "probe_ineligible.sdr");
+    let ineligLl = pathJoin(tmp, "ineligible.ll");
+    writeFileOrFail(
+      pInelig,
+      "use std.str.intToStr\n"
+      + "def plain(x: Int): Int = if (x < 0) 0 else x\n"
+      + "pub verified def assumeFn(x: Int): Int\n    requires x >= 0\n= { assume(x != 77); x }\n"
+      + "pub verified def wrapper(x: Int): Int\n    requires x >= 0\n= plain(x)\n"
+      + "pub verified def indirect(x: Int, f: Int -> Int): Int\n    requires x >= 0\n= f(x)\n"
+      + "pub verified def rec(x: Int): Int\n    requires x >= 0\n= if (x == 0) 0 else rec(x - 1)\n"
+      + "pub verified def even(x: Int): Int\n    requires x >= 0\n= if (x == 0) 1 else odd(x - 1)\n"
+      + "pub verified def odd(x: Int): Int\n    requires x >= 0\n= if (x == 0) 0 else even(x - 1)\n"
+      + "def main(): Void = printLn(intToStr(assumeFn(4) + wrapper(4) + indirect(4, plain) + rec(4) + even(4)))\n"
+    );
+    let _ = runOkStdout("inelig_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--emit-llvm", "-o", ineligLl, pInelig], None, env);
+    assertNotContains("probe_ineligible_no_fast", readFileOrFail(ineligLl), "$pco_fast");
+
+    // 7. Multi-CGU incremental cache invalidation + SIDRA_JOBS=1 vs 4
+    let cguProj = pathJoin(tmp, "cgu_proj");
+    let cguCache = pathJoin(tmp, "cgu_cache");
+    let _ = mkdirAll(pathJoin(cguProj, "src"));
+    let _ = mkdirAll(cguCache);
+    writeFileOrFail(pathJoin(cguProj, "sidra.toml"), "[package]\nname = \"pco_cgu_test\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(cguProj, "src/main.sdr"), "use caller.sign\nuse std.str.intToStr\ndef main(): Void = printLn(intToStr(sign(3)))\n");
+    writeFileOrFail(
+      pathJoin(cguProj, "src/caller.sdr"),
+      "use supplier.value\npub def sign(x: Int): Int = {\n"
+      + "    let a = value(x); let b = value(x + 1); let c = value(x + 2); let d = value(x + 3);\n"
+      + "    if (a < 0 && b < 0 && c < 0 && d < 0) 111 else 222\n}\n"
+    );
+    writeFileOrFail(
+      pathJoin(cguProj, "src/supplier.sdr"),
+      "pub verified def value(x: Int): Int = {\n"
+      + "    let a = if (x >= 0) x else 0; let b = if (a >= 5) 5 else a;\n"
+      + "    let c = if (b >= 3) 3 else b; let d = if (c >= 2) 2 else c;\n    if (d >= 1) -1 else -3\n}\n"
+    );
+    let eJ1 = pcoEnv([("SIDRA_CACHE_DIR", cguCache), ("SIDRA_JOBS", "1")]);
+    let eJ4 = pcoEnv([("SIDRA_CACHE_DIR", cguCache), ("SIDRA_JOBS", "4")]);
+    let cgu1 = exePath(tmp, "cgu_1");
+    let cgu2 = exePath(tmp, "cgu_2");
+    let cguClean = exePath(tmp, "cgu_clean");
+    let _ = runOkStdout("cgu_seed", sidra, ["build", "-O2", "--runtime", rt, "-o", cgu1], Some(cguProj), eJ1);
+    assertEqCmdSubst("cgu_cache_seed", "111", stripCr(runOkStdout("cgu_1_r", cgu1, Nil, None, env)));
+    writeFileOrFail(
+      pathJoin(cguProj, "src/supplier.sdr"),
+      "pub verified def value(x: Int): Int = {\n"
+      + "    let a = if (x >= 0) x else 0; let b = if (a >= 5) 5 else a;\n"
+      + "    let c = if (b >= 3) 3 else b; let d = if (c >= 2) 2 else c;\n    if (d >= 1) 1 else 3\n}\n"
+    );
+    let _ = runOkStdout("cgu_inc", sidra, ["build", "-O2", "--runtime", rt, "-o", cgu2], Some(cguProj), eJ4);
+    let _ = runOkStdout("cgu_clean", sidra, ["build", "--no-cache", "-O2", "--runtime", rt, "-o", cguClean], Some(cguProj), eJ1);
+    assertEqCmdSubst("cgu_cache_invalidation_inc", "222", stripCr(runOkStdout("cgu_2_r", cgu2, Nil, None, env)));
+    assertEqCmdSubst("cgu_cache_invalidation_clean", "222", stripCr(runOkStdout("cgu_c_r", cguClean, Nil, None, env)));
+
+    // 8. Compound/merge outcome, short-circuit RHS panic, null-niche ADT, user __sdr_res
+    let cmoSrc = pathJoin(tmp, "compound_merge_outcome.sdr");
+    let cmoE = exePath(tmp, "cmo_e");
+    let cmoC = exePath(tmp, "cmo_c");
+    let cmoCode = "use std.str.intToStr\n"
+      + "def opaqueInt(x: Int): Int = { let acc = cell x; for (i = 0) { if (i < 1) { acc <- @acc + 0; continue(i + 1) } }; @acc }\n"
+      + "pub verified def clip(x: Int): Int = {\n"
+      + "    let a = if (x < 0) 0 else x; let b = if (a > 99) 99 else a;\n"
+      + "    let c = if (b < 0) 0 else b; let d = if (c > 90) 90 else c;\n    if (d > 80) 80 else d\n}\n"
+      + "def main(): Void = {\n"
+      + "    let v1 = -10 + clip(opaqueInt(3));\n"
+      + "    let v2 = if (opaqueInt(1) > 0) -7 else clip(opaqueInt(3));\n"
+      + "    let v3 = match opaqueInt(1) { 1 -> -7, _ -> clip(opaqueInt(3)) };\n"
+      + "    printLn(intToStr(v1) + \":\" + intToStr(v1 / 2) + \"|\" + intToStr(v2) + \":\" + intToStr(v2 / 2) + \"|\" + intToStr(v3) + \":\" + intToStr(v3 / 2))\n}\n";
+    writeFileOrFail(cmoSrc, cmoCode);
+    let _ = runOkStdout("cmo_eb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", cmoE, cmoSrc], None, env);
+    let _ = runOkStdout("cmo_cb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", cmoC, cmoSrc], None, env);
+    assertEqCmdSubst("cmo_erase", "-7:-3|-7:-3|-7:-3", stripCr(runOkStdout("cmo_er", cmoE, Nil, None, env)));
+    assertEqCmdSubst("cmo_check", "-7:-3|-7:-3|-7:-3", stripCr(runOkStdout("cmo_cr", cmoC, Nil, None, env)));
+    let cmoEval = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, cmoCode);
+    assertEqInt("cmo_eval_rc", 0, cmoEval.rc);
+    assertEqCmdSubst("cmo_eval", "-7:-3|-7:-3|-7:-3", stripCr(cmoEval.stdout));
+
+    let cfef = pathJoin(tmp, "compound_fast_entry_fail.sdr");
+    writeFileOrFail(
+      cfef,
+      "use std.str.intToStr\n"
+      + "def opaqueInt(x: Int): Int = { let acc = cell x; for (i = 0) { if (i < 1) { acc <- @acc + 0; continue(i + 1) } }; @acc }\n"
+      + "pub verified def clip(x: Int): Int = {\n"
+      + "    let a = if (x < 0) 0 else x; let b = if (a > 99) 99 else a;\n"
+      + "    let c = if (b < 0) 0 else b; let d = if (c > 90) 90 else c;\n    if (d > 80) 80 else d\n}\n"
+      + "pub verified def accept(x: Int): Int\n    requires x >= 0\n= x\n"
+      + "def main(): Void = { let v = -10 + clip(opaqueInt(3)); printLn(intToStr(accept(v))) }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "compound_fast_entry_fail", cfef, "requires violated");
+
+    let scrpSrc = pathJoin(tmp, "short_circuit_rhs_panic.sdr");
+    let scrpE = exePath(tmp, "scrp_e");
+    let scrpC = exePath(tmp, "scrp_c");
+    let scrpCode = "use std.str.intToStr\n"
+      + "def opaqueInt(x: Int): Int = { let acc = cell x; for (i = 0) { if (i < 1) { acc <- @acc + 0; continue(i + 1) } }; @acc }\n"
+      + "pub verified def selectAnd(x: Int, b: Bool): Int =\n"
+      + "    if (x >= 0) { let a = if (x > 10) 10 else x; let c = if (a < 0) 0 else a; if (c > 5) 5 else c }\n"
+      + "    else { let ok = b && panic(\"rhs\"); if (ok) 0 else -7 }\n"
+      + "pub verified def selectOr(x: Int, b: Bool): Int =\n"
+      + "    if (x >= 0) { let a = if (x > 10) 10 else x; let c = if (a < 0) 0 else a; if (c > 5) 5 else c }\n"
+      + "    else { let ok = b || panic(\"rhs\"); if (ok) -7 else 0 }\n"
+      + "def main(): Void = {\n"
+      + "    let v1 = selectAnd(opaqueInt(-1), opaqueInt(0) > 0);\n"
+      + "    let v2 = selectOr(opaqueInt(-1), opaqueInt(1) > 0);\n"
+      + "    printLn(intToStr(v1) + \":\" + intToStr(v1 / 2) + \"|\" + intToStr(v2) + \":\" + intToStr(v2 / 2))\n}\n";
+    writeFileOrFail(scrpSrc, scrpCode);
+    let _ = runOkStdout("scrp_eb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", scrpE, scrpSrc], None, env);
+    let _ = runOkStdout("scrp_cb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", scrpC, scrpSrc], None, env);
+    assertEqCmdSubst("scrp_erase", "-7:-3|-7:-3", stripCr(runOkStdout("scrp_er", scrpE, Nil, None, env)));
+    assertEqCmdSubst("scrp_check", "-7:-3|-7:-3", stripCr(runOkStdout("scrp_cr", scrpC, Nil, None, env)));
+    let scrpEval = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, scrpCode);
+    assertEqInt("scrp_eval_rc", 0, scrpEval.rc);
+    assertEqCmdSubst("scrp_eval", "-7:-3|-7:-3", stripCr(scrpEval.stdout));
+
+    let nnC = pathJoin(tmp, "null_niche_shim.c");
+    let nnSrc = pathJoin(tmp, "null_niche_erase.sdr");
+    let nnLl = pathJoin(tmp, "null_niche.ll");
+    let nnBin = exePath(tmp, "null_niche");
+    writeFileOrFail(nnC, "void *sdr_pco_test_null_ptr(void) { return 0; }\n");
+    writeFileOrFail(
+      nnSrc,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\n"
+      + "data PtrRef { Empty, Full { raw: Ptr } }\n"
+      + "extern \"sdr_pco_test_null_ptr\" def getNull(): Ptr\n"
+      + "def wrap(x: a): Option a = Some(x)\n"
+      + "def main(): Void = {\n"
+      + "    let a = match wrap(getNull()) { Some(_) -> 1, None -> 0 };\n"
+      + "    let b = match Full { raw: getNull() } { Full { raw: _ } -> 1, Empty -> 0 };\n"
+      + "    printLn(intToStr(a) + \"|\" + intToStr(b))\n}\n"
+    );
+    let _ = runOkStdout("nn_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=erase", "--emit-llvm", "-o", nnLl, nnSrc], None, env);
+    let nnArgs = listAppend(
+      hostCcTargetFlags(),
+      listAppend(
+        ["-O2", "-Wno-override-module", "-x", "ir", nnLl, "-x", "c", nnC, "-x", "none", rt],
+        listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", nnBin]))
+      )
+    );
+    let nnLink = runCmd(cc, nnArgs, None, env);
+    assertEqInt("nn_link_rc", 0, nnLink.rc);
+    assertEqCmdSubst("null_niche_erase", "0|0", stripCr(runOkStdout("nn_run", nnBin, Nil, None, env)));
+
+    let urSrc = pathJoin(tmp, "user_sdr_res_match.sdr");
+    let urE = exePath(tmp, "usr_res_e");
+    let urC = exePath(tmp, "usr_res_c");
+    let urCode = "use std.option.{Option, Some, None}\nuse std.str.intToStr\n"
+      + "def opaque(x: Int): Int = { let c = cell x; for (i = 0) { if (i < 1) { c <- @c + 0; continue(i + 1) } }; @c }\n"
+      + "pub verified def chooseMatch(x: Int): Int = {\n"
+      + "    let __sdr_res = if (x > 1) 1 else 2;\n"
+      + "    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }\n}\n"
+      + "pub verified def chooseIf(x: Int): Int = {\n"
+      + "    let __sdr_res = if (x > 1) 1 else 2;\n"
+      + "    if (x == 11) -22 else if (x == 15) -32 else if (x == 3) -1 else if (x == 9) -7 else if (x == 5) -8 else if (x == 6) -9 else -__sdr_res\n}\n"
+      + "pub verified def chooseTag(x: Int): Option Int = {\n"
+      + "    let __sdr_res: Option Int = None;\n"
+      + "    match x { 1 -> Some(1), 2 -> Some(2), 3 -> Some(3), 4 -> Some(4), 5 -> Some(5), 6 -> Some(6), 7 -> Some(7), _ -> __sdr_res }\n}\n"
+      + "pub verified def chooseWithEns(x: Int): Int\n    ensures r -> r < 0\n= {\n"
+      + "    let __sdr_res = if (x > 1) 1 else 2;\n"
+      + "    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }\n}\n"
+      + "def main(): Void = {\n"
+      + "    let v1 = chooseMatch(opaque(7)); let v2 = chooseIf(opaque(9));\n"
+      + "    let v3 = match chooseTag(opaque(7)) { None -> 0, Some(v) -> v };\n"
+      + "    let v4 = chooseWithEns(opaque(7));\n"
+      + "    printLn(intToStr(v1) + \":\" + intToStr(v1 / 2) + \"|\" + intToStr(v2) + \":\" + intToStr(v2 / 2) + \"|\" + intToStr(v3) + \"|\" + intToStr(v4) + \":\" + intToStr(v4 / 2))\n}\n";
+    writeFileOrFail(urSrc, urCode);
+    let _ = runOkStdout("ur_eb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", urE, urSrc], None, env);
+    let _ = runOkStdout("ur_cb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", urC, urSrc], None, env);
+    assertEqCmdSubst("ur_erase", "-7:-3|-7:-3|7|-7:-3", stripCr(runOkStdout("ur_er", urE, Nil, None, env)));
+    assertEqCmdSubst("ur_check", "-7:-3|-7:-3|7|-7:-3", stripCr(runOkStdout("ur_cr", urC, Nil, None, env)));
+    let urEval = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, urCode);
+    assertEqInt("ur_eval_rc", 0, urEval.rc);
+    assertEqCmdSubst("ur_eval", "-7:-3|-7:-3|7|-7:-3", stripCr(urEval.stdout));
+    if (isDarwinArm64()) {
+      let urN = exePath(tmp, "usr_res_n");
+      let _ = runOkStdout("ur_nb", sidra, ["build", "--no-project", "--no-cache", "-O2", "--backend=native", "--runtime", rt, "-o", urN, urSrc], None, env);
+      assertEqCmdSubst("ur_native", "-7:-3|-7:-3|7|-7:-3", stripCr(runOkStdout("ur_nr", urN, Nil, None, env)))
+    };
+
+    let urFail = pathJoin(tmp, "user_sdr_res_check_fail.sdr");
+    writeFileOrFail(
+      urFail,
+      "use std.str.intToStr\n"
+      + "pub verified def choose(x: Int): Int = {\n"
+      + "    let __sdr_res = if (x > 1) 1 else 2;\n"
+      + "    match x { 1 -> -1, 2 -> -2, 3 -> -3, 4 -> -4, 5 -> -5, 6 -> -6, 7 -> -7, _ -> -__sdr_res }\n}\n"
+      + "pub verified def accept(x: Int): Int\n    requires x > 0\n= 42\n"
+      + "def main(): Void = { let v = choose(7); printLn(intToStr(accept(v))) }\n"
+    );
+    expectContractFail(sidra, rt, tmp, env, "user_sdr_res_check_fail", urFail, "requires violated")
+  })
+}
+
+def test_pco_verify_mutants(): Void = {
+  let hasZ3 = match findTool("z3") { Some(_) -> true, None -> false };
+  if (!skipVerify() && hasZ3) {
+    let sidra = resolveSidraBin();
+    withTempDir("pco_z3", tmp -> {
+      let env = pcoEnv(Nil);
+      let _ = runOkStdout("z3_kernel", sidra, ["verify", "--no-cache", "src/core/pco/kernel.sdr"], None, env);
+      let _ = runOkStdout("z3_theorems", sidra, ["verify", "--no-cache", "--src-root", ".", "verify/pco_soundness_theorems.sdr"], None, env);
+      let _ = runOkStdout("z3_proto", sidra, ["verify", "--no-cache", "--no-project", "--src-root", "src", "--protocol", "--steps", "3", "--induction", "verify/pco_arg_eval_protocol.sdr"], None, env);
+
+      let kernelSrc = stripCrBytes(readFileOrFail("src/core/pco/kernel.sdr"));
+      let mutants: List (String, String, String, String) = [
+        ("float64_order_allowed", "pcoTypeAllowsOrderFacts", "PtkFloat64 -> false,", "PtkFloat64 -> true,"),
+        ("float32_refl_allowed", "pcoTypeAllowsEqRefl", "PtkFloat32 -> false,", "PtkFloat32 -> true,"),
+        ("param_id_off_by_one", "pcoParamIndexOfId", "if (valId >= 1 && valId <= paramCount) Some(valId - 1) else None", "if (valId >= 1 && valId <= paramCount + 1) Some(valId - 1) else None"),
+        ("sub_const_missing_min_guard", "pcoSubConstStrictlyLt", "aMin >= wMin + k && aMin <= wMax", "aMin >= wMin && aMin <= wMax"),
+        ("div_unsigned_allows_zero_rhs", "pcoDivLoweringDecision", "Some(m) -> m >= 1 && m <= wMax", "Some(m) -> m >= 0 && m <= wMax"),
+        ("range_meta_allows_full_set", "pcoIntervalRangeMetaBounds", "|| (lo == wMin && hi == wMax)) None", ") None"),
+        ("call_plan_applies_unsound", "pcoCallApplyPlan", "let applySummary = calleeSound && reqsSatisfied;", "let applySummary = reqsSatisfied;"),
+        ("erase_strip_ignores_verified", "pcoEraseLeadingRequiresStrip", "!isCheckMode && isVerifiedFn && hasLeadingRequires && !markerShadowed", "!isCheckMode && hasLeadingRequires && !markerShadowed"),
+        ("unwrap_ens_allows_erase_mode", "pcoCanUnwrapEnsuresWrapper", "isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed", "hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed"),
+        ("unwrap_ens_ignores_shape", "pcoCanUnwrapEnsuresWrapper", "isCheckMode && hasCompilerEnsShape && ensClauseCount >= 1 && !ensMarkerShadowed", "isCheckMode && ensClauseCount >= 1 && !ensMarkerShadowed"),
+        ("expr_outcome_allows_compound", "pcoExprPreservesCallOutcome", "PeokCompoundOrMerge -> false,", "PeokCompoundOrMerge -> true,"),
+        ("short_circuit_unknown_lhs_diverges", "pcoShortCircuitDiverges", "None -> false,", "None -> rhsDiv,"),
+        ("fast_entry_allows_hidden_reqs", "pcoFastEntryPlan", "&& !hasHiddenBodyRequires;", ";"),
+        ("match_arm_skips_nested_check", "pcoMatchArmDecision", "else if (armHasSubPatCheck || armHasGuard) PmaKeepChecked", "else if (armHasGuard) PmaKeepChecked"),
+        ("match_arm_ignores_null_niche", "pcoMatchArmDecision", "if (scrutDirty || !hasProvenTag || adtUsesNullNiche) PmaKeepChecked", "if (scrutDirty || !hasProvenTag) PmaKeepChecked"),
+        ("arg_snap_ignores_mut_epoch", "pcoArgSnapUsableForContainer", "(!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch == finalMutEpoch)", "(!pcoContainerIsMutable(ck) || snap.pasEndMutEpoch <= finalMutEpoch)"),
+      ];
+      for (name, fnName, old, repl) in mutants {
+        let marker = "pub verified def " + fnName + "(";
+        let fStart = findSubstr(kernelSrc, marker);
+        if (fStart < 0) failTest("Function " + fnName + " not found for mutant " + name);
+        let tailPos = findSubstr(strSlice(kernelSrc, fStart + strLen(marker), strLen(kernelSrc)), "\npub ");
+        let fEnd = if (tailPos >= 0) fStart + strLen(marker) + tailPos else strLen(kernelSrc);
+        let fnBlock = strSlice(kernelSrc, fStart, fEnd);
+        let bodySep = findBodySep(fnBlock);
+        if (bodySep < 0) failTest("Body '= ' not found in " + fnName + " for mutant " + name);
+        let fnSpec = strSlice(fnBlock, 0, bodySep);
+        let fnBody = strSlice(fnBlock, bodySep, strLen(fnBlock));
+        let oldPos = findSubstr(fnBody, old);
+        if (oldPos < 0) failTest("Body target not found in " + fnName + " for " + name + ": " + old);
+        let mutBody = strSlice(fnBody, 0, oldPos) + repl + strSlice(fnBody, oldPos + strLen(old), strLen(fnBody));
+        let mutated = strSlice(kernelSrc, 0, fStart) + fnSpec + mutBody + strSlice(kernelSrc, fEnd, strLen(kernelSrc)) + "\ndef main(): Void = ()\n";
+        let mfile = pathJoin(tmp, "mut_" + name + ".sdr");
+        writeFileOrFail(mfile, mutated);
+        let r = runCmd(sidra, ["verify", "--no-project", "--no-cache", "--json", mfile], None, env);
+        assertTrue("mut_fails_" + name, r.rc != 0, "Mutant " + name + " unexpectedly verified!\n" + r.stdout + "\n" + r.stderr);
+        let jData = match parseJson(r.stdout) {
+          Ok(v) -> v,
+          Err(e) -> failTest("Mutant " + name + " invalid JSON (" + e + "):\n" + r.stdout),
+        };
+        let failedCount = match jsonObjGet(jData, "failed") {
+          Some(VInt(k)) -> k,
+          _ -> -1,
+        };
+        let unkCount = match jsonObjGet(jData, "unknown") {
+          Some(VInt(k)) -> k,
+          _ -> -1,
+        };
+        assertTrue(
+          "mut_refuted_" + name,
+          failedCount >= 1 && unkCount == 0,
+          f"Mutant {name} expected failed>=1, unknown==0, got {r.stdout}"
+        )
+      }
+    })
+  }
+}

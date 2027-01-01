@@ -1,0 +1,846 @@
+// Migrated from tests/cgu_symbol_isolation.sh (Wave 5F).
+// LLVM symbol isolation across multi-CGU (--dev / -O2) and single-CGU builds:
+//   1. POSIX/libc/runtime symbol shadowing (write, read, close, exit, free, malloc, open, strlen, ...)
+//   2. Incremental --dev CGU cache hit & dirty-bucket rebuild
+//   3. pub extern (@export), CLI --export, extern coexistence, nm symbol tables, order independence,
+//      and multi-CGU executable coexistence
+//   4. Freestanding __rtGlobal / __rtTls storage symbol coexistence, chained fallback, and real conflicts
+//   5. Identically named private recursive ADT layouts across modules + helper deduplication
+//   6. Compact single-module IR (>= 800 functions), debug parity, opt always-inline expansion
+//   7. CLI --export argument forwarding boundary at 799 and 800 functions.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend, listRev}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin, isWinHost}
+use std.result.{Ok, Err}
+use std.str.{intToStr, parseInt, strContains, strEndsWith, strJoin, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{mkdirAll}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
+  verifyLlvmIrOrFail, linkLlvmIr, fnHeaderLine, fnBodyAfterHeader, findSubstr,
+  stripAllTrailingLf,
+  assertEqInt, assertEqExact, assertTrue, assertContains, assertNotContains,
+}
+
+// Matches tests/lib_llvm_test.sh (SIDRA_TEST_STRIP_CRLF=1) + tests/lib_test.sh:assert_eq:
+// command substitution strips trailing LF first, then one trailing CR per line is stripped
+// while bare inline CR bytes are preserved.
+def stripLineTrailingCr(s: String): String = {
+  let n = strLen(s);
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      let ch = strByteAt(s, i);
+      let isTrailingCr = ch == 13 && (i + 1 == n || strByteAt(s, i + 1) == 10);
+      if (!isTrailingCr) bytesPushByte(b, ch);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def assertEqStripCrlf(label: String, expected: String, actual: String): Void / TestFail =
+  assertEqExact(
+    label,
+    stripLineTrailingCr(stripAllTrailingLf(expected)),
+    stripLineTrailingCr(stripAllTrailingLf(actual))
+  )
+
+def isoEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(Cons(("SIDRA_CACHE_DIR", cacheDir), extra))
+
+def resolveExplicitOpt(): Option String / TestFail = match getEnv("OPT_BIN") {
+  Some(p) if (strLen(p) > 0) -> match findTool(p) {
+    Some(rp) -> Some(rp),
+    None -> failTest("OPT_BIN is set to non-existent or non-executable path: " + p),
+  },
+  _ -> findTool("opt"),
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def listLenStr(xs: List String): Int = match xs {
+  Nil -> 0,
+  Cons(_, rest) -> 1 + listLenStr(rest),
+}
+
+def listUniqueStr(xs: List String): List String = {
+  let seen: Cell (List String) = cell Nil;
+  for x in xs {
+    if (!strInList(@seen, x)) seen <- Cons(x, @seen)
+  };
+  listRev(@seen)
+}
+
+def hasLineMatchingPrefixAndSubstr(ir: String, pfx: String, needle: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(raw, pfx) && strContains(raw, needle)) found <- true
+  };
+  @found
+}
+
+def hasBareDefine(ir: String, fnName: String): Bool = {
+  let needle = "@" + fnName + "(";
+  hasLineMatchingPrefixAndSubstr(ir, "define ", needle)
+}
+
+def hasInternalIsolatedDefine(ir: String, fnName: String): Bool = {
+  let needle = "@__sdr_fn_" + fnName + "(";
+  hasLineMatchingPrefixAndSubstr(ir, "define internal ", needle)
+}
+
+def hasLineStartingWithExact(ir: String, prefix: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(raw, prefix)) found <- true
+  };
+  @found
+}
+
+def isWsByte(b: Int): Bool = b == 32 || b == 9
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def skipWsAt(s: String, idx: Int): Int = {
+  let n = strLen(s);
+  for (i = idx) {
+    if (i < n && isWsByte(strByteAt(s, i))) continue(i + 1) else i
+  }
+}
+
+def parseKeyDigitsAt(s: String, idx: Int, keyEq: String): Option (Int, Int) = {
+  let n = strLen(s);
+  let kl = strLen(keyEq);
+  if (idx + kl > n || strSlice(s, idx, idx + kl) != keyEq) None
+  else {
+    let dStart = idx + kl;
+    let dEnd = for (j = dStart) {
+      if (j < n && isDigitByte(strByteAt(s, j))) continue(j + 1) else j
+    };
+    if (dEnd == dStart) None
+    else if (dEnd < n && !isWsByte(strByteAt(s, dEnd))) None
+    else match parseInt(strSlice(s, dStart, dEnd)) {
+      Ok(v) -> Some((v, dEnd)),
+      Err(_) -> None,
+    }
+  }
+}
+
+def matchContiguousCguTotal(line: String): Option Int = {
+  let tag = "[sidra-cache]";
+  let pos = findSubstr(line, tag);
+  if (pos < 0) None
+  else {
+    let afterTag = pos + strLen(tag);
+    let p1 = skipWsAt(line, afterTag);
+    if (p1 == afterTag) None
+    else match parseKeyDigitsAt(line, p1, "cgu_total=") {
+      Some((tot, _)) -> Some(tot),
+      None -> None,
+    }
+  }
+}
+
+def matchContiguousCguTotalAndHit(line: String): Option (Int, Int) = {
+  let tag = "[sidra-cache]";
+  let pos = findSubstr(line, tag);
+  if (pos < 0) None
+  else {
+    let afterTag = pos + strLen(tag);
+    let p1 = skipWsAt(line, afterTag);
+    if (p1 == afterTag) None
+    else match parseKeyDigitsAt(line, p1, "cgu_total=") {
+      Some((tot, afterTot)) -> {
+        let p2 = skipWsAt(line, afterTot);
+        if (p2 == afterTot) None
+        else match parseKeyDigitsAt(line, p2, "cgu_hit=") {
+          Some((hit, _)) -> Some((tot, hit)),
+          None -> None,
+        }
+      },
+      None -> None,
+    }
+  }
+}
+
+def extractCguStat(label: String, out: String, key: String): Int / TestFail = {
+  if (key != "cgu_total") failTest(f"FAIL [{label}]: unsupported single-key lookup '{key}'");
+  let found: Cell (Option Int) = cell None;
+  for rawLine in strSplitChar(stripCrBytes(out), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      match matchContiguousCguTotal(rawLine) {
+        Some(v) -> found <- Some(v),
+        None -> (),
+      }
+    }
+  };
+  match @found {
+    Some(v) -> v,
+    None -> failTest(f"FAIL [{label}]: missing contiguous [sidra-cache] cgu_total=<n> record:\n{out}"),
+  }
+}
+
+def extractCguTotalAndHit(label: String, out: String): (Int, Int) / TestFail = {
+  let found: Cell (Option (Int, Int)) = cell None;
+  for rawLine in strSplitChar(stripCrBytes(out), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      match matchContiguousCguTotalAndHit(rawLine) {
+        Some(p) -> found <- Some(p),
+        None -> (),
+      }
+    }
+  };
+  match @found {
+    Some(p) -> p,
+    None -> failTest(f"FAIL [{label}]: missing contiguous [sidra-cache] cgu_total=<n> cgu_hit=<m> record:\n{out}"),
+  }
+}
+
+def isHexByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+
+def parseNmDefinedSyms(txt: String): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  let isMac = hostOs() == "macos";
+  for raw in strSplitChar(stripCrBytes(txt), '\n') {
+    let line = strTrim(raw);
+    let n = strLen(line);
+    if (n >= 5) {
+      let hexEnd = for (i = 0) {
+        if (i < n && isHexByte(strByteAt(line, i))) continue(i + 1) else i
+      };
+      if (hexEnd > 0 && hexEnd < n) {
+        let ws1 = for (i = hexEnd) {
+          if (i < n && (strByteAt(line, i) == 32 || strByteAt(line, i) == 9)) continue(i + 1) else i
+        };
+        if (ws1 > hexEnd && ws1 < n) {
+          let typ = strByteAt(line, ws1);
+          if (typ == 84 || typ == 116) {
+            let ws2 = for (i = ws1 + 1) {
+              if (i < n && (strByteAt(line, i) == 32 || strByteAt(line, i) == 9)) continue(i + 1) else i
+            };
+            if (ws2 > ws1 + 1 && ws2 < n) {
+              let rawSym = strTrim(strSlice(line, ws2, n));
+              let sym = if (isMac && strStartsWith(rawSym, "_")) strSlice(rawSym, 1, strLen(rawSym)) else rawSym;
+              if (strLen(sym) > 0 && !strContains(sym, " ")) outRev <- Cons(sym, @outRev)
+            }
+          }
+        }
+      }
+    }
+  };
+  listRev(@outRev)
+}
+
+def isFieldHelperSym(sym: String): Bool = {
+  let n = strLen(sym);
+  if (n < 3 || strByteAt(sym, 0) != 46 || strByteAt(sym, 1) != 102) false
+  else {
+    let c2 = strByteAt(sym, 2);
+    c2 >= 65 && c2 <= 90
+  }
+}
+
+def extractFieldHelperBody(ir: String): List (String, String) = {
+  let outRev: Cell (List (String, String)) = cell Nil;
+  for (sym, blk) in extractLlvmFnBlocks(ir) {
+    let hdr = fnHeaderLine(blk);
+    if (strStartsWith(hdr, "define internal void @") && isFieldHelperSym(sym) && strContains(hdr, "alwaysinline")) {
+      outRev <- Cons((sym, fnBodyAfterHeader(blk)), @outRev)
+    }
+  };
+  listRev(@outRev)
+}
+
+def lookupHelper(helpers: List (String, String), sym: String): Option String = match helpers {
+  Nil -> None,
+  Cons((k, v), rest) -> if (k == sym) Some(v) else lookupHelper(rest, sym),
+}
+
+def findFieldHelperCalls(fnBody: String): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  for raw in strSplitChar(stripCrBytes(fnBody), '\n') {
+    let line = strTrim(raw);
+    let idx = findSubstr(line, "call void");
+    if (!strStartsWith(line, ";") && idx >= 0) {
+      let rest = strTrim(strSlice(line, idx + 9, strLen(line)));
+      if (strStartsWith(rest, "@.f")) {
+        let paren = findSubstr(rest, "(");
+        if (paren > 3) {
+          let sym = strSlice(rest, 1, paren);
+          if (isFieldHelperSym(sym)) outRev <- Cons(sym, @outRev)
+        }
+      }
+    }
+  };
+  listRev(@outRev)
+}
+
+def anyBodyContainsBoth(bodies: List String, n1: String, n2: String): Bool = match bodies {
+  Nil -> false,
+  Cons(b, rest) -> if (strContains(b, n1) && strContains(b, n2)) true else anyBodyContainsBoth(rest, n1, n2),
+}
+
+def hasCompactDefInternalAttr0(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(raw, "define internal ") && strEndsWith(strTrim(raw), "#0 {")) {
+      found <- true
+    }
+  };
+  @found
+}
+
+def genKeepExterns(prefix: String, count: Int): String = {
+  let b = bytesNew();
+  let pushS = (s: String) -> {
+    let n = strLen(s);
+    for (i = 0) { if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) } }
+  };
+  for (i = 0) {
+    if (i < count) {
+      let s = intToStr(i);
+      pushS("pub extern \"" + prefix + s + "\" def keep" + s + "(x: Int): Int = x + " + s + "\n");
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def test_cgu_symbol_isolation(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("cgu_sym_iso", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+
+    // -----------------------------------------------------------------------
+    // 1. Multi-CGU (--dev & -O2) + Single-CGU: POSIX/libc/runtime shadowing
+    // -----------------------------------------------------------------------
+    let proj1 = pathJoin(tmp, "posix_clash");
+    let proj1Src = pathJoin(proj1, "src");
+    let _ = mkdirAll(proj1Src);
+    writeFileOrFail(pathJoin(proj1, "sidra.toml"), "name = \"posix_clash\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(proj1Src, "helper.sdr"),
+      "pub def bump(x: Int): Int = x * 2 + 1\n"
+      + "pub def tagStr(s: String): String = \"[\" + s + \"]\"\n"
+      + "pub def keepMod(n: Int): Int = if (n <= 0) 0 else 1 + keepMod(n - 1)\n"
+    );
+    writeFileOrFail(
+      pathJoin(proj1Src, "main.sdr"),
+      "use std.str.intToStr\n"
+      + "use std.option.{Some, None}\n"
+      + "use std.result.{Ok, Err}\n"
+      + "use sys.env.{argCount, argAt, getEnv}\n"
+      + "use sys.fs.{writeFile, readFile}\n"
+      + "use helper.{bump, tagStr, keepMod}\n\n"
+      + "def write(s: String): Int = if (strLen(s) <= 0) 0 else 1 + write(strSlice(s, 1, strLen(s)))\n"
+      + "def read(s: String): Int = if (strLen(s) <= 0) 0 else 2 + read(strSlice(s, 1, strLen(s)))\n"
+      + "def close(n: Int): Int = if (n <= 0) 0 else 1 + close(n - 1)\n"
+      + "def exit(n: Int): Int = if (n <= 0) 0 else 3 + exit(n - 1)\n"
+      + "def free(s: String): Int = strLen(tagStr(s))\n"
+      + "def malloc(n: Int): Int = bump(n)\n"
+      + "def open(s: String): Int = strLen(s) + 10\n"
+      + "def strlen(n: Int): Int = if (n <= 0) 0 else 1 + strlen(n - 1)\n"
+      + "def memcmp(a: Int, b: Int): Int = if (a == b) 7 else 9\n"
+      + "def gc_alloc(n: Int): Int = n * 11\n"
+      + "def sdr_print_ln(s: String): Int = strLen(s) * 4\n"
+      + "def abort(n: Int): Int = n + 100\n\n"
+      + "def main(): Void = {\n"
+      + "    let tmpPath = if (argCount() > 1) argAt(1) else \"\";\n"
+      + "    let total = write(\"hello\") + read(\"abc\") + close(4) + exit(3) + free(\"xy\")\n"
+      + "        + malloc(5) + open(\"z\") + strlen(6) + memcmp(2, 2) + gc_alloc(3)\n"
+      + "        + sdr_print_ln(\"ok\") + abort(1) + keepMod(0);\n"
+      + "    let ioOk = if (strLen(tmpPath) > 0) {\n"
+      + "        let _ = writeFile(tmpPath, \"roundtrip-ok\");\n"
+      + "        match readFile(tmpPath) { Ok(txt) -> if (txt == \"roundtrip-ok\") 1 else 0, Err(_) -> 0 }\n"
+      + "    } else 0;\n"
+      + "    let envOk = match getEnv(\"SIDRA_SYM_ISO_PROBE\") { Some(v) -> if (v == \"probe-value-42\") 1 else 0, None -> 0 };\n"
+      + "    printLn(intToStr(total) + \":\" + intToStr(ioOk) + \":\" + intToStr(envOk))\n"
+      + "}\n"
+    );
+    let expected1 = "205:1:1";
+
+    // (1a) sidra check passes with zero warnings
+    let chk = runCmdMerged(sidra, ["check", "--no-cache"], Some(proj1), isoEnv(cacheDir, Nil));
+    assertEqInt("cgu_sym_iso_check_rc", 0, chk.rc);
+    assertNotContains("cgu_sym_iso_check_no_warn", chk.output, "warning[");
+
+    // (1b) Emit -O2 and --dev IR, verify and check isolation
+    let o2Ll = pathJoin(tmp, "posix_clash_o2.ll");
+    let devLl = pathJoin(tmp, "posix_clash_dev.ll");
+    let _ = runOkStdout("emit_o2", sidra, ["build", "-O2", "--no-cache", "-e", "-o", o2Ll], Some(proj1), isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("emit_dev", sidra, ["build", "--dev", "--no-cache", "-e", "-o", devLl], Some(proj1), isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(o2Ll);
+    verifyLlvmIrOrFail(devLl);
+    let devIr = readFileOrFail(devLl);
+    let o2Ir = readFileOrFail(o2Ll);
+    for fn in ["write", "read", "close", "exit", "free", "malloc", "open", "strlen", "memcmp", "gc_alloc", "sdr_print_ln", "abort"] {
+      assertTrue("no_bare_dev_" + fn, !hasBareDefine(devIr, fn), "bare @" + fn + " leaked in --dev IR");
+      assertTrue("no_bare_o2_" + fn, !hasBareDefine(o2Ir, fn), "bare @" + fn + " leaked in -O2 IR");
+      assertTrue("iso_dev_" + fn, hasInternalIsolatedDefine(devIr, fn), "missing @__sdr_fn_" + fn + " in --dev IR")
+    };
+    for fn in ["write", "read", "close", "exit", "strlen"] {
+      assertTrue("iso_o2_" + fn, hasInternalIsolatedDefine(o2Ir, fn), "missing @__sdr_fn_" + fn + " in -O2 IR")
+    };
+    for (lbl, ir) in [("dev", devIr), ("o2", o2Ir)] {
+      assertTrue(lbl + "_decl_strlen", hasLineStartingWithExact(ir, "declare i64 @strlen(ptr nocapture readonly)"), "missing libc strlen declare");
+      assertTrue(lbl + "_decl_rc_alloc", hasLineStartingWithExact(ir, "declare noalias nonnull ptr @rc_alloc_small(i64, i64)"), "missing rc_alloc_small declare");
+      assertTrue(lbl + "_def_main", hasLineStartingWithExact(ir, "define i32 @main(i32 %argc, ptr %argv)"), "missing C entry @main")
+    };
+
+    // (1c) Build & execute in --dev (j1/j4), -O2 multi-CGU (j1/j4), and --single-cgu -O2
+    let devJ1 = exePath(tmp, "posix_dev_j1");
+    let devJ4 = exePath(tmp, "posix_dev_j4");
+    let o2J1 = exePath(tmp, "posix_o2_j1");
+    let o2J4 = exePath(tmp, "posix_o2_j4");
+    let singleO2 = exePath(tmp, "posix_single");
+    let bDevJ1 = runCmdMerged(sidra, ["build", "--dev", "--no-cache", "--runtime", rt, "-o", devJ1], Some(proj1), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", "1")]));
+    let bDevJ4 = runCmdMerged(sidra, ["build", "--dev", "--no-cache", "--runtime", rt, "-o", devJ4], Some(proj1), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", "4")]));
+    let bO2J1 = runCmdMerged(sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", o2J1], Some(proj1), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", "1")]));
+    let bO2J4 = runCmdMerged(sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", o2J4], Some(proj1), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", "4")]));
+    let bSingle = runCmdMerged(sidra, ["build", "--single-cgu", "-O2", "--no-cache", "--runtime", rt, "-o", singleO2], Some(proj1), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("b_dev_j1_rc", 0, bDevJ1.rc);
+    assertEqInt("b_dev_j4_rc", 0, bDevJ4.rc);
+    assertEqInt("b_o2_j1_rc", 0, bO2J1.rc);
+    assertEqInt("b_o2_j4_rc", 0, bO2J4.rc);
+    assertEqInt("b_single_rc", 0, bSingle.rc);
+    assertTrue("dev_j1_mcgu", extractCguStat("dev_j1", bDevJ1.output, "cgu_total") > 1, bDevJ1.output);
+    assertTrue("dev_j4_mcgu", extractCguStat("dev_j4", bDevJ4.output, "cgu_total") > 1, bDevJ4.output);
+    assertTrue("o2_j1_mcgu", extractCguStat("o2_j1", bO2J1.output, "cgu_total") > 1, bO2J1.output);
+    assertTrue("o2_j4_mcgu", extractCguStat("o2_j4", bO2J4.output, "cgu_total") > 1, bO2J4.output);
+    assertEqInt("single_o2_cgu1", 1, extractCguStat("single_o2", bSingle.output, "cgu_total"));
+
+    let ioFile = pathJoin(tmp, "io_probe.txt");
+    let runEnv = OverrideEnv([("SIDRA_SYM_ISO_PROBE", "probe-value-42")]);
+    assertEqStripCrlf("cgu_sym_iso_dev_j1", expected1, runOkStdout("r_dj1", devJ1, [ioFile], None, runEnv));
+    assertEqStripCrlf("cgu_sym_iso_dev_j4", expected1, runOkStdout("r_dj4", devJ4, [ioFile], None, runEnv));
+    assertEqStripCrlf("cgu_sym_iso_o2_j1", expected1, runOkStdout("r_oj1", o2J1, [ioFile], None, runEnv));
+    assertEqStripCrlf("cgu_sym_iso_o2_j4", expected1, runOkStdout("r_oj4", o2J4, [ioFile], None, runEnv));
+    assertEqStripCrlf("cgu_sym_iso_single_o2", expected1, runOkStdout("r_sng", singleO2, [ioFile], None, runEnv));
+
+    // -----------------------------------------------------------------------
+    // 2. Incremental --dev CGU cache hit & dirty-bucket rebuild
+    // -----------------------------------------------------------------------
+    let cacheDev = pathJoin(tmp, "dev_cache");
+    let inc1 = exePath(tmp, "posix_inc_1");
+    let inc2 = exePath(tmp, "posix_inc_2");
+    let sInc1 = runCmdMerged(sidra, ["build", "--dev", "--runtime", rt, "-o", inc1], Some(proj1), OverrideEnv([("SIDRA_CACHE_DIR", cacheDev), ("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("inc1_rc", 0, sInc1.rc);
+    assertEqStripCrlf("cgu_sym_iso_inc_cold", expected1, runOkStdout("r_inc1", inc1, [ioFile], None, runEnv));
+    writeFileOrFail(
+      pathJoin(proj1Src, "helper.sdr"),
+      "pub def bump(x: Int): Int = x * 2 + 101\n"
+      + "pub def tagStr(s: String): String = \"[\" + s + \"]\"\n"
+      + "pub def keepMod(n: Int): Int = if (n <= 0) 0 else 1 + keepMod(n - 1)\n"
+    );
+    let sInc2 = runCmdMerged(sidra, ["build", "--dev", "--runtime", rt, "-o", inc2], Some(proj1), OverrideEnv([("SIDRA_CACHE_DIR", cacheDev), ("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("inc2_rc", 0, sInc2.rc);
+    assertTrue("inc1_mcgu", extractCguStat("inc1", sInc1.output, "cgu_total") > 1, sInc1.output);
+    let (inc2Total, inc2Hit) = extractCguTotalAndHit("inc2", sInc2.output);
+    assertTrue("inc2_mcgu", inc2Total > 1, sInc2.output);
+    assertTrue("inc2_hit", inc2Hit >= 1, sInc2.output);
+    assertEqStripCrlf("cgu_sym_iso_inc_warm", "305:1:1", runOkStdout("r_inc2", inc2, [ioFile], None, runEnv));
+
+    // -----------------------------------------------------------------------
+    // 3. pub extern (@export), CLI --export, extern coexistence & fallback
+    // -----------------------------------------------------------------------
+    let proj2 = pathJoin(tmp, "export_coexist");
+    let proj2Src = pathJoin(proj2, "src");
+    let _ = mkdirAll(proj2Src);
+    writeFileOrFail(pathJoin(proj2, "sidra.toml"), "name = \"export_coexist\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(proj2Src, "extra.sdr"),
+      "pub def helperA(x: Int): Int = x + 3\n"
+      + "pub def helperB(x: Int): Int = x * 2\n"
+      + "pub def helperC(x: Int): Int = helperA(x) + helperB(x)\n"
+      + "pub def helperD(x: Int): Int = helperC(x) + 1\n"
+    );
+    writeFileOrFail(
+      pathJoin(proj2Src, "main.sdr"),
+      "use extra.{helperA, helperB, helperC, helperD}\n"
+      + "def write(s: String): Int = if (strLen(s) <= 0) 0 else 1 + write(strSlice(s, 1, strLen(s)))\n"
+      + "def strlen(n: Int): Int = if (n <= 0) 0 else 10 + strlen(n - 1)\n"
+      + "def c_double(n: Int): Int = if (n <= 0) 999 else 1 + c_double(n - 1)\n"
+      + "extern \"c_double\" def extDouble(x: Int): Int\n"
+      + "extern \"strlen\" def extStrlen(s: String): Int\n"
+      + "pub extern \"sdr_iso_api\" def exportedApi(x: Int): Int = write(\"abcd\") + strlen(2) + extDouble(x) + extStrlen(\"hello!\") + helperD(1) + c_double(1)\n"
+      + "pub extern \"sdr_iso_same\" def sdr_iso_same(x: Int): Int = helperA(x) + helperB(x)\n"
+      + "def foo(n: Int): Int = if (n <= 0) 10 else 1 + foo(n - 1)\n"
+      + "pub extern \"__sdr_fn_foo\" def barExport(x: Int): Int = foo(x) + 5\n"
+      + "pub def cliExported(x: Int): Int = x + 7 + helperC(0)\n"
+      + "def main(): Void = ()\n"
+    );
+    let hostC = pathJoin(tmp, "host_driver.c");
+    let hostO = pathJoin(tmp, "host_driver.o");
+    writeFileOrFail(
+      hostC,
+      "#include <stdio.h>\n#include <stdint.h>\n"
+      + "int64_t c_double(int64_t x) { return x * 2; }\n"
+      + "extern void __sidra_init(void);\n"
+      + "extern int64_t sdr_iso_api(int64_t x);\n"
+      + "extern int64_t sdr_iso_same(int64_t x);\n"
+      + "extern int64_t __sdr_fn_foo(int64_t x);\n"
+      + "extern int64_t cliExported(int64_t x, void *fvs);\n"
+      + "int main(void) {\n"
+      + "    __sidra_init();\n"
+      + "    printf(\"%lld:%lld:%lld:%lld\\n\", (long long)sdr_iso_api(5), (long long)sdr_iso_same(4), (long long)__sdr_fn_foo(3), (long long)cliExported(10, NULL));\n"
+      + "    return 0;\n}\n"
+    );
+    let _ = runOkStdout("compile_host_driver", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", hostC, "-o", hostO]), None, isoEnv(cacheDir, Nil));
+
+    let expLl = pathJoin(tmp, "export_coexist.ll");
+    let _ = runOkStdout("emit_export_coexist", sidra, ["build", "--no-main", "-O2", "--no-cache", "--export", "cliExported", "-e", "-o", expLl], Some(proj2), isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(expLl);
+    let expIr = readFileOrFail(expLl);
+    assertTrue("exp_sdr_iso_api", hasLineStartingWithExact(expIr, "define i64 @sdr_iso_api(i64 %carg0)"), "missing @sdr_iso_api");
+    assertTrue("exp_sdr_iso_same", hasLineStartingWithExact(expIr, "define i64 @sdr_iso_same(i64 %carg0)"), "missing @sdr_iso_same");
+    assertTrue("exp_sdr_fn_foo", hasLineStartingWithExact(expIr, "define i64 @__sdr_fn_foo(i64 %carg0)"), "missing @__sdr_fn_foo");
+    assertTrue("exp_cliExported", hasLineStartingWithExact(expIr, "define i64 @cliExported(i64 %arg0, ptr %fvs)"), "missing @cliExported");
+    assertTrue("exp_foo_fallback", hasLineMatchingPrefixAndSubstr(expIr, "define internal ", "@\"__sdr_fn$0$foo\"("), "missing fallback @\"__sdr_fn$0$foo\"");
+    assertTrue("exp_decl_c_double", hasLineStartingWithExact(expIr, "declare i64 @c_double(i64)"), "missing extern declare @c_double");
+    assertTrue("exp_def_c_double", hasInternalIsolatedDefine(expIr, "c_double"), "missing isolated @__sdr_fn_c_double");
+
+    let libDev = pathJoin(tmp, "libcoexist_dev.a");
+    let libO2 = pathJoin(tmp, "libcoexist_o2.a");
+    let hostDev = exePath(tmp, "host_dev");
+    let hostO2 = exePath(tmp, "host_o2");
+    let _ = runOkStdout("lib_dev", sidra, ["build", "--no-main", "--dev", "--no-cache", "--export", "cliExported", "--runtime", rt, "-o", libDev], Some(proj2), isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("lib_o2", sidra, ["build", "--no-main", "-O2", "--no-cache", "--export", "cliExported", "--runtime", rt, "-o", libO2], Some(proj2), isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("link_host_dev", cc, listAppend(hostCcTargetFlags(), listAppend(["-O2"], listAppend(hostCcPthreadFlags(), listAppend([hostO, libDev, rt], listAppend(hostCcLibsFlags(), ["-o", hostDev]))))), None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("link_host_o2", cc, listAppend(hostCcTargetFlags(), listAppend(["-O2"], listAppend(hostCcPthreadFlags(), listAppend([hostO, libO2, rt], listAppend(hostCcLibsFlags(), ["-o", hostO2]))))), None, isoEnv(cacheDir, Nil));
+    assertEqStripCrlf("cgu_sym_iso_export_coexist_dev", "1047:15:18:20", runOkStdout("r_hdev", hostDev, Nil, None, OverrideEnv(Nil)));
+    assertEqStripCrlf("cgu_sym_iso_export_coexist_o2", "1047:15:18:20", runOkStdout("r_ho2", hostO2, Nil, None, OverrideEnv(Nil)));
+
+    if (!isWinHost()) {
+      match findTool("nm") {
+        Some(nmBin) -> {
+          for lib in [libDev, libO2] {
+            let nmAll = runOkStdout("nm_all", nmBin, [lib], None, OverrideEnv(Nil));
+            let nmGlob = runOkStdout("nm_glob", nmBin, ["-g", lib], None, OverrideEnv(Nil));
+            let allSyms = parseNmDefinedSyms(nmAll);
+            let globSyms = parseNmDefinedSyms(nmGlob);
+            for forb in ["write", "strlen", "c_double", "foo"] {
+              assertTrue("nm_no_" + forb, !strInList(allSyms, forb), lib + ": forbidden bare symbol " + forb + " leaked")
+            };
+            for req in ["__sidra_init", "sdr_iso_api", "sdr_iso_same", "__sdr_fn_foo", "cliExported"] {
+              assertTrue("nm_has_" + req, strInList(globSyms, req), lib + ": missing exported symbol " + req)
+            }
+          }
+        },
+        None -> (),
+      }
+    };
+
+    // Declaration-order independence
+    let orderA = pathJoin(tmp, "order_a.sdr");
+    let orderB = pathJoin(tmp, "order_b.sdr");
+    let orderALl = pathJoin(tmp, "order_a.ll");
+    let orderBLl = pathJoin(tmp, "order_b.ll");
+    writeFileOrFail(orderA, "def foo(n: Int): Int = if (n <= 0) 10 else 1 + foo(n - 1)\npub extern \"__sdr_fn_foo\" def barExport(x: Int): Int = foo(x) + 5\ndef main(): Void = ()\n");
+    writeFileOrFail(orderB, "pub extern \"__sdr_fn_foo\" def barExport(x: Int): Int = foo(x) + 5\ndef foo(n: Int): Int = if (n <= 0) 10 else 1 + foo(n - 1)\ndef main(): Void = ()\n");
+    let _ = runOkStdout("order_a", sidra, ["--no-project", "--no-main", "-O2", "--no-cache", "-e", orderA, "-o", orderALl], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("order_b", sidra, ["--no-project", "--no-main", "-O2", "--no-cache", "-e", orderB, "-o", orderBLl], None, isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(orderALl);
+    verifyLlvmIrOrFail(orderBLl);
+    for (lbl, p) in [("order_a", orderALl), ("order_b", orderBLl)] {
+      let ir = readFileOrFail(p);
+      assertTrue(lbl + "_exp", hasLineStartingWithExact(ir, "define i64 @__sdr_fn_foo(i64 %carg0)"), p + ": missing @__sdr_fn_foo");
+      assertTrue(lbl + "_fallback", hasLineMatchingPrefixAndSubstr(ir, "define internal ", "@\"__sdr_fn$0$foo\"("), p + ": missing @\"__sdr_fn$0$foo\"")
+    };
+
+    // Multi-CGU executable coexistence
+    let p2Exe = pathJoin(tmp, "export_coexist_mcgu");
+    let p2ExeSrc = pathJoin(p2Exe, "src");
+    let _ = mkdirAll(p2ExeSrc);
+    writeFileOrFail(pathJoin(p2Exe, "sidra.toml"), "name = \"export_coexist_mcgu\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[target.native]\nc_sources = [\"src/native_double.c\"]\n");
+    writeFileOrFail(pathJoin(p2ExeSrc, "native_double.c"), "#include <stdint.h>\nint64_t c_double_mcgu(int64_t x) { return x * 2; }\n");
+    writeFileOrFail(
+      pathJoin(p2ExeSrc, "extra.sdr"),
+      "pub def helperA(x: Int): Int = if (x <= 0) 3 else 1 + helperA(x - 1)\n"
+      + "pub def helperB(x: Int): Int = if (x <= 0) 0 else 2 + helperB(x - 1)\n"
+      + "pub def helperC(x: Int): Int = helperA(x) + helperB(x)\n"
+      + "pub def helperD(x: Int): Int = helperC(x) + 1\n"
+      + "pub def pad1(n: Int): Int = if (n <= 0) 1 else 1 + pad1(n - 1)\n"
+      + "pub def pad2(n: Int): Int = if (n <= 0) 2 else 1 + pad2(n - 1)\n"
+      + "pub def pad3(n: Int): Int = if (n <= 0) 3 else 1 + pad3(n - 1)\n"
+      + "pub def pad4(n: Int): Int = if (n <= 0) 4 else 1 + pad4(n - 1)\n"
+      + "pub def pad5(n: Int): Int = if (n <= 0) 5 else 1 + pad5(n - 1)\n"
+      + "pub def pad6(n: Int): Int = if (n <= 0) 6 else 1 + pad6(n - 1)\n"
+      + "pub def pad7(n: Int): Int = if (n <= 0) 7 else 1 + pad7(n - 1)\n"
+      + "pub def pad8(n: Int): Int = if (n <= 0) 8 else 1 + pad8(n - 1)\n"
+    );
+    writeFileOrFail(
+      pathJoin(p2ExeSrc, "main.sdr"),
+      "use std.str.intToStr\n"
+      + "use extra.{helperA, helperB, helperC, helperD, pad1, pad2, pad3, pad4, pad5, pad6, pad7, pad8}\n"
+      + "def write(s: String): Int = if (strLen(s) <= 0) 0 else 1 + write(strSlice(s, 1, strLen(s)))\n"
+      + "def strlen(n: Int): Int = if (n <= 0) 0 else 10 + strlen(n - 1)\n"
+      + "def c_double_mcgu(n: Int): Int = if (n <= 0) 999 else 1 + c_double_mcgu(n - 1)\n"
+      + "extern \"c_double_mcgu\" def extDouble(x: Int): Int\n"
+      + "extern \"strlen\" def extStrlen(s: String): Int\n"
+      + "def foo(n: Int): Int = if (n <= 0) 10 else 1 + foo(n - 1)\n"
+      + "pub extern \"__sdr_fn_foo\" def barExport(x: Int): Int = foo(x) + 5\n"
+      + "pub extern \"sdr_mcgu_api\" def exportedApi(x: Int): Int = write(\"abcd\") + strlen(2) + extDouble(x) + extStrlen(\"hello!\") + helperD(1) + c_double_mcgu(1)\n"
+      + "def main(): Void = {\n"
+      + "    let a = exportedApi(5); let b = barExport(3);\n"
+      + "    let c = helperA(4) + helperB(4) + helperC(0) + pad1(1) + pad2(1) + pad3(1) + pad4(1) + pad5(1) + pad6(1) + pad7(1) + pad8(1);\n"
+      + "    printLn(intToStr(a) + \":\" + intToStr(b) + \":\" + intToStr(c))\n}\n"
+    );
+    let mcDev = exePath(tmp, "coexist_mcgu_dev");
+    let mcO2 = exePath(tmp, "coexist_mcgu_o2");
+    let smDev = runCmdMerged(sidra, ["build", "--dev", "--no-cache", "--runtime", rt, "-o", mcDev], Some(p2Exe), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1")]));
+    let smO2 = runCmdMerged(sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", mcO2], Some(p2Exe), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("coexist_mcgu_dev_rc", 0, smDev.rc);
+    assertEqInt("coexist_mcgu_o2_rc", 0, smO2.rc);
+    assertTrue("coexist_mcgu_dev_gt1", extractCguStat("coexist_mcgu_dev", smDev.output, "cgu_total") > 1, smDev.output);
+    assertTrue("coexist_mcgu_o2_gt1", extractCguStat("coexist_mcgu_o2", smO2.output, "cgu_total") > 1, smO2.output);
+    assertEqStripCrlf("cgu_sym_iso_coexist_mcgu_dev", "1047:18:62", runOkStdout("r_mcd", mcDev, Nil, None, OverrideEnv(Nil)));
+    assertEqStripCrlf("cgu_sym_iso_coexist_mcgu_o2", "1047:18:62", runOkStdout("r_mco", mcO2, Nil, None, OverrideEnv(Nil)));
+
+    // -----------------------------------------------------------------------
+    // 4. Freestanding __rtGlobal / __rtTls storage symbol coexistence
+    // -----------------------------------------------------------------------
+    let fsDir = pathJoin(tmp, "freestanding_rt_syms");
+    let _ = mkdirAll(fsDir);
+    let rtGlob = pathJoin(fsDir, "rt_global_pref.sdr");
+    writeFileOrFail(rtGlob, "def foo(n: Int): Int = if (n <= 0) 1 else 1 + foo(n - 1)\npub extern \"fs_api_global\" def api(n: Int): Int = { let g: Cell Int = __rtGlobal(\"__sdr_fn_foo\"); g <- @g + 10; foo(n) + @g }\n");
+    let rtGlobLl = pathJoin(fsDir, "rt_global_pref.ll");
+    let rtGlobO2 = pathJoin(fsDir, "rt_global_pref_o2.o");
+    let rtGlobDev = pathJoin(fsDir, "rt_global_pref_dev.o");
+    let _ = runOkStdout("fs_g_o2_obj", sidra, ["build", "--no-cache", "--freestanding", "--single-cgu", "--no-project", "-O2", "-c", rtGlob, "-o", rtGlobO2], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_g_dev_obj", sidra, ["build", "--no-cache", "--freestanding", "--dev", "--no-project", "-c", rtGlob, "-o", rtGlobDev], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_g_ll", sidra, ["--freestanding", "--no-project", "-O2", "-e", rtGlob, "-o", rtGlobLl], None, isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(rtGlobLl);
+    let rtGlobIr = readFileOrFail(rtGlobLl);
+    assertContains("fs_g_sym", rtGlobIr, "@__sdr_fn_foo = global i64 zeroinitializer");
+    assertTrue("fs_g_fallback", hasLineMatchingPrefixAndSubstr(rtGlobIr, "define internal ", "@\"__sdr_fn$0$foo\"("), rtGlobIr);
+
+    let rtTls = pathJoin(fsDir, "rt_tls_pref.sdr");
+    writeFileOrFail(rtTls, "def foo(n: Int): Int = if (n <= 0) 2 else 1 + foo(n - 1)\npub extern \"fs_api_tls\" def api(n: Int): Int = { let t: Cell Int = __rtTls(\"__sdr_fn_foo\"); t <- @t + 20; foo(n) + @t }\n");
+    let rtTlsLl = pathJoin(fsDir, "rt_tls_pref.ll");
+    let rtTlsO2 = pathJoin(fsDir, "rt_tls_pref_o2.o");
+    let rtTlsDev = pathJoin(fsDir, "rt_tls_pref_dev.o");
+    let _ = runOkStdout("fs_t_o2_obj", sidra, ["build", "--no-cache", "--freestanding", "--single-cgu", "--no-project", "-O2", "-c", rtTls, "-o", rtTlsO2], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_t_dev_obj", sidra, ["build", "--no-cache", "--freestanding", "--dev", "--no-project", "-c", rtTls, "-o", rtTlsDev], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_t_ll", sidra, ["--freestanding", "--no-project", "-O2", "-e", rtTls, "-o", rtTlsLl], None, isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(rtTlsLl);
+    let rtTlsIr = readFileOrFail(rtTlsLl);
+    assertContains("fs_t_sym", rtTlsIr, "@__sdr_fn_foo = thread_local global i64 zeroinitializer");
+    assertTrue("fs_t_fallback", hasLineMatchingPrefixAndSubstr(rtTlsIr, "define internal ", "@\"__sdr_fn$0$foo\"("), rtTlsIr);
+
+    let rtChainA = pathJoin(fsDir, "rt_chain_a.sdr");
+    let rtChainB = pathJoin(fsDir, "rt_chain_b.sdr");
+    writeFileOrFail(rtChainA, "def foo(n: Int): Int = if (n <= 0) 3 else 1 + foo(n - 1)\npub extern \"__sdr_fn_foo\" def expFoo(n: Int): Int = { let t: Cell Int = __rtTls(\"__sdr_fn$0$foo\"); let g: Cell Int = __rtGlobal(\"__sdr_fn$1$foo\"); t <- @t + 4; g <- @g + 7; foo(n) + @t + @g }\n");
+    writeFileOrFail(rtChainB, "pub extern \"__sdr_fn_foo\" def expFoo(n: Int): Int = { let t: Cell Int = __rtTls(\"__sdr_fn$0$foo\"); let g: Cell Int = __rtGlobal(\"__sdr_fn$1$foo\"); t <- @t + 4; g <- @g + 7; foo(n) + @t + @g }\ndef foo(n: Int): Int = if (n <= 0) 3 else 1 + foo(n - 1)\n");
+    let rtChainO2 = pathJoin(fsDir, "rt_chain_o2.o");
+    let rtChainDev = pathJoin(fsDir, "rt_chain_dev.o");
+    let rtChainALl = pathJoin(fsDir, "rt_chain_a.ll");
+    let rtChainBLl = pathJoin(fsDir, "rt_chain_b.ll");
+    let _ = runOkStdout("fs_c_o2_obj", sidra, ["build", "--no-cache", "--freestanding", "--single-cgu", "--no-project", "-O2", "-c", rtChainA, "-o", rtChainO2], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_c_dev_obj", sidra, ["build", "--no-cache", "--freestanding", "--dev", "--no-project", "-c", rtChainA, "-o", rtChainDev], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_ca_ll", sidra, ["--freestanding", "--no-project", "-O2", "-e", rtChainA, "-o", rtChainALl], None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("fs_cb_ll", sidra, ["--freestanding", "--no-project", "-O2", "-e", rtChainB, "-o", rtChainBLl], None, isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(rtChainALl);
+    verifyLlvmIrOrFail(rtChainBLl);
+    for (lbl, p) in [("chain_a", rtChainALl), ("chain_b", rtChainBLl)] {
+      let ir = readFileOrFail(p);
+      assertTrue(lbl + "_exp", hasLineStartingWithExact(ir, "define i64 @__sdr_fn_foo(i64 %carg0)"), ir);
+      assertContains(lbl + "_tls", ir, "@\"__sdr_fn$0$foo\" = thread_local global i64 zeroinitializer");
+      assertContains(lbl + "_glob", ir, "@\"__sdr_fn$1$foo\" = global i64 zeroinitializer");
+      assertTrue(lbl + "_fallback2", hasLineMatchingPrefixAndSubstr(ir, "define internal ", "@\"__sdr_fn$2$foo\"("), ir)
+    };
+
+    let drvG = pathJoin(fsDir, "fs_driver_g.c");
+    let drvT = pathJoin(fsDir, "fs_driver_t.c");
+    let drvC = pathJoin(fsDir, "fs_driver_c.c");
+    writeFileOrFail(drvG, "#include <stdio.h>\n#include <stdint.h>\nextern int64_t fs_api_global(int64_t n);\nint main(void){printf(\"%lld:%lld\\n\",(long long)fs_api_global(3),(long long)fs_api_global(3));return 0;}\n");
+    writeFileOrFail(drvT, "#include <stdio.h>\n#include <stdint.h>\nextern int64_t fs_api_tls(int64_t n);\nint main(void){printf(\"%lld:%lld\\n\",(long long)fs_api_tls(3),(long long)fs_api_tls(3));return 0;}\n");
+    writeFileOrFail(drvC, "#include <stdio.h>\n#include <stdint.h>\nextern int64_t __sdr_fn_foo(int64_t n);\nint main(void){printf(\"%lld:%lld\\n\",(long long)__sdr_fn_foo(2),(long long)__sdr_fn_foo(2));return 0;}\n");
+    for (tag, drv, obj, want) in [
+      ("fs_global_o2", drvG, rtGlobO2, "14:24"),
+      ("fs_global_dev", drvG, rtGlobDev, "14:24"),
+      ("fs_tls_o2", drvT, rtTlsO2, "25:45"),
+      ("fs_tls_dev", drvT, rtTlsDev, "25:45"),
+      ("fs_chain_o2", drvC, rtChainO2, "16:27"),
+      ("fs_chain_dev", drvC, rtChainDev, "16:27"),
+    ] {
+      let exe = exePath(fsDir, tag);
+      let _ = runOkStdout("link_" + tag, cc, listAppend(hostCcTargetFlags(), ["-O2", drv, obj, "-o", exe]), None, isoEnv(cacheDir, Nil));
+      assertEqStripCrlf("cgu_sym_iso_" + tag, want, runOkStdout("run_" + tag, exe, Nil, None, OverrideEnv(Nil)))
+    };
+
+    let rtNeg = pathJoin(fsDir, "rt_neg_export_conflict.sdr");
+    writeFileOrFail(rtNeg, "pub extern \"__sdr_fn_foo\" def expFoo(n: Int): Int = { let g: Cell Int = __rtGlobal(\"__sdr_fn_foo\"); @g + n }\n");
+    let rNeg = runCmdMerged(sidra, ["--freestanding", "--no-project", "-O2", "-e", rtNeg, "-o", pathJoin(fsDir, "rt_neg1.ll")], None, isoEnv(cacheDir, Nil));
+    assertTrue("fs_neg_rc", rNeg.rc != 0, "expected runtime symbol conflict error");
+    assertContains("fs_neg_msg", rNeg.output, "conflicting declaration for runtime symbol");
+
+    // -----------------------------------------------------------------------
+    // 5. Identically named private recursive types across modules
+    // -----------------------------------------------------------------------
+    let treeDir = pathJoin(tmp, "trees");
+    let treeSrc = pathJoin(treeDir, "src");
+    let _ = mkdirAll(treeSrc);
+    writeFileOrFail(pathJoin(treeDir, "sidra.toml"), "name = \"trees\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(treeSrc, "left.sdr"), "data Node { End, Link(Int, Node) }\ndef total(t: Node): Int = match t { End -> 0, Link(x, rest) -> x + total(rest) }\npub def left(n: Int): Int = { let t = Link(n, Link(n + 1, Link(n + 2, End))); total(t) + match t { End -> 0, Link(_, rest) -> total(rest) } }\n");
+    writeFileOrFail(pathJoin(treeSrc, "right.sdr"), "data Node { End, Link(Node, Int, String) }\ndef total(t: Node): Int = match t { End -> 0, Link(rest, x, s) -> x + strLen(s) + total(rest) }\npub def right(n: Int): Int = { let t = Link(Link(Link(End, n, \"ab\"), n + 1, \"c\"), n + 2, \"de\"); total(t) + match t { End -> 0, Link(_, x, s) -> x + strLen(s) } }\n");
+    writeFileOrFail(pathJoin(treeSrc, "main.sdr"), "use left.left\nuse right.right\nuse std.str.intToStr\npub extern \"__sdr_rc_drop_st\" def exported(n: Int): Int = left(n) + right(n)\ndef main(): Void = printLn(intToStr(exported(4)))\n" + genKeepExterns("tree_keep", 17));
+    for j in ["1", "4"] {
+      let jLl = pathJoin(treeDir, "j" + j + ".ll");
+      let jExe = exePath(treeDir, "j" + j);
+      let _ = runOkStdout("tree_ll_" + j, sidra, ["build", "-c", "-O2", "-e", "--no-cache", "-o", jLl], Some(treeDir), isoEnv(cacheDir, [("SIDRA_JOBS", j)]));
+      verifyLlvmIrOrFail(jLl);
+      let st = runCmdMerged(sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", jExe], Some(treeDir), isoEnv(cacheDir, [("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", j)]));
+      assertEqInt("tree_build_rc_" + j, 0, st.rc);
+      assertTrue("tree_cgu_gt1_" + j, extractCguStat("tree_" + j, st.output, "cgu_total") > 1, st.output);
+      assertEqStripCrlf("recursive_node_j" + j, "54", runOkStdout("tree_run_" + j, jExe, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1")])))
+    };
+    let tj1Ir = readFileOrFail(pathJoin(treeDir, "j1.ll"));
+    let tj4Ir = readFileOrFail(pathJoin(treeDir, "j4.ll"));
+    assertEqExact("recursive_node_ir_eq", tj1Ir, tj4Ir);
+    assertTrue("tree_drop_export", hasLineMatchingPrefixAndSubstr(tj1Ir, "define ", "@__sdr_rc_drop_st(i64 ") && !hasLineMatchingPrefixAndSubstr(tj1Ir, "define internal ", "@__sdr_rc_drop_st(i64 "), "missing non-internal @__sdr_rc_drop_st");
+    assertContains("tree_drop_call", tj1Ir, "call void @\"__sdr_rc_drop_st$0\"(");
+    assertContains("tree_drop_def", tj1Ir, "define internal void @\"__sdr_rc_drop_st$0\"(ptr %p) nounwind");
+    let helpers = extractFieldHelperBody(tj1Ir);
+    let leftBlk = match extractLlvmFnBlocks(tj1Ir) {
+      bs -> {
+        let found: Cell (Option String) = cell None;
+        for (sym, b) in bs { if (sym == "__sdr_fn_left.left") found <- Some(b) };
+        match @found { Some(b) -> b, None -> failTest("missing __sdr_fn_left.left") }
+      },
+    };
+    let rightBlk = match extractLlvmFnBlocks(tj1Ir) {
+      bs -> {
+        let found: Cell (Option String) = cell None;
+        for (sym, b) in bs { if (sym == "__sdr_fn_right.right") found <- Some(b) };
+        match @found { Some(b) -> b, None -> failTest("missing __sdr_fn_right.right") }
+      },
+    };
+    let leftCalls = findFieldHelperCalls(fnBodyAfterHeader(leftBlk));
+    let rightCalls = findFieldHelperCalls(fnBodyAfterHeader(rightBlk));
+    let leftBodies = cell Nil;
+    for s in leftCalls { match lookupHelper(helpers, s) { Some(b) -> leftBodies <- Cons(b, @leftBodies), None -> failTest("missing helper " + s) } };
+    let rightBodies = cell Nil;
+    for s in rightCalls { match lookupHelper(helpers, s) { Some(b) -> rightBodies <- Cons(b, @rightBodies), None -> failTest("missing helper " + s) } };
+    assertEqInt("tree_left_calls", 3, listLenStr(leftCalls));
+    assertEqInt("tree_left_unique", 1, listLenStr(listUniqueStr(@leftBodies)));
+    assertEqInt("tree_right_calls", 6, listLenStr(rightCalls));
+    assertEqInt("tree_right_unique", 2, listLenStr(listUniqueStr(@rightBodies)));
+    assertTrue("tree_left_store_ptr", anyBodyContainsBoth(@leftBodies, "store ptr", "!invariant.group"), "left helper missing store ptr + !invariant.group");
+    assertTrue("tree_right_store_i64", anyBodyContainsBoth(@rightBodies, "store i64", "!invariant.group"), "right helper missing store i64 + !invariant.group");
+    assertTrue("tree_right_store_ptr", anyBodyContainsBoth(@rightBodies, "store ptr", "!invariant.group"), "right helper missing store ptr + !invariant.group");
+    let disjoint = cell true;
+    for lb in @leftBodies { if (strInList(@rightBodies, lb)) disjoint <- false };
+    assertTrue("tree_helpers_disjoint", @disjoint, "different recursive layouts reused a field helper");
+
+    // -----------------------------------------------------------------------
+    // 6. Compact single-module IR (>= 800 functions)
+    // -----------------------------------------------------------------------
+    let large = pathJoin(tmp, "large");
+    let largeSrc = pathJoin(large, "src");
+    let _ = mkdirAll(largeSrc);
+    writeFileOrFail(pathJoin(large, "sidra.toml"), "name = \"large_ir\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(largeSrc, "trees.sdr"),
+      "data Tree { Tip(String), Fork(Tree, Tree) }\n"
+      + "def sum(t: Tree): Int = match t { Tip(s) -> strLen(s), Fork(l, r) -> sum(l) + sum(r) }\n"
+      + "pub def run(n: Int): Int = {\n"
+      + "    let s = \"raw @A, %arg0 ; { ptr, i64 }\";\n"
+      + "    let root = cell (Fork(Tip(s), Tip(\"AB\")));\n"
+      + "    root <- Fork(@root, Tip(\"x\"));\n"
+      + "    let a = arrayNew(3, \"XY\");\n"
+      + "    let (x, y, z) = (n, sum(@root), arrayGet(a, 1));\n"
+      + "    x + y + strLen(z)\n}\n"
+    );
+    writeFileOrFail(
+      pathJoin(largeSrc, "main.sdr"),
+      "use trees.run\nuse std.str.intToStr\n"
+      + "pub extern \"A\" def cEntry(x: Int): Int = run(x)\n"
+      + "pub extern \"A$0\" def cAlt(x: Int): Int = x + 2\n"
+      + "pub extern \"B\" def cOther(x: Int): Int = x + 3\n"
+      + "def main(): Void = printLn(intToStr(cEntry(7) + cAlt(2) + cOther(1)))\n"
+      + genKeepExterns("keep", 805)
+    );
+    for j in ["1", "4"] {
+      let cLl = pathJoin(large, "compact" + j + ".ll");
+      let _ = runOkStdout("compact_ll_" + j, sidra, ["build", "-O2", "--no-cache", "-e", "-o", cLl], Some(large), isoEnv(cacheDir, [("SIDRA_JOBS", j)]));
+      verifyLlvmIrOrFail(cLl)
+    };
+    let c1Ir = readFileOrFail(pathJoin(large, "compact1.ll"));
+    let c4Ir = readFileOrFail(pathJoin(large, "compact4.ll"));
+    assertEqExact("compact_ir_jobs_eq", c1Ir, c4Ir);
+    let stressEnv = OverrideEnv([("SIDRA_GC_STRESS", "1"), ("SIDRA_GC_POISON", "1"), ("SIDRA_GC_VERIFY_WB", "1")]);
+    for j in ["1", "4"] {
+      let mExe = exePath(large, "multi" + j);
+      let st = runCmdMerged(sidra, ["build", "--runtime", rt, "-O2", "--no-cache", "-o", mExe], Some(large), isoEnv(cacheDir, [("SIDRA_JOBS", j), ("SIDRA_CACHE_STATS", "1")]));
+      assertEqInt("large_multi_rc_" + j, 0, st.rc);
+      assertTrue("large_multi_gt1_" + j, extractCguStat("large_multi_" + j, st.output, "cgu_total") > 1, st.output);
+      assertEqStripCrlf("large_multi_run_" + j, "48", runOkStdout("run_lmulti_" + j, mExe, Nil, None, stressEnv))
+    };
+    let dbgLl = pathJoin(large, "debug.ll");
+    let _ = runOkStdout("large_dbg_ll", sidra, ["build", "--no-cache", "-g", "-e", "-o", dbgLl], Some(large), isoEnv(cacheDir, Nil));
+    verifyLlvmIrOrFail(dbgLl);
+    let dbgIr = readFileOrFail(dbgLl);
+    for (lbl, txt) in [("compact", c1Ir), ("debug", dbgIr)] {
+      for nm in ["A", "\"A$0\"", "B", "keep804"] {
+        assertTrue(lbl + "_exp_" + nm, hasLineStartingWithExact(txt, "define i64 @" + nm + "(i64 "), "missing " + nm)
+      };
+      assertContains(lbl + "_raw_str", txt, "raw @A, %arg0 ; { ptr, i64 }")
+    };
+    assertContains("compact_attr0", c1Ir, "attributes #0 = { alwaysinline nounwind");
+    assertNotContains("dbg_no_attr0", dbgIr, "attributes #0");
+    assertContains("dbg_disub", dbgIr, "!DISubprogram");
+    assertContains("dbg_trees_sum", dbgIr, "@__sdr_fn_trees.sum(");
+    assertNotContains("compact_no_trees_sum", c1Ir, "@__sdr_fn_trees.sum(");
+    assertTrue("compact_internal_attr0", hasCompactDefInternalAttr0(c1Ir), "missing define internal ... #0 {");
+    match resolveExplicitOpt() {
+      Some(optBin) -> {
+        let expdLl = pathJoin(large, "expanded.ll");
+        let _ = runOkStdout("opt_expand_compact", optBin, ["-passes=always-inline,verify", "-S", pathJoin(large, "compact1.ll"), "-o", expdLl], None, OverrideEnv(Nil));
+        assertNotContains("compact_inline_expanded", readFileOrFail(expdLl), "alwaysinline")
+      },
+      None -> (),
+    };
+    let cExe = exePath(large, "compact");
+    linkLlvmIr(["-O2"], pathJoin(large, "compact1.ll"), cExe);
+    assertEqStripCrlf("compact_run", "48", runOkStdout("run_compact", cExe, Nil, None, stressEnv));
+
+    // -----------------------------------------------------------------------
+    // 7. CLI --export argument forwarding boundary at 799 and 800 functions
+    // -----------------------------------------------------------------------
+    let cliDir = pathJoin(tmp, "cli_boundary");
+    let cliSrc = pathJoin(cliDir, "src");
+    let _ = mkdirAll(cliSrc);
+    writeFileOrFail(pathJoin(cliDir, "sidra.toml"), "name = \"cli_boundary\"\nentry = \"src/main.sdr\"\n");
+    for total in [799, 800] {
+      let tag = intToStr(total);
+      writeFileOrFail(
+        pathJoin(cliSrc, "main.sdr"),
+        "pub def combine(x: Int, y: Int): Int = x * 10 + y\n" + genKeepExterns("keep", total - 1)
+      );
+      let llp = pathJoin(cliDir, tag + ".ll");
+      let _ = runOkStdout("cli_ll_" + tag, sidra, ["build", "--no-main", "--export", "combine", "-O2", "--no-cache", "-e", "-o", llp], Some(cliDir), isoEnv(cacheDir, Nil));
+      verifyLlvmIrOrFail(llp)
+    };
+    assertContains("cli_799_sig", readFileOrFail(pathJoin(cliDir, "799.ll")), "define i64 @combine(i64 %arg0, i64 %arg1, ptr %fvs)");
+    assertContains("cli_800_sig", readFileOrFail(pathJoin(cliDir, "800.ll")), "define i64 @combine(i64 %a0, i64 %a1, ptr %fvs)");
+    let libComb = pathJoin(cliDir, "libcombine.a");
+    let hostCombC = pathJoin(cliDir, "host.c");
+    let hostComb = exePath(cliDir, "host");
+    let _ = runOkStdout("cli_lib", sidra, ["build", "--no-main", "--export", "combine", "-O2", "--no-cache", "--runtime", rt, "-o", libComb], Some(cliDir), isoEnv(cacheDir, Nil));
+    writeFileOrFail(hostCombC, "#include <stdint.h>\nextern void __sidra_init(void);\nextern int64_t combine(int64_t x, int64_t y, void *fvs);\nint main(void){__sidra_init();return combine(4,2,0)==42?0:1;}\n");
+    let _ = runOkStdout("cli_link", cc, listAppend(hostCcTargetFlags(), listAppend(["-O2"], listAppend(hostCcPthreadFlags(), listAppend([hostCombC, libComb, rt], listAppend(hostCcLibsFlags(), ["-o", hostComb]))))), None, isoEnv(cacheDir, Nil));
+    let _ = runOkStdout("cli_run", hostComb, Nil, None, OverrideEnv(Nil))
+  })
+}

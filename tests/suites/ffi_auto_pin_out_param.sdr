@@ -1,0 +1,803 @@
+// Migrated from tests/ffi_auto_pin_out_param.sh (Wave 5F).
+// FFI auto-pin & out-params (`Bytes`, `Cell T`, `ForeignPtr`): blocking/noalloc keep-alive pins,
+// stack-promoted `Cell T` out-params, escaping & heap-inline `Cell T`, direct `ForeignPtr`,
+// two-phase arg-eval ordering, -O2/-O0 runtime parity, JS/WasmGC rejections, and parallel
+// inference (`>= 64` defs) `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` parity.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend, listRev}
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
+  verifyLlvmIrOrFail, fnBodyAfterHeader, findSubstr,
+  assertEqCmdSubst, assertEqExact, assertTrue, assertContains, assertNotContains,
+}
+
+def ffiEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(Cons(("SIDRA_CACHE_DIR", cacheDir), extra))
+
+def listLenStr(xs: List String): Int = match xs {
+  Nil -> 0,
+  Cons(_, rest) -> 1 + listLenStr(rest),
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def isRegChar(b: Int): Bool =
+  b != 32 && b != 9 && b != 10 && b != 13 && b != 44 && b != 41
+
+def findFnBody(ir: String, substr: String): (String, String) / TestFail = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let found: Cell (Option (String, String)) = cell None;
+  for (sym, blk) in blocks {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strContains(sym, substr) && !strContains(sym, "closure") && !strContains(sym, "$cls")) {
+        found <- Some((sym, stripCrBytes(fnBodyAfterHeader(blk))))
+      }
+    }
+  };
+  match @found {
+    Some(p) -> p,
+    None -> failTest("function containing '" + substr + "' not found in LLVM IR"),
+  }
+}
+
+def extractKeepAlivePinReg(line: String): Option String = {
+  let needle = "call void asm sideeffect \"\", \"r,~{memory}\"(ptr ";
+  let idx = findSubstr(line, needle);
+  if (idx < 0) None
+  else {
+    let start = idx + strLen(needle);
+    if (start >= strLen(line) || strByteAt(line, start) != 37) None
+    else {
+      let end = for (i = start) {
+        if (i < strLen(line) && isRegChar(strByteAt(line, i))) continue(i + 1) else i
+      };
+      if (end > start + 1 && end < strLen(line) && strByteAt(line, end) == 41) {
+        Some(strSlice(line, start, end))
+      } else None
+    }
+  }
+}
+
+def collectAllKeepAlivePins(text: String): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  for line in strSplitChar(stripCrBytes(text), '\n') {
+    match extractKeepAlivePinReg(line) {
+      Some(reg) -> outRev <- Cons(reg, @outRev),
+      None -> (),
+    }
+  };
+  listRev(@outRev)
+}
+
+def extractFirstPtrArgReg(line: String, callPrefix: String): Option String = {
+  let idx = findSubstr(line, callPrefix);
+  if (idx < 0) None
+  else {
+    let start = idx + strLen(callPrefix);
+    if (start >= strLen(line) || strByteAt(line, start) != 37) None
+    else {
+      let end = for (i = start) {
+        if (i < strLen(line) && isRegChar(strByteAt(line, i))) continue(i + 1) else i
+      };
+      if (end > start + 1 && end < strLen(line) && strByteAt(line, end) == 44) {
+        Some(strSlice(line, start, end))
+      } else None
+    }
+  }
+}
+
+data PinScanState {
+  SeekingCall,
+  MaybeLeaveBlocking,
+  CollectingPins,
+  ScanDone,
+}
+
+def findCallAndPins(
+  body: String,
+  callPrefix: String,
+  skipLeaveBlocking: Bool,
+  stopOnFastccVoid: Bool
+): (String, List String) / TestFail = {
+  let lines = strSplitChar(stripCrBytes(body), '\n');
+  let rawBufOpt: Cell (Option String) = cell None;
+  let state: Cell PinScanState = cell SeekingCall;
+  let pinsRev: Cell (List String) = cell Nil;
+  for rawLine in lines {
+    let t = strTrim(rawLine);
+    match @state {
+      SeekingCall -> match extractFirstPtrArgReg(rawLine, callPrefix) {
+        Some(reg) -> {
+          rawBufOpt <- Some(reg);
+          state <- if (skipLeaveBlocking) MaybeLeaveBlocking else CollectingPins
+        },
+        None -> (),
+      },
+      MaybeLeaveBlocking ->
+        if (strStartsWith(t, "call void @sdr_sched_leave_blocking(")) {
+          state <- CollectingPins
+        } else if (strContains(rawLine, "store ")
+          || strContains(rawLine, "call void @")
+          || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
+          || strContains(rawLine, "br ")) {
+          state <- ScanDone
+        } else {
+          match extractKeepAlivePinReg(rawLine) {
+            Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
+            None -> (),
+          };
+          state <- CollectingPins
+        },
+      CollectingPins ->
+        if (strContains(rawLine, "store ")
+          || strContains(rawLine, "call void @")
+          || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
+          || strContains(rawLine, "br ")) {
+          state <- ScanDone
+        } else {
+          match extractKeepAlivePinReg(rawLine) {
+            Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
+            None -> (),
+          }
+        },
+      ScanDone -> (),
+    }
+  };
+  match @rawBufOpt {
+    Some(rb) -> (rb, listRev(@pinsRev)),
+    None -> failTest("missing call pattern '" + callPrefix + "' in LLVM IR:\n" + body),
+  }
+}
+
+def isIrLhsReg(lhs: String): Bool = {
+  let n = strLen(lhs);
+  if (n < 2 || strByteAt(lhs, 0) != 37) false
+  else for (i = 1) {
+    if (i >= n) true
+    else {
+      let b = strByteAt(lhs, i);
+      if (b == 32 || b == 9 || b == 10 || b == 13 || b == 61) false else continue(i + 1)
+    }
+  }
+}
+
+def extractLhsRegOfFpGet(line: String): Option String = {
+  let t = strTrim(line);
+  let eqPos = findSubstr(t, "=");
+  if (eqPos <= 1) None
+  else {
+    let lhs = strTrim(strSlice(t, 0, eqPos));
+    let rhs = strTrim(strSlice(t, eqPos + 1, strLen(t)));
+    if (isIrLhsReg(lhs) && strStartsWith(rhs, "call ptr @rc_foreign_ptr_get(") && strContains(rhs, ")")) {
+      Some(lhs)
+    } else None
+  }
+}
+
+def isFpGetCallWithArg(rhs: String, wantArg: String): Bool = {
+  let prefix = "call ptr @rc_foreign_ptr_get(ptr " + wantArg + ")";
+  if (!strStartsWith(rhs, prefix)) false
+  else {
+    let plen = strLen(prefix);
+    if (strLen(rhs) == plen) true
+    else {
+      let nextB = strByteAt(rhs, plen);
+      nextB == 32 || nextB == 9 || nextB == 44 || nextB == 59
+    }
+  }
+}
+
+def hasDoubleFpGetUnwrap(body: String): Bool = {
+  let prevLhs: Cell (Option String) = cell None;
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
+    if (!@found) {
+      let t = strTrim(rawLine);
+      if (strLen(t) > 0) {
+        match @prevLhs {
+          Some(prev) -> {
+            let eqPos = findSubstr(t, "=");
+            if (eqPos > 1) {
+              let lhs = strTrim(strSlice(t, 0, eqPos));
+              let rhs = strTrim(strSlice(t, eqPos + 1, strLen(t)));
+              if (isIrLhsReg(lhs) && isFpGetCallWithArg(rhs, prev)) {
+                found <- true
+              }
+            }
+          },
+          None -> (),
+        };
+        prevLhs <- extractLhsRegOfFpGet(rawLine)
+      }
+    }
+  };
+  @found
+}
+
+def expectTargetErr(
+  sidra: String,
+  cacheDir: String,
+  tmp: String,
+  name: String,
+  target: String,
+  file: String,
+  needle: String
+): Void / TestFail = {
+  let outPath = pathJoin(tmp, name + ".out");
+  let r = runCmdMerged(
+    sidra,
+    ["build", "--no-project", "--no-cache", "--target", target, file, "-o", outPath],
+    None,
+    ffiEnv(cacheDir, Nil)
+  );
+  assertTrue(
+    name + "_rc",
+    r.rc != 0,
+    "expected --target " + target + " build error matching '" + needle + "', but succeeded"
+  );
+  assertContains(name + "_msg", r.output, needle)
+}
+
+def ffiHelperCSrc(): String =
+  "#include <stdint.h>\n"
+  + "#include <stdlib.h>\n"
+  + "#include <string.h>\n\n"
+  + "typedef struct {\n"
+  + "    int32_t a;\n"
+  + "    double b;\n"
+  + "} TestPair;\n\n"
+  + "typedef struct {\n"
+  + "    TestPair p;\n"
+  + "    void* q;\n"
+  + "} TestOuter;\n\n"
+  + "static int32_t g_sentinel = 12345;\n\n"
+  + "void ffi_fill_bytes_blocking(uint8_t* buf, int32_t len, uint8_t seed) {\n"
+  + "    for (int32_t i = 0; i < len; i++) {\n"
+  + "        buf[i] = (uint8_t)((seed + i) & 0xFF);\n"
+  + "    }\n"
+  + "}\n\n"
+  + "void ffi_fill_bytes_noalloc(uint8_t* buf, int32_t len, uint8_t seed) {\n"
+  + "    for (int32_t i = 0; i < len; i++) {\n"
+  + "        buf[i] = (uint8_t)((seed + i * 3) & 0xFF);\n"
+  + "    }\n"
+  + "}\n\n"
+  + "void ffi_bytes_gc_callback(uint8_t* buf, int32_t len, void (*cb)(void)) {\n"
+  + "    for (int32_t i = 0; i < len; i++) {\n"
+  + "        buf[i] = (uint8_t)((0xA5 ^ (i & 0xFF)) & 0xFF);\n"
+  + "    }\n"
+  + "    if (cb) cb();\n"
+  + "    for (int32_t i = 0; i < len; i++) {\n"
+  + "        buf[i] = (uint8_t)(buf[i] ^ 0x5A);\n"
+  + "    }\n"
+  + "}\n\n"
+  + "void ffi_out_scalars(int64_t* oi, int32_t* oi32, double* of, float* of32, uint8_t* oc) {\n"
+  + "    *oi = 9001234567LL;\n"
+  + "    *oi32 = -42;\n"
+  + "    *of = 3.25;\n"
+  + "    *of32 = 1.5f;\n"
+  + "    *oc = 'Z';\n"
+  + "}\n\n"
+  + "void ffi_out_opt_ptr(void** outp, int32_t make_null) {\n"
+  + "    *outp = make_null ? NULL : (void*)&g_sentinel;\n"
+  + "}\n\n"
+  + "int32_t ffi_read_ptr_i32(void* p) {\n"
+  + "    return p ? *(int32_t*)p : -1;\n"
+  + "}\n\n"
+  + "void ffi_out_pair(TestPair* p, int32_t a, double b) {\n"
+  + "    p->a = a;\n"
+  + "    p->b = b;\n"
+  + "}\n\n"
+  + "void ffi_out_outer(TestOuter* o, int32_t a, double b, int32_t make_null) {\n"
+  + "    o->p.a = a;\n"
+  + "    o->p.b = b;\n"
+  + "    o->q = make_null ? NULL : (void*)&g_sentinel;\n"
+  + "}\n\n"
+  + "void ffi_out_reordered_a(int32_t* out, uint8_t* buf, int64_t x) {\n"
+  + "    *out = (int32_t)x + (int32_t)buf[0];\n"
+  + "}\n\n"
+  + "void ffi_out_reordered_b(int64_t x, uint8_t* buf, int32_t* out) {\n"
+  + "    *out = (int32_t)x + (int32_t)buf[0];\n"
+  + "}\n\n"
+  + "void ffi_inc_cell_i32(int32_t* out, int32_t delta) {\n"
+  + "    *out += delta;\n"
+  + "}\n\n"
+  + "int32_t ffi_read_foreign(const int32_t* p) {\n"
+  + "    return p ? *p : -999;\n"
+  + "}\n\n"
+  + "void ffi_write_foreign(int32_t* p, int32_t v) {\n"
+  + "    if (p) *p = v;\n"
+  + "}\n\n"
+  + "void* ffi_inc_cell_fn_ptr(void) {\n"
+  + "    return (void*)ffi_inc_cell_i32;\n"
+  + "}\n"
+
+def posFfiSdrSrc(): String =
+  "use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesGet, bytesSet, bytesPushByte, bytesLen}\n"
+  + "use std.conc.{spawn, await}\n"
+  + "use sys.ffi.{foreignAlloc, writeI32Le}\n"
+  + "use std.str.intToStr\n\n"
+  + "extern \"rc_trim\" def gcCollectMajor(): Void\n"
+  + "extern \"ffi_fill_bytes_blocking\" def cFillBlocking(b: Bytes, len: Int32, seed: Char): Void\n"
+  + "extern noalloc \"ffi_fill_bytes_noalloc\" def cFillNoAlloc(b: Bytes, len: Int32, seed: Char): Void\n"
+  + "extern \"ffi_bytes_gc_callback\" def cBytesGcCb(b: Bytes, len: Int32, cb: CFnPtr (() -> Void)): Void\n"
+  + "extern \"ffi_out_scalars\" def cOutScalars(oi: Cell Int, oi32: Cell Int32, of: Cell Float, of32: Cell Float32, oc: Cell Char): Void\n"
+  + "extern \"ffi_out_opt_ptr\" def cOutOptPtr(outp: Cell (Option Ptr), makeNull: Int32): Void\n"
+  + "extern \"ffi_read_ptr_i32\" def cReadPtrI32(p: Ptr): Int32\n"
+  + "extern \"ffi_out_pair\" def cOutPair(p: Cell TestPair, a: Int32, b: Float): Void\n"
+  + "extern \"ffi_out_outer\" def cOutOuter(o: Cell TestOuter, a: Int32, b: Float, makeNull: Int32): Void\n"
+  + "extern \"ffi_out_reordered_a\" def cReorderA(out: Cell Int32, buf: Bytes, x: Int): Void\n"
+  + "extern \"ffi_out_reordered_b\" def cReorderB(x: Int, buf: Bytes, out: Cell Int32): Void\n"
+  + "extern \"ffi_inc_cell_i32\" def cIncCell(out: Cell Int32, delta: Int32): Void\n"
+  + "extern \"ffi_read_foreign\" def cReadForeign(p: ForeignPtr): Int32\n"
+  + "extern \"ffi_write_foreign\" def cWriteForeign(p: ForeignPtr, v: Int32): Void\n"
+  + "extern \"ffi_read_foreign\" def cReadId(p: FpId): Int32\n"
+  + "extern noalloc \"rc_foreign_ptr_get\" def cFpRawNoDoubleUnwrap(fp: ForeignPtr): Ptr\n"
+  + "extern \"ffi_fill_bytes_blocking\" def cFillMyBytes(b: MyBytes, len: Int32, seed: Char): Void\n"
+  + "extern \"ffi_inc_cell_i32\" def cIncMyOut(out: MyOut, delta: Int32): Void\n"
+  + "extern \"ffi_inc_cell_i32\" def cIncMyInt32(out: Cell MyInt32, delta: Int32): Void\n"
+  + "extern \"ffi_inc_cell_fn_ptr\" def cIncCellFnPtr(): Ptr\n"
+  + "extern ptr def callIncCell(fp: Ptr, out: Cell Int32, delta: Int32): Void\n\n"
+  + "extern data TestPair {\n    a: Int32,\n    b: Float,\n}\n\n"
+  + "extern data TestOuter {\n    p: TestPair,\n    q: Option Ptr,\n}\n\n"
+  + "data FpId(ForeignPtr)\n"
+  + "data MyBytes(Bytes)\n"
+  + "data MyOut(Cell Int32)\n"
+  + "data MyInt32(Int32)\n"
+  + "data Holder {\n    hCell: Cell Int32,\n}\n\n"
+  + "data HeapInlineHolder {\n"
+  + "    hhCell: Cell Int32,\n"
+  + "    hhF0: Int,\n    hhF1: Int,\n    hhF2: Int,\n    hhF3: Int,\n"
+  + "    hhF4: Int,\n    hhF5: Int,\n    hhF6: Int,\n    hhF7: Int,\n"
+  + "}\n\n"
+  + "def makeHeapCell(v: Int32): Cell Int32 = cell v\n\n"
+  + "def makeHeapInline(v: Int32): HeapInlineHolder = {\n"
+  + "    let c = cell v;\n"
+  + "    HeapInlineHolder { hhCell: c, hhF0: 1, hhF1: 2, hhF2: 3, hhF3: 4, hhF4: 5, hhF5: 6, hhF6: 7, hhF7: 8 }\n"
+  + "}\n\n"
+  + "def gResizeTarget: Cell Bytes = cell bytesZeroed(32)\n\n"
+  + "def resizeTargetCb(): Void = {\n"
+  + "    let b = @gResizeTarget;\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 512) {\n"
+  + "            bytesPushByte(b, (i + 7) & 255);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    }\n"
+  + "}\n\n"
+  + "def forceMajorGcCb(): Void = {\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 200) {\n"
+  + "            let _ = bytesZeroed(128);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    gcCollectMajor()\n"
+  + "}\n\n"
+  + "def testStackCellOut(): Int32 = {\n"
+  + "    let oi = cell 0;\n"
+  + "    let oi32 = cell 0i32;\n"
+  + "    let of = cell 0.0;\n"
+  + "    let of32 = cell 0.0f32;\n"
+  + "    let oc = cell 'A';\n"
+  + "    cOutScalars(oi, oi32, of, of32, oc);\n"
+  + "    if (@oi != 9001234567) panic(\"bad Int out\");\n"
+  + "    if (@oi32 != -42i32) panic(\"bad Int32 out\");\n"
+  + "    if (@of != 3.25) panic(\"bad Float out\");\n"
+  + "    if (@of32 != 1.5f32) panic(\"bad Float32 out\");\n"
+  + "    if (@oc != 'Z') panic(\"bad Char out\");\n"
+  + "    @oi32\n"
+  + "}\n\n"
+  + "def testStackOptPtrAndStructs(): Void = {\n"
+  + "    let op: Cell (Option Ptr) = cell None;\n"
+  + "    cOutOptPtr(op, 0i32);\n"
+  + "    match @op {\n"
+  + "        Some(p) -> if (cReadPtrI32(p) != 12345i32) panic(\"bad sentinel\"),\n"
+  + "        None -> panic(\"expected Some(ptr)\"),\n"
+  + "    };\n"
+  + "    cOutOptPtr(op, 1i32);\n"
+  + "    match @op {\n"
+  + "        None -> (),\n"
+  + "        Some(_) -> panic(\"expected None\"),\n"
+  + "    };\n"
+  + "    let tp = cell TestPair { a: 0i32, b: 0.0 };\n"
+  + "    cOutPair(tp, 77i32, 2.5);\n"
+  + "    let tv = @tp;\n"
+  + "    if (tv.a != 77i32 || tv.b != 2.5) panic(\"bad TestPair out\");\n"
+  + "    let outer = cell TestOuter { p: TestPair { a: 0i32, b: 0.0 }, q: None };\n"
+  + "    cOutOuter(outer, 99i32, 4.75, 0i32);\n"
+  + "    let ov = @outer;\n"
+  + "    if (ov.p.a != 99i32 || ov.p.b != 4.75) panic(\"bad TestOuter.p out\");\n"
+  + "    match ov.q {\n"
+  + "        Some(p) -> if (cReadPtrI32(p) != 12345i32) panic(\"bad TestOuter.q sentinel\"),\n"
+  + "        None -> panic(\"expected Some(TestOuter.q)\"),\n"
+  + "    }\n"
+  + "}\n\n"
+  + "def testLoopAndOrder(): Void = {\n"
+  + "    let acc = cell 0i32;\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 10) {\n"
+  + "            cIncCell(acc, 3i32);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    if (@acc != 30i32) panic(\"bad loop cell inc\");\n\n"
+  + "    let b = bytesZeroed(8);\n"
+  + "    cFillBlocking(b, 8i32, intToChar(10));\n"
+  + "    let oa = cell 0i32;\n"
+  + "    let ob = cell 0i32;\n"
+  + "    cReorderA(oa, b, 5);\n"
+  + "    cReorderB(5, b, ob);\n"
+  + "    if (@oa != @ob || @oa != 15i32) panic(\"bad order independence\");\n\n"
+  + "    let fp = cIncCellFnPtr();\n"
+  + "    callIncCell(fp, acc, 12i32);\n"
+  + "    if (@acc != 42i32) panic(\"bad extern ptr Cell out\");\n\n"
+  + "    let wrapOut = MyOut(acc);\n"
+  + "    cIncMyOut(wrapOut, 8i32);\n"
+  + "    if (@acc != 50i32) panic(\"bad transparent Cell newtype out\");\n\n"
+  + "    let wrapInner = cell MyInt32(20i32);\n"
+  + "    cIncMyInt32(wrapInner, 5i32);\n"
+  + "    match @wrapInner {\n"
+  + "        MyInt32(v) -> if (v != 25i32) panic(\"bad Cell transparent inner newtype\"),\n"
+  + "    }\n"
+  + "}\n\n"
+  + "def mutateHeapCell(hc: Cell Int32): Void = {\n"
+  + "    cIncCell(hc, 7i32)\n"
+  + "}\n\n"
+  + "def mutateHeapInline(hi: HeapInlineHolder): Void =\n"
+  + "    match hi {\n"
+  + "        HeapInlineHolder { hhCell: hc, hhF0: _, hhF1: _, hhF2: _, hhF3: _, hhF4: _, hhF5: _, hhF6: _, hhF7: _ } -> {\n"
+  + "            cIncCell(hc, 23i32);\n"
+  + "            if (@hc != 123i32) panic(\"bad HeapInlineHolder matched var\");\n"
+  + "            cIncCell(hc, 7i32);\n"
+  + "            if (@hc != 130i32) panic(\"bad HeapInlineHolder matched var 2\")\n"
+  + "        },\n"
+  + "    }\n\n"
+  + "def testEscapingAndInlineCell(): Void = {\n"
+  + "    let cArr = arrayNew(1, cell 10i32);\n"
+  + "    let escaped = arrayGet(cArr, 0);\n"
+  + "    mutateHeapCell(escaped);\n"
+  + "    if (@escaped != 17i32) panic(\"bad escaped cell out\");\n\n"
+  + "    let hArr = arrayNew(1, makeHeapInline(100i32));\n"
+  + "    let hi = arrayGet(hArr, 0);\n"
+  + "    mutateHeapInline(hi);\n\n"
+  + "    let c = cell 100i32;\n"
+  + "    let h = Holder { hCell: c };\n"
+  + "    cIncCell(c, 23i32);\n"
+  + "    match h {\n"
+  + "        Holder { hCell: hc } -> {\n"
+  + "            if (@hc != 123i32) panic(\"bad ActiveInlineCell direct var\");\n"
+  + "            cIncCell(hc, 7i32);\n"
+  + "            if (@hc != 130i32) panic(\"bad ActiveInlineCell matched var\")\n"
+  + "        },\n"
+  + "    }\n"
+  + "}\n\n"
+  + "def testBytesPinAndGcStress(): Void = {\n"
+  + "    let b1 = bytesZeroed(64);\n"
+  + "    cFillBlocking(b1, 64i32, intToChar(11));\n"
+  + "    let i = cell 0;\n"
+  + "    for () {\n"
+  + "        if (@i < 64) {\n"
+  + "            if (bytesGet(b1, @i) != ((11 + @i) & 255)) panic(\"bad blocking bytes fill\");\n"
+  + "            i <- @i + 1;\n"
+  + "            continue()\n"
+  + "        }\n"
+  + "    };\n\n"
+  + "    let b2 = bytesZeroed(64);\n"
+  + "    cFillNoAlloc(b2, 64i32, intToChar(7));\n"
+  + "    i <- 0;\n"
+  + "    for () {\n"
+  + "        if (@i < 64) {\n"
+  + "            if (bytesGet(b2, @i) != ((7 + @i * 3) & 255)) panic(\"bad noalloc bytes fill\");\n"
+  + "            i <- @i + 1;\n"
+  + "            continue()\n"
+  + "        }\n"
+  + "    };\n\n"
+  + "    let mb = bytesZeroed(16);\n"
+  + "    cFillMyBytes(MyBytes(mb), 16i32, intToChar(3));\n"
+  + "    if (bytesGet(mb, 5) != 8) panic(\"bad MyBytes fill\");\n\n"
+  + "    let cb = sys.ffi.fnPtrTyped(forceMajorGcCb);\n"
+  + "    for (r = 0) {\n"
+  + "        if (r < 12) {\n"
+  + "            let bs = bytesZeroed(96);\n"
+  + "            cBytesGcCb(bs, 96i32, cb);\n"
+  + "            for (j = 0) {\n"
+  + "                if (j < 96) {\n"
+  + "                    let expected = (0xA5 ^ (j & 255)) ^ 0x5A;\n"
+  + "                    if (bytesGet(bs, j) != expected) panic(\"corrupted bytes after GC callback\");\n"
+  + "                    continue(j + 1)\n"
+  + "                }\n"
+  + "            };\n"
+  + "            continue(r + 1)\n"
+  + "        }\n"
+  + "    };\n\n"
+  + "    let grow = bytesNew();\n"
+  + "    bytesPushByte(grow, 1);\n"
+  + "    cFillBlocking(grow, 1i32, intToChar(90));\n"
+  + "    if (bytesGet(grow, 0) != 90) panic(\"bad grow fill 1\");\n"
+  + "    for (k = 0) {\n"
+  + "        if (k < 128) {\n"
+  + "            bytesPushByte(grow, 0);\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    cFillBlocking(grow, 64i32, intToChar(20));\n"
+  + "    if (bytesGet(grow, 63) != 83) panic(\"bad grow fill 2\");\n\n"
+  + "    let reent = bytesZeroed(32);\n"
+  + "    gResizeTarget <- reent;\n"
+  + "    let resizeCb = sys.ffi.fnPtrTyped(resizeTargetCb);\n"
+  + "    cBytesGcCb(reent, 32i32, resizeCb);\n"
+  + "    if (bytesLen(reent) != 544) panic(\"bad reentrant resize length\");\n"
+  + "    if (bytesGet(reent, 0) != 0xA5 || bytesGet(reent, 31) != (0xA5 ^ 31)) panic(\"bad reentrant resize prefix\");\n"
+  + "    if (bytesGet(reent, 32) != 7 || bytesGet(reent, 543) != ((511 + 7) & 255)) panic(\"bad reentrant resize suffix\");\n\n"
+  + "    let t = spawn(() -> {\n"
+  + "        for (g = 0) {\n"
+  + "            if (g < 15) {\n"
+  + "                let _ = bytesZeroed(256);\n"
+  + "                gcCollectMajor();\n"
+  + "                continue(g + 1)\n"
+  + "            }\n"
+  + "        };\n"
+  + "        1\n"
+  + "    });\n"
+  + "    for (m = 0) {\n"
+  + "        if (m < 30) {\n"
+  + "            let tmp = bytesZeroed(128);\n"
+  + "            cBytesGcCb(tmp, 128i32, cb);\n"
+  + "            if (bytesGet(tmp, 127) != ((0xA5 ^ 127) ^ 0x5A)) panic(\"corrupted bytes under concurrent GC\");\n"
+  + "            continue(m + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    let _ = await(t);\n"
+  + "    ()\n"
+  + "}\n\n"
+  + "def growAndReturnLen(b: Bytes): Int32 = {\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 1600) {\n"
+  + "            bytesPushByte(b, 0);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    intToI32(bytesLen(b))\n"
+  + "}\n\n"
+  + "def testBytesGrowArgEvalOrder(): Void = {\n"
+  + "    let b = bytesNew();\n"
+  + "    cFillBlocking(b, growAndReturnLen(b), intToChar(7));\n"
+  + "    if (bytesLen(b) != 1600) panic(\"bad grown bytes len\");\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 1600) {\n"
+  + "            if (bytesGet(b, i) != ((7 + i) & 255)) panic(\"corrupted bytes after arg-eval resize\");\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    }\n"
+  + "}\n\n"
+  + "def testForeignPtrDirect(): Void = {\n"
+  + "    let fp = foreignAlloc(16);\n"
+  + "    cWriteForeign(fp, 777i32);\n"
+  + "    if (cReadForeign(fp) != 777i32) panic(\"bad direct ForeignPtr\");\n"
+  + "    if (cReadId(FpId(fp)) != 777i32) panic(\"bad transparent ForeignPtr newtype\");\n"
+  + "    let raw = cFpRawNoDoubleUnwrap(fp);\n"
+  + "    if (cReadPtrI32(raw) != 777i32) panic(\"bad gc_foreign_ptr_get no double-unwrap\");\n"
+  + "    sys.ffi.withForeign(fp, p -> {\n"
+  + "        writeI32Le(p, 0, 888);\n"
+  + "        if (cReadForeign(fp) != 888i32) panic(\"bad withForeign + direct ForeignPtr\")\n"
+  + "    })\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let _ = testStackCellOut();\n"
+  + "    testStackOptPtrAndStructs();\n"
+  + "    testLoopAndOrder();\n"
+  + "    testEscapingAndInlineCell();\n"
+  + "    testBytesPinAndGcStress();\n"
+  + "    testBytesGrowArgEvalOrder();\n"
+  + "    testForeignPtrDirect();\n"
+  + "    printLn(\"OK\")\n"
+  + "}\n"
+
+def padFns72(): String = {
+  let b = bytesNew();
+  let pushS = (s: String) -> {
+    let n = strLen(s);
+    for (i = 0) { if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) } }
+  };
+  for (i = 0) {
+    if (i < 72) {
+      let k = intToStr(i);
+      pushS("def padFn" + k + "(x: Int): Int = x + " + k + "\n");
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def test_ffi_auto_pin_out_param(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("ffi_auto_pin", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+
+    // 0. Build C test harness object
+    let helperC = pathJoin(tmp, "ffi_helper.c");
+    let helperO = pathJoin(tmp, "ffi_helper.o");
+    writeFileOrFail(helperC, ffiHelperCSrc());
+    let ccArgs = listAppend(hostCcTargetFlags(), ["-O2", "-c", helperC, "-o", helperO]);
+    let _ = runOkStdout("compile_ffi_helper", cc, ccArgs, None, ffiEnv(cacheDir, Nil));
+
+    // 1. Emit IR with SIDRA_JOBS=1 and SIDRA_JOBS=4, verify IR, and confirm exact equality
+    let posSrc = pathJoin(tmp, "pos_ffi.sdr");
+    let ir1Path = pathJoin(tmp, "pos_ffi_j1.ll");
+    let ir4Path = pathJoin(tmp, "pos_ffi_j4.ll");
+    writeFileOrFail(posSrc, posFfiSdrSrc());
+    let _ = runOkStdout(
+      "emit_j1",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-e", posSrc, "-o", ir1Path],
+      None,
+      ffiEnv(cacheDir, [("SIDRA_JOBS", "1")])
+    );
+    let _ = runOkStdout(
+      "emit_j4",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-e", posSrc, "-o", ir4Path],
+      None,
+      ffiEnv(cacheDir, [("SIDRA_JOBS", "4")])
+    );
+    verifyLlvmIrOrFail(ir1Path);
+    verifyLlvmIrOrFail(ir4Path);
+    let ir1 = readFileOrFail(ir1Path);
+    let ir4 = readFileOrFail(ir4Path);
+    assertEqExact("jobs_1_vs_4_ir_identical", ir1, ir4);
+
+    // 2. Verify LLVM IR invariants
+    // (a) Blocking Bytes call: pure RC has zero legacy STW blocking wrapper and pins BOTH owner & rawBuf
+    let (pinName, pinBody) = findFnBody(ir1, "testBytesPinAndGcStress");
+    assertNotContains(pinName + "_no_enter_blk", pinBody, "gc_enter_blocking_capture");
+    assertNotContains(pinName + "_no_leave_blk", pinBody, "gc_leave_blocking");
+    let (rawBuf, blkPins) = findCallAndPins(pinBody, "call void @ffi_fill_bytes_blocking(ptr ", true, true);
+    assertTrue("blk_raw_buf_pinned", strInList(blkPins, rawBuf), "rawBuf " + rawBuf + " not pinned in keepAlive asm");
+    assertTrue("blk_pins_ge_2", listLenStr(blkPins) >= 2, "expected both owner ForeignPtr and rawBuf pinned");
+
+    // (b) noalloc Bytes call: STILL emits keep-alive asm on rawBuf and owner ForeignPtr
+    let (naRaw, naPins) = findCallAndPins(pinBody, "call void @ffi_fill_bytes_noalloc(ptr ", false, false);
+    assertTrue("na_raw_buf_pinned", strInList(naPins, naRaw), "noalloc rawBuf " + naRaw + " not pinned");
+    assertTrue("na_pins_ge_2", listLenStr(naPins) >= 2, "noalloc call expected >=2 keep-alive pins");
+
+    // (c) Stack Cell out-params: zero heap alloc
+    for fnSub in ["testStackCellOut", "testStackOptPtrAndStructs"] {
+      let (nm, fb) = findFnBody(ir1, fnSub);
+      assertContains(nm + "_has_alloca", fb, "alloca ");
+      assertNotContains(nm + "_no_gc_alloc", fb, "gc_alloc");
+      assertNotContains(nm + "_no_tlab_alloc", fb, "tlab_alloc");
+      assertNotContains(nm + "_no_rc_alloc", fb, "rc_alloc")
+    };
+
+    // (d) Direct ForeignPtr unwraps via rc_foreign_ptr_get with keep-alive, no double-unwrap
+    let (nmFp, fbFp) = findFnBody(ir1, "testForeignPtrDirect");
+    assertContains(nmFp + "_has_fp_get", fbFp, "rc_foreign_ptr_get");
+    assertContains(nmFp + "_has_keep_alive", fbFp, "asm sideeffect \"\", \"r,~{memory}\"");
+    assertTrue("fp_no_double_unwrap", !hasDoubleFpGetUnwrap(fbFp), "double rc_foreign_ptr_get unwrap detected");
+
+    // (e) Heap Cell passed to extern emits keep-alive pins
+    let (nmHc, fbHc) = findFnBody(ir1, "mutateHeapCell");
+    assertTrue(nmHc + "_keep_alive", listLenStr(collectAllKeepAlivePins(fbHc)) >= 1, "expected keep-alive pin for heap cell");
+    let (nmIn, fbIn) = findFnBody(ir1, "mutateHeapInline");
+    assertTrue(nmIn + "_keep_alive", listLenStr(collectAllKeepAlivePins(fbIn)) >= 1, "expected keep-alive pin for heap inline cell");
+
+    // (f) Two-phase evaluation: growAndReturnLen MUST run before loading Bytes.raw
+    let (nmGr, fbGr) = findFnBody(ir1, "testBytesGrowArgEvalOrder");
+    let idxGrow = findSubstr(fbGr, "growAndReturnLen");
+    let idxFill = findSubstr(fbGr, "ffi_fill_bytes_blocking");
+    assertTrue(nmGr + "_order", idxGrow >= 0 && idxFill >= 0 && idxGrow < idxFill, "expected grow before fill in " + nmGr);
+    assertNotContains(nmGr + "_no_early_extract", strSlice(fbGr, 0, idxGrow), "extractvalue");
+
+    // 3. Compile & run pos_ffi under -O2 and -O0
+    for (tag, optFlag) in [("o2", "-O2"), ("o0", "-O0")] {
+      let objPath = pathJoin(tmp, "pos_ffi_" + tag + ".o");
+      let binPath = exePath(tmp, "pos_ffi_" + tag);
+      let _ = runOkStdout(
+        "build_" + tag,
+        sidra,
+        ["build", "--no-project", "--no-cache", "--runtime", rt, optFlag, "-c", posSrc, "-o", objPath],
+        None,
+        ffiEnv(cacheDir, Nil)
+      );
+      let linkArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          [optFlag, objPath, helperO, rt],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", binPath]))
+        )
+      );
+      let _ = runOkStdout("link_" + tag, cc, linkArgs, None, ffiEnv(cacheDir, Nil));
+      let out = runOkStdout("run_" + tag, binPath, Nil, None, OverrideEnv(Nil));
+      assertEqCmdSubst("pos_ffi_" + tag, "OK", out)
+    };
+
+    // 4. Multi-target rejections: JS & WasmGC
+    let tBytes = pathJoin(tmp, "target_bytes.sdr");
+    writeFileOrFail(
+      tBytes,
+      "use std.bytes.{Bytes, bytesZeroed}\nextern \"c_fill\" def cFill(b: Bytes): Void\ndef main(): Void = {\n    let b = bytesZeroed(8);\n    cFill(b)\n}\n"
+    );
+    expectTargetErr(sidra, cacheDir, tmp, "js_reject_bytes", "js", tBytes, "JS target does not support C FFI 'Bytes'");
+    expectTargetErr(sidra, cacheDir, tmp, "wgc_reject_bytes", "wasm-gc", tBytes, "unsupported parameter type in WasmGC host extern");
+
+    let tCell = pathJoin(tmp, "target_cell.sdr");
+    writeFileOrFail(
+      tCell,
+      "extern \"c_out\" def cOut(p: Cell Int32): Void\ndef main(): Void = {\n    let c = cell 0i32;\n    cOut(c)\n}\n"
+    );
+    expectTargetErr(sidra, cacheDir, tmp, "js_reject_cell", "js", tCell, "JS target does not support C FFI 'Cell'");
+    expectTargetErr(sidra, cacheDir, tmp, "wgc_reject_cell", "wasm-gc", tCell, "unsupported parameter type in WasmGC host extern");
+
+    let tFp = pathJoin(tmp, "target_fp.sdr");
+    writeFileOrFail(
+      tFp,
+      "use sys.ffi.foreignAlloc\nextern \"c_fp\" def cFp(p: ForeignPtr): Void\ndef main(): Void = {\n    let fp = foreignAlloc(8);\n    cFp(fp)\n}\n"
+    );
+    expectTargetErr(sidra, cacheDir, tmp, "js_reject_foreign_ptr", "js", tFp, "JS target does not support C FFI 'ForeignPtr'");
+    expectTargetErr(sidra, cacheDir, tmp, "wgc_reject_foreign_ptr", "wasm-gc", tFp, "unsupported parameter type in WasmGC host extern");
+
+    // 5. Parallel-inference (>= 64 defs) frozenCtx parity: SIDRA_JOBS=1 vs SIDRA_JOBS=4
+    let pad = padFns72();
+    let parPos = pathJoin(tmp, "par_pos_ffi.sdr");
+    let parNeg = pathJoin(tmp, "par_neg_mybytes_exp.sdr");
+    writeFileOrFail(
+      parPos,
+      "use std.bytes.Bytes\n"
+      + "use sys.ffi.fnPtrTyped\n\n"
+      + "extern \"ffi_fill_bytes_blocking\" def cFillBlocking(b: Bytes, len: Int32, seed: Char): Void\n"
+      + "extern data TestPair { a: Int32, b: Float }\n\n"
+      + "def cbPair(p: Cell TestPair): Void = ()\n\n"
+      + pad + "\n"
+      + "def main(): Void = {\n"
+      + "    let _ = fnPtrTyped(cFillBlocking);\n"
+      + "    let _ = fnPtrTyped(cbPair);\n"
+      + "    ()\n}\n"
+    );
+    writeFileOrFail(
+      parNeg,
+      "use std.bytes.Bytes\n\n"
+      + "data MyBytes(Bytes)\n\n"
+      + pad + "\n"
+      + "pub extern \"c_exp_mybytes\" def expMyBytes(b: MyBytes): Void = ()\n\n"
+      + "def main(): Void = ()\n"
+    );
+    for j in ["1", "4"] {
+      let _ = runOkStdout(
+        "par_pos_ffi_jobs_" + j,
+        sidra,
+        ["check", "--no-project", "--no-cache", parPos],
+        None,
+        ffiEnv(cacheDir, [("SIDRA_JOBS", j)])
+      );
+      let rNeg = runCmdMerged(
+        sidra,
+        ["check", "--no-project", "--no-cache", parNeg],
+        None,
+        ffiEnv(cacheDir, [("SIDRA_JOBS", j)])
+      );
+      assertTrue(
+        "par_neg_mybytes_exp_jobs_" + j + "_rc",
+        rNeg.rc != 0,
+        "expected MyBytes export rejection for SIDRA_JOBS=" + j + ", got rc=0"
+      );
+      assertContains(
+        "par_neg_mybytes_exp_jobs_" + j + "_msg",
+        rNeg.output,
+        "'Bytes' cannot be used as a parameter"
+      )
+    }
+  })
+}

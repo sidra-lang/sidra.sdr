@@ -1,0 +1,947 @@
+// Migrated from tests/verify_smt2_cas.sh (Wave 5F).
+// Regression suite for raw SMT-LIB2 content-addressed verify CAS v2 & per-fn vcNextSym reset:
+//   T1. Cross-binary (`bin_A` vs `bin_B` distinct SHA-256), cross-worktree, and
+//       distinct solver path/inode (`z3-spy-a` vs `z3-spy-b`) reuse `unsat` proofs with 0 Z3 calls.
+//   T2. Per-function `vcNextSym=0` invariance across preceding edits & `--fn` filtering,
+//       plus raw SMT2 collision-freedom (`|0|` vs `0`, `x` vs `|x|`) and on-disk record validation.
+//   T3. Timeout soundness: `unknown`/`timeout` never publishes stale entries; `unsat`
+//       proved at 5000ms is reused at 15000ms and 2000ms with 0 Z3 calls.
+//   T4. Same-wave duplicate `Sat` model preservation when `modelDecls` differ (`SIDRA_JOBS=1` & `4`).
+//   T5. BV->NIA fallback binds a fresh `proofEntry` to the actual NIA solver/logic/body
+//       (never inherits the BV key; fails closed when NIA `--version` fails; invalidates on Z3 version change).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, pathBasename, isWinHost}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listRev, listAppend}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.sha256.{sha256Hex, sha256HexBytes}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
+use sys.env.{getEnv, hostOs}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, readFileBytes, writeFileBytes, chmod, removeFile}
+use sys.proc.{EnvMode, OverrideEnv}
+use host_path.{absPath}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsArr, jsonAsStr, jsonAsInt}
+use suites.harness.{
+  TestFail, CmdOut, resolveSidraBin, resolveSidraRuntime, findTool, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, tryRunCmdStdinTimeout, strReplaceAll,
+  findSubstr, countSubstr, assertEqInt, assertEqExact, assertTrue, assertContains, failTest,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def copyFileExec(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest("copyFileExec read failed for " + src + ": " + e),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Err(e) -> failTest("copyFileExec write failed for " + dst + ": " + e),
+      Ok(()) -> if (!isWinHost()) {
+        match chmod(dst, 493) {
+          Ok(()) -> (),
+          Err(e) -> failTest("chmod 0755 failed for " + dst + ": " + e),
+        }
+      },
+    },
+  }
+
+def appendTagToFile(path: String, tag: String): Void / TestFail =
+  match readFileBytes(path) {
+    Err(e) -> failTest("appendTag read failed for " + path + ": " + e),
+    Ok(bs) -> {
+      let n = strLen(tag);
+      for (i = 0) {
+        if (i < n) {
+          bytesPushByte(bs, strByteAt(tag, i));
+          continue(i + 1)
+        }
+      };
+      match writeFileBytes(path, bs) {
+        Ok(()) -> (),
+        Err(e) -> failTest("appendTag write failed for " + path + ": " + e),
+      }
+    },
+  }
+
+def fileSha256(path: String): String / TestFail =
+  match readFileBytes(path) {
+    Ok(bs) -> sha256HexBytes(bs),
+    Err(e) -> failTest("fileSha256 failed for " + path + ": " + e),
+  }
+
+def runTimeout(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode,
+  stdinText: String
+): CmdOut / TestFail =
+  match tryRunCmdStdinTimeout(prog, args, cwdOpt, envMode, stdinText, 120000) {
+    Ok(res) -> res,
+    Err(e) -> failTest(f"FAIL [{label}]: failed or timed out (>120s): {e}"),
+  }
+
+def runOk(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode,
+  stdinText: String
+): CmdOut / TestFail = {
+  let r = runTimeout(label, prog, args, cwdOpt, envMode, stdinText);
+  if (r.rc != 0) {
+    failTest(f"FAIL [{label}]: expected rc=0, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+  };
+  r
+}
+
+def makeDistinctBinPair(tmp: String, sidra: String): (String, String) / TestFail = {
+  let binA = exePath(tmp, "sidra_bin_a");
+  let binB = exePath(tmp, "sidra_bin_b");
+  copyFileExec(sidra, binA);
+  copyFileExec(sidra, binB);
+  if (hostOs() == "macos") {
+    let cs = match findTool("codesign") {
+      Some(p) -> p,
+      None -> failTest("missing codesign on macOS"),
+    };
+    let rA = runTimeout("codesign_a", cs, ["--force", "--sign", "-", "--identifier", "com.sidra.test.bin.a", binA], None, OverrideEnv(Nil), "");
+    assertEqInt("codesign_a_rc", 0, rA.rc);
+    let rB = runTimeout("codesign_b", cs, ["--force", "--sign", "-", "--identifier", "com.sidra.test.bin.b", binB], None, OverrideEnv(Nil), "");
+    assertEqInt("codesign_b_rc", 0, rB.rc)
+  } else {
+    appendTagToFile(binB, "\n# sidra-cas-cross-binary-marker-b\n")
+  };
+  assertTrue("distinct_bin_sha256", fileSha256(binA) != fileSha256(binB), "binA and binB must have distinct SHA-256 hashes");
+  (binA, binB)
+}
+
+def verifyEnv(cacheDir: String, jobs: Int, extra: List (String, String)): EnvMode =
+  OverrideEnv(listAppend([
+    ("SIDRA_CACHE_DIR", cacheDir),
+    ("SIDRA_CACHE_STATS", "1"),
+    ("SIDRA_JOBS", intToStr(jobs)),
+    ("SIDRA_NO_CAS", ""),
+  ], extra))
+
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def parseDigitsAt(s: String, start: Int): Option (Int, Int) = {
+  let n = strLen(s);
+  let endIdx = for (i = start) {
+    if (i < n && isDigitByte(strByteAt(s, i))) continue(i + 1) else i
+  };
+  if (endIdx == start) None
+  else match parseInt(strSlice(s, start, endIdx)) {
+    Ok(v) -> Some((v, endIdx)),
+    Err(_) -> None,
+  }
+}
+
+def parseLiteralAt(s: String, pos: Int, lit: String): Option Int = {
+  let ll = strLen(lit);
+  if (pos + ll > strLen(s)) None
+  else if (strSlice(s, pos, pos + ll) == lit) Some(pos + ll)
+  else None
+}
+
+def parseVerifyCacheStatsLine(line: String): Option (Int, Int) = {
+  let tag = "[cache] verify cached=";
+  let n = strLen(line);
+  let tl = strLen(tag);
+  for (offset = 0) {
+    if (offset + tl > n) None
+    else {
+      let rel = findSubstr(strSlice(line, offset, n), tag);
+      if (rel < 0) None
+      else {
+        let start = offset + rel;
+        let p0 = start + tl;
+        match parseDigitsAt(line, p0) {
+          None -> continue(start + 1),
+          Some((c, p1)) -> match parseLiteralAt(line, p1, " solved=") {
+            None -> continue(start + 1),
+            Some(p2) -> match parseDigitsAt(line, p2) {
+              None -> continue(start + 1),
+              Some((s, p3)) -> {
+                let endOk = p3 == n || strByteAt(line, p3) == 32 || strByteAt(line, p3) == 9;
+                if (endOk) Some((c, s)) else continue(start + 1)
+              },
+            },
+          },
+        }
+      }
+    }
+  }
+}
+
+def parseVerifyCacheStats(stderr: String): (Int, Int) / TestFail = {
+  let found: Cell (Option (Int, Int)) = cell None;
+  for rawLine in strSplitChar(stripCrBytes(stderr), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      match parseVerifyCacheStatsLine(rawLine) {
+        Some(pair) -> found <- Some(pair),
+        None -> (),
+      }
+    }
+  };
+  match @found {
+    Some(pair) -> pair,
+    None -> failTest("missing [cache] verify stats in stderr:\n" + stderr),
+  }
+}
+
+def collectProvedFiles(dir: String): List String = {
+  if (!isDir(dir)) Nil
+  else match readDir(dir) {
+    Err(_) -> Nil,
+    Ok(entries) -> {
+      let acc: Cell (List String) = cell Nil;
+      for name in entries {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          acc <- listAppend(collectProvedFiles(p), @acc)
+        } else if (strEndsWith(name, ".proved")) {
+          acc <- Cons(p, @acc)
+        }
+      };
+      listRev(@acc)
+    },
+  }
+}
+
+def writeSampleProject(root: String): Void / TestFail = {
+  let srcDir = pathJoin(root, "src");
+  mkdirOrFail(srcDir);
+  writeFileOrFail(
+    pathJoin(root, "sidra.toml"),
+    "[package]\nname = \"cas_demo\"\nversion = \"0.1.0\"\n"
+  );
+  let aBody = cell "";
+  for (i = 0) {
+    if (i < 6) {
+      let si = intToStr(i);
+      let s1 = intToStr(i + 1);
+      aBody <- @aBody
+        + "pub verified def k_" + si + "(x: Int): Int\n"
+        + "    requires x >= 0 && x <= 10000\n"
+        + "    ensures r -> r == x + " + s1 + "\n"
+        + "= x + " + s1 + "\n";
+      continue(i + 1)
+    }
+  };
+  writeFileOrFail(pathJoin(srcDir, "a.sdr"), @aBody);
+  writeFileOrFail(
+    pathJoin(srcDir, "main.sdr"),
+    "use a.{k_0, k_1, k_2, k_3, k_4, k_5}\n\n"
+    + "def main(): Int = k_0(1) + k_1(1) + k_2(1) + k_3(1) + k_4(1) + k_5(1)\n"
+  )
+}
+
+def spyChecks(logPath: String): Int / TestFail = {
+  if (!fileExists(logPath)) 0
+  else {
+    let txt = stripCrBytes(readFileOrFail(logPath));
+    let total = cell 0;
+    for line in strSplitChar(txt, '\n') {
+      if (strStartsWith(line, "call checks=")) {
+        match parseInt(strSlice(line, 12, strLen(line))) {
+          Ok(n) -> total <- @total + n,
+          Err(e) -> failTest("malformed spy log line '" + line + "': " + e),
+        }
+      }
+    };
+    @total
+  }
+}
+
+def clearFile(path: String): Void =
+  if (fileExists(path)) {
+    let _ = removeFile(path)
+  }
+
+def buildZ3SpyTemplate(sidra: String, rt: String, tmp: String): String / TestFail = {
+  let src = pathJoin(tmp, "z3_spy_tpl.sdr");
+  let bin = exePath(tmp, "z3_spy_tpl");
+  let code =
+    "use std.option.{Some, None}\n"
+    + "use std.result.{Ok, Err}\n"
+    + "use std.list.listRev\n"
+    + "use std.str.{intToStr, strStartsWith, strSplitChar, strTrim, parseInt}\n"
+    + "use sys.env.{argAt, args as envArgs, exePath as selfExePath}\n"
+    + "use sys.fs.{fileExists, isDir, readFile, writeFile}\n"
+    + "use sys.io.{print, eprint, readStdinAll}\n"
+    + "use sys.proc.{Command, InheritEnv, Inherit, Piped, Null, Exited, Signaled, run as procRun}\n"
+    + "def exitCodeOf(st: sys.proc.ExitStatus): Int = match st { Exited(c) -> c, Signaled(s) -> 128 + s }\n"
+    + "def runFwd(prog: String, args: List String, useNullIn: Bool): Int = {\n"
+    + "  let stIn = if (useNullIn) Null else Inherit;\n"
+    + "  let cmd = Command { program: prog, args: args, cwd: None, env: InheritEnv, stdin: stIn, stdout: Piped, stderr: Piped, ownGroup: false };\n"
+    + "  match procRun(cmd) {\n"
+    + "    Ok(o) -> { print(o.stdout); eprint(o.stderr); exitCodeOf(o.status) },\n"
+    + "    Err(e) -> { eprint(\"spy z3 err: \" + e + \"\\n\"); 1 },\n"
+    + "  }\n"
+    + "}\n"
+    + "def countSub(hay: String, needle: String): Int = {\n"
+    + "  let hn = strLen(hay); let nn = strLen(needle);\n"
+    + "  if (nn == 0 || hn < nn) 0 else for (i = 0, c = 0) {\n"
+    + "    if (i + nn > hn) c\n"
+    + "    else if (strSlice(hay, i, i + nn) == needle) continue(i + nn, c + 1)\n"
+    + "    else continue(i + 1, c)\n"
+    + "  }\n"
+    + "}\n"
+    + "def parseSetOptTimeout(smtData: String): Int = {\n"
+    + "  let tag = \"(set-option :timeout \";\n"
+    + "  let tl = strLen(tag); let dn = strLen(smtData);\n"
+    + "  let found = cell 0;\n"
+    + "  for (i = 0) {\n"
+    + "    if (i + tl <= dn && @found == 0) {\n"
+    + "      if (strSlice(smtData, i, i + tl) == tag) {\n"
+    + "        let e = for (j = i + tl) {\n"
+    + "          if (j < dn) { let b = strByteAt(smtData, j); if (b >= 48 && b <= 57) continue(j + 1) else j } else j\n"
+    + "        };\n"
+    + "        match parseInt(strSlice(smtData, i + tl, e)) { Ok(v) -> found <- v, Err(_) -> () };\n"
+    + "        continue(dn)\n"
+    + "      } else continue(i + 1)\n"
+    + "    }\n"
+    + "  };\n"
+    + "  @found\n"
+    + "}\n"
+    + "def main(): Int = {\n"
+    + "  let me = match selfExePath() { Some(p) -> p, None -> argAt(0) };\n"
+    + "  let cfgTxt = match readFile(me + \".cfg\") { Ok(s) -> s, Err(e) -> { eprint(\"spy cfg err: \" + e + \"\\n\"); \"\" } };\n"
+    + "  if (strLen(cfgTxt) == 0) 2 else {\n"
+    + "    let lines = strSplitChar(cfgTxt, '\\n');\n"
+    + "    let (realZ3, logPath, forceMs) = match lines {\n"
+    + "      Cons(a, Cons(b, Cons(c, _))) -> (strTrim(a), strTrim(b), match parseInt(strTrim(c)) { Ok(v) -> v, Err(_) -> 0 }),\n"
+    + "      _ -> (\"\", \"\", 0),\n"
+    + "    };\n"
+    + "    let argv = match envArgs() { Cons(_, rest) -> rest, Nil -> Nil };\n"
+    + "    let isVer = cell false;\n"
+    + "    for a in argv { if (a == \"--version\") isVer <- true };\n"
+    + "    if (@isVer) {\n"
+    + "      runFwd(realZ3, argv, false)\n"
+    + "    } else {\n"
+    + "      let fileData = cell \"\";\n"
+    + "      let hasFile = cell false;\n"
+    + "      for a in argv {\n"
+    + "        if (!strStartsWith(a, \"-\") && fileExists(a) && !isDir(a)) {\n"
+    + "          hasFile <- true;\n"
+    + "          match readFile(a) {\n"
+    + "            Ok(s) -> fileData <- if (strLen(@fileData) == 0) s else @fileData + \"\\n\" + s,\n"
+    + "            Err(_) -> (),\n"
+    + "          }\n"
+    + "        }\n"
+    + "      };\n"
+    + "      let useStdin = !@hasFile;\n"
+    + "      let smtData = if (useStdin) match readStdinAll() { Ok(s) -> s, Err(_) -> \"\" } else @fileData;\n"
+    + "      let nChecks = countSub(smtData, \"(check-sat\");\n"
+    + "      let prev = match readFile(logPath) { Ok(s) -> s, Err(_) -> \"\" };\n"
+    + "      let _ = writeFile(logPath, prev + \"call checks=\" + intToStr(nChecks) + \"\\n\");\n"
+    + "      let timeoutMs = cell 0;\n"
+    + "      for a in argv {\n"
+    + "        if (strStartsWith(a, \"-T:\")) {\n"
+    + "          match parseInt(strSlice(a, 3, strLen(a))) { Ok(v) -> timeoutMs <- v * 1000, Err(_) -> () }\n"
+    + "        } else if (strStartsWith(a, \"-t:\")) {\n"
+    + "          match parseInt(strSlice(a, 3, strLen(a))) { Ok(v) -> timeoutMs <- v, Err(_) -> () }\n"
+    + "        }\n"
+    + "      };\n"
+    + "      let optTo = parseSetOptTimeout(smtData);\n"
+    + "      if (optTo > 0) timeoutMs <- optTo;\n"
+    + "      if (forceMs > 0 && @timeoutMs > 0 && @timeoutMs < forceMs) {\n"
+    + "        let times = if (nChecks > 0) nChecks else 1;\n"
+    + "        for (i = 0) { if (i < times) { print(\"unknown\\n\"); continue(i + 1) } };\n"
+    + "        0\n"
+    + "      } else if (useStdin) {\n"
+    + "        let inFile = logPath + \".stdin.smt2\";\n"
+    + "        let _ = writeFile(inFile, smtData);\n"
+    + "        let fArgsRev: Cell (List String) = cell Nil;\n"
+    + "        for a in argv { if (a != \"-in\") fArgsRev <- Cons(a, @fArgsRev) };\n"
+    + "        runFwd(realZ3, listRev(Cons(inFile, @fArgsRev)), true)\n"
+    + "      } else {\n"
+    + "        runFwd(realZ3, argv, false)\n"
+    + "      }\n"
+    + "    }\n"
+    + "  }\n"
+    + "}\n";
+  writeFileOrFail(src, code);
+  let _ = runOk("build_z3_spy", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-o", bin, src], None, OverrideEnv(Nil), "");
+  bin
+}
+
+def makeZ3Spy(tplBin: String, spyPath: String, realZ3: String, logPath: String, forceUnknownBelowMs: Int): String / TestFail = {
+  copyFileExec(tplBin, spyPath);
+  writeFileOrFail(spyPath + ".cfg", realZ3 + "\n" + logPath + "\n" + intToStr(forceUnknownBelowMs) + "\n");
+  spyPath
+}
+
+def buildMockBitwuzla(sidra: String, rt: String, tmp: String, dstBin: String, tracePath: String): Void / TestFail = {
+  let src = pathJoin(tmp, "mock_bitwuzla_" + pathBasename(dstBin) + ".sdr");
+  let escTrace = strReplaceAll(strReplaceAll(tracePath, "\\", "\\\\"), "\"", "\\\"");
+  let code =
+    "use std.result.{Ok, Err}\n"
+    + "use sys.env.{args as envArgs}\n"
+    + "use sys.fs.{readFile, writeFile}\n"
+    + "use sys.io.print\n"
+    + "def main(): Int = {\n"
+    + "  let argv = match envArgs() { Cons(_, rest) -> rest, Nil -> Nil };\n"
+    + "  let first = match argv { Cons(a, _) -> a, Nil -> \"\" };\n"
+    + "  if (first == \"--version\") { print(\"mock-BV-1\\n\"); 0 }\n"
+    + "  else {\n"
+    + "    let p = \"" + escTrace + "\";\n"
+    + "    let prev = match readFile(p) { Ok(s) -> s, Err(_) -> \"\" };\n"
+    + "    let _ = writeFile(p, prev + \"BV unknown\\n\");\n"
+    + "    print(\"unknown\\n\");\n"
+    + "    0\n"
+    + "  }\n"
+    + "}\n";
+  writeFileOrFail(src, code);
+  let _ = runOk("build_mock_bitwuzla", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-o", dstBin, src], None, OverrideEnv(Nil), "")
+}
+
+def buildMockZ3(
+  sidra: String,
+  rt: String,
+  tmp: String,
+  dstBin: String,
+  realZ3: String,
+  tracePath: String,
+  failVersion: Bool,
+  verFile: String,
+  smtDump: String
+): Void / TestFail = {
+  let src = pathJoin(tmp, "mock_z3_" + pathBasename(dstBin) + "_" + (if (failVersion) "failver" else "okver") + ".sdr");
+  let escZ3 = strReplaceAll(strReplaceAll(realZ3, "\\", "\\\\"), "\"", "\\\"");
+  let escTrace = strReplaceAll(strReplaceAll(tracePath, "\\", "\\\\"), "\"", "\\\"");
+  let escVer = strReplaceAll(strReplaceAll(verFile, "\\", "\\\\"), "\"", "\\\"");
+  let escDump = strReplaceAll(strReplaceAll(smtDump, "\\", "\\\\"), "\"", "\\\"");
+  let verBody = if (failVersion) {
+    "    let prev = match readFile(tr) { Ok(s) -> s, Err(_) -> \"\" };\n"
+      + "    let _ = writeFile(tr, prev + \"Z3 version requested\\n\");\n"
+      + "    1\n"
+  } else {
+    "    let v = match readFile(\"" + escVer + "\") { Ok(s) -> strTrim(s), Err(_) -> \"\" };\n"
+      + "    print(v + \"\\n\");\n"
+      + "    0\n"
+  };
+  let dumpBody = if (strLen(smtDump) > 0) {
+    "    for a in argv {\n"
+      + "      if (fileExists(a) && !isDir(a)) {\n"
+      + "        match readFileBytes(a) { Ok(bs) -> { let _ = writeFileBytes(\"" + escDump + "\", bs) }, Err(_) -> () }\n"
+      + "      }\n"
+      + "    };\n"
+  } else "";
+  let code =
+    "use std.option.None\n"
+    + "use std.result.{Ok, Err}\n"
+    + "use std.str.strTrim\n"
+    + "use sys.env.{args as envArgs}\n"
+    + "use sys.fs.{fileExists, isDir, readFile, writeFile, readFileBytes, writeFileBytes}\n"
+    + "use sys.io.{print, eprint}\n"
+    + "use sys.proc.{Command, InheritEnv, Inherit, Piped, Exited, Signaled, run as procRun}\n"
+    + "def exitCodeOf(st: sys.proc.ExitStatus): Int = match st { Exited(c) -> c, Signaled(s) -> 128 + s }\n"
+    + "def main(): Int = {\n"
+    + "  let argv = match envArgs() { Cons(_, rest) -> rest, Nil -> Nil };\n"
+    + "  let tr = \"" + escTrace + "\";\n"
+    + "  let first = match argv { Cons(a, _) -> a, Nil -> \"\" };\n"
+    + "  if (first == \"--version\") {\n"
+    + verBody
+    + "  } else {\n"
+    + "    let prev = match readFile(tr) { Ok(s) -> s, Err(_) -> \"\" };\n"
+    + "    let _ = writeFile(tr, prev + \"Z3 solve\\n\");\n"
+    + dumpBody
+    + "    let cmd = Command { program: \"" + escZ3 + "\", args: argv, cwd: None, env: InheritEnv, stdin: Inherit, stdout: Piped, stderr: Piped, ownGroup: false };\n"
+    + "    match procRun(cmd) { Ok(o) -> { print(o.stdout); eprint(o.stderr); exitCodeOf(o.status) }, Err(e) -> { eprint(\"mock z3 err: \" + e + \"\\n\"); 1 } }\n"
+    + "  }\n"
+    + "}\n";
+  writeFileOrFail(src, code);
+  let _ = runOk("build_mock_z3", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-o", dstBin, src], None, OverrideEnv(Nil), "")
+}
+
+def jsonFieldEq(k: String, v: Value, bFields: List (String, Value)): Bool =
+  match bFields {
+    Nil -> false,
+    Cons((kb, vb), rest) -> if (k == kb) jsonEq(v, vb) else jsonFieldEq(k, v, rest),
+  }
+
+def listLenStr(xs: List String): Int = match xs { Nil -> 0, Cons(_, r) -> 1 + listLenStr(r) }
+
+def jsonEq(a: Value, b: Value): Bool = match (a, b) {
+  (VNull, VNull) -> true,
+  (VBool(x), VBool(y)) -> x == y,
+  (VInt(x), VInt(y)) -> x == y,
+  (VFloat(x), VFloat(y)) -> x == y,
+  (VStr(x), VStr(y)) -> x == y,
+  (VArr(xs), VArr(ys)) -> jsonArrEq(xs, ys),
+  (VObj(fs), VObj(gs)) -> jsonObjEq(fs, gs),
+  _ -> false,
+}
+
+def jsonArrEq(xs: List Value, ys: List Value): Bool = match (xs, ys) {
+  (Nil, Nil) -> true,
+  (Cons(x, xr), Cons(y, yr)) -> jsonEq(x, y) && jsonArrEq(xr, yr),
+  _ -> false,
+}
+
+def objLen(xs: List (String, Value)): Int = match xs { Nil -> 0, Cons(_, r) -> 1 + objLen(r) }
+
+def jsonObjSubset(fs: List (String, Value), gs: List (String, Value)): Bool = match fs {
+  Nil -> true,
+  Cons((k, v), rest) -> jsonFieldEq(k, v, gs) && jsonObjSubset(rest, gs),
+}
+
+def jsonObjEq(fs: List (String, Value), gs: List (String, Value)): Bool =
+  objLen(fs) == objLen(gs) && jsonObjSubset(fs, gs)
+
+def parseJsonOrFail(label: String, text: String): Value / TestFail =
+  match parseJson(text) {
+    Ok(v) -> v,
+    Err(e) -> failTest(f"FAIL [{label}]: invalid JSON ({e}):\n{text}"),
+  }
+
+def requireJsonField(label: String, obj: Value, key: String): Value / TestFail =
+  match jsonObjGet(obj, key) {
+    Some(v) -> v,
+    None -> failTest(f"FAIL [{label}]: missing JSON field '{key}'"),
+  }
+
+def requireJsonInt(label: String, obj: Value, key: String): Int / TestFail =
+  match jsonAsInt(requireJsonField(label, obj, key)) {
+    Some(n) -> n,
+    None -> failTest(f"FAIL [{label}]: JSON field '{key}' is not an int"),
+  }
+
+def requireJsonStr(label: String, obj: Value, key: String): String / TestFail =
+  match jsonAsStr(requireJsonField(label, obj, key)) {
+    Some(s) -> s,
+    None -> failTest(f"FAIL [{label}]: JSON field '{key}' is not a string"),
+  }
+
+def findObligationByFn(obs: List Value, name: String): Option Value = match obs {
+  Nil -> None,
+  Cons(ob, rest) -> match jsonObjGet(ob, "fn") {
+    Some(VStr(fnName)) if (fnName == name) -> Some(ob),
+    _ -> findObligationByFn(rest, name),
+  },
+}
+
+def objKeys(v: Value): List String = match v {
+  VObj(fs) -> {
+    let rev: Cell (List String) = cell Nil;
+    for (k, _) in fs { rev <- Cons(k, @rev) };
+    listRev(@rev)
+  },
+  _ -> Nil,
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def sameKeySet(a: List String, b: List String): Bool = {
+  if (listLenStr(a) != listLenStr(b)) false
+  else {
+    let ok = cell true;
+    for k in a { if (!strInList(b, k)) ok <- false };
+    @ok
+  }
+}
+
+def withZ3OrSkip(tag: String, body: (String, String, String, String) -> Void / TestFail): Void =
+  match findTool("z3") {
+    None -> printLn("SKIP [" + tag + "]: z3 not found on PATH"),
+    Some(realZ3) -> {
+      let sidra = resolveSidraBin();
+      let rt = resolveSidraRuntime();
+      withTempDir(tag, tmp -> body(tmp, sidra, rt, realZ3))
+    },
+  }
+
+def escapeSidraStr(s: String): String =
+  strReplaceAll(strReplaceAll(s, "\\", "\\\\"), "\"", "\\\"")
+
+def normalizeUniversalNewlines(s: String): String = {
+  let n = strLen(s);
+  let out = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if (b == 13) {
+        bytesPushByte(out, 10);
+        if (i + 1 < n && strByteAt(s, i + 1) == 10) continue(i + 2)
+        else continue(i + 1)
+      } else {
+        bytesPushByte(out, b);
+        continue(i + 1)
+      }
+    }
+  };
+  bytesToString(out)
+}
+
+def splitLinesKeepEnds(s: String): List String = {
+  let n = strLen(s);
+  let linesRev: Cell (List String) = cell Nil;
+  let start = cell 0;
+  for (i = 0) {
+    if (i < n) {
+      if (strByteAt(s, i) == 10) {
+        linesRev <- Cons(strSlice(s, @start, i + 1), @linesRev);
+        start <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  if (@start < n) linesRev <- Cons(strSlice(s, @start, n), @linesRev);
+  listRev(@linesRev)
+}
+
+def test_verify_smt2_cas_t1_t2_cross_binary_and_per_fn_reset(): Void =
+  withZ3OrSkip("verify_smt2_cas_t1_t2", (tmp, sidra, rt, realZ3) -> {
+    let (binA, binB) = makeDistinctBinPair(tmp, sidra);
+    let spyTpl = buildZ3SpyTemplate(sidra, rt, tmp);
+    let cacheT1 = pathJoin(tmp, "cache_t1");
+    let wtA = pathJoin(tmp, "worktree_alpha");
+    let wtB = pathJoin(tmp, "worktree_beta");
+    writeSampleProject(wtA);
+    writeSampleProject(wtB);
+
+    let logA = pathJoin(tmp, "z3_a.log");
+    let logB = pathJoin(tmp, "z3_b.log");
+    let spyA = makeZ3Spy(spyTpl, exePath(tmp, "z3-spy-a"), realZ3, logA, 0);
+    let spyB = makeZ3Spy(spyTpl, exePath(tmp, "z3-spy-b"), realZ3, logB, 0);
+
+    // T1: Cold run in worktree A with binA + spyA
+    let rCold = runOk("t1_cold", binA, ["verify", "--solver", spyA, "--check-wired", "."], Some(wtA), verifyEnv(cacheT1, 1, Nil), "");
+    let (cachedCold, solvedCold) = parseVerifyCacheStats(rCold.stderr);
+    assertEqInt("t1_cold_cached", 0, cachedCold);
+    assertEqInt("t1_cold_solved", 6, solvedCold);
+    assertEqInt("t1_cold_spy", 6, spyChecks(logA));
+    assertContains("t1_cold_stdout", rCold.stdout, "cached=0, solved=6");
+
+    // Warm run in worktree B with binB (distinct SHA-256) + spyB (distinct path/inode)
+    clearFile(logB);
+    let rWarm = runOk("t1_warm", binB, ["verify", "--solver", spyB, "--check-wired", "."], Some(wtB), verifyEnv(cacheT1, 1, Nil), "");
+    let (cachedWarm, solvedWarm) = parseVerifyCacheStats(rWarm.stderr);
+    assertEqInt("t1_warm_cached", 6, cachedWarm);
+    assertEqInt("t1_warm_solved", 0, solvedWarm);
+    assertEqInt("t1_warm_spy", 0, spyChecks(logB));
+    assertContains("t1_warm_stdout", rWarm.stdout, "cached=6, solved=0");
+
+    // JSON output must remain identical between cached and --no-cache runs.
+    let rJsonHit = runOk("t1_json_hit", binB, ["verify", "--solver", spyB, "--json", "."], Some(wtB), verifyEnv(cacheT1, 1, Nil), "");
+    let rJsonNoCache = runOk("t1_json_nocache", binB, ["verify", "--solver", spyB, "--json", "--no-cache", "."], Some(wtB), verifyEnv(cacheT1, 1, Nil), "");
+    assertTrue(
+      "t1_json_parity",
+      jsonEq(parseJsonOrFail("t1_json_hit", rJsonHit.stdout), parseJsonOrFail("t1_json_nocache", rJsonNoCache.stdout)),
+      "JSON output differed between cached and --no-cache runs:\nhit=" + rJsonHit.stdout + "\nnocache=" + rJsonNoCache.stdout
+    );
+
+    // T2: Per-fn vcNextSym=0 invariance across preceding edits & --fn filtering
+    let aPath = pathJoin(pathJoin(wtB, "src"), "a.sdr");
+    let aSrc = stripCrBytes(readFileOrFail(aPath));
+    let oldK0 = "pub verified def k_0(x: Int): Int\n    requires x >= 0 && x <= 10000\n    ensures r -> r == x + 1\n= x + 1\n";
+    let newK0 = "pub verified def k_0(x: Int): Int\n    requires x >= 0 && x <= 10000\n    ensures r -> r == x + 1\n= {\n    let a1 = x;\n    let a2 = a1;\n    let a3 = a2;\n    let a4 = a3;\n    let a5 = a4;\n    a5 + 1\n}\n";
+    let aEdited = strReplaceAll(aSrc, oldK0, newK0);
+    assertTrue("t2_edit_applied", aEdited != aSrc, "failed to replace k_0 in a.sdr");
+    writeFileOrFail(aPath, aEdited);
+
+    clearFile(logB);
+    let rEdit = runOk("t2_edit", binB, ["verify", "--solver", spyB, "--check-wired", "."], Some(wtB), verifyEnv(cacheT1, 1, Nil), "");
+    let (cachedEdit, solvedEdit) = parseVerifyCacheStats(rEdit.stderr);
+    assertEqInt("t2_edit_cached", 5, cachedEdit);
+    assertEqInt("t2_edit_solved", 1, solvedEdit);
+    assertEqInt("t2_edit_spy", 1, spyChecks(logB));
+
+    clearFile(logB);
+    let rFn = runOk("t2_fn", binB, ["verify", "--solver", spyB, "--fn", "k_5", "."], Some(wtB), verifyEnv(cacheT1, 1, Nil), "");
+    let (cachedFn, solvedFn) = parseVerifyCacheStats(rFn.stderr);
+    assertEqInt("t2_fn_cached", 1, cachedFn);
+    assertEqInt("t2_fn_solved", 0, solvedFn);
+    assertEqInt("t2_fn_spy", 0, spyChecks(logB));
+
+    // Direct probe on verify.solver.session: raw SMT2 non-collision & strict record parsing
+    let cacheProbe = pathJoin(tmp, "cache_probe");
+    let z3Lit = escapeSidraStr(absPath(realZ3));
+    let probeCode =
+      "use std.option.{Some, None}\n"
+      + "use host_ffi.writeFileAtomicQuiet\n"
+      + "use verify.solver.session.{solverSession, proofEntry, proofKey, hasProof, publishProof}\n\n"
+      + "def main(): Void = {\n"
+      + "    let z3Bin = \"" + z3Lit + "\";\n"
+      + "    let s = solverSession(z3Bin, None, true);\n"
+      + "    let f_quoted_zero_unsat = \"(declare-const |0| Int)\\n(assert (distinct |0| |0|))\\n\";\n"
+      + "    let f_int_zero_sat      = \"(declare-const |0| Int)\\n(assert (distinct |0| 0))\\n\";\n"
+      + "    let f_quoted_x_raw      = \"(declare-const x Int)\\n(assert (distinct x |x|))\\n\";\n"
+      + "    let f_plain_x_raw       = \"(declare-const x Int)\\n(assert (distinct x x))\\n\";\n"
+      + "    let e1 = proofEntry(s, z3Bin, 5000, \"QF_LIA\", f_quoted_zero_unsat, true, false);\n"
+      + "    let e2 = proofEntry(s, z3Bin, 5000, \"QF_LIA\", f_int_zero_sat, true, false);\n"
+      + "    let e3 = proofEntry(s, z3Bin, 5000, \"QF_LIA\", f_quoted_x_raw, true, false);\n"
+      + "    let e4 = proofEntry(s, z3Bin, 5000, \"QF_LIA\", f_plain_x_raw, true, false);\n"
+      + "    publishProof(e1);\n"
+      + "    publishProof(e4);\n"
+      + "    let ok_e1 = hasProof(e1);\n"
+      + "    let no_e2 = !hasProof(e2);\n"
+      + "    let no_e3 = !hasProof(e3);\n"
+      + "    let ok_e4 = hasProof(e4);\n"
+      + "    let all_bad_rejected = match e1 {\n"
+      + "        Some(pe) -> {\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"sat   \" + pe.peKey + \"\\n\");\n"
+      + "            let r1 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsat 0000000000000000000000000000000000000000000000000000000000000000\\n\");\n"
+      + "            let r2 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsat \" + pe.peKey + \"X\");\n"
+      + "            let r3 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsat \" + pe.peKey);\n"
+      + "            let r4 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsat \" + pe.peKey + \"\\nx\");\n"
+      + "            let r5 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsat \" + pe.peKey + \"\\n\\n\");\n"
+      + "            let r6 = !hasProof(e1);\n"
+      + "            writeFileAtomicQuiet(pe.pePath, \"unsatX\" + pe.peKey + \"\\n\");\n"
+      + "            let r7 = !hasProof(e1);\n"
+      + "            r1 && r2 && r3 && r4 && r5 && r6 && r7\n"
+      + "        },\n"
+      + "        None -> false,\n"
+      + "    };\n"
+      + "    if (ok_e1 && no_e2 && no_e3 && ok_e4 && all_bad_rejected) printLn(\"RAW_CAS_PROBE_OK\") else printLn(\"RAW_CAS_PROBE_FAIL\")\n"
+      + "}\n";
+    let rProbe = runOk("t2_raw_probe", sidra, ["eval", "--runtime", rt, "-"], None, verifyEnv(cacheProbe, 1, Nil), probeCode);
+    assertContains("t2_raw_probe_ok", rProbe.stdout, "RAW_CAS_PROBE_OK")
+  })
+
+def test_verify_smt2_cas_t3_timeout_soundness(): Void =
+  withZ3OrSkip("verify_smt2_cas_t3", (tmp, sidra, rt, realZ3) -> {
+    let (binA, binB) = makeDistinctBinPair(tmp, sidra);
+    let spyTpl = buildZ3SpyTemplate(sidra, rt, tmp);
+    let cacheT3 = pathJoin(tmp, "cache_t3");
+    let logT3 = pathJoin(tmp, "z3_t3.log");
+    let spyT3 = makeZ3Spy(spyTpl, exePath(tmp, "z3-spy-timeout"), realZ3, logT3, 1000);
+    let t3File = pathJoin(tmp, "t3.sdr");
+    writeFileOrFail(
+      t3File,
+      "verified def double_pos(x: Int): Int\n"
+      + "    requires x >= 0 && x <= 1000\n"
+      + "    ensures r -> r == x + x\n"
+      + "= x * 2\n"
+    );
+
+    let rUnk = runTimeout("t3_unk", binA, ["verify", "--no-project", "--solver", spyT3, "--timeout", "500", t3File], Some(tmp), verifyEnv(cacheT3, 1, Nil), "");
+    assertTrue("t3_unk_rc", rUnk.rc != 0, "expected non-zero rc on forced unknown");
+    assertTrue("t3_unk_no_proved", match collectProvedFiles(cacheT3) { Nil -> true, _ -> false }, "unknown verdict must never publish a .proved file");
+
+    clearFile(logT3);
+    let rOk = runOk("t3_ok", binA, ["verify", "--no-project", "--solver", spyT3, "--timeout", "5000", t3File], Some(tmp), verifyEnv(cacheT3, 1, Nil), "");
+    assertEqInt("t3_ok_spy", 1, spyChecks(logT3));
+    let _ = rOk;
+
+    for toMs in ["15000", "2000"] {
+      clearFile(logT3);
+      let rHit = runOk("t3_hit_" + toMs, binB, ["verify", "--no-project", "--solver", spyT3, "--timeout", toMs, t3File], Some(tmp), verifyEnv(cacheT3, 1, Nil), "");
+      let (cTo, sTo) = parseVerifyCacheStats(rHit.stderr);
+      assertEqInt("t3_hit_cached_" + toMs, 1, cTo);
+      assertEqInt("t3_hit_solved_" + toMs, 0, sTo);
+      assertEqInt("t3_hit_spy_" + toMs, 0, spyChecks(logT3))
+    }
+  })
+
+def test_verify_smt2_cas_t4_same_wave_sat_model_preservation(): Void =
+  withZ3OrSkip("verify_smt2_cas_t4", (tmp, sidra, _rt, realZ3) -> {
+    let (binA, _binB) = makeDistinctBinPair(tmp, sidra);
+    let cacheT4 = pathJoin(tmp, "cache_t4");
+    let t4File = pathJoin(tmp, "t4_sat_dups.sdr");
+    writeFileOrFail(
+      t4File,
+      "verified def bad_one(x: Int): Int\n"
+      + "    ensures r -> r > x\n"
+      + "= x\n\n"
+      + "verified def bad_two(x: Int, extra_unused: Int): Int\n"
+      + "    ensures r -> r > x\n"
+      + "= x\n\n"
+      + "verified def bad_y(y: Int): Int\n"
+      + "    ensures r -> r > y\n"
+      + "= y\n"
+    );
+
+    let rRef = runTimeout("t4_ref", binA, ["verify", "--no-project", "--no-cache", "--solver", realZ3, "--json", t4File], Some(tmp), verifyEnv(cacheT4, 1, Nil), "");
+    assertTrue("t4_ref_rc", rRef.rc != 0, "expected sat failures");
+    let refData = parseJsonOrFail("t4_ref", rRef.stdout);
+    let refObs = match jsonAsArr(requireJsonField("t4_ref", refData, "obligations")) {
+      Some(xs) -> xs,
+      None -> failTest("t4_ref obligations not array"),
+    };
+    let refKeysFor = fnName -> match findObligationByFn(refObs, fnName) {
+      Some(ob) -> objKeys(requireJsonField("t4_ref_" + fnName, ob, "counterexample")),
+      None -> failTest("t4_ref missing obligation " + fnName),
+    };
+    let refOneKeys = refKeysFor("bad_one");
+    let refTwoKeys = refKeysFor("bad_two");
+    let refYKeys = refKeysFor("bad_y");
+    assertTrue("t4_ref_extra_unused", strInList(refTwoKeys, "extra_unused"), "ref bad_two missing extra_unused");
+
+    for jobs in [1, 4] {
+      let tag = "t4_j" + intToStr(jobs);
+      let rSat = runTimeout(tag, binA, ["verify", "--no-project", "--solver", realZ3, "--json", t4File], Some(tmp), verifyEnv(cacheT4, jobs, Nil), "");
+      assertTrue(tag + "_rc", rSat.rc != 0, "expected sat failure");
+      let jsonData = parseJsonOrFail(tag, rSat.stdout);
+      assertEqInt(tag + "_failed", 3, requireJsonInt(tag, jsonData, "failed"));
+      assertEqInt(tag + "_proved", 0, requireJsonInt(tag, jsonData, "proved"));
+      let obs = match jsonAsArr(requireJsonField(tag, jsonData, "obligations")) {
+        Some(xs) -> xs,
+        None -> failTest(tag + " obligations not array"),
+      };
+      let fnNames: Cell (List String) = cell Nil;
+      for ob in obs { fnNames <- Cons(requireJsonStr(tag, ob, "fn"), @fnNames) };
+      assertTrue(tag + "_fns", sameKeySet(@fnNames, ["bad_one", "bad_two", "bad_y"]), "unexpected obligation fn set");
+
+      let checkFn = (fnName, expKeys) -> {
+        let ob = match findObligationByFn(obs, fnName) {
+          Some(v) -> v,
+          None -> failTest(tag + " missing " + fnName),
+        };
+        let ce = requireJsonField(tag + "_" + fnName, ob, "counterexample");
+        let ks = objKeys(ce);
+        assertTrue(tag + "_" + fnName + "_nonempty", listLenStr(ks) > 0, "dropped counterexample for " + fnName);
+        assertTrue(tag + "_" + fnName + "_keys", sameKeySet(ks, expKeys), "counterexample keys mismatch for " + fnName);
+        ks
+      };
+      let k1 = checkFn("bad_one", refOneKeys);
+      let k2 = checkFn("bad_two", refTwoKeys);
+      let k3 = checkFn("bad_y", refYKeys);
+      assertTrue(tag + "_k1_x", strInList(k1, "x"), "bad_one missing x");
+      assertTrue(tag + "_k2_both", strInList(k2, "x") && strInList(k2, "extra_unused"), "bad_two missing x or extra_unused");
+      assertTrue(tag + "_k3_y", strInList(k3, "y"), "bad_y missing y");
+
+      let (cSat, _) = parseVerifyCacheStats(rSat.stderr);
+      assertEqInt(tag + "_cached_zero", 0, cSat);
+      assertTrue(tag + "_no_proved", match collectProvedFiles(cacheT4) { Nil -> true, _ -> false }, "sat queries must never publish .proved files")
+    }
+  })
+
+def test_verify_smt2_cas_t5_bv_to_nia_fallback_key_attribution(): Void =
+  withZ3OrSkip("verify_smt2_cas_t5", (tmp, sidra, rt, realZ3) -> {
+    let (binA, binB) = makeDistinctBinPair(tmp, sidra);
+    let t5Dir = pathJoin(tmp, "t5_fallback");
+    mkdirOrFail(t5Dir);
+    let t5File = pathJoin(t5Dir, "mul.sdr");
+    writeFileOrFail(
+      t5File,
+      "verified def twice(x: Int): Int\n"
+      + "    ensures r -> r == x + x\n"
+      + "= x * 2\n"
+    );
+
+    let curPath = match getEnv("PATH") { Some(p) -> p, None -> "" };
+    let pathSep = if (isWinHost()) ";" else ":";
+    let prependPath = dir -> if (strLen(curPath) > 0) dir + pathSep + curPath else dir;
+
+    // T5a: BV mock returns unknown, fallback Z3 --version fails -> 0 .proved files written, both runs solve QF_NIA.
+    let t5aBin = pathJoin(t5Dir, "bin_t5a");
+    mkdirOrFail(t5aBin);
+    let t5aCache = pathJoin(t5Dir, "cache_t5a");
+    let t5aTrace = pathJoin(t5Dir, "trace_t5a.log");
+    buildMockBitwuzla(sidra, rt, t5Dir, exePath(t5aBin, "bitwuzla"), t5aTrace);
+    buildMockZ3(sidra, rt, t5Dir, exePath(t5aBin, "z3"), realZ3, t5aTrace, true, "", "");
+    let envT5a = verifyEnv(t5aCache, 1, [("PATH", prependPath(t5aBin))]);
+
+    for toMs in ["2000", "9000"] {
+      writeFileOrFail(t5aTrace, "");
+      let rFb = runOk("t5a_" + toMs, binA, ["verify", "--no-project", "--json", "--timeout", toMs, t5File], Some(t5Dir), envT5a, "");
+      let fbData = parseJsonOrFail("t5a_" + toMs, rFb.stdout);
+      let obs = match jsonAsArr(requireJsonField("t5a_" + toMs, fbData, "obligations")) {
+        Some(Cons(o0, _)) -> o0,
+        _ -> failTest("t5a missing obligation[0]"),
+      };
+      assertEqExact("t5a_logic_" + toMs, "QF_NIA", requireJsonStr("t5a_" + toMs, obs, "logic"));
+      let tr = readFileOrFail(t5aTrace);
+      assertContains("t5a_tr_bv_" + toMs, tr, "BV unknown");
+      assertContains("t5a_tr_ver_" + toMs, tr, "Z3 version requested");
+      assertContains("t5a_tr_solve_" + toMs, tr, "Z3 solve");
+      assertTrue("t5a_no_proved_" + toMs, match collectProvedFiles(t5aCache) { Nil -> true, _ -> false }, "fallback without Z3 version must not persist proofs")
+    };
+
+    // T5b: BV mock returns unknown, fallback Z3 has valid version -> persists ONLY exact NIA SHA-256 key,
+    // reuses on hit, and misses cleanly on Z3 version change.
+    let t5bBin = pathJoin(t5Dir, "bin_t5b");
+    mkdirOrFail(t5bBin);
+    let t5bCache = pathJoin(t5Dir, "cache_t5b");
+    let t5bTrace = pathJoin(t5Dir, "trace_t5b.log");
+    let t5bSmtDump = pathJoin(t5Dir, "nia_emitted.smt2");
+    let t5bVerFile = pathJoin(t5Dir, "z3_ver.txt");
+    writeFileOrFail(t5bVerFile, "mock-Z3-v1");
+    buildMockBitwuzla(sidra, rt, t5Dir, exePath(t5bBin, "bitwuzla"), t5bTrace);
+    buildMockZ3(sidra, rt, t5Dir, exePath(t5bBin, "z3"), realZ3, t5bTrace, false, t5bVerFile, t5bSmtDump);
+    let envT5b = verifyEnv(t5bCache, 1, [("PATH", prependPath(t5bBin))]);
+
+    writeFileOrFail(t5bTrace, "");
+    let rB1 = runOk("t5b_cold", binA, ["verify", "--no-project", "--json", "--timeout", "2000", t5File], Some(t5Dir), envT5b, "");
+    let obB1 = match jsonAsArr(requireJsonField("t5b_cold", parseJsonOrFail("t5b_cold", rB1.stdout), "obligations")) {
+      Some(Cons(o0, _)) -> o0,
+      _ -> failTest("t5b_cold missing obligation[0]"),
+    };
+    assertEqExact("t5b_cold_logic", "QF_NIA", requireJsonStr("t5b_cold", obB1, "logic"));
+    let trB1 = readFileOrFail(t5bTrace);
+    assertContains("t5b_cold_bv", trB1, "BV unknown");
+    assertContains("t5b_cold_z3", trB1, "Z3 solve");
+    let provedV1 = collectProvedFiles(t5bCache);
+    let p1 = match provedV1 {
+      Cons(x, Nil) -> x,
+      _ -> failTest("t5b_cold expected exactly 1 .proved file"),
+    };
+
+    let emittedNia = normalizeUniversalNewlines(readFileOrFail(t5bSmtDump));
+    let prefixHdr = "(set-logic QF_NIA)\n";
+    let suffixChk = "(check-sat)\n";
+    assertTrue("t5b_smt_hdr", strStartsWith(emittedNia, prefixHdr) && strEndsWith(emittedNia, suffixChk), "unexpected NIA SMT2 envelope:\n" + emittedNia);
+    let inner = strSlice(emittedNia, strLen(prefixHdr), strLen(emittedNia) - strLen(suffixChk));
+    let bodyBuf = cell "";
+    for rawLine in splitLinesKeepEnds(inner) {
+      if (!strStartsWith(rawLine, "(set-option :timeout ")) {
+        bodyBuf <- @bodyBuf + rawLine
+      }
+    };
+    let niaRawBody = @bodyBuf;
+    let expectedKeyV1 = sha256Hex("sidra-verify-v2\nz3\nmock-Z3-v1\nQF_NIA\n(check-sat)\n\n" + niaRawBody);
+    assertEqExact("t5b_v1_name", expectedKeyV1 + ".proved", pathBasename(p1));
+    assertEqExact("t5b_v1_content", "unsat " + expectedKeyV1 + "\n", normalizeUniversalNewlines(readFileOrFail(p1)));
+
+    // Warm run at 9000ms with same Z3 version: BV still unknown, NIA hits CAS with 0 Z3 solve calls.
+    writeFileOrFail(t5bTrace, "");
+    let rB2 = runOk("t5b_warm", binB, ["verify", "--no-project", "--json", "--timeout", "9000", t5File], Some(t5Dir), envT5b, "");
+    let obB2 = match jsonAsArr(requireJsonField("t5b_warm", parseJsonOrFail("t5b_warm", rB2.stdout), "obligations")) {
+      Some(Cons(o0, _)) -> o0,
+      _ -> failTest("t5b_warm missing obligation[0]"),
+    };
+    assertEqExact("t5b_warm_logic", "QF_NIA", requireJsonStr("t5b_warm", obB2, "logic"));
+    let trB2 = readFileOrFail(t5bTrace);
+    assertContains("t5b_warm_bv", trB2, "BV unknown");
+    assertTrue("t5b_warm_no_z3", !strContains(trB2, "Z3 solve"), "expected 0 Z3 solve calls on warm NIA CAS hit:\n" + trB2);
+
+    // Version change on fallback Z3 -> NIA key changes -> re-solves and publishes exact v2 key file.
+    writeFileOrFail(t5bVerFile, "mock-Z3-v2");
+    writeFileOrFail(t5bTrace, "");
+    let rB3 = runOk("t5b_v2", binB, ["verify", "--no-project", "--json", "--timeout", "9000", t5File], Some(t5Dir), envT5b, "");
+    let obB3 = match jsonAsArr(requireJsonField("t5b_v2", parseJsonOrFail("t5b_v2", rB3.stdout), "obligations")) {
+      Some(Cons(o0, _)) -> o0,
+      _ -> failTest("t5b_v2 missing obligation[0]"),
+    };
+    assertEqExact("t5b_v2_logic", "QF_NIA", requireJsonStr("t5b_v2", obB3, "logic"));
+    let trB3 = readFileOrFail(t5bTrace);
+    assertContains("t5b_v2_bv", trB3, "BV unknown");
+    assertContains("t5b_v2_z3", trB3, "Z3 solve");
+    let expectedKeyV2 = sha256Hex("sidra-verify-v2\nz3\nmock-Z3-v2\nQF_NIA\n(check-sat)\n\n" + niaRawBody);
+    let provedNames: Cell (List String) = cell Nil;
+    for pf in collectProvedFiles(t5bCache) { provedNames <- Cons(pathBasename(pf), @provedNames) };
+    assertTrue(
+      "t5b_v2_proved_set",
+      sameKeySet(@provedNames, [expectedKeyV1 + ".proved", expectedKeyV2 + ".proved"]),
+      "unexpected .proved file set after Z3 version bump"
+    )
+  })

@@ -1,0 +1,1851 @@
+// Migrated from tests/build_cache_codegen_opt.sh (Wave 5F).
+// Covers parts 1..4 via test function name prefixes:
+//   test_build_cache_codegen_opt_part1_*
+//   test_build_cache_codegen_opt_part2_*
+//   test_build_cache_codegen_opt_part3_*
+//   test_build_cache_codegen_opt_part4_*
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.path.{pathJoin, pathDirname, pathBasename, isWinHost}
+use std.list.{listRev, listAppend}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.sha256.{sha256HexBytes}
+use sys.env.{hostOs, hostArch}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, readFileBytes, writeFileBytes, chmod, removeFile, removeDirAll}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, CmdOut, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, tryRunCmdStdinTimeout, strReplaceAll,
+  bytesContainsStr, findSubstr, countSubstr, parseCacheStatInt, splitWs, resolveLockedPkgSrc, stripAllTrailingLf,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def rmFileQuiet(p: String): Void =
+  if (fileExists(p)) {
+    let _ = removeFile(p)
+  }
+
+def rmDirQuiet(p: String): Void =
+  if (isDir(p)) {
+    let _ = removeDirAll(p)
+  }
+
+def copyFileExec(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest("copyFileExec read failed for " + src + ": " + e),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Err(e) -> failTest("copyFileExec write failed for " + dst + ": " + e),
+      Ok(()) -> if (!isWinHost()) {
+        match chmod(dst, 493) {
+          Ok(()) -> (),
+          Err(e) -> failTest("chmod 0755 failed for " + dst + ": " + e),
+        }
+      },
+    },
+  }
+
+def copyFilePlain(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest("copyFilePlain read failed for " + src + ": " + e),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Err(e) -> failTest("copyFilePlain write failed for " + dst + ": " + e),
+      Ok(()) -> (),
+    },
+  }
+
+def fileSha256(path: String): String / TestFail =
+  match readFileBytes(path) {
+    Ok(bs) -> sha256HexBytes(bs),
+    Err(e) -> failTest("fileSha256 failed for " + path + ": " + e),
+  }
+
+def resolveSh(): String / TestFail =
+  match findTool("sh") {
+    Some(p) -> p,
+    None -> failTest("missing 'sh' on PATH"),
+  }
+
+def resolvePython(): String / TestFail =
+  match findTool("python3") {
+    Some(p) -> p,
+    None -> match findTool("python") {
+      Some(p) -> p,
+      None -> failTest("missing 'python3' / 'python' on PATH"),
+    },
+  }
+
+def runTimeout(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode
+): CmdOut / TestFail =
+  match tryRunCmdStdinTimeout(prog, args, cwdOpt, envMode, "", 180000) {
+    Ok(res) -> res,
+    Err(e) -> failTest(f"FAIL [{label}]: failed or timed out (>180s): {e}"),
+  }
+
+def runOk(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode
+): CmdOut / TestFail = {
+  let r = runTimeout(label, prog, args, cwdOpt, envMode);
+  if (r.rc != 0) {
+    failTest(f"FAIL [{label}]: expected rc=0, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+  };
+  r
+}
+
+def baseEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(listAppend([
+    ("SIDRA_CACHE_DIR", cacheDir),
+    ("SIDRA_NO_CAS", ""),
+  ], extra))
+
+def statsEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(listAppend([
+    ("SIDRA_CACHE_DIR", cacheDir),
+    ("SIDRA_CACHE_STATS", "1"),
+    ("SIDRA_NO_CAS", ""),
+  ], extra))
+
+def combined(r: CmdOut): String = r.stdout + r.stderr
+
+def parseIntStatToken(tok: String, key: String): Option Int = {
+  let prefix = key + "=";
+  if (strStartsWith(tok, prefix)) {
+    match parseInt(strSlice(tok, strLen(prefix), strLen(tok))) {
+      Ok(v) -> Some(v),
+      Err(_) -> None,
+    }
+  } else None
+}
+
+def findContiguousStatPairInTokens(tokens: List String, key1: String, key2: String): Option (Int, Int) =
+  match tokens {
+    Cons(t1, Cons(t2, rest)) -> match (parseIntStatToken(t1, key1), parseIntStatToken(t2, key2)) {
+      (Some(v1), Some(v2)) -> Some((v1, v2)),
+      _ -> findContiguousStatPairInTokens(Cons(t2, rest), key1, key2),
+    },
+    _ -> None,
+  }
+
+def parseContiguousStatPair(label: String, text: String, key1: String, key2: String): (Int, Int) / TestFail = {
+  let found: Cell (Option (Int, Int)) = cell None;
+  for raw in strSplitChar(stripCrBytes(text), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strContains(raw, "[sidra-cache]")) {
+        match findContiguousStatPairInTokens(splitWs(raw), key1, key2) {
+          Some(p) -> found <- Some(p),
+          None -> (),
+        }
+      }
+    }
+  };
+  match @found {
+    Some(p) -> p,
+    None -> failTest(f"FAIL [{label}]: missing contiguous [sidra-cache] {key1}/{key2} pair in:\n{text}"),
+  }
+}
+
+def parsePkgStats(label: String, stderr: String): (Int, Int) / TestFail =
+  parseContiguousStatPair(label, stderr, "build_pkg_hit", "build_pkg_miss")
+
+def parseModStats(label: String, stderr: String): (Int, Int) / TestFail =
+  parseContiguousStatPair(label, stderr, "build_mod_hit", "build_mod_miss")
+
+def parseCguPreStats(label: String, stderr: String): (Int, Int) / TestFail =
+  parseContiguousStatPair(label, stderr, "cgu_pre_hit", "cgu_total")
+
+def firstErrLine(stderr: String): String = {
+  let found = cell "";
+  for raw in strSplitChar(stripCrBytes(stderr), '\n') {
+    if (@found == "" && (strContains(raw, "error[") || strContains(raw, "error:"))) {
+      found <- strTrim(raw)
+    }
+  };
+  if (@found != "") @found else strTrim(stderr)
+}
+
+def firstErrBracketLine(stderr: String): String = {
+  let found = cell "";
+  for raw in strSplitChar(stripCrBytes(stderr), '\n') {
+    if (@found == "" && strContains(raw, "error[")) {
+      found <- strTrim(raw)
+    }
+  };
+  if (@found != "") @found else strTrim(stderr)
+}
+
+def collectFilesWithSuffix(dir: String, suffix: String): List String =
+  if (!isDir(dir)) Nil
+  else match readDir(dir) {
+    Err(_) -> Nil,
+    Ok(entries) -> {
+      let acc: Cell (List String) = cell Nil;
+      for name in entries {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          acc <- listAppend(collectFilesWithSuffix(p, suffix), @acc)
+        } else if (strEndsWith(name, suffix)) {
+          acc <- Cons(p, @acc)
+        }
+      };
+      listRev(@acc)
+    },
+  }
+
+def listLenStr(xs: List String): Int = match xs { Nil -> 0, Cons(_, r) -> 1 + listLenStr(r) }
+
+def readAllLl(dir: String): (Int, String) / TestFail = {
+  let files = collectFilesWithSuffix(dir, ".ll");
+  let buf = cell "";
+  for f in files {
+    buf <- @buf + readFileOrFail(f) + "\n"
+  };
+  (listLenStr(files), @buf)
+}
+
+def hasLineStartingWithPrefix(text: String, prefix: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(text), '\n') {
+    if (!@found && strStartsWith(raw, prefix)) found <- true
+  };
+  @found
+}
+
+def findFnBlockOneOf(ir: String, names: List String): Option String = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let found: Cell (Option String) = cell None;
+  for n in names {
+    if (match @found { None -> true, Some(_) -> false }) {
+      for (sym, body) in blocks {
+        if (match @found { None -> true, Some(_) -> false } && sym == n) {
+          found <- Some(body)
+        }
+      }
+    }
+  };
+  @found
+}
+
+def fnHeaderOf(block: String): String = {
+  let nl = findSubstr(block, "\n");
+  if (nl >= 0) strSlice(block, 0, nl) else block
+}
+
+def hasExactLinePrefix(text: String, prefix: String): Bool = hasLineStartingWithPrefix(text, prefix)
+
+def hasDefineLineMatching(ir: String, prefix1: String, prefix2: String): Bool =
+  hasExactLinePrefix(ir, prefix1) || hasExactLinePrefix(ir, prefix2)
+
+def hasRcSmallAlloc(body: String): Bool =
+  strContains(body, "@rc_alloc_small(") || strContains(body, "@__sdr_rc_alloc_fast(")
+
+def hasLifetimeCall(ir: String, kind: String): Bool = {
+  let needle = "call void @llvm.lifetime." + kind + ".p0(i64 ";
+  let nlen = strLen(needle);
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let t = strTrim(raw);
+      if (strStartsWith(t, needle)) {
+        let tlen = strLen(t);
+        let digEnd = for (i = nlen) {
+          if (i < tlen) {
+            let b = strByteAt(t, i);
+            if (b >= 48 && b <= 57) continue(i + 1) else i
+          } else i
+        };
+        if (digEnd > nlen && strStartsWith(strSlice(t, digEnd, tlen), ", ptr %")) {
+          found <- true
+        }
+      }
+    }
+  };
+  @found
+}
+
+def hasRawGepI8(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let p = findSubstr(raw, "getelementptr i8,");
+      if (p >= 0) {
+        let rest = strTrim(strSlice(raw, p + 17, strLen(raw)));
+        if (strStartsWith(rest, "ptr")) {
+          let afterPtr = strTrim(strSlice(rest, 3, strLen(rest)));
+          if (strStartsWith(afterPtr, "%")) found <- true
+        }
+      }
+    }
+  };
+  @found
+}
+
+def writeBccSampleApp(upDir: String, appDir: String): Void / TestFail = {
+  mkdirOrFail(pathJoin(upDir, "src"));
+  mkdirOrFail(pathJoin(appDir, "src"));
+  mkdirOrFail(pathJoin(appDir, "tests"));
+  writeFileOrFail(pathJoin(upDir, "sidra.toml"), "name = \"dep_lib\"\nversion = \"0.1.0\"\n");
+  writeFileOrFail(
+    pathJoin(pathJoin(upDir, "src"), "dep_lib.sdr"),
+    "pub data Pair { a: Int, b: Int }\n"
+    + "pub def pairSum(p: Pair): Int = p.a + p.b\n"
+    + "pub def mixVal(x: Int, y: Int): Int = (x * 31 + y * 17) ^ (x >> 2)\n"
+  );
+  writeFileOrFail(
+    pathJoin(appDir, "sidra.toml"),
+    "name = \"bccapp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[deps]\ndep_lib = { path = \"../dep_lib\" }\n"
+  );
+  for (i = 0) {
+    if (i < 8) {
+      let si = intToStr(i);
+      let s1 = intToStr(i + 1);
+      let s2 = intToStr(i + 2);
+      let s3 = intToStr(i + 3);
+      let s5 = intToStr(i + 5);
+      writeFileOrFail(
+        pathJoin(pathJoin(appDir, "src"), "m" + si + ".sdr"),
+        "use dep_lib.{Pair, pairSum, mixVal}\n\n"
+        + "pub def helper_" + si + "(x: Int): Int = {\n"
+        + "    let a = mixVal(x + " + s1 + ", pairSum(Pair { a: x, b: " + s2 + " }));\n"
+        + "    let b = if ((a & 1) == 0) (a + x + " + s3 + ") else (a - x + " + s5 + ");\n"
+        + "    b ^ (x >> 1)\n"
+        + "}\n"
+        + "pub def dagAlloc_" + si + "(x: Int): Pair = {\n"
+        + "    let c = cell helper_" + si + "(x);\n"
+        + "    let a = helper_" + si + "(@c);\n"
+        + "    let b = helper_" + si + "(a + 1);\n"
+        + "    let d = helper_" + si + "(b + 2);\n"
+        + "    c <- d + 1;\n"
+        + "    Pair { a: @c, b: helper_" + si + "(x + 1) }\n"
+        + "}\n"
+        + "pub def modSum_" + si + "(n: Int): Int = pairSum(dagAlloc_" + si + "(n)) + helper_" + si + "(n + 2)\n"
+      );
+      continue(i + 1)
+    }
+  };
+  writeFileOrFail(
+    pathJoin(pathJoin(appDir, "src"), "main.sdr"),
+    "use std.str.intToStr\n"
+    + "use std.vec.{vecNew, vecPush, vecGetOr}\n"
+    + "use m0.{modSum_0, helper_0}\n"
+    + "use m1.modSum_1\n"
+    + "use m2.modSum_2\n"
+    + "use m3.modSum_3\n"
+    + "use m4.modSum_4\n"
+    + "use m5.modSum_5\n"
+    + "use m6.modSum_6\n"
+    + "use m7.modSum_7\n\n"
+    + "pub data Chain { CLink(Int, Chain), CEnd }\n\n"
+    + "pub def runAll(k: Int): Int =\n"
+    + "    modSum_0(k) + modSum_0(k + 1) + modSum_1(k) + modSum_2(k) + modSum_3(k)\n"
+    + "    + modSum_4(k) + modSum_5(k) + modSum_6(k) + modSum_7(k)\n\n"
+    + "pub def loopAlloc(n: Int): Int = {\n"
+    + "    let cur = for (cur = CEnd, i = 0) {\n"
+    + "        if (i < n) {\n"
+    + "            let idx = i;\n"
+    + "            let cur = CLink(idx, cur);\n"
+    + "            continue(cur, idx + 1)\n"
+    + "        } else cur\n"
+    + "    };\n"
+    + "    match cur {\n"
+    + "        CLink(a, _) -> a,\n"
+    + "        CEnd -> 0,\n"
+    + "    }\n"
+    + "}\n\n"
+    + "pub def coldAlloc(x: Int): Chain = {\n"
+    + "    let c0 = CLink(x, CEnd);\n"
+    + "    let c1 = CLink(x + 1, c0);\n"
+    + "    let c2 = CLink(x + 2, c1);\n"
+    + "    let c3 = CLink(x + 3, c2);\n"
+    + "    let c4 = CLink(x + 4, c3);\n"
+    + "    let c5 = CLink(x + 5, c4);\n"
+    + "    let c6 = CLink(x + 6, c5);\n"
+    + "    let c7 = CLink(x + 7, c6);\n"
+    + "    let c8 = CLink(x + 8, c7);\n"
+    + "    let c9 = CLink(x + 9, c8);\n"
+    + "    let c10 = CLink(x + 10, c9);\n"
+    + "    let c11 = CLink(x + 11, c10);\n"
+    + "    CLink(x + 12, c11)\n"
+    + "}\n\n"
+    + "def main(): Void = {\n"
+    + "    let ca = match coldAlloc(3) { CLink(a, _) -> a, CEnd -> 0 };\n"
+    + "    printLn(intToStr(runAll(5)) + \"|\" + intToStr(loopAlloc(8)) + \"|\" + intToStr(ca) + \"|\" + intToStr(helper_0(7)))\n"
+    + "}\n"
+  );
+  writeFileOrFail(
+    pathJoin(pathJoin(appDir, "tests"), "t_app.sdr"),
+    "use bccapp.main.runAll\n"
+    + "use bccapp.m0.helper_0\n\n"
+    + "def main(): Void = {\n"
+    + "    assert(runAll(5) != 0);\n"
+    + "    assert(helper_0(1) == helper_0(1))\n"
+    + "}\n"
+  )
+}
+
+def replaceInFile(path: String, old: String, new: String): Void / TestFail = {
+  let src = readFileOrFail(path);
+  let next = strReplaceAll(src, old, new);
+  assertTrue("replace_in_file", next != src, "anchor not found in " + path + ": " + old);
+  writeFileOrFail(path, next)
+}
+
+def shQuote(s: String): String = "'" + strReplaceAll(s, "'", "'\\''") + "'"
+
+def resolveToolQuoted(name: String): String / TestFail =
+  match findTool(name) {
+    Some(p) -> shQuote(p),
+    None -> failTest("missing '" + name + "' on PATH"),
+  }
+
+def writeCapWrappers(tmp: String, shBin: String): (String, String) / TestFail = {
+  let mkdirBin = resolveToolQuoted("mkdir");
+  let catBin = resolveToolQuoted("cat");
+  let cpBin = resolveToolQuoted("cp");
+  let chmodBin = resolveToolQuoted("chmod");
+  let ccCap = pathJoin(tmp, "cc_cap.sh");
+  let clangCap = pathJoin(tmp, "clang-cap-wrapper.sh");
+  let shebang = "#!" + shBin + "\n";
+  writeFileOrFail(
+    ccCap,
+    shebang
+    + "is_ir=0\nir_src=\"\"\n"
+    + "for arg in \"$@\"; do\n"
+    + "    if [ \"$is_ir\" -eq 1 ]; then ir_src=\"$arg\"; is_ir=0\n"
+    + "    elif [ \"$arg\" = \"ir\" ]; then is_ir=1; fi\n"
+    + "done\n"
+    + "if [ -n \"$ir_src\" ] && [ -n \"${CAP_IR_DIR:-}\" ]; then\n"
+    + "    " + mkdirBin + " -p \"$CAP_IR_DIR\"\n"
+    + "    tmp_ir=\"$CAP_IR_DIR/cgu_$$_${RANDOM:-0}.ll\"\n"
+    + "    while [ -e \"$tmp_ir\" ]; do tmp_ir=\"${tmp_ir}.next.ll\"; done\n"
+    + "    if [ \"$ir_src\" = \"-\" ]; then\n"
+    + "        " + catBin + " > \"$tmp_ir\"\n"
+    + "        exec \"$REAL_CC\" \"$@\" < \"$tmp_ir\"\n"
+    + "    elif [ -f \"$ir_src\" ]; then\n"
+    + "        " + cpBin + " \"$ir_src\" \"$tmp_ir\"\n"
+    + "    fi\n"
+    + "fi\n"
+    + "exec \"$REAL_CC\" \"$@\"\n"
+  );
+  writeFileOrFail(
+    clangCap,
+    shebang
+    + "set -eu\nis_ir=0\nir_src=\"\"\nis_compile=0\nout_path=\"\"\nprev_o=0\n"
+    + "for arg in \"$@\"; do\n"
+    + "    if [ \"$prev_o\" -eq 1 ]; then out_path=\"$arg\"; prev_o=0\n"
+    + "    elif [ \"$arg\" = \"-o\" ]; then prev_o=1; fi\n"
+    + "    if [ \"$arg\" = \"-c\" ]; then is_compile=1; fi\n"
+    + "    if [ \"$is_ir\" -eq 1 ]; then ir_src=\"$arg\"; is_ir=0\n"
+    + "    elif [ \"$arg\" = \"ir\" ]; then is_ir=1; fi\n"
+    + "done\n"
+    + "if [ -n \"${CAP_ARGS_LOG:-}\" ] && [ \"$*\" != \"--version\" ]; then\n"
+    + "    if [ \"$is_compile\" -eq 1 ]; then\n"
+    + "        printf 'COMPILE: %s\\n' \"$*\" >> \"$CAP_ARGS_LOG\"\n"
+    + "    else\n"
+    + "        printf 'LINK: %s\\n' \"$*\" >> \"$CAP_ARGS_LOG\"\n"
+    + "    fi\n"
+    + "fi\n"
+    + "if [ -n \"$ir_src\" ] && [ -n \"${CAP_IR_DIR:-}\" ]; then\n"
+    + "    " + mkdirBin + " -p \"$CAP_IR_DIR\"\n"
+    + "    tmp_ir=\"$CAP_IR_DIR/cgu_$$_${RANDOM:-0}.ll\"\n"
+    + "    while [ -e \"$tmp_ir\" ]; do tmp_ir=\"${tmp_ir}.next.ll\"; done\n"
+    + "    if [ \"$ir_src\" = \"-\" ]; then\n"
+    + "        " + catBin + " > \"$tmp_ir\"\n"
+    + "        exec \"$REAL_CC\" \"$@\" < \"$tmp_ir\"\n"
+    + "    elif [ -f \"$ir_src\" ]; then\n"
+    + "        " + cpBin + " \"$ir_src\" \"$tmp_ir\"\n"
+    + "    fi\n"
+    + "fi\n"
+    + "if [ \"${MOCK_LINK_OK:-0}\" = \"1\" ] && [ \"$is_compile\" -eq 0 ] && [ -n \"$out_path\" ]; then\n"
+    + "    printf '" + shebang + "exit 0\\n' > \"$out_path\"\n"
+    + "    " + chmodBin + " +x \"$out_path\"\n"
+    + "    exit 0\n"
+    + "fi\n"
+    + "exec \"$REAL_CC\" \"$@\"\n"
+  );
+  match chmod(ccCap, 493) { Ok(()) -> (), Err(e) -> failTest("chmod cc_cap failed: " + e) };
+  match chmod(clangCap, 493) { Ok(()) -> (), Err(e) -> failTest("chmod clang-cap failed: " + e) };
+  (ccCap, clangCap)
+}
+
+def splitPhaseLogs(path: String): (List String, List String) / TestFail =
+  if (!fileExists(path)) (Nil, Nil)
+  else {
+    let txt = stripCrBytes(readFileOrFail(path));
+    let comp: Cell (List String) = cell Nil;
+    let link: Cell (List String) = cell Nil;
+    for ln in strSplitChar(txt, '\n') {
+      if (strStartsWith(ln, "COMPILE: ")) comp <- Cons(ln, @comp)
+      else if (strStartsWith(ln, "LINK: ")) link <- Cons(ln, @link)
+    };
+    (listRev(@comp), listRev(@link))
+  }
+
+def parseLlvmTag(cc: String): String / TestFail = {
+  let r = runTimeout("clang_version", cc, ["--version"], None, InheritEnv);
+  let txt = r.stdout + "\n" + r.stderr;
+  let findAfter = needle -> {
+    let p = findSubstr(txt, needle);
+    if (p < 0) ""
+    else {
+      let start = p + strLen(needle);
+      let endIdx = for (i = start) {
+        if (i < strLen(txt)) {
+          let b = strByteAt(txt, i);
+          if (b >= 48 && b <= 57) continue(i + 1) else i
+        } else i
+      };
+      strSlice(txt, start, endIdx)
+    }
+  };
+  let appleMaj = findAfter("Apple clang version ");
+  if (strLen(appleMaj) > 0) "apple-" + appleMaj
+  else {
+    let llvmMaj = findAfter("clang version ");
+    if (strLen(llvmMaj) > 0) llvmMaj
+    else failTest("unable to parse clang version from:\n" + txt)
+  }
+}
+
+def hasLldOnHost(): Bool =
+  hostOs() == "macos"
+  || match findTool("ld.lld") { Some(_) -> true, None -> false }
+  || fileExists("/usr/bin/ld.lld")
+  || fileExists("/usr/local/bin/ld.lld")
+
+def runOutByTarget(
+  label: String,
+  tgt: String,
+  outPath: String,
+  cwd: String,
+  nodeOpt: Option String
+): Option String / TestFail =
+  if (tgt == "native") {
+    let r = runOk(label, outPath, Nil, Some(cwd), InheritEnv);
+    Some(strTrim(r.stdout))
+  } else match nodeOpt {
+    None -> None,
+    Some(nodeBin) -> {
+      let jsPath = if (tgt == "js") outPath
+        else strSlice(outPath, 0, strLen(outPath) - 5) + ".mjs";
+      let r = runOk(label, nodeBin, [jsPath], Some(cwd), InheritEnv);
+      Some(strTrim(r.stdout))
+    },
+  }
+
+// ==============================================================================
+// PART 1
+// ==============================================================================
+
+def test_build_cache_codegen_opt_part1_dev_wasm_js_release_and_mcgu_ir(): Void =
+  withTempDir("bcc_p1_main", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let cc = resolveCc();
+    let up = pathJoin(tmp, "dep_lib");
+    let app = pathJoin(tmp, "app");
+    let cache = pathJoin(tmp, "cache");
+    mkdirOrFail(cache);
+    writeBccSampleApp(up, app);
+
+    // 1a. `sidra test` dev_cgu_cache unlock
+    let _ = runOk("1a_cold", sidra, ["test"], Some(app), baseEnv(cache, [("SIDRA_RUNTIME", rt)]));
+    replaceInFile(pathJoin(pathJoin(app, "src"), "m0.sdr"), "x + 1", "x + 11");
+    let tEdit = runOk("1a_edit", sidra, ["test"], Some(app), statsEnv(cache, [("SIDRA_RUNTIME", rt)]));
+    assertContains("1a_dev_fast_hit", tEdit.stderr, "dev_fast_hit=1");
+
+    // 1b. `-g` debug dev_cgu_cache unlock
+    let dbgBin = exePath(tmp, "app_dbg");
+    let _ = runOk("1b_cold", sidra, ["build", "--dev", "-g", "--runtime", rt, "-o", dbgBin], Some(app), baseEnv(cache, Nil));
+    let dbgOut1 = runOk("1b_run1", dbgBin, Nil, None, InheritEnv).stdout;
+    replaceInFile(pathJoin(pathJoin(app, "src"), "m1.sdr"), "x + 2", "x + 22");
+    let dbgEdit = runOk("1b_edit", sidra, ["build", "--dev", "-g", "--runtime", rt, "-o", dbgBin], Some(app), statsEnv(cache, Nil));
+    assertContains("1b_dev_fast_hit", combined(dbgEdit), "dev_fast_hit=1");
+    let dbgOut2 = runOk("1b_run2", dbgBin, Nil, None, InheritEnv).stdout;
+    assertTrue("1b_output_changed", stripAllTrailingLf(dbgOut1) != stripAllTrailingLf(dbgOut2), "expected output to change after editing src/m1.sdr");
+
+    // 1c. `wasm-gc` & `js` incremental build caching + companion invalidation
+    let jsOut = pathJoin(tmp, "app.mjs");
+    let jsDts = pathJoin(tmp, "app.d.ts");
+    let wasmOut = pathJoin(tmp, "app.wasm");
+    let _ = runOk("1c_js_cold", sidra, ["build", "--target", "js", "-o", jsOut], Some(app), baseEnv(cache, Nil));
+    let jsWarm = runOk("1c_js_warm", sidra, ["build", "--target", "js", "-o", jsOut], Some(app), statsEnv(cache, Nil));
+    assertContains("1c_js_hit", combined(jsWarm), "project_hit=1 target=js");
+    rmFileQuiet(jsDts);
+    let jsComp = runOk("1c_js_comp", sidra, ["build", "--target", "js", "-o", jsOut], Some(app), statsEnv(cache, Nil));
+    assertTrue("1c_js_dts_regen", fileExists(jsDts), "deleted app.d.ts was not regenerated");
+    assertNotContains("1c_js_comp_no_hit", combined(jsComp), "project_hit=1");
+
+    let _ = runOk("1c_wgc_cold", sidra, ["build", "--target", "wasm-gc", "-o", wasmOut], Some(app), baseEnv(cache, Nil));
+    let wWarm = runOk("1c_wgc_warm", sidra, ["build", "--target", "wasm-gc", "-o", wasmOut], Some(app), statsEnv(cache, Nil));
+    assertContains("1c_wgc_hit", combined(wWarm), "project_hit=1 target=wasm-gc");
+    rmFileQuiet(jsOut);
+    let wComp = runOk("1c_wgc_comp", sidra, ["build", "--target", "wasm-gc", "-o", wasmOut], Some(app), statsEnv(cache, Nil));
+    assertTrue("1c_wgc_mjs_regen", fileExists(jsOut), "deleted companion app.mjs was not regenerated");
+    assertNotContains("1c_wgc_comp_no_hit", combined(wComp), "project_hit=1");
+    replaceInFile(pathJoin(pathJoin(app, "src"), "m2.sdr"), "x + 3", "x + 33");
+    let wEdit = runOk("1c_wgc_edit", sidra, ["build", "--target", "wasm-gc", "-o", wasmOut], Some(app), statsEnv(cache, Nil));
+    let wEditOut = combined(wEdit);
+    let wPairNeedle = "build_pkg_hit=1 build_pkg_miss=0";
+    let wPairPos = findSubstr(wEditOut, wPairNeedle);
+    assertTrue("1c_wgc_bpkg_pair", wPairPos >= 0, "expected '" + wPairNeedle + "' in:\n" + wEditOut);
+    let wAfterPair = strSlice(wEditOut, wPairPos + strLen(wPairNeedle), strLen(wEditOut));
+    assertContains("1c_wgc_prebaked", wAfterPair, "prebaked_builtin=1");
+
+    // 1d. Closure-scoped pkgEnvFp + per-CGU cguPreCache resilience under --release
+    let relBin = exePath(tmp, "app_rel");
+    let scguBin = exePath(tmp, "app_scgu");
+    let _ = runOk("1d_cold", sidra, ["build", "--release", "--runtime", rt, "-o", relBin], Some(app), baseEnv(cache, Nil));
+    let relOut1 = runOk("1d_run1", relBin, Nil, None, InheritEnv).stdout;
+    let m3Path = pathJoin(pathJoin(app, "src"), "m3.sdr");
+    let m3Src = readFileOrFail(m3Path);
+    writeFileOrFail(
+      m3Path,
+      "pub data ExtraTag { ET(Int) }\n"
+      + "instance Eq ExtraTag { def (==)(a, b) = match (a, b) { (ET(x), ET(y)) -> x == y } }\n"
+      + strReplaceAll(m3Src, "x + 4", "x + 44")
+    );
+    let relEdit = runOk("1d_edit", sidra, ["build", "--release", "--runtime", rt, "-o", relBin], Some(app), statsEnv(cache, Nil));
+    let relErr = combined(relEdit);
+    let (rBh, rBm) = parsePkgStats("1d_edit", relErr);
+    assertTrue("1d_bpkg_hit", rBh >= 1 && rBm == 0, "expected bpkg hit>=1 miss=0:\n" + relErr);
+    assertContains("1d_prebaked", relErr, "prebaked_builtin=1");
+    let (rPre, rTot) = parseCguPreStats("1d_edit", relErr);
+    assertTrue("1d_cgu_pre", rPre > 0 && rTot >= 4, "expected cgu_pre_hit>0 cgu_total>=4:\n" + relErr);
+    let relOut2 = runOk("1d_run2", relBin, Nil, None, InheritEnv).stdout;
+    assertTrue("1d_output_changed", stripAllTrailingLf(relOut1) != stripAllTrailingLf(relOut2), "expected output to change after editing src/m3.sdr");
+    let _ = runOk("1d_scgu", sidra, ["build", "--release", "--single-cgu", "--no-cache", "--runtime", rt, "-o", scguBin], Some(app), baseEnv(cache, Nil));
+    let scguOut = runOk("1d_scgu_run", scguBin, Nil, None, InheritEnv).stdout;
+    assertEqCmdSubst("1d_mcgu_scgu_parity", scguOut, relOut2);
+
+    // 2. Multi-CGU IR & Microarchitecture Invariants (POSIX)
+    if (!isWinHost()) {
+      let shBin = resolveSh();
+      let (ccCap, clangCap) = writeCapWrappers(tmp, shBin);
+      let capDir = pathJoin(tmp, "ir_mcgu");
+      let _ = runOk(
+        "2_mcgu_cap",
+        sidra,
+        ["build", "--release", "--no-cache", "--runtime", rt, "-o", exePath(tmp, "app_cap")],
+        Some(app),
+        OverrideEnv([
+          ("SIDRA_LTO", "0"),
+          ("SIDRA_CACHE_DIR", pathJoin(tmp, "cache_cap")),
+          ("REAL_CC", cc),
+          ("CAP_IR_DIR", capDir),
+          ("CC", ccCap),
+          ("SIDRA_NO_CAS", ""),
+        ])
+      );
+      let (nCgus, ir) = readAllLl(capDir);
+      assertTrue("2_cgu_count", nCgus >= 4, "expected >= 4 CGUs, got " + intToStr(nCgus));
+      assertTrue("2a_avail_ext", hasExactLinePrefix(ir, "define available_externally hidden fastcc "), "expected available_externally hidden fastcc");
+      let dagBlk: Option String = {
+        let found: Cell (Option String) = cell None;
+        for (sym, body) in extractLlvmFnBlocks(ir) {
+          if (match @found { None -> true, Some(_) -> false }) {
+            let hdr = fnHeaderOf(body);
+            if (sym == "__sdr_fn_m0.dagAlloc_0" && (strStartsWith(hdr, "define dso_local hidden fastcc ") || strStartsWith(hdr, "define hidden fastcc "))) {
+              found <- Some(body)
+            }
+          }
+        };
+        @found
+      };
+      let dagBody = match dagBlk {
+        Some(b) -> b,
+        None -> failTest("missing (dso_local )?hidden fastcc definition of m0.dagAlloc_0 in multi-CGU IR"),
+      };
+      assertNotContains("2b_no_safepoint", dagBody, "@gc_safepoint_slow()");
+      assertNotContains("2b_no_poll", dagBody, "@.poll(");
+      assertContains("2c_gep_inbounds", ir, "getelementptr inbounds ");
+      assertNotContains("2d_no_tlab", ir, "@__sdr_tlab_alloc");
+      assertNotContains("2d_no_gc_sp", ir, "@gc_safepoint_slow");
+      let coldBlk = match findFnBlockOneOf(ir, [
+        "__sdr_fn_$root.coldAlloc$cpr$0", "__sdr_fn_coldAlloc$cpr$0",
+        "__sdr_fn_$root.coldAlloc", "__sdr_fn_coldAlloc",
+      ]) {
+        Some(b) -> b,
+        None -> failTest("missing coldAlloc in multi-CGU IR"),
+      };
+      assertTrue("2d_cold_rc_alloc", hasRcSmallAlloc(coldBlk), "expected RC small alloc in coldAlloc");
+      let loopBlk = match findFnBlockOneOf(ir, ["__sdr_fn_$root.loopAlloc", "__sdr_fn_loopAlloc"]) {
+        Some(b) -> b,
+        None -> failTest("missing loopAlloc in multi-CGU IR"),
+      };
+      assertTrue("2d_loop_rc_alloc", hasRcSmallAlloc(loopBlk), "expected RC small alloc in loopAlloc");
+
+      // (a2) LTO mode cache isolation + runtime auto-discovery
+      if (hasLldOnHost()) {
+        let modeCache = pathJoin(tmp, "cache_lto_mode");
+        let modeOut = exePath(tmp, "app_lto_mode");
+        let runMode = (tag, lto, logName, irDirOpt) -> {
+          let logP = pathJoin(tmp, logName);
+          rmFileQuiet(logP);
+          let extras: Cell (List (String, String)) = cell [
+            ("SIDRA_LTO", lto),
+            ("SIDRA_CACHE_STATS", "1"),
+            ("SIDRA_CACHE_DIR", modeCache),
+            ("REAL_CC", cc),
+            ("CAP_ARGS_LOG", logP),
+            ("CC", clangCap),
+            ("SIDRA_NO_CAS", ""),
+          ];
+          match irDirOpt {
+            Some(d) -> { rmDirQuiet(d); extras <- Cons(("CAP_IR_DIR", d), @extras) },
+            None -> (),
+          };
+          let r = runOk(tag, sidra, ["build", "--release", "--runtime", rt, "-o", modeOut], Some(app), OverrideEnv(@extras));
+          let (comp, link) = splitPhaseLogs(logP);
+          (combined(r), comp, link)
+        };
+        let (s1, c1, l1) = runMode("2a2_step1", "0", "mode1.log", Some(pathJoin(tmp, "mode1_ir")));
+        let (s2, c2, l2) = runMode("2a2_step2", "0", "mode2.log", None);
+        let (s3, c3, l3) = runMode("2a2_step3", "thin", "mode3.log", Some(pathJoin(tmp, "mode3_ir")));
+        let (s4, c4, l4) = runMode("2a2_step4", "thin", "mode4.log", None);
+        let (s5, c5, l5) = runMode("2a2_step5", "0", "mode5.log", None);
+
+        assertNotContains("2a2_s1_no_hit", s1, "project_hit=1");
+        assertTrue("2a2_s1_cnt", listLenStr(c1) >= 4 && listLenStr(l1) == 1, "step1 compile/link count mismatch");
+        for x in listAppend(c1, l1) { assertNotContains("2a2_s1_no_thin", x, "-flto=thin") };
+
+        assertContains("2a2_s2_hit", s2, "project_hit=1");
+        assertTrue("2a2_s2_skip", listLenStr(c2) == 0 && listLenStr(l2) == 0, "step2 should skip compile/link");
+
+        assertNotContains("2a2_s3_no_hit", s3, "project_hit=1");
+        assertTrue("2a2_s3_cnt", listLenStr(c3) >= 4 && listLenStr(l3) == 1, "step3 compile/link count mismatch");
+        for x in c3 { assertContains("2a2_s3_c_thin", x, "-flto=thin") };
+        for x in l3 { assertContains("2a2_s3_l_thin", x, "-flto=thin") };
+
+        assertContains("2a2_s4_hit", s4, "project_hit=1");
+        assertTrue("2a2_s4_skip", listLenStr(c4) == 0 && listLenStr(l4) == 0, "step4 should skip compile/link");
+
+        assertNotContains("2a2_s5_no_hit", s5, "project_hit=1");
+        assertContains("2a2_s5_cgu_miss0", s5, "cgu_miss=0");
+        assertTrue("2a2_s5_relink", listLenStr(c5) == 0 && listLenStr(l5) == 1, "step5 should relink cached CGUs");
+        for x in l5 { assertNotContains("2a2_s5_no_thin", x, "-flto=thin") };
+
+        let (_, ir1) = readAllLl(pathJoin(tmp, "mode1_ir"));
+        assertTrue("2a2_ir1_avail", hasExactLinePrefix(ir1, "define available_externally hidden fastcc "), "LTO=0 IR must emit available_externally");
+        let (_, ir3) = readAllLl(pathJoin(tmp, "mode3_ir"));
+        assertTrue("2a2_ir3_no_avail", !hasExactLinePrefix(ir3, "define available_externally "), "ThinLTO IR must not emit available_externally");
+        assertTrue("2a2_ir3_dso_def", hasExactLinePrefix(ir3, "define dso_local hidden fastcc "), "expected dso_local hidden fastcc");
+        assertTrue("2a2_ir3_dso_decl", hasExactLinePrefix(ir3, "declare dso_local fastcc "), "expected declare dso_local fastcc");
+        assertContains("2a2_ir3_pure", ir3, "willreturn memory(none) nosync nofree");
+        assertTrue("2a2_ir3_hash_attr", hasExactLinePrefix(ir3, "define internal i64 @__sdr_str_hash_len(ptr nocapture readonly %s) nounwind willreturn memory(argmem: read) nosync nofree"), "bad __sdr_str_hash_len attrs");
+        assertTrue("2a2_ir3_strlen_attr", hasExactLinePrefix(ir3, "declare i64 @strlen(ptr nocapture readonly) nounwind willreturn memory(argmem: read) nosync nofree"), "bad @strlen attrs");
+        assertTrue("2a2_ir3_cmp_attr", hasExactLinePrefix(ir3, "declare i32 @sdr_str_cmp_len(ptr readonly, ptr readonly) nounwind willreturn memory(argmem: read) nosync nofree"), "bad @sdr_str_cmp_len attrs");
+        for raw in strSplitChar(stripCrBytes(ir3), '\n') {
+          if (strStartsWith(raw, "declare i32 @sdr_str_cmp_len(") || strStartsWith(raw, "declare i32 @sdr_str_cmp(") || strStartsWith(raw, "define internal i1 @__sdr_str_eq_len(")) {
+            assertNotContains("2a2_no_nocapture_cmp", raw, "nocapture")
+          }
+        };
+
+        // Step 6: Runtime auto-discovery (SIDRA_RUNTIME genuinely removed via python env.pop)
+        let pyBin = resolvePython();
+        let rtHash = fileSha256(rt);
+        let osK = if (hostOs() == "macos") "macos" else if (isWinHost()) "windows" else "linux";
+        let archK = if (hostArch() == "arm64") "arm64" else if (hostArch() == "x86_64") "x86_64" else hostArch();
+        let tgt = archK + "-" + osK;
+        let ltag = parseLlvmTag(cc);
+        let validMeta = "native_hash=" + rtHash + "\nbc_hash=" + rtHash + "\ntarget=" + tgt + "\nllvm_major=" + ltag + "\n";
+
+        let decoy = pathJoin(tmp, "decoy_sidra_home");
+        rmDirQuiet(decoy);
+        mkdirOrFail(pathJoin(decoy, "lib"));
+        copyFilePlain(rt, pathJoin(pathJoin(decoy, "lib"), "libsidra_runtime_bc.a"));
+        writeFileOrFail(pathJoin(pathJoin(decoy, "lib"), "libsidra_runtime_bc.meta"), validMeta);
+
+        let pyDropRt =
+          "import os, subprocess, sys\n"
+          + "bin_p, out_p, cwd_p, decoy_p, cdir_p, cc_p, wrap_p, log_p = sys.argv[1:9]\n"
+          + "env = dict(os.environ)\n"
+          + "env.pop('SIDRA_RUNTIME', None)\n"
+          + "env.pop('SIDRA_NO_CAS', None)\n"
+          + "env.update(SIDRA_HOME=decoy_p, SIDRA_LTO='thin', SIDRA_CACHE_DIR=cdir_p, REAL_CC=cc_p, CAP_ARGS_LOG=log_p, CC=wrap_p, MOCK_LINK_OK='1')\n"
+          + "r = subprocess.run([bin_p, 'build', '--release', '-o', out_p], cwd=cwd_p, env=env, capture_output=True, text=True)\n"
+          + "sys.stderr.write(r.stderr)\n"
+          + "sys.exit(r.returncode)\n";
+        let badZeroHash = "0000000000000000000000000000000000000000000000000000000000000000";
+        let cases: List (String, Bool, Option String, Bool, Bool) = [
+          ("valid_bc", true, Some(validMeta), false, true),
+          ("no_bc", false, None, false, false),
+          ("no_meta", true, None, false, false),
+          ("bad_hash", true, Some("native_hash=" + badZeroHash + "\nbc_hash=" + rtHash + "\ntarget=" + tgt + "\nllvm_major=" + ltag + "\n"), false, false),
+          ("bad_bc_hash", true, Some(validMeta), true, false),
+          ("bad_target", true, Some("native_hash=" + rtHash + "\nbc_hash=" + rtHash + "\ntarget=riscv64-linux\nllvm_major=" + ltag + "\n"), false, false),
+          ("bad_llvm", true, Some("native_hash=" + rtHash + "\nbc_hash=" + rtHash + "\ntarget=" + tgt + "\nllvm_major=999\n"), false, false),
+        ];
+        for (name, hasBc, metaOpt, tamperBc, expectBc) in cases {
+          let inst = pathJoin(tmp, "rt_inst_" + name);
+          rmDirQuiet(inst);
+          mkdirOrFail(pathJoin(inst, "bin"));
+          mkdirOrFail(pathJoin(inst, "lib"));
+          let instBin = pathJoin(pathJoin(inst, "bin"), "sidra");
+          copyFileExec(sidra, instBin);
+          copyFilePlain(rt, pathJoin(pathJoin(inst, "lib"), "libsidra_runtime.a"));
+          if (hasBc) {
+            let bcP = pathJoin(pathJoin(inst, "lib"), "libsidra_runtime_bc.a");
+            if (tamperBc) writeFileOrFail(bcP, "truncated-bc-archive")
+            else copyFilePlain(rt, bcP)
+          };
+          match metaOpt {
+            Some(m) -> writeFileOrFail(pathJoin(pathJoin(inst, "lib"), "libsidra_runtime_bc.meta"), m),
+            None -> (),
+          };
+          let logP = pathJoin(tmp, "rt_" + name + ".log");
+          rmFileQuiet(logP);
+          let _ = runOk(
+            "2a2_s6_" + name,
+            pyBin,
+            ["-c", pyDropRt, instBin, pathJoin(tmp, "app_rt_" + name), app, decoy, pathJoin(tmp, "cache_rt_" + name), cc, clangCap, logP],
+            None,
+            InheritEnv
+          );
+          let (_, links) = splitPhaseLogs(logP);
+          let link = match links { Cons(l, _) -> l, Nil -> failTest("missing LINK line for " + name) };
+          assertNotContains("2a2_s6_no_decoy_" + name, link, decoy);
+          let expFile = if (expectBc) "libsidra_runtime_bc.a" else "libsidra_runtime.a";
+          let expP = pathJoin(pathJoin(inst, "lib"), expFile);
+          assertContains("2a2_s6_exp_" + name, link, expP);
+          if (!expectBc) assertNotContains("2a2_s6_no_bc_" + name, link, "libsidra_runtime_bc.a")
+        }
+      };
+
+      // Step 7: Explicit non-LLD linker flags disable ThinLTO
+      let baseToml = readFileOrFail(pathJoin(app, "sidra.toml"));
+      let ldCases: List (String, String) = [
+        ("ldpath_eq", "[\"--ld-path=/usr/bin/ld.bfd\"]"),
+        ("fuseld_abs", "[\"-fuse-ld=/usr/bin/ld.bfd\"]"),
+        ("ldpath_wins", "[\"-fuse-ld=lld\", \"--ld-path=/usr/bin/ld.bfd\"]"),
+      ];
+      let pyBin7 = resolvePython();
+      for (name, flags) in ldCases {
+        let caseDir = pathJoin(tmp, "ld_case_" + name);
+        rmDirQuiet(caseDir);
+        let _ = runOk(
+          "2s7_copy_" + name,
+          pyBin7,
+          ["-c", "import shutil,sys; shutil.copytree(sys.argv[1], sys.argv[2])", app, caseDir],
+          None,
+          InheritEnv
+        );
+        writeFileOrFail(pathJoin(caseDir, "sidra.toml"), baseToml + "\n[target.native]\nlink_flags = " + flags + "\n");
+        let logP = pathJoin(tmp, "ld_case_" + name + ".log");
+        rmFileQuiet(logP);
+        let _ = runOk(
+          "2s7_build_" + name,
+          sidra,
+          ["build", "--release", "--no-cache", "--runtime", rt, "-o", pathJoin(tmp, "out_ld_" + name)],
+          Some(caseDir),
+          OverrideEnv([
+            ("SIDRA_LTO", "thin"),
+            ("SIDRA_CACHE_DIR", pathJoin(tmp, "cache_ld_" + name)),
+            ("REAL_CC", cc),
+            ("CAP_ARGS_LOG", logP),
+            ("CC", clangCap),
+            ("MOCK_LINK_OK", "1"),
+            ("SIDRA_NO_CAS", ""),
+          ])
+        );
+        let (comp, link) = splitPhaseLogs(logP);
+        assertTrue("2s7_logs_" + name, listLenStr(comp) > 0 && listLenStr(link) == 1, "missing compile/link logs for " + name);
+        let l0 = match link { Cons(x, _) -> x, Nil -> "" };
+        for x in listAppend(comp, link) { assertNotContains("2s7_no_thin_" + name, x, "-flto=thin") };
+        assertNotContains("2s7_no_icf_" + name, l0, "--icf=safe");
+        if (name != "ldpath_wins") assertNotContains("2s7_no_fuseld_" + name, l0, "-fuse-ld=lld")
+        else assertEqInt("2s7_single_fuseld", 1, countSubstr(l0, "-fuse-ld=lld"))
+      };
+
+      // (a3) Freestanding pure cyclic recursive function attrs
+      let fsSrc = pathJoin(tmp, "fs_cyclic_pure.sdr");
+      let fsLl = pathJoin(tmp, "fs_cyclic_pure.ll");
+      writeFileOrFail(
+        fsSrc,
+        "pub def cycFib(n: Int): Int =\n"
+        + "    if (n <= 1) n else cycFib(n - 1) + cycFib(n - 2)\n\n"
+        + "pub def callFib(n: Int): Int =\n"
+        + "    cycFib(n) + 1\n\n"
+        + "pub def cycGcdTrap(a: Int, b: Int): Int =\n"
+        + "    if (b == 0) a else cycGcdTrap(b, a % b)\n"
+      );
+      let _ = runOk("2a3_fs", sidra, ["--freestanding", "--no-project", "-e", fsSrc, "-o", fsLl], None, InheritEnv);
+      let fsIr = readFileOrFail(fsLl);
+      let fibHdr = match findFnBlockOneOf(fsIr, ["__sdr_fn_$root.cycFib", "__sdr_fn_cycFib"]) {
+        Some(b) -> fnHeaderOf(b),
+        None -> failTest("missing cycFib"),
+      };
+      let callHdr = match findFnBlockOneOf(fsIr, ["__sdr_fn_$root.callFib", "__sdr_fn_callFib"]) {
+        Some(b) -> fnHeaderOf(b),
+        None -> failTest("missing callFib"),
+      };
+      let gcdHdr = match findFnBlockOneOf(fsIr, ["__sdr_fn_$root.cycGcdTrap", "__sdr_fn_cycGcdTrap"]) {
+        Some(b) -> fnHeaderOf(b),
+        None -> failTest("missing cycGcdTrap"),
+      };
+      assertContains("2a3_fib_pure", fibHdr, "memory(none) nosync nofree");
+      assertNotContains("2a3_fib_no_willret", fibHdr, "willreturn");
+      assertNotContains("2a3_call_no_willret", callHdr, "willreturn");
+      assertNotContains("2a3_gcd_no_mem", gcdHdr, "memory(");
+      assertNotContains("2a3_gcd_no_nosync", gcdHdr, "nosync");
+
+      // (e) Fiber program RC small alloc check
+      let fiberSrc = pathJoin(tmp, "fiber_tlab.sdr");
+      let capFiber = pathJoin(tmp, "ir_fiber");
+      writeFileOrFail(
+        fiberSrc,
+        "use std.conc.{fiberSpawn, fiberAwait, fiberYield}\n"
+        + "data BoxI { BI(Int, BoxI), BNil }\n"
+        + "def pureAllocLoop(n: Int): BoxI = {\n"
+        + "    let acc = for (i = 0, acc: BoxI = BNil) {\n"
+        + "        if (i < n) {\n"
+        + "            let cur = i;\n"
+        + "            let acc = BI(cur, acc);\n"
+        + "            continue(cur + 1, acc)\n"
+        + "        } else acc\n"
+        + "    };\n"
+        + "    acc\n"
+        + "}\n"
+        + "def suspAllocLoop(n: Int): BoxI = {\n"
+        + "    let acc = for (i = 0, acc: BoxI = BNil) {\n"
+        + "        if (i < n) {\n"
+        + "            let cur = i;\n"
+        + "            let b = BI(cur, acc);\n"
+        + "            fiberYield();\n"
+        + "            let acc = BI(cur + 1, b);\n"
+        + "            continue(cur + 1, acc)\n"
+        + "        } else acc\n"
+        + "    };\n"
+        + "    acc\n"
+        + "}\n"
+        + "def main(): Void = {\n"
+        + "    let f = fiberSpawn(() -> {\n"
+        + "        let a = pureAllocLoop(16);\n"
+        + "        let b = suspAllocLoop(4);\n"
+        + "        match (a, b) {\n"
+        + "            (BI(x, _), BI(y, _)) -> x + y,\n"
+        + "            _ -> 0,\n"
+        + "        }\n"
+        + "    });\n"
+        + "    let _ = fiberAwait(f);\n"
+        + "    ()\n"
+        + "}\n"
+      );
+      let _ = runOk(
+        "2e_fiber",
+        sidra,
+        ["-O2", "--no-cache", "--runtime", rt, fiberSrc, "-o", exePath(tmp, "fiber_tlab")],
+        None,
+        OverrideEnv([
+          ("SIDRA_CACHE_DIR", pathJoin(tmp, "cache_fiber")),
+          ("REAL_CC", cc),
+          ("CAP_IR_DIR", capFiber),
+          ("CC", ccCap),
+          ("SIDRA_NO_CAS", ""),
+        ])
+      );
+      let (_, fiberIr) = readAllLl(capFiber);
+      assertNotContains("2e_no_tlab", fiberIr, "@__sdr_tlab_alloc");
+      let pureBlk = match findFnBlockOneOf(fiberIr, ["__sdr_fn_$root.pureAllocLoop", "__sdr_fn_pureAllocLoop"]) {
+        Some(b) -> b,
+        None -> failTest("missing pureAllocLoop"),
+      };
+      let suspBlk = match findFnBlockOneOf(fiberIr, ["__sdr_fn_$root.suspAllocLoop", "__sdr_fn_suspAllocLoop"]) {
+        Some(b) -> b,
+        None -> failTest("missing suspAllocLoop"),
+      };
+      assertTrue("2e_pure_rc", hasRcSmallAlloc(pureBlk), "expected RC small alloc in pureAllocLoop");
+      assertTrue("2e_susp_rc", hasRcSmallAlloc(suspBlk), "expected RC small alloc in suspAllocLoop");
+
+      // (f) Lifetime markers + raw ptrOffset stays non-inbounds
+      let ltSrc = pathJoin(tmp, "lt_gep.sdr");
+      let ltLl = pathJoin(tmp, "lt_gep.ll");
+      writeFileOrFail(
+        ltSrc,
+        "use std.str.intToStr\n"
+        + "use sys.ffi.{withStack, offset, writeI64Le, readI64Le}\n"
+        + "def main(): Void = {\n"
+        + "    let v = withStack(16, p -> {\n"
+        + "        let q = offset(p, 8);\n"
+        + "        writeI64Le(q, 0, 99);\n"
+        + "        readI64Le(q, 0)\n"
+        + "    });\n"
+        + "    printLn(intToStr(v))\n"
+        + "}\n"
+      );
+      let _ = runOk("2f_lt", sidra, ["-O2", "-e", ltSrc, "-o", ltLl], None, InheritEnv);
+      let ltIr = readFileOrFail(ltLl);
+      assertTrue("2f_lt_start", hasLifetimeCall(ltIr, "start"), "expected @llvm.lifetime.start.p0 call");
+      assertTrue("2f_lt_end", hasLifetimeCall(ltIr, "end"), "expected @llvm.lifetime.end.p0 call");
+      assertTrue("2f_raw_gep", hasRawGepI8(ltIr), "expected non-inbounds getelementptr i8, ptr %");
+      assertContains("2f_inbounds", ltIr, "getelementptr inbounds ");
+
+      // (g) x86-64 AVX2+FMA default + SIDRA_TARGET_CPU=v2 portable override
+      if (hostOs() == "macos" || hostArch() == "x86_64") {
+        let capV3 = pathJoin(tmp, "ir_x64_v3");
+        let capV2 = pathJoin(tmp, "ir_x64_v2");
+        let x64Src = pathJoin(tmp, "x64_probe.sdr");
+        writeFileOrFail(x64Src, "def add2(a: Float, b: Float, c: Float): Float = a * b + c\ndef main(): Void = { let _ = add2(1.5, 2.5, 3.5); () }\n");
+        let _ = runTimeout(
+          "2g_v3",
+          sidra,
+          ["-O2", "-c", x64Src, "-o", pathJoin(tmp, "x64_v3.o")],
+          None,
+          OverrideEnv([
+            ("SIDRA_TARGET_ARCH", "x86_64"),
+            ("SIDRA_CACHE_DIR", pathJoin(tmp, "c_v3")),
+            ("REAL_CC", cc),
+            ("CAP_IR_DIR", capV3),
+            ("CC", ccCap),
+            ("SIDRA_NO_CAS", ""),
+          ])
+        );
+        let (nV3, irV3) = readAllLl(capV3);
+        if (nV3 > 0) {
+          assertContains("2g_v3_feat", irV3, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"");
+          for raw in strSplitChar(stripCrBytes(irV3), '\n') {
+            if (strStartsWith(raw, "define ")) {
+              assertContains("2g_v3_def_feat", raw, "\"target-features\"=\"+sse4.2,+popcnt,+avx2,+fma\"")
+            }
+          };
+          let _ = runTimeout(
+            "2g_v2",
+            sidra,
+            ["-O2", "-c", x64Src, "-o", pathJoin(tmp, "x64_v2.o")],
+            None,
+            OverrideEnv([
+              ("SIDRA_TARGET_ARCH", "x86_64"),
+              ("SIDRA_TARGET_CPU", "v2"),
+              ("SIDRA_CACHE_DIR", pathJoin(tmp, "c_v2")),
+              ("REAL_CC", cc),
+              ("CAP_IR_DIR", capV2),
+              ("CC", ccCap),
+              ("SIDRA_NO_CAS", ""),
+            ])
+          );
+          let (_, irV2) = readAllLl(capV2);
+          assertContains("2g_v2_feat", irV2, "\"target-features\"=\"+sse4.2,+popcnt\"");
+          assertNotContains("2g_v2_no_avx2", irV2, "+avx2")
+        }
+      }
+    }
+  })
+
+def test_build_cache_codegen_opt_part1_unique_instance_neg_deps(): Void =
+  withTempDir("bcc_p1_uip", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let up = pathJoin(tmp, "up");
+    let mid = pathJoin(tmp, "mid");
+    let app = pathJoin(tmp, "app");
+    mkdirOrFail(pathJoin(up, "src"));
+    mkdirOrFail(pathJoin(mid, "src"));
+    mkdirOrFail(pathJoin(app, "src"));
+    writeFileOrFail(pathJoin(up, "sidra.toml"), "name = \"up\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(pathJoin(up, "src"), "lib.sdr"), "pub concept Fetch a b {\n    def get(k: a): b\n}\npub def run(): Int = { let _ = get(0); 11 }\n");
+    writeFileOrFail(pathJoin(mid, "sidra.toml"), "name = \"mid\"\nversion = \"0.1.0\"\n\n[deps]\nup = { path = \"../up\" }\n");
+    writeFileOrFail(pathJoin(pathJoin(mid, "src"), "lib.sdr"), "use up.lib.Fetch\npub data MidPayload { v: Int }\ninstance Fetch Int MidPayload {\n    def get(_) = MidPayload { v: 3 }\n}\npub def midTouch(): Int = 1\n");
+
+    let toml1 = "name = \"uipapp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[deps]\nup = { path = \"../up\" }\n";
+    let toml2 = toml1 + "mid = { path = \"../mid\" }\n";
+    let src0 = "use std.str.intToStr\nuse up.lib.{Fetch, run}\ndef main(): Void = printLn(intToStr(run()))\n";
+    let src1 = "use std.str.intToStr\nuse up.lib.{Fetch, run}\npub data Payload { value: Int }\ninstance Fetch Int Payload {\n    def get(_) = Payload { value: 1 }\n}\ndef main(): Void = printLn(intToStr(run()))\n";
+    let src2 = src1 + "pub data Other { value: Int }\ninstance Fetch Int Other {\n    def get(_) = Other { value: 2 }\n}\n";
+    let srcMid = "use std.str.intToStr\nuse up.lib.{Fetch, run}\nuse mid.lib.midTouch\npub data Payload { value: Int }\ninstance Fetch Int Payload {\n    def get(_) = Payload { value: 1 }\n}\ndef main(): Void = printLn(intToStr(run() + midTouch()))\n";
+
+    for tgt in ["native", "js", "wasm-gc"] {
+      for jobs in ["1", "6"] {
+        let cdir = pathJoin(tmp, "cache_" + tgt + "_" + jobs);
+        let ext = if (tgt == "native") (if (isWinHost()) ".exe" else "") else if (tgt == "js") ".mjs" else ".wasm";
+        let outp = pathJoin(tmp, "out_" + tgt + "_" + jobs + ext);
+        let env = baseEnv(cdir, [("SIDRA_JOBS", jobs)]);
+        let baseArgs = if (tgt == "native") ["build", "--release", "--runtime", rt, "-o", outp]
+          else ["build", "--release", "--target", tgt, "-o", outp];
+
+        writeFileOrFail(pathJoin(app, "sidra.toml"), toml1);
+        writeFileOrFail(pathJoin(pathJoin(app, "src"), "main.sdr"), src0);
+        let p0 = runTimeout("3_0_" + tgt + "_" + jobs, sidra, baseArgs, Some(app), env);
+        assertTrue("3_0_fail", p0.rc != 0, "0 instances should fail");
+
+        writeFileOrFail(pathJoin(pathJoin(app, "src"), "main.sdr"), src1);
+        let _ = runOk("3_1_" + tgt + "_" + jobs, sidra, baseArgs, Some(app), env);
+
+        writeFileOrFail(pathJoin(pathJoin(app, "src"), "main.sdr"), src2);
+        let pw = runTimeout("3_2w_" + tgt + "_" + jobs, sidra, baseArgs, Some(app), env);
+        let pc = runTimeout("3_2c_" + tgt + "_" + jobs, sidra, listAppend(baseArgs, ["--no-cache"]), Some(app), env);
+        assertTrue("3_2w_fail", pw.rc != 0 && strContains(pw.stderr, "Ambiguous constraint"), "1->2 warm missed ambiguity:\n" + pw.stderr);
+        assertTrue("3_2c_fail", pc.rc != 0 && strContains(pc.stderr, "Ambiguous constraint"), "1->2 cold missed ambiguity:\n" + pc.stderr);
+
+        writeFileOrFail(pathJoin(pathJoin(app, "src"), "main.sdr"), src1);
+        let _ = runOk("3_rec_" + tgt + "_" + jobs, sidra, baseArgs, Some(app), env);
+
+        if (jobs == "1") {
+          writeFileOrFail(pathJoin(app, "sidra.toml"), toml2);
+          writeFileOrFail(pathJoin(pathJoin(app, "src"), "main.sdr"), srcMid);
+          let pmw = runTimeout("3_mw_" + tgt, sidra, baseArgs, Some(app), env);
+          let pmc = runTimeout("3_mc_" + tgt, sidra, listAppend(baseArgs, ["--no-cache"]), Some(app), env);
+          assertTrue("3_mw_fail", pmw.rc != 0 && strContains(pmw.stderr, "Ambiguous constraint"), "cross-pkg warm missed ambiguity:\n" + pmw.stderr);
+          assertTrue("3_mc_fail", pmc.rc != 0 && strContains(pmc.stderr, "Ambiguous constraint"), "cross-pkg cold missed ambiguity:\n" + pmc.stderr)
+        }
+      }
+    }
+  })
+
+def test_build_cache_codegen_opt_part1_callback_trampoline_identity(): Void =
+  withTempDir("bcc_p1_cb", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let ptrDir = pathJoin(tmp, "ptr_id");
+    let srcDir = pathJoin(ptrDir, "src");
+    mkdirOrFail(srcDir);
+    writeFileOrFail(pathJoin(ptrDir, "sidra.toml"), "name = \"ptr_id\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(srcDir, "cb_base.sdr"),
+      "use sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}\n"
+      + "pub def callback(x: Int): Int = x + 7\n"
+      + "pub def callback2(x: Int): Int = x + 9\n"
+      + "pub def address(x: Int): Int = {\n"
+      + "    let s = for (s = x) { if (s < 0) continue(s + 1) else s };\n"
+      + "    let p = fnPtrTyped(callback);\n"
+      + "    toInt(fnPtrRaw(p)) + s - x\n"
+      + "}\n"
+      + "pub def address2(): Int = toInt(fnPtrRaw(fnPtrTyped(callback2)))\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "l.sdr"),
+      "use cb_base.{address, callback}\nuse sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}\n"
+      + "pub def lvalue(x: Int): Int = address(x)\n"
+      + "pub def ldirect(): Int = toInt(fnPtrRaw(fnPtrTyped(callback)))\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "r.sdr"),
+      "use cb_base.{address, callback}\nuse sys.ffi.{fnPtrTyped, fnPtrRaw, toInt}\n"
+      + "extern ptr def call_i64_cb(fp: Ptr, x: Int): Int\n"
+      + "pub def rvalue(x: Int): Int = address(x)\n"
+      + "pub def rdirect(): Int = toInt(fnPtrRaw(fnPtrTyped(callback)))\n"
+      + "pub def rinvoke(x: Int): Int = call_i64_cb(fnPtrRaw(fnPtrTyped(callback)), x)\n"
+    );
+    let mainBuf = cell (
+      "use std.str.intToStr\nuse cb_base.{address, address2}\nuse l.{lvalue, ldirect}\nuse r.{rvalue, rdirect, rinvoke}\n"
+      + "def main(): Void = {\n"
+      + "    let a1 = address(3);\n    let a2 = lvalue(1);\n    let a3 = rvalue(2);\n"
+      + "    let d1 = ldirect();\n    let d2 = rdirect();\n    let b1 = address2();\n"
+      + "    let same = if (a1 == a2 && a2 == a3 && a1 == d1 && d1 == d2) \"same\" else \"diff\";\n"
+      + "    let distinct = if (a1 != b1) \"distinct\" else \"clash\";\n"
+      + "    printLn(same + \"|\" + distinct + \"|\" + intToStr(rinvoke(35)))\n}\n"
+    );
+    for (i = 1) {
+      if (i <= 18) {
+        let si = intToStr(i);
+        mainBuf <- @mainBuf + "pub def padApi" + si + "(x: Int): Int = x + " + si + "\n";
+        continue(i + 1)
+      }
+    };
+    writeFileOrFail(pathJoin(srcDir, "main.sdr"), @mainBuf);
+
+    let cache = pathJoin(tmp, "ptr_cache");
+    let rel = exePath(tmp, "ptr_rel");
+    let dev = exePath(tmp, "ptr_dev");
+    let scgu = exePath(tmp, "ptr_scgu");
+    let _ = runOk("4_rel", sidra, ["build", "--release", "--runtime", rt, "-o", rel], Some(ptrDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("4_rel_out", "same|distinct|42", runOk("4_rel_r", rel, Nil, None, InheritEnv).stdout);
+    let _ = runOk("4_dev", sidra, ["build", "--dev", "--runtime", rt, "-o", dev], Some(ptrDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("4_dev_out", "same|distinct|42", runOk("4_dev_r", dev, Nil, None, InheritEnv).stdout);
+    let _ = runOk("4_scgu", sidra, ["build", "--release", "--single-cgu", "--no-cache", "--runtime", rt, "-o", scgu], Some(ptrDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("4_scgu_out", "same|distinct|42", runOk("4_scgu_r", scgu, Nil, None, InheritEnv).stdout);
+
+    if (!isWinHost()) {
+      match findTool("nm") {
+        Some(nmBin) -> {
+          let nmOut = runOk("4_nm", nmBin, [rel], None, InheritEnv).stdout;
+          let cnt = cell 0;
+          for ln in strSplitChar(stripCrBytes(nmOut), '\n') {
+            if (strEndsWith(ln, "__sdr_cb_cb_base.callback")) cnt <- @cnt + 1
+          };
+          assertEqInt("4_nm_sym_cnt", 1, @cnt)
+        },
+        None -> (),
+      }
+    };
+
+    replaceInFile(pathJoin(srcDir, "cb_base.sdr"), "x + 7", "x + 17");
+    let _ = runOk("4_rel2", sidra, ["build", "--release", "--runtime", rt, "-o", rel], Some(ptrDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("4_rel2_out", "same|distinct|52", runOk("4_rel2_r", rel, Nil, None, InheritEnv).stdout);
+    let _ = runOk("4_dev2", sidra, ["build", "--dev", "--runtime", rt, "-o", dev], Some(ptrDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("4_dev2_out", "same|distinct|52", runOk("4_dev2_r", dev, Nil, None, InheritEnv).stdout)
+  })
+
+def test_build_cache_codegen_opt_part1_pkg_rename_invalidates_projkey(): Void =
+  withTempDir("bcc_p1_ren", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let nodeOpt = findTool("node");
+    let renDir = pathJoin(tmp, "pkg_rename");
+    mkdirOrFail(pathJoin(pathJoin(renDir, "src"), "red"));
+    mkdirOrFail(pathJoin(pathJoin(renDir, "src"), "blue"));
+    writeFileOrFail(pathJoin(pathJoin(pathJoin(renDir, "src"), "red"), "info.sdr"), "pub def message(): String = \"red\"\n");
+    writeFileOrFail(pathJoin(pathJoin(pathJoin(renDir, "src"), "blue"), "info.sdr"), "pub def message(): String = \"blue\"\n");
+    writeFileOrFail(pathJoin(pathJoin(renDir, "src"), "main.sdr"), "use info.message\ndef main(): Void = printLn(message())\n");
+    writeFileOrFail(pathJoin(renDir, "sidra.toml"), "name = \"red\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+
+    let cache = pathJoin(tmp, "ren_cache");
+    let renNat = exePath(tmp, "ren_out");
+    let renJs = pathJoin(tmp, "ren_js.mjs");
+    let renWasm = pathJoin(tmp, "ren_wgc.wasm");
+    let renWgcMjs = pathJoin(tmp, "ren_wgc.mjs");
+
+    let _ = runOk("5_nat_red", sidra, ["build", "--runtime", rt, "-o", renNat], Some(renDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("5_nat_red_out", "red", runOk("5_nat_red_r", renNat, Nil, None, InheritEnv).stdout);
+    let _ = runOk("5_js_red", sidra, ["build", "--target", "js", "-o", renJs], Some(renDir), baseEnv(cache, Nil));
+    let _ = runOk("5_wgc_red", sidra, ["build", "--target", "wasm-gc", "-o", renWasm], Some(renDir), baseEnv(cache, Nil));
+    match nodeOpt {
+      Some(nb) -> {
+        assertEqCmdSubst("5_js_red_out", "red", runOk("5_js_red_r", nb, [renJs], None, InheritEnv).stdout);
+        assertEqCmdSubst("5_wgc_red_out", "red", runOk("5_wgc_red_r", nb, [renWgcMjs], None, InheritEnv).stdout)
+      },
+      None -> (),
+    };
+
+    writeFileOrFail(pathJoin(renDir, "sidra.toml"), "name = \"blue\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let _ = runOk("5_nat_blue", sidra, ["build", "--runtime", rt, "-o", renNat], Some(renDir), baseEnv(cache, Nil));
+    assertEqCmdSubst("5_nat_blue_out", "blue", runOk("5_nat_blue_r", renNat, Nil, None, InheritEnv).stdout);
+    let hitNat = runOk("5_nat_hit", sidra, ["build", "--runtime", rt, "-o", renNat], Some(renDir), statsEnv(cache, Nil));
+    assertContains("5_nat_0edit", combined(hitNat), "project_hit=1");
+
+    let _ = runOk("5_js_blue", sidra, ["build", "--target", "js", "-o", renJs], Some(renDir), baseEnv(cache, Nil));
+    let _ = runOk("5_wgc_blue", sidra, ["build", "--target", "wasm-gc", "-o", renWasm], Some(renDir), baseEnv(cache, Nil));
+    match nodeOpt {
+      Some(nb) -> {
+        assertEqCmdSubst("5_js_blue_out", "blue", runOk("5_js_blue_r", nb, [renJs], None, InheritEnv).stdout);
+        assertEqCmdSubst("5_wgc_blue_out", "blue", runOk("5_wgc_blue_r", nb, [renWgcMjs], None, InheritEnv).stdout)
+      },
+      None -> (),
+    };
+    let hitJs = runOk("5_js_hit", sidra, ["build", "--target", "js", "-o", renJs], Some(renDir), statsEnv(cache, Nil));
+    assertContains("5_js_0edit", combined(hitJs), "project_hit=1 target=js");
+    let hitWgc = runOk("5_wgc_hit", sidra, ["build", "--target", "wasm-gc", "-o", renWasm], Some(renDir), statsEnv(cache, Nil));
+    assertContains("5_wgc_0edit", combined(hitWgc), "project_hit=1 target=wasm-gc")
+  })
+
+// ==============================================================================
+// PART 2
+// ==============================================================================
+
+def test_build_cache_codegen_opt_part2_web_artifact_byte_verify(): Void =
+  withTempDir("bcc_p2_web", tmp -> {
+    let sidra = resolveSidraBin();
+    let pyBin = resolvePython();
+    let nodeOpt = findTool("node");
+    let webDir = pathJoin(tmp, "web_tamper");
+    let cache = pathJoin(tmp, "web_cache");
+    mkdirOrFail(pathJoin(webDir, "src"));
+    writeFileOrFail(pathJoin(webDir, "sidra.toml"), "name = \"web_tamper\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(pathJoin(webDir, "src"), "main.sdr"), "pub def greet(): String = \"HELLO\"\ndef main(): Void = printLn(greet())\n");
+
+    let pyTamper =
+      "import os, sys\n"
+      + "p = sys.argv[1]\n"
+      + "st = os.stat(p)\n"
+      + "orig = open(p, 'rb').read()\n"
+      + "assert b'HELLO' in orig\n"
+      + "t = orig.replace(b'HELLO', b'WORLD', 1)\n"
+      + "assert len(t) == len(orig)\n"
+      + "open(p, 'wb').write(t)\n"
+      + "os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))\n";
+
+    // (a) JS primary equal-size + preserved-mtime overwrite
+    let jsOut = pathJoin(webDir, "out_js.mjs");
+    let jsDts = pathJoin(webDir, "out_js.d.ts");
+    let _ = runOk("6a_cold", sidra, ["build", "--target", "js", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    let jsWarm = runOk("6a_warm", sidra, ["build", "--target", "js", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    assertContains("6a_hit", jsWarm.stderr, "project_hit=1 target=js");
+    let _ = runOk("6a_tamper", pyBin, ["-c", pyTamper, jsOut], None, InheritEnv);
+    let jsRec = runOk("6a_rec", sidra, ["build", "--target", "js", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    assertNotContains("6a_no_hit", jsRec.stderr, "project_hit=1");
+    let jsBytes = match readFileBytes(jsOut) { Ok(b) -> b, Err(e) -> failTest(e) };
+    assertTrue("6a_hello", bytesContainsStr(jsBytes, "HELLO") && !bytesContainsStr(jsBytes, "WORLD"), "JS recovery failed");
+    match nodeOpt {
+      Some(nb) -> assertEqCmdSubst("6a_run", "HELLO", runOk("6a_run", nb, [jsOut], Some(webDir), InheritEnv).stdout),
+      None -> (),
+    };
+    let origDts = match readFileBytes(jsDts) { Ok(b) -> b, Err(e) -> failTest(e) };
+    copyFilePlain(jsOut, jsDts);
+    let jsCross = runOk("6a_cross", sidra, ["build", "--target", "js", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    assertNotContains("6a_cross_no_hit", jsCross.stderr, "project_hit=1");
+    let recDts = match readFileBytes(jsDts) { Ok(b) -> b, Err(e) -> failTest(e) };
+    assertEqExact("6a_dts_restored", sha256HexBytes(origDts), sha256HexBytes(recDts));
+    let _ = runOk("6a_nodts1", sidra, ["build", "--target", "js", "--no-dts", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    let jsNd2 = runOk("6a_nodts2", sidra, ["build", "--target", "js", "--no-dts", "-o", jsOut], Some(webDir), statsEnv(cache, Nil));
+    assertContains("6a_nodts_hit", jsNd2.stderr, "project_hit=1 target=js");
+
+    // (b) WasmGC primary binary equal-size + preserved-mtime overwrite
+    let wOut = pathJoin(webDir, "out_wgc.wasm");
+    let wMjs = pathJoin(webDir, "out_wgc.mjs");
+    let wDts = pathJoin(webDir, "out_wgc.d.ts");
+    let _ = runOk("6b_cold", sidra, ["build", "--target", "wasm-gc", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    let wWarm = runOk("6b_warm", sidra, ["build", "--target", "wasm-gc", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    assertContains("6b_hit", wWarm.stderr, "project_hit=1 target=wasm-gc");
+    let origWHash = fileSha256(wOut);
+    let _ = runOk("6b_tamper", pyBin, ["-c", pyTamper, wOut], None, InheritEnv);
+    let wRec = runOk("6b_rec", sidra, ["build", "--target", "wasm-gc", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    assertNotContains("6b_no_hit", wRec.stderr, "project_hit=1");
+    assertEqExact("6b_w_restored", origWHash, fileSha256(wOut));
+    match nodeOpt {
+      Some(nb) -> assertEqCmdSubst("6b_run", "HELLO", runOk("6b_run", nb, [wMjs], Some(webDir), InheritEnv).stdout),
+      None -> (),
+    };
+    let origWDtsHash = fileSha256(wDts);
+    copyFilePlain(wMjs, wDts);
+    let wCross = runOk("6b_cross", sidra, ["build", "--target", "wasm-gc", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    assertNotContains("6b_cross_no_hit", wCross.stderr, "project_hit=1");
+    assertEqExact("6b_wdts_restored", origWDtsHash, fileSha256(wDts));
+    let _ = runOk("6b_nodts1", sidra, ["build", "--target", "wasm-gc", "--no-dts", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    let wNd2 = runOk("6b_nodts2", sidra, ["build", "--target", "wasm-gc", "--no-dts", "-o", wOut], Some(webDir), statsEnv(cache, Nil));
+    assertContains("6b_nodts_hit", wNd2.stderr, "project_hit=1 target=wasm-gc")
+  })
+
+def test_build_cache_codegen_opt_part2_transitive_prereq_and_superclass(): Void =
+  withTempDir("bcc_p2_prereq", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let up = pathJoin(tmp, "up");
+    let side = pathJoin(tmp, "side");
+    let appRoot = pathJoin(tmp, "app_root");
+    let appSide = pathJoin(tmp, "app_side");
+    mkdirOrFail(pathJoin(up, "src"));
+    mkdirOrFail(pathJoin(side, "src"));
+    mkdirOrFail(pathJoin(appRoot, "src"));
+    mkdirOrFail(pathJoin(appSide, "src"));
+    writeFileOrFail(pathJoin(up, "sidra.toml"), "name = \"up\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(pathJoin(up, "src"), "lib.sdr"), "pub concept Fetch a b {\n    def get(k: a): b\n}\npub def run(): Int = { let _ = get(0); 11 }\n");
+    writeFileOrFail(pathJoin(side, "sidra.toml"), "name = \"side\"\nversion = \"0.1.0\"\n\n[deps]\nup = { path = \"../up\" }\n");
+    writeFileOrFail(pathJoin(appRoot, "sidra.toml"), "name = \"approot\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[deps]\nup = { path = \"../up\" }\n");
+    writeFileOrFail(pathJoin(appSide, "sidra.toml"), "name = \"appside\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[deps]\nup = { path = \"../up\" }\nside = { path = \"../side\" }\n");
+    writeFileOrFail(pathJoin(pathJoin(appSide, "src"), "main.sdr"), "use std.str.intToStr\nuse up.lib.run\nuse side.lib.sideTouch\ndef main(): Void = printLn(intToStr(run() + sideTouch()))\n");
+
+    let rootBase =
+      "use std.str.intToStr\nuse up.lib.{Fetch, run}\n"
+      + "pub concept Base a {\n    def baseOk(x: a): Bool\n}\n"
+      + "pub concept (Base a) => Gate a {\n    def allow(x: a): Bool\n}\n"
+      + "pub concept SubGate a {\n    def subOk(x: a): Bool\n}\n"
+      + "pub data Payload { value: Int }\n"
+      + "instance (Gate a) => Fetch a Payload {\n    def get(_) = Payload { value: 1 }\n}\n"
+      + "instance (Base a, SubGate a) => Gate a {\n    def allow(x) = baseOk(x) && subOk(x)\n}\n"
+      + "def main(): Void = printLn(intToStr(run()))\n";
+    let instBase = "instance Base Int {\n    def baseOk(_) = true\n}\n";
+    let instSub = "instance SubGate Int {\n    def subOk(_) = true\n}\n";
+    let unrelExtra =
+      "pub data UnrelAdt { UA(Int) }\ninstance Eq UnrelAdt {\n    def (==)(a, b) = match (a, b) { (UA(x), UA(y)) -> x == y }\n}\n"
+      + "pub concept UnrelC a {\n    def unrelFn(x: a): Int\n}\ninstance UnrelC Int {\n    def unrelFn(x) = x + 1\n}\n";
+    let sideBase =
+      "use up.lib.Fetch\n"
+      + "pub concept Gate a {\n    def allow(x: a): Bool\n}\n"
+      + "pub concept SubGate a {\n    def subOk(x: a): Bool\n}\n"
+      + "pub data Payload { value: Int }\n"
+      + "instance (Gate a) => Fetch a Payload {\n    def get(_) = Payload { value: 1 }\n}\n"
+      + "instance (SubGate a) => Gate a {\n    def allow(x) = subOk(x)\n}\n"
+      + "pub def sideTouch(): Int = 1\n";
+    let sideInstSub = "instance SubGate Int {\n    def subOk(_) = true\n}\n";
+
+    let mainR = pathJoin(pathJoin(appRoot, "src"), "main.sdr");
+    let sideLib = pathJoin(pathJoin(side, "src"), "lib.sdr");
+    let exeExt = if (isWinHost()) ".exe" else "";
+
+    for tgt in ["native", "js", "wasm-gc"] {
+      let ext = if (tgt == "native") exeExt else if (tgt == "js") ".mjs" else ".wasm";
+      for jobs in ["1", "6"] {
+        // (A) Root-package layout
+        let cdirR = pathJoin(tmp, "cache_r_" + tgt + "_" + jobs);
+        let outR = pathJoin(tmp, "out_r_" + tgt + "_" + jobs + ext);
+        let envR = baseEnv(cdirR, [("SIDRA_JOBS", jobs)]);
+        let envRS = statsEnv(cdirR, [("SIDRA_JOBS", jobs)]);
+        let cmdR = if (tgt == "native") ["build", "--release", "--runtime", rt, "-o", outR]
+          else ["build", "--release", "--target", tgt, "-o", outR];
+
+        writeFileOrFail(mainR, rootBase + instBase + instSub);
+        let _ = runOk("7r_init_" + tgt + "_" + jobs, sidra, cmdR, Some(appRoot), envR);
+        if (tgt == "native") assertEqCmdSubst("7r_out", "11", runOk("7r_run", outR, Nil, None, InheritEnv).stdout);
+
+        writeFileOrFail(mainR, rootBase + instBase);
+        let pw = runTimeout("7r_subw", sidra, cmdR, Some(appRoot), envR);
+        let pc = runTimeout("7r_subc", sidra, listAppend(cmdR, ["--no-cache"]), Some(appRoot), envR);
+        assertTrue("7r_subw_fail", pw.rc != 0 && strContains(pw.stderr, "No instance of 'SubGate' for (Int)"), pw.stderr);
+        assertTrue("7r_subc_fail", pc.rc != 0, pc.stderr);
+        assertEqExact("7r_sub_diag", firstErrBracketLine(pc.stderr), firstErrBracketLine(pw.stderr));
+
+        writeFileOrFail(mainR, rootBase + instBase + instSub);
+        let _ = runOk("7r_rest", sidra, cmdR, Some(appRoot), envR);
+
+        writeFileOrFail(mainR, rootBase + instSub);
+        let pbw = runTimeout("7r_bw", sidra, cmdR, Some(appRoot), envR);
+        let pbc = runTimeout("7r_bc", sidra, listAppend(cmdR, ["--no-cache"]), Some(appRoot), envR);
+        assertTrue("7r_bw_fail", pbw.rc != 0 && strContains(pbw.stderr, "No instance of 'Base' for (Int)"), pbw.stderr);
+        assertTrue("7r_bc_fail", pbc.rc != 0, pbc.stderr);
+        assertEqExact("7r_b_diag", firstErrBracketLine(pbc.stderr), firstErrBracketLine(pbw.stderr));
+
+        writeFileOrFail(mainR, rootBase + instBase + instSub + unrelExtra);
+        let pCtrl = runOk("7r_ctrl", sidra, cmdR, Some(appRoot), envRS);
+        let (bh, bm) = parsePkgStats("7r_ctrl", pCtrl.stderr);
+        assertTrue("7r_ctrl_bpkg", bh >= 1 && bm == 0, pCtrl.stderr);
+        assertContains("7r_ctrl_prebaked", pCtrl.stderr, "prebaked_builtin=1");
+
+        // (B) Side-package layout
+        let cdirS = pathJoin(tmp, "cache_s_" + tgt + "_" + jobs);
+        let outS = pathJoin(tmp, "out_s_" + tgt + "_" + jobs + ext);
+        let envS = baseEnv(cdirS, [("SIDRA_JOBS", jobs)]);
+        let cmdS = if (tgt == "native") ["build", "--release", "--runtime", rt, "-o", outS]
+          else ["build", "--release", "--target", tgt, "-o", outS];
+
+        writeFileOrFail(sideLib, sideBase + sideInstSub);
+        let _ = runOk("7s_init", sidra, cmdS, Some(appSide), envS);
+        if (tgt == "native") assertEqCmdSubst("7s_out", "12", runOk("7s_run", outS, Nil, None, InheritEnv).stdout);
+
+        writeFileOrFail(sideLib, sideBase);
+        let psw = runTimeout("7s_w", sidra, cmdS, Some(appSide), envS);
+        let psc = runTimeout("7s_c", sidra, listAppend(cmdS, ["--no-cache"]), Some(appSide), envS);
+        assertTrue("7s_w_fail", psw.rc != 0 && strContains(psw.stderr, "No instance of 'side.lib.SubGate' for (Int)"), psw.stderr);
+        assertTrue("7s_c_fail", psc.rc != 0, psc.stderr);
+        assertEqExact("7s_diag", firstErrBracketLine(psc.stderr), firstErrBracketLine(psw.stderr));
+
+        writeFileOrFail(sideLib, sideBase + sideInstSub);
+        let _ = runOk("7s_rest", sidra, cmdS, Some(appSide), envS)
+      }
+    }
+  })
+
+// ==============================================================================
+// PART 3
+// ==============================================================================
+
+def mkPkg(base: String, name: String, deps: List String, libSrcOpt: Option String, isEntry: Bool): String / TestFail = {
+  let p = pathJoin(base, name);
+  mkdirOrFail(pathJoin(p, "src"));
+  let toml = cell ("name = \"" + name + "\"\nversion = \"0.1.0\"\n" + (if (isEntry) "entry = \"src/main.sdr\"\n" else "") + "[deps]\n");
+  for d in deps {
+    toml <- @toml + d + " = { path = \"../" + d + "\" }\n"
+  };
+  writeFileOrFail(pathJoin(p, "sidra.toml"), @toml);
+  match libSrcOpt {
+    Some(s) -> writeFileOrFail(pathJoin(pathJoin(p, "src"), "lib.sdr"), s + "\n"),
+    None -> (),
+  };
+  p
+}
+
+def test_build_cache_codegen_opt_part3_hkt_query_deps(): Void =
+  withTempDir("bcc_p3_hkt", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let nodeOpt = findTool("node");
+    let exeExt = if (isWinHost()) ".exe" else "";
+
+    let _ = mkPkg(tmp, "up", Nil, Some("pub concept Pick a {\n    def get(k: Int): a\n}\ndef accept(x: f Int): Int = 11\npub def run(): Int = accept(get(0))"), false);
+    let side = mkPkg(tmp, "side", ["up"], None, false);
+    let app = mkPkg(tmp, "app", ["up"], None, true);
+    let appSide = mkPkg(tmp, "app_side", ["up", "side"], None, true);
+    writeFileOrFail(
+      pathJoin(pathJoin(appSide, "src"), "main.sdr"),
+      "use std.str.intToStr\nuse up.lib.{Pick, run}\nuse side.lib.sideTouch\n"
+      + "pub data Foo a { x: a }\ninstance Pick (Foo Int) {\n    def get(k) = Foo { x: k }\n}\n"
+      + "def main(): Void = printLn(intToStr(run() + sideTouch()))\n"
+    );
+    let _ = mkPkg(tmp, "up_exp", Nil, Some("pub concept Pick a {\n    def get(k: Int): a\n}\ndef accept(x: f Int): Int = 11\ndef (Pick (f Int)) => fetch(k: Int): f Int = get(k)\npub def run(): Int = accept(fetch(0))"), false);
+    let appExp = mkPkg(tmp, "app_exp", ["up_exp"], None, true);
+    let _ = mkPkg(tmp, "up_std", Nil, Some("use std.control.contains\npub concept Pick a {\n    def get(k: Int): a\n}\npub def run(): Bool = contains(get(0), 1)"), false);
+    let appStd = mkPkg(tmp, "app_std", ["up_std"], None, true);
+
+    let prefix = "use std.str.intToStr\nuse up.lib.{Pick, run}\npub data Foo a { x: a }\n";
+    let instFoo = "instance Pick (Foo Int) {\n    def get(k) = Foo { x: k }\n}\n";
+    let mainFn = "def main(): Void = printLn(intToStr(run()))\n";
+    let instBarInt = "pub data Bar a { y: a }\ninstance Pick (Bar Int) {\n    def get(k) = Bar { y: k }\n}\n";
+    let instBarStr = "pub data BarStr a { z: a }\ninstance Pick (BarStr String) {\n    def get(_) = BarStr { z: \"s\" }\n}\n";
+    let appMain = pathJoin(pathJoin(app, "src"), "main.sdr");
+    let sideLib = pathJoin(pathJoin(side, "src"), "lib.sdr");
+
+    for tgt in ["native", "js", "wasm-gc"] {
+      let ext = if (tgt == "native") exeExt else if (tgt == "js") ".mjs" else ".wasm";
+      for jobs in ["1", "6"] {
+        for (variant, edited) in [("add", prefix + instFoo + mainFn + instBarInt), ("remove", prefix + mainFn)] {
+          let cdir = pathJoin(tmp, "c_" + tgt + "_" + jobs + "_" + variant);
+          let outp = pathJoin(tmp, "o_" + tgt + "_" + jobs + "_" + variant + ext);
+          let env = statsEnv(cdir, [("SIDRA_JOBS", jobs)]);
+          let cmd = ["build", "--release", "--target", tgt, "--runtime", rt, "-o", outp];
+
+          writeFileOrFail(appMain, prefix + instFoo + mainFn);
+          rmFileQuiet(outp);
+          let _ = runOk("8a_init", sidra, cmd, Some(app), env);
+          match runOutByTarget("8a_r0", tgt, outp, app, nodeOpt) {
+            Some(v) -> assertEqExact("8a_v0", "11", v),
+            None -> (),
+          };
+
+          writeFileOrFail(appMain, edited);
+          rmFileQuiet(outp);
+          let pw = runTimeout("8a_w", sidra, cmd, Some(app), env);
+          rmFileQuiet(outp);
+          let pc = runTimeout("8a_c", sidra, listAppend(cmd, ["--no-cache"]), Some(app), env);
+          assertEqInt("8a_w_rc", 1, pw.rc);
+          assertEqInt("8a_c_rc", 1, pc.rc);
+          assertContains("8a_w_diag", firstErrLine(pw.stderr), "Ambiguous constraint 'up.lib.Pick' for (_ Int)");
+          assertEqExact("8a_diag_eq", firstErrLine(pc.stderr), firstErrLine(pw.stderr));
+
+          writeFileOrFail(appMain, prefix + instFoo + mainFn + instBarStr);
+          rmFileQuiet(outp);
+          let pPrec = runOk("8a_prec", sidra, cmd, Some(app), env);
+          let (bh, bm) = parsePkgStats("8a_prec", pPrec.stderr);
+          assertTrue("8a_prec_bpkg", bh >= 1 && bm == 0, pPrec.stderr);
+          assertContains("8a_prec_prebaked", pPrec.stderr, "prebaked_builtin=1");
+          match runOutByTarget("8a_r1", tgt, outp, app, nodeOpt) {
+            Some(v) -> assertEqExact("8a_v1", "11", v),
+            None -> (),
+          }
+        };
+
+        // (B) Cross-package implicit HKT
+        let cdirS = pathJoin(tmp, "cs_" + tgt + "_" + jobs);
+        let outpS = pathJoin(tmp, "os_" + tgt + "_" + jobs + ext);
+        let envS = baseEnv(cdirS, [("SIDRA_JOBS", jobs)]);
+        let cmdS = ["build", "--release", "--target", tgt, "--runtime", rt, "-o", outpS];
+        writeFileOrFail(sideLib, "pub def sideTouch(): Int = 1\n");
+        rmFileQuiet(outpS);
+        let _ = runOk("8b_init", sidra, cmdS, Some(appSide), envS);
+        match runOutByTarget("8b_r0", tgt, outpS, appSide, nodeOpt) {
+          Some(v) -> assertEqExact("8b_v0", "12", v),
+          None -> (),
+        };
+        writeFileOrFail(sideLib, "use up.lib.Pick\npub data Bar a { y: a }\ninstance Pick (Bar Int) {\n    def get(k) = Bar { y: k }\n}\npub def sideTouch(): Int = 1\n");
+        rmFileQuiet(outpS);
+        let psw = runTimeout("8b_w", sidra, cmdS, Some(appSide), envS);
+        rmFileQuiet(outpS);
+        let psc = runTimeout("8b_c", sidra, listAppend(cmdS, ["--no-cache"]), Some(appSide), envS);
+        assertEqInt("8b_w_rc", 1, psw.rc);
+        assertEqInt("8b_c_rc", 1, psc.rc);
+        assertEqExact("8b_diag_eq", firstErrLine(psc.stderr), firstErrLine(psw.stderr));
+        assertContains("8b_w_diag", firstErrLine(psw.stderr), "Ambiguous constraint 'up.lib.Pick' for (_ Int)")
+      }
+    };
+
+    // (C) Explicit HKT control
+    let envE = statsEnv(pathJoin(tmp, "c_exp"), Nil);
+    let outE = pathJoin(tmp, "o_exp" + exeExt);
+    let cmdE = ["build", "--release", "--runtime", rt, "-o", outE];
+    let expPfx = "use std.str.intToStr\nuse up_exp.lib.{Pick, run}\npub data Foo a { x: a }\n";
+    let expMain = pathJoin(pathJoin(appExp, "src"), "main.sdr");
+    writeFileOrFail(expMain, expPfx + instFoo + mainFn);
+    let _ = runOk("8c_0", sidra, cmdE, Some(appExp), envE);
+    writeFileOrFail(expMain, expPfx + instFoo + mainFn + instBarStr);
+    let pePrec = runOk("8c_prec", sidra, cmdE, Some(appExp), envE);
+    let (eh, em) = parsePkgStats("8c_prec", pePrec.stderr);
+    assertTrue("8c_prec_bpkg", eh >= 1 && em == 0, pePrec.stderr);
+    assertContains("8c_prec_prebaked", pePrec.stderr, "prebaked_builtin=1");
+    writeFileOrFail(expMain, expPfx + instFoo + mainFn + instBarInt);
+    let pew = runTimeout("8c_w", sidra, cmdE, Some(appExp), envE);
+    let pec = runTimeout("8c_c", sidra, listAppend(cmdE, ["--no-cache"]), Some(appExp), envE);
+    assertEqInt("8c_w_rc", 1, pew.rc);
+    assertEqExact("8c_diag_eq", firstErrLine(pec.stderr), firstErrLine(pew.stderr));
+
+    // (D) Stdlib-induced implicit HKT
+    let envSt = baseEnv(pathJoin(tmp, "c_std"), Nil);
+    let outSt = pathJoin(tmp, "o_std" + exeExt);
+    let cmdSt = ["build", "--release", "--runtime", rt, "-o", outSt];
+    let stdSrc1 =
+      "use std.control.Foldable\nuse up_std.lib.{Pick, run}\npub data Foo a { x: a }\n"
+      + "instance Foldable Foo {\n    def foldl(fa, init, step) = step(init, fa.x)\n}\n"
+      + "instance Pick (Foo Int) {\n    def get(k) = Foo { x: k + 1 }\n}\n"
+      + "def main(): Void = printLn(if (run()) \"true\" else \"false\")\n";
+    let stdSrc2 = stdSrc1 + "pub data Bar a { y: a }\ninstance Pick (Bar Int) {\n    def get(k) = Bar { y: k }\n}\n";
+    let stdMain = pathJoin(pathJoin(appStd, "src"), "main.sdr");
+    writeFileOrFail(stdMain, stdSrc1);
+    let _ = runOk("8d_0", sidra, cmdSt, Some(appStd), envSt);
+    assertEqCmdSubst("8d_out", "true", runOk("8d_run", outSt, Nil, Some(appStd), InheritEnv).stdout);
+    writeFileOrFail(stdMain, stdSrc2);
+    let pstw = runTimeout("8d_w", sidra, cmdSt, Some(appStd), envSt);
+    let pstc = runTimeout("8d_c", sidra, listAppend(cmdSt, ["--no-cache"]), Some(appStd), envSt);
+    assertEqInt("8d_w_rc", 1, pstw.rc);
+    assertEqInt("8d_c_rc", 1, pstc.rc);
+    assertEqExact("8d_diag_eq", firstErrLine(pstc.stderr), firstErrLine(pstw.stderr));
+    assertContains("8d_w_diag", firstErrLine(pstw.stderr), "Ambiguous constraint")
+  })
+
+def assertDiscardedUpstreamHits(label: String, log: String): Void / TestFail = {
+  assertEqInt(label + "_trial", 1, match parseCacheStatInt(log, "trial_pkg_hit") { Some(v) -> v, None -> -1 });
+  assertContains(label + "_prebaked", log, "prebaked_builtin=1");
+  assertContains(label + "_fallback", log, "mod_sig_fallback=1");
+  assertContains(label + "_infer_err", log, "mod_infer_error=1");
+  let (bh, bm) = parsePkgStats(label, log);
+  assertEqInt(label + "_bh", 0, bh);
+  assertEqInt(label + "_bm", 5, bm)
+}
+
+def test_build_cache_codegen_opt_part3_deferred_origin_attribution(): Void =
+  withTempDir("bcc_p3_def", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let nodeOpt = findTool("node");
+    let exeExt = if (isWinHost()) ".exe" else "";
+
+    // (A) Entry forward-ref Gate Token must NOT leak into 5 disk upstream bpkgs
+    let r4Dir = pathJoin(tmp, "entry_deferred");
+    let _ = mkPkg(r4Dir, "up", Nil, Some("pub def run(): Int = 11"), false);
+    let _ = mkPkg(r4Dir, "left", ["up"], Some("use up.lib.run\npub def left(): Int = run()"), false);
+    let _ = mkPkg(r4Dir, "right", ["up"], Some("use up.lib.run\npub def right(): Int = run()"), false);
+    let _ = mkPkg(r4Dir, "joiner", ["left", "right"], Some("use left.lib.left\nuse right.lib.right\npub def join(): Int = left() + right()"), false);
+    let _ = mkPkg(r4Dir, "side", Nil, Some("pub def side(): Int = 1"), false);
+    let r4App = mkPkg(r4Dir, "app", ["joiner", "side"], None, true);
+    let r4Main = pathJoin(pathJoin(r4App, "src"), "main.sdr");
+
+    let r4Prefix =
+      "use std.str.intToStr\nuse joiner.lib.join\nuse side.lib.side\n"
+      + "pub concept Gate a { def allow(x: a): Bool }\n"
+      + "pub data Token { Ready }\n"
+      + "instance Gate Token { def allow(_) = true }\n";
+    let r4First = "def first() = allow(later())\n";
+    let r4Later = "def later() = Ready\n";
+    let r4End = "def main(): Void = printLn(if (first()) intToStr(join() + side()) else \"bad\")\n";
+
+    let layouts: List (String, String) = [
+      ("forward", r4First + r4Later),
+      ("ordered", r4Later + r4First),
+      ("typed", r4First + strReplaceAll(r4Later, "later()", "later(): Token")),
+    ];
+    for (layout, order) in layouts {
+      for tgt in ["native", "js", "wasm-gc"] {
+        let ext = if (tgt == "native") exeExt else if (tgt == "js") ".mjs" else ".wasm";
+        for jobs in ["1", "6"] {
+          let cdir = pathJoin(tmp, "c_r4_" + layout + "_" + tgt + "_" + jobs);
+          let outp = pathJoin(r4App, "o_" + layout + "_" + tgt + "_" + jobs + ext);
+          let env = statsEnv(cdir, [("SIDRA_JOBS", jobs)]);
+          let cmd = ["build", "--release", "--runtime", rt, "--target", tgt, "-o", outp];
+          let orig = r4Prefix + order + r4End;
+          let stages: List (String, String, Int, Int) = [
+            ("seed", orig, 0, 5),
+            ("hit", orig, 5, 0),
+            ("edit", strReplaceAll(orig, "{ Ready }", "{ Ready, Spare }"), 5, 0),
+            ("back", orig, 5, 0),
+          ];
+          for (stage, src, expH, expM) in stages {
+            writeFileOrFail(r4Main, src);
+            rmFileQuiet(outp);
+            let p = runOk("9a_" + layout + "_" + stage, sidra, cmd, Some(r4App), env);
+            match runOutByTarget("9a_run", tgt, outp, r4App, nodeOpt) {
+              Some(v) -> assertEqExact("9a_val", "23", v),
+              None -> (),
+            };
+            let (bh, bm) = parsePkgStats("9a_" + stage, p.stderr);
+            assertEqInt("9a_bh_" + stage, expH, bh);
+            assertEqInt("9a_bm_" + stage, expM, bm);
+            assertContains("9a_prebaked_" + stage, p.stderr, "prebaked_builtin=1")
+          };
+          let bpkgs = collectFilesWithSuffix(cdir, ".sdrbuild");
+          let diskBpkgs: Cell (List String) = cell Nil;
+          for bp in bpkgs {
+            if (strStartsWith(pathBasename(bp), "bpkg_")) {
+              diskBpkgs <- Cons(bp, @diskBpkgs);
+              let bs = match readFileBytes(bp) { Ok(b) -> b, Err(e) -> failTest(e) };
+              assertTrue("9a_no_leak_" + bp, !bytesContainsStr(bs, "Gate") && !bytesContainsStr(bs, "Token"), "Gate/Token leaked into " + bp)
+            }
+          };
+          assertEqInt("9a_bpkg_count", 5, listLenStr(@diskBpkgs))
+        }
+      }
+    };
+
+    // (B) Genuine upstream deferred constraint records & propagates
+    let upDir = pathJoin(tmp, "upstream_deferred");
+    let _ = mkPkg(
+      upDir,
+      "up",
+      Nil,
+      Some(
+        "pub concept UpGate a { def uallow(x: a): Bool }\n"
+        + "pub data UpToken { UReady }\n"
+        + "pub def ufirst(): Bool = uallow(ulater())\n"
+        + "pub def ulater(): UpToken = UReady\n"
+        + "pub def run(): Int = if (ufirst()) 11 else 0"
+      ),
+      false
+    );
+    let _ = mkPkg(upDir, "left", ["up"], Some("use up.lib.run\npub def left(): Int = run()"), false);
+    let _ = mkPkg(upDir, "right", ["up"], Some("use up.lib.run\npub def right(): Int = run()"), false);
+    let _ = mkPkg(upDir, "joiner", ["left", "right"], Some("use left.lib.left\nuse right.lib.right\npub def join(): Int = left() + right()"), false);
+    let _ = mkPkg(upDir, "side", Nil, Some("pub def side(): Int = 1"), false);
+    let upApp = mkPkg(upDir, "app", ["up", "joiner", "side"], None, true);
+    let upMain = pathJoin(pathJoin(upApp, "src"), "main.sdr");
+
+    let upAppBase =
+      "use std.str.intToStr\nuse up.lib.{UpGate, UpToken}\nuse joiner.lib.join\nuse side.lib.side\n"
+      + "pub concept AppGate a { def aallow(x: a): Bool }\n"
+      + "pub data AppToken { AReady }\n"
+      + "instance AppGate AppToken { def aallow(_) = true }\n"
+      + "def afirst() = aallow(alater())\n"
+      + "def alater() = AReady\n"
+      + "def main(): Void = printLn(if (afirst()) intToStr(join() + side()) else \"bad\")\n";
+    let upInst = "instance UpGate UpToken { def uallow(_) = true }\n";
+    let upPrereqInst = "pub concept SubGate a { def subOk(x: a): Bool }\ninstance (SubGate a) => UpGate a { def uallow(x) = subOk(x) }\n";
+    let upSubInst = "instance SubGate UpToken { def subOk(_) = true }\n";
+
+    for tgt in ["native", "js", "wasm-gc"] {
+      let ext = if (tgt == "native") exeExt else if (tgt == "js") ".mjs" else ".wasm";
+      for jobs in ["1", "6"] {
+        let cdir = pathJoin(tmp, "c_updef_" + tgt + "_" + jobs);
+        let outp = pathJoin(upApp, "o_updef_" + tgt + "_" + jobs + ext);
+        let env = statsEnv(cdir, [("SIDRA_JOBS", jobs)]);
+        let cmd = ["build", "--release", "--runtime", rt, "--target", tgt, "-o", outp];
+
+        writeFileOrFail(upMain, upAppBase + upInst);
+        rmFileQuiet(outp);
+        let p0 = runOk("9b_seed", sidra, cmd, Some(upApp), env);
+        let (h0, m0) = parsePkgStats("9b_seed", p0.stderr);
+        assertEqInt("9b_h0", 0, h0);
+        assertEqInt("9b_m0", 5, m0);
+        assertContains("9b_p0", p0.stderr, "prebaked_builtin=1");
+        match runOutByTarget("9b_r0", tgt, outp, upApp, nodeOpt) {
+          Some(v) -> assertEqExact("9b_v0", "23", v),
+          None -> (),
+        };
+
+        rmFileQuiet(outp);
+        let p1 = runOk("9b_hit", sidra, cmd, Some(upApp), env);
+        let (h1, m1) = parsePkgStats("9b_hit", p1.stderr);
+        assertEqInt("9b_h1", 5, h1);
+        assertEqInt("9b_m1", 0, m1);
+        assertContains("9b_p1", p1.stderr, "prebaked_builtin=1");
+
+        writeFileOrFail(upMain, strReplaceAll(upAppBase, "{ AReady }", "{ AReady, ASpare }") + upInst);
+        rmFileQuiet(outp);
+        let pUnrel = runOk("9b_unrel", sidra, cmd, Some(upApp), env);
+        let (hu, mu) = parsePkgStats("9b_unrel", pUnrel.stderr);
+        assertEqInt("9b_hu", 5, hu);
+        assertEqInt("9b_mu", 0, mu);
+        assertContains("9b_pu", pUnrel.stderr, "prebaked_builtin=1");
+
+        writeFileOrFail(upMain, upAppBase);
+        rmFileQuiet(outp);
+        let prw = runTimeout("9b_rmw", sidra, cmd, Some(upApp), env);
+        rmFileQuiet(outp);
+        let prc = runTimeout("9b_rmc", sidra, listAppend(cmd, ["--no-cache"]), Some(upApp), env);
+        assertTrue("9b_rm_fail", prw.rc != 0 && prc.rc != 0, "removing UpGate UpToken must fail");
+        assertDiscardedUpstreamHits("9b_rm", prw.stderr);
+        assertContains("9b_rm_diag", firstErrLine(prw.stderr), "No instance of 'up.lib.UpGate' for (up.lib.UpToken)");
+        assertEqExact("9b_rm_eq", firstErrLine(prc.stderr), firstErrLine(prw.stderr));
+
+        writeFileOrFail(upMain, upAppBase + upInst);
+        rmFileQuiet(outp);
+        let pRest = runOk("9b_rest", sidra, cmd, Some(upApp), env);
+        let (hr, mr) = parsePkgStats("9b_rest", pRest.stderr);
+        assertEqInt("9b_hr", 5, hr);
+        assertEqInt("9b_mr", 0, mr);
+        assertContains("9b_pr", pRest.stderr, "prebaked_builtin=1");
+
+        writeFileOrFail(upMain, upAppBase + upPrereqInst + upSubInst);
+        rmFileQuiet(outp);
+        let pPre = runOk("9b_pre", sidra, cmd, Some(upApp), env);
+        let (hp, mp) = parsePkgStats("9b_pre", pPre.stderr);
+        assertEqInt("9b_hp", 1, hp);
+        assertEqInt("9b_mp", 4, mp);
+        assertContains("9b_pp", pPre.stderr, "prebaked_builtin=1");
+
+        writeFileOrFail(upMain, upAppBase + upPrereqInst);
+        rmFileQuiet(outp);
+        let psw = runTimeout("9b_subw", sidra, cmd, Some(upApp), env);
+        rmFileQuiet(outp);
+        let psc = runTimeout("9b_subc", sidra, listAppend(cmd, ["--no-cache"]), Some(upApp), env);
+        assertTrue("9b_sub_fail", psw.rc != 0 && psc.rc != 0, "removing SubGate UpToken must fail");
+        assertDiscardedUpstreamHits("9b_sub", psw.stderr);
+        assertContains("9b_sub_diag", firstErrLine(psw.stderr), "No instance of 'SubGate' for (up.lib.UpToken)");
+        assertEqExact("9b_sub_eq", firstErrLine(psc.stderr), firstErrLine(psw.stderr))
+      }
+    }
+  })
+
+// ==============================================================================
+// PART 4
+// ==============================================================================
+
+def test_build_cache_codegen_opt_part4_incremental_and_bin_invariants(): Void =
+  withTempDir("bcc_p4_py", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let pyBin = resolvePython();
+    let exeExt = if (isWinHost()) ".exe" else "";
+    if (hostOs() == "macos") {
+      let _ = runOk("p4_inc_bundle", pyBin, ["tests/incremental_bundle.py", sidra, rt, tmp], None, InheritEnv)
+    };
+    let _ = runOk("p4_inc_cap", pyBin, ["tests/incremental_capture.py", sidra, tmp], None, InheritEnv);
+    let _ = runOk("p4_bin_inv", pyBin, ["tests/cache_bin_invariants.py", sidra, rt, tmp, exeExt], None, InheritEnv)
+  })
+
+def test_build_cache_codegen_opt_part4_fwd_cap_pass7(): Void =
+  withTempDir("bcc_p4_fwdcap", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let defG = "def gCount: Cell Int = cell 0\n";
+    let defHelper = "def bumpGlobal(x: Int): Int = { gCount <- @gCount + x; @gCount }\n";
+    let defCaller = "pub def emitStep(f: Int -> Int): Int = bumpGlobal(f(1))\n";
+    let defWrap = "pub def wrapA(n: Int): Int = emitStep(x -> x + n)\npub def wrapB(n: Int): Int = emitStep(x -> x * n)\n";
+
+    for (variant, swapOrder) in [("fwd", false), ("rev", true)] {
+      let proj = pathJoin(tmp, "fwd_cap_" + variant);
+      let srcDir = pathJoin(proj, "src");
+      mkdirOrFail(srcDir);
+      writeFileOrFail(pathJoin(proj, "sidra.toml"), "name = \"fwdcap\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      let coreSrc = if (swapOrder) defG + defHelper + defCaller + defWrap
+        else defG + defCaller + defWrap + defHelper;
+      writeFileOrFail(pathJoin(srcDir, "core_mod.sdr"), coreSrc);
+      writeFileOrFail(pathJoin(srcDir, "mid_mod.sdr"), "use core_mod.{wrapA, wrapB}\npub def runBoth(k: Int): Int = wrapA(k) + wrapB(k)\n");
+      writeFileOrFail(pathJoin(srcDir, "main.sdr"), "use std.str.intToStr\nuse mid_mod.runBoth\ndef main(): Void = printLn(intToStr(runBoth(5)))\n");
+
+      for jobs in ["1", "4"] {
+        let cdir = pathJoin(tmp, "fwd_cap_cache_" + variant + "_" + jobs);
+        let ll1 = pathJoin(tmp, "fwd_cap_" + variant + "_" + jobs + "_1.ll");
+        let ll2 = pathJoin(tmp, "fwd_cap_" + variant + "_" + jobs + "_2.ll");
+        let bin = exePath(tmp, "fwd_cap_" + variant + "_" + jobs);
+        let env = statsEnv(cdir, [("SIDRA_JOBS", jobs)]);
+
+        let _ = runOk("p4_fwd_cold_" + variant + "_" + jobs, sidra, ["build", "-e", "-o", ll1], Some(proj), env);
+        let r2 = runOk("p4_fwd_warm_" + variant + "_" + jobs, sidra, ["build", "-e", "-o", ll2], Some(proj), env);
+        assertNotContains("p4_fwd_no_fallback", r2.stderr, "mod_sig_fallback=1");
+        let (mh, mm) = parseModStats("p4_fwd_warm", r2.stderr);
+        assertTrue("p4_fwd_mod_hit", mh >= 2 && mm == 0, r2.stderr);
+
+        let rb = runOk("p4_fwd_nat_" + variant + "_" + jobs, sidra, ["build", "--runtime", rt, "-o", bin], Some(proj), env);
+        assertNotContains("p4_fwd_nat_no_fb", rb.stderr, "mod_sig_fallback=1");
+        assertEqCmdSubst("p4_fwd_out", "17", runOk("p4_fwd_run", bin, Nil, Some(proj), InheritEnv).stdout)
+      }
+    }
+  })
+
+def test_build_cache_codegen_opt_part4_cache_bin_codec(): Void =
+  withTempDir("bcc_p4_codec", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+    let codecSrc = pathJoin(tmp, "cache_bin_codec.sdr");
+    let codecBin = exePath(tmp, "cache_bin_codec");
+    let codecRt = pathJoin(tmp, "codec_rt");
+    copyFilePlain("tests/cache_bin_codec.sdr", codecSrc);
+    mkdirOrFail(codecRt);
+    let _ = runOk(
+      "p4_codec_build",
+      sidra,
+      ["--dev", "--contracts=check", "--src-root", "src", "--pkg", "parsec=" + parsecSrc, "--runtime", rt, "-o", codecBin, codecSrc],
+      None,
+      InheritEnv
+    );
+    let _ = runOk("p4_codec_run", codecBin, [codecRt], None, InheritEnv)
+  })

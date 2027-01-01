@@ -1,0 +1,563 @@
+// Migrated from tests/pco_l34_soundness.sh (Wave 5F).
+// Proof-Carrying Optimization (PCO) Layer 3-4 soundness, IR optimization, backend parity,
+// incremental CGU cache invalidation, `--equiv`, and cold Z3 body-only negative mutants.
+
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.result.{Ok, Err}
+use std.str.{intToStr, strContains, strSplitChar, strStartsWith}
+use sys.fs.{mkdirAll}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsInt}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath,
+  skipVerify, withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
+  verifyLlvmIrOrFail, requireLlvmFnOneOf, fnHeaderLine, countIrCallsOneOf, findSubstr, stripCr,
+  parseStatsLastWinsAfterTag,
+  assertEqInt, assertEqCmdSubst, assertTrue, assertContains, assertNotContains,
+}
+
+def statsLookupUniqueAcc(kvs: List (String, Int), key: String, found: Option Int): Result Int String =
+  match kvs {
+    Nil -> match found {
+      Some(v) -> Ok(v),
+      None -> Err("missing stats key '" + key + "'"),
+    },
+    Cons((k, v), rest) ->
+      if (k == key) match found {
+        Some(_) -> Err("duplicate stats key '" + key + "'"),
+        None -> statsLookupUniqueAcc(rest, key, Some(v)),
+      } else statsLookupUniqueAcc(rest, key, found),
+  }
+
+def assertStatGe(label: String, kvs: List (String, Int), key: String, minVal: Int, stderr: String): Void / TestFail =
+  match statsLookupUniqueAcc(kvs, key, None) {
+    Err(e) -> failTest(label + ": " + e + " in:\n" + stderr),
+    Ok(v) -> assertTrue(label, v >= minVal, f"expected {key} >= {minVal}, got {v} in:\n{stderr}"),
+  }
+
+def pcoEnv(cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(Cons(("SIDRA_CACHE_DIR", cacheDir), extra))
+
+def expectNonzeroStderr(
+  sidra: String,
+  rt: String,
+  cacheDir: String,
+  tmp: String,
+  name: String,
+  src: String,
+  mode: String,
+  wantSubstr: String
+): Void / TestFail = {
+  let bin = exePath(tmp, name + "_fail");
+  let _ = runOkStdout(
+    "build_" + name,
+    sidra,
+    ["build", "--no-project", "--no-cache", "-O2", "--contracts=" + mode, "--runtime", rt, "-o", bin, src],
+    None,
+    pcoEnv(cacheDir, Nil)
+  );
+  let r = runCmdMerged(bin, Nil, None, OverrideEnv(Nil));
+  assertTrue(
+    name + "_rc",
+    r.rc != 0,
+    "expected non-zero exit under --contracts=" + mode + ", got rc=0 out='" + r.output + "'"
+  );
+  assertContains(name + "_stderr", r.output, wantSubstr)
+}
+
+def extractCoreFn(core: String, fnName: String): String / TestFail = {
+  let needle = "(fun \"" + fnName + "\" ";
+  let idx = findSubstr(core, needle);
+  if (idx < 0) failTest("missing (fun \"" + fnName + "\" in Core IR dump");
+  let rest = strSlice(core, idx + strLen(needle), strLen(core));
+  let nextIdx = findSubstr(rest, "\n  (fun ");
+  let nextIdx0 = findSubstr(rest, "\n(fun ");
+  let endRel = if (nextIdx >= 0 && (nextIdx0 < 0 || nextIdx < nextIdx0)) nextIdx
+    else if (nextIdx0 >= 0) nextIdx0
+    else strLen(rest);
+  needle + strSlice(rest, 0, endRel)
+}
+
+def verifyJsonBool(jsonText: String, key: String): Option Bool = match parseJson(jsonText) {
+  Ok(v) -> match jsonObjGet(v, key) { Some(bv) -> jsonAsBool(bv), None -> None },
+  Err(_) -> None,
+}
+
+def verifyJsonInt(jsonText: String, key: String): Option Int = match parseJson(jsonText) {
+  Ok(v) -> match jsonObjGet(v, key) { Some(iv) -> jsonAsInt(iv), None -> None },
+  Err(_) -> None,
+}
+
+def isWordByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def replaceOnce(hay: String, needle: String, repl: String): String / TestFail = {
+  let pos = findSubstr(hay, needle);
+  if (pos < 0) failTest("mutant needle not found: " + needle);
+  strSlice(hay, 0, pos) + repl + strSlice(hay, pos + strLen(needle), strLen(hay))
+}
+
+def findNextDeclStart(src: String, fromIdx: Int): Int = {
+  let n = strLen(src);
+  let lineStart = cell fromIdx;
+  let found = cell -1;
+  for (i = fromIdx) {
+    if (i <= n && @found < 0) {
+      if (i == n || strByteAt(src, i) == 10) {
+        let ls = @lineStart;
+        if (ls > fromIdx) {
+          let line = strSlice(src, ls, i);
+          let t = for (k = 0) {
+            if (k < strLen(line) && (strByteAt(line, k) == 32 || strByteAt(line, k) == 9)) continue(k + 1) else k
+          };
+          let trimmed = strSlice(line, t, strLen(line));
+          if (strStartsWith(trimmed, "pub verified def ")
+            || strStartsWith(trimmed, "pub def ")
+            || strStartsWith(trimmed, "pub data ")
+            || strStartsWith(trimmed, "// ====")) {
+            found <- ls
+          }
+        };
+        lineStart <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  if (@found >= 0) @found else n
+}
+
+def mutateKernelBody(src: String, fnName: String, needle: String, repl: String): String / TestFail = {
+  let marker = "pub verified def " + fnName;
+  let n = strLen(src);
+  let lineStart = cell 0;
+  let fnStart = cell -1;
+  for (i = 0) {
+    if (i <= n && @fnStart < 0) {
+      if (i == n || strByteAt(src, i) == 10) {
+        let ls = @lineStart;
+        let line = strSlice(src, ls, i);
+        if (strStartsWith(line, marker)) {
+          let afterIdx = strLen(marker);
+          if (afterIdx >= strLen(line) || !isWordByte(strByteAt(line, afterIdx))) {
+            fnStart <- ls
+          }
+        };
+        lineStart <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  let start = @fnStart;
+  if (start < 0) failTest("function " + fnName + " not found in kernel.sdr");
+  let end = findNextDeclStart(src, start + strLen(marker));
+  let fnText = strSlice(src, start, end);
+  // Find body `=` separator (`\n=\s` or `\n\s+=\s`)
+  let m = strLen(fnText);
+  let eqPos = for (j = 0) {
+    if (j >= m) failTest("body separator not found in " + fnName)
+    else if (strByteAt(fnText, j) == 10) {
+      let k = for (p = j + 1) {
+        if (p < m && (strByteAt(fnText, p) == 32 || strByteAt(fnText, p) == 9)) continue(p + 1) else p
+      };
+      if (k + 2 <= m && strByteAt(fnText, k) == 61 && (strByteAt(fnText, k + 1) == 32 || strByteAt(fnText, k + 1) == 9 || strByteAt(fnText, k + 1) == 10)) j
+      else continue(j + 1)
+    } else continue(j + 1)
+  };
+  let bodyStart = start + eqPos;
+  let bodyText = strSlice(src, bodyStart, end);
+  let newBody = replaceOnce(bodyText, needle, repl);
+  strSlice(src, 0, bodyStart) + newBody + strSlice(src, end, n)
+}
+
+def l3AttrsSrc(): String =
+  "use std.str.intToStr\n"
+  + "use std.vec.{Vec, vecNew, vecPush, vecLen}\n\n"
+  + "extern \"labs\" def extLabs(x: Int): Int\n\n"
+  + "def opaqueVal(x: Int): Int = {\n"
+  + "    let c = cell x;\n"
+  + "    for (i = 0) { if (i < 1) { c <- @c + 0; continue(i + 1) } };\n"
+  + "    @c\n}\n\n"
+  + "pub verified def clampNonNeg(x: Int): Int\n    ensures r -> r >= 0\n= {\n"
+  + "    let a = if (x < 0) 0 else x;\n"
+  + "    let b = if (a > 1000000) 1000000 else a;\n"
+  + "    let c = if (b < 0) 0 else b;\n"
+  + "    if (c > 500000) 500000 else c\n}\n\n"
+  + "pub verified def clampPos(x: Int): Int\n    ensures r -> r >= 1\n= {\n"
+  + "    let a = if (x < 1) 1 else x;\n"
+  + "    let b = if (a > 1000000) 1000000 else a;\n"
+  + "    let c = if (b < 1) 1 else b;\n"
+  + "    if (c > 500000) 500000 else c\n}\n\n"
+  + "pub verified def normDivTotal(x: Int, y: Int): Int = {\n"
+  + "    let d = if (y <= 0) 1 else y;\n"
+  + "    let a = if (x < 0) 0 else x;\n"
+  + "    let q = a / d; let r = a % d;\n"
+  + "    let t1 = if (q < 0) 0 else q; let t2 = if (r < 0) 0 else r;\n"
+  + "    t1 + t2\n}\n\n"
+  + "pub verified def crossFnSafeDiv(x: Int, y: Int): Int = {\n"
+  + "    let d = clampPos(y); let a = if (x < 0) 0 else x;\n"
+  + "    let q = a / d; let r = a % d;\n"
+  + "    q * 2 + r\n}\n\n"
+  + "pub verified def condSafeDiv(x: Int, d: Int): Int\n    requires x >= 0 && d >= 1\n= {\n"
+  + "    let q = x / d; let r = x % d;\n"
+  + "    let s1 = q + r; let s2 = s1 * 3; let s3 = s2 - r;\n"
+  + "    let s4 = s3 + q; let s5 = s4 ^ 7;\n"
+  + "    s5 + s1\n}\n\n"
+  + "pub verified def recCountdown(n: Int): Int = if (n <= 0) 0 else 1 + recCountdown(n - 1)\n"
+  + "pub verified def mutRecA(n: Int): Int = if (n <= 0) 0 else mutRecB(n - 1) + 1\n"
+  + "pub verified def mutRecB(n: Int): Int = if (n <= 0) 0 else mutRecA(n - 1) + 2\n"
+  + "pub verified def loopAccum(n: Int): Int = for (i = 0, acc = 0) { if (i < n) continue(i + 1, acc + i) else acc }\n"
+  + "pub verified def mayPanicFn(x: Int): Int = if (x == -999999) panic(\"triggered\") else x + 1\n"
+  + "pub verified def unprovenDivFn(x: Int, y: Int): Int = { let q = x / y; let r = x % y; q + r }\n"
+  + "pub verified def cellWriteFn(c: Cell Int, x: Int): Int = { c <- @c + x; @c }\n"
+  + "pub verified def vecWriteFn(v: Vec Int, x: Int): Int = { vecPush(v, x); vecLen(v) }\n"
+  + "pub verified def assumeDivFn(x: Int, y: Int): Int = { assume(y >= 1); let q = x / y; let r = x % y; q + r }\n"
+  + "pub verified def externDivFn(x: Int): Int = { let a = extLabs(x); let d = if (a < 1) 1 else a; a / d }\n"
+  + "pub verified def bitNotDivFn(x: Int, d: Int): Int = ~(x / d)\n"
+  + "pub verified def bitNotRemFn(x: Int, d: Int): Int = ~(x % d)\n"
+  + "pub verified def boolNotDivFn(x: Int, d: Int): Bool = !(x / d == 0)\n"
+  + "pub verified def tupleDivFn(x: Int, d: Int): (Int, Int) = (x / d, 1)\n"
+  + "pub verified def bitNotCondCalleeFn(x: Int, d: Int): Int = ~(condSafeDiv(x, d))\n\n"
+  + "def hotLoopCaller(n: Int, a: Int, b: Int): Int =\n"
+  + "    for (i = 0, acc = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let v1 = normDivTotal(a, b);\n"
+  + "            let ca = clampNonNeg(a);\n"
+  + "            let cb = clampPos(b);\n"
+  + "            let v2 = condSafeDiv(ca, cb);\n"
+  + "            continue(i + 1, acc + v1 + v2)\n"
+  + "        } else acc\n    }\n\n"
+  + "def cseAndDceCaller(a: Int, b: Int, sink: Cell Int): Int = {\n"
+  + "    let _dead1 = normDivTotal(a, b);\n"
+  + "    let _dead2 = crossFnSafeDiv(a, b);\n"
+  + "    let x1 = normDivTotal(a, b);\n"
+  + "    let _w = cellWriteFn(sink, 1);\n"
+  + "    let x2 = normDivTotal(a, b);\n"
+  + "    x1 + x2 + @sink\n}\n\n"
+  + "def main(): Void = {\n"
+  + "    let a = opaqueVal(100); let b = opaqueVal(7); let n = opaqueVal(5);\n"
+  + "    let sink = cell 0; let v = vecNew();\n"
+  + "    let (r16, _) = tupleDivFn(a, b);\n"
+  + "    printLn(\n"
+  + "        intToStr(normDivTotal(a, b)) + \",\" + intToStr(crossFnSafeDiv(a, b))\n"
+  + "        + \",\" + intToStr(hotLoopCaller(n, a, b)) + \",\" + intToStr(cseAndDceCaller(a, b, sink))\n"
+  + "        + \",\" + intToStr(recCountdown(opaqueVal(4))) + \",\" + intToStr(mutRecA(opaqueVal(4)))\n"
+  + "        + \",\" + intToStr(loopAccum(opaqueVal(5))) + \",\" + intToStr(mayPanicFn(a))\n"
+  + "        + \",\" + intToStr(unprovenDivFn(a, b)) + \",\" + intToStr(vecWriteFn(v, 99))\n"
+  + "        + \",\" + intToStr(assumeDivFn(a, b)) + \",\" + intToStr(externDivFn(a))\n"
+  + "        + \",\" + intToStr(bitNotDivFn(a, b)) + \",\" + intToStr(bitNotRemFn(a, b))\n"
+  + "        + \",\" + intToStr(if (boolNotDivFn(a, b)) 1 else 0) + \",\" + intToStr(r16)\n"
+  + "        + \",\" + intToStr(bitNotCondCalleeFn(a, b))\n    )\n}\n"
+
+def l4PeSrc(): String =
+  "use std.option.{Option, Some, None}\n"
+  + "use std.str.{intToStr, boolToStr}\n\n"
+  + "def opaqueInt(x: Int): Int = {\n    let c = cell x;\n    for (i = 0) { if (i < 1) { c <- @c + 0; continue(i + 1) } };\n    @c\n}\n\n"
+  + "def opaqueFloat(x: Float): Float = {\n    let c = cell x;\n    for (i = 0) { if (i < 1) { c <- @c + 0.0; continue(i + 1) } };\n    @c\n}\n\n"
+  + "pub verified def clampRange(x: Int, lo: Int, hi: Int): Int\n    requires lo <= hi\n    ensures r -> r >= lo && r <= hi\n= if (x < lo) lo else if (x > hi) hi else x\n\n"
+  + "pub verified def normDivPe(x: Int, y: Int): Int = {\n    let d = if (y <= 0) 1 else y;\n    let a = if (x < 0) 0 else x;\n    a / d + a % d\n}\n\n"
+  + "pub verified def condDivPe(x: Int, d: Int): Int\n    requires x >= 0 && d >= 1\n= x / d + x % d\n\n"
+  + "pub verified def addWrap32(a: Int32, b: Int32): Int32 = a + b\n"
+  + "pub verified def shiftMask64(a: Int, amt: Int): Int = a << amt\n"
+  + "pub verified def boolXorPe(a: Bool, b: Bool): Bool = (a && !b) || (!a && b)\n"
+  + "pub verified def makeOptPe(x: Int): Option Int = if (x > 0) Some(x * 2) else None\n"
+  + "pub verified def unwrapOptPe(o: Option Int, fallback: Int): Int = match o { Some(v) -> v + 1, None -> fallback }\n"
+  + "pub verified def floatSelfEq(x: Float): Bool = x == x\n"
+  + "pub verified def floatNeg(x: Float): Float = -x\n"
+  + "pub verified def floatAdd(x: Float, y: Float): Float = x + y\n"
+  + "pub verified def recSumPe(n: Int): Int = if (n <= 0) 0 else n + recSumPe(n - 1)\n\n"
+  + "def shadowCaller(): Int = {\n"
+  + "    let k = 10;\n"
+  + "    let a = normDivPe(k, 3);\n"
+  + "    let b = { let k = opaqueInt(99); normDivPe(k, 3) };\n"
+  + "    let c = normDivPe(k, 3);\n"
+  + "    a * 1000 + b * 10 + c\n}\n\n"
+  + "def peFoldShowcase(): Int = {\n"
+  + "    let v1 = clampRange(-5, 0, 10);\n"
+  + "    let v2 = clampRange(42, 0, 10);\n"
+  + "    let v3 = normDivPe(100, 7);\n"
+  + "    let v4 = condDivPe(100, 7);\n"
+  + "    let v5 = i32ToInt(addWrap32(2147483647i32, 1i32));\n"
+  + "    let v6 = shiftMask64(1, 65);\n"
+  + "    let v7 = if (boolXorPe(true, false)) 1 else 0;\n"
+  + "    let opt = makeOptPe(20);\n"
+  + "    let v8 = unwrapOptPe(opt, 0);\n"
+  + "    let v9 = unwrapOptPe(None, 7);\n"
+  + "    v1 + v2 + v3 + v4 + (if (v5 == -2147483648) 1 else 0) + v6 + v7 + v8 + v9\n}\n\n"
+  + "def main(): Void = {\n"
+  + "    let s1 = peFoldShowcase(); let s2 = shadowCaller();\n"
+  + "    let nanVal = opaqueFloat(0.0) / opaqueFloat(0.0);\n"
+  + "    let f1 = floatSelfEq(nanVal);\n"
+  + "    let nzBits = floatToBits64(floatNeg(opaqueFloat(0.0)));\n"
+  + "    let f2 = floatAdd(1.5, 2.5);\n"
+  + "    let rRec = recSumPe(5);\n"
+  + "    printLn(intToStr(s1) + \",\" + intToStr(s2) + \",\" + boolToStr(f1) + \",\" + intToStr(nzBits) + \",\" + boolToStr(f2 == 4.0) + \",\" + intToStr(rRec))\n}\n"
+
+def test_pco_l34_soundness(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("pco_l34", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+
+    // -----------------------------------------------------------------------
+    // 1. Layer 3 LLVM Attributes + LICM/CSE/DCE + Fail-Closed Negative Controls
+    // -----------------------------------------------------------------------
+    let l3Src = pathJoin(tmp, "pco_l3_attrs.sdr");
+    let l3Ll = pathJoin(tmp, "pco_l3_attrs.ll");
+    let l3Core = pathJoin(tmp, "pco_l3_attrs.core");
+    writeFileOrFail(l3Src, l3AttrsSrc());
+    let rL3 = runCmd(sidra, ["-O2", "-e", "--dump-core", l3Core, "-o", l3Ll, l3Src], None, pcoEnv(cacheDir, [("SIDRA_LICM_STATS", "1")]));
+    assertEqInt("l3_emit_rc", 0, rL3.rc);
+    verifyLlvmIrOrFail(l3Ll);
+    let ir = readFileOrFail(l3Ll);
+
+    for posFn in ["clampNonNeg", "clampPos", "normDivTotal", "crossFnSafeDiv"] {
+      let hdr = fnHeaderLine(requireLlvmFnOneOf(ir, [posFn, "__sdr_fn_" + posFn]));
+      assertTrue(
+        "pos_attrs_" + posFn,
+        strContains(hdr, "willreturn") && strContains(hdr, "memory(none)") && strContains(hdr, "nosync") && strContains(hdr, "nofree"),
+        hdr
+      )
+    };
+    for divFn in ["normDivTotal", "crossFnSafeDiv"] {
+      let body = requireLlvmFnOneOf(ir, [divFn, "__sdr_fn_" + divFn]);
+      assertNotContains("no_div_zero_" + divFn, body, "sdr_div_zero_fail")
+    };
+    let condHdr = fnHeaderLine(requireLlvmFnOneOf(ir, ["condSafeDiv", "__sdr_fn_condSafeDiv"]));
+    assertNotContains("cond_no_willreturn", condHdr, "willreturn");
+    assertNotContains("cond_no_memnone", condHdr, "memory(none)");
+    let hotBody = requireLlvmFnOneOf(ir, ["hotLoopCaller", "__sdr_fn_hotLoopCaller"]);
+    let foundCallSiteAttrs = cell false;
+    for raw in strSplitChar(stripCrBytes(hotBody), '\n') {
+      if (!@foundCallSiteAttrs && strContains(raw, "call") && (strContains(raw, "@condSafeDiv(") || strContains(raw, "@__sdr_fn_condSafeDiv("))) {
+        if (strContains(raw, "willreturn memory(none) nosync nofree")) foundCallSiteAttrs <- true
+      }
+    };
+    assertTrue("hot_call_site_attrs", @foundCallSiteAttrs, hotBody);
+
+    for noWr in ["recCountdown", "mutRecA", "mutRecB", "loopAccum"] {
+      let hdr = fnHeaderLine(requireLlvmFnOneOf(ir, [noWr, "__sdr_fn_" + noWr]));
+      assertNotContains("no_wr_" + noWr, hdr, "willreturn")
+    };
+    for impureFn in [
+      "mayPanicFn", "unprovenDivFn", "cellWriteFn", "vecWriteFn", "assumeDivFn", "externDivFn",
+      "bitNotDivFn", "bitNotRemFn", "boolNotDivFn", "tupleDivFn", "bitNotCondCalleeFn",
+    ] {
+      let hdr = fnHeaderLine(requireLlvmFnOneOf(ir, [impureFn, "__sdr_fn_" + impureFn]));
+      assertNotContains("impure_no_wr_" + impureFn, hdr, "willreturn");
+      assertNotContains("impure_no_mn_" + impureFn, hdr, "memory(none)")
+    };
+
+    match parseStatsLastWinsAfterTag(rL3.stderr, "[sidra-licm]") {
+      Err(e) -> failTest("missing [sidra-licm] stats (" + e + "): " + rL3.stderr),
+      Ok(kvs) -> {
+        assertStatGe("licm_hoisted_ge1", kvs, "licm_hoisted", 1, rL3.stderr);
+        assertStatGe("cse_elim_ge1", kvs, "cse_eliminated", 1, rL3.stderr);
+        assertStatGe("dce_elim_ge2", kvs, "dce_eliminated", 2, rL3.stderr)
+      },
+    };
+    let cseBody = requireLlvmFnOneOf(ir, ["cseAndDceCaller", "__sdr_fn_cseAndDceCaller"]);
+    assertEqInt("cse_norm_div_1", 1, countIrCallsOneOf(cseBody, ["normDivTotal", "__sdr_fn_normDivTotal"]));
+    assertEqInt("dce_cross_fn_0", 0, countIrCallsOneOf(cseBody, ["crossFnSafeDiv", "__sdr_fn_crossFnSafeDiv"]));
+    assertTrue(
+      "cse_keeps_cell_write",
+      countIrCallsOneOf(cseBody, ["cellWriteFn", "__sdr_fn_cellWriteFn"]) >= 1 || strContains(cseBody, "store i64"),
+      cseBody
+    );
+
+    // Runtime parity: -O0 vs -O2 vs --contracts=check
+    let l3O0 = exePath(tmp, "l3_o0");
+    let l3O2 = exePath(tmp, "l3_o2");
+    let l3Chk = exePath(tmp, "l3_chk");
+    let _ = runOkStdout("b_l3_o0", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, "-o", l3O0, l3Src], None, pcoEnv(cacheDir, Nil));
+    let _ = runOkStdout("b_l3_o2", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", l3O2, l3Src], None, pcoEnv(cacheDir, Nil));
+    let _ = runOkStdout("b_l3_chk", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", l3Chk, l3Src], None, pcoEnv(cacheDir, Nil));
+    let outO0 = stripCr(runOkStdout("r_l3_o0", l3O0, Nil, None, OverrideEnv(Nil)));
+    let outO2 = stripCr(runOkStdout("r_l3_o2", l3O2, Nil, None, OverrideEnv(Nil)));
+    let outChk = stripCr(runOkStdout("r_l3_chk", l3Chk, Nil, None, OverrideEnv(Nil)));
+    assertEqCmdSubst("l3_parity_o0_o2", outO0, outO2);
+    assertEqCmdSubst("l3_parity_o0_chk", outO0, outChk);
+
+    // Fail-closed --contracts=check dead call
+    let chkDead = pathJoin(tmp, "l3_check_dead_call.sdr");
+    let chkDeadLl = pathJoin(tmp, "l3_check_dead_call.ll");
+    writeFileOrFail(chkDead, "pub verified def mustBePositive(x: Int): Int\n    requires x > 0\n= x + 1\ndef main(): Void = { let _unused = mustBePositive(-5); printLn(\"should-not-reach\") }\n");
+    let _ = runOkStdout("emit_chk_dead", sidra, ["-O2", "--contracts=check", "-e", "-o", chkDeadLl, chkDead], None, pcoEnv(cacheDir, Nil));
+    let cdHdr = fnHeaderLine(requireLlvmFnOneOf(readFileOrFail(chkDeadLl), ["mustBePositive", "__sdr_fn_mustBePositive"]));
+    assertNotContains("chk_dead_no_wr", cdHdr, "willreturn");
+    assertNotContains("chk_dead_no_mn", cdHdr, "memory(none)");
+    expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l3_check_dead_call", chkDead, "check", "requires");
+
+    // Dead call to mayPanicFn never DCE'd
+    let deadPanic = pathJoin(tmp, "l3_dead_panic.sdr");
+    writeFileOrFail(deadPanic, "pub verified def abortIfNeg(x: Int): Int = if (x < 0) panic(\"must-trigger-panic\") else x\ndef opaque(x: Int): Int = { let c = cell x; @c }\ndef main(): Void = { let _unused = abortIfNeg(opaque(-1)); printLn(\"should-not-reach\") }\n");
+    expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l3_dead_panic", deadPanic, "erase", "must-trigger-panic");
+
+    // Dead calls to unary/tuple wrapped unproven div/rem
+    for (cname, cretty, cexpr) in [
+      ("bitnot_div", "Int", "~(x / d)"),
+      ("bitnot_rem", "Int", "~(x % d)"),
+      ("boolnot_div", "Bool", "!(x / d == 0)"),
+      ("tuple_div", "(Int, Int)", "(x / d, 1)"),
+    ] {
+      let cfile = pathJoin(tmp, "l3_dead_" + cname + ".sdr");
+      let cll = pathJoin(tmp, "l3_dead_" + cname + ".ll");
+      let ccore = pathJoin(tmp, "l3_dead_" + cname + ".core");
+      writeFileOrFail(
+        cfile,
+        "pub verified def wrappedDiv(x: Int, d: Int): " + cretty + " = " + cexpr + "\n"
+        + "def opaque(x: Int): Int = { let c = cell x; @c }\n"
+        + "def main(): Void = { let _unused = wrappedDiv(opaque(10), opaque(0)); printLn(\"should-not-reach\") }\n"
+      );
+      let _ = runOkStdout("emit_" + cname, sidra, ["-O2", "-e", "--dump-core", ccore, "-o", cll, cfile], None, pcoEnv(cacheDir, Nil));
+      let wdHdr = fnHeaderLine(requireLlvmFnOneOf(readFileOrFail(cll), ["wrappedDiv", "__sdr_fn_wrappedDiv"]));
+      assertNotContains(cname + "_no_wr", wdHdr, "willreturn");
+      assertNotContains(cname + "_no_mn", wdHdr, "memory(none)");
+      let mCore = extractCoreFn(readFileOrFail(ccore), "main");
+      assertTrue(
+        cname + "_retained",
+        strContains(mCore, "(apply-dir \"wrappedDiv\"") || strContains(mCore, "(bin div ") || strContains(mCore, "(bin rem "),
+        mCore
+      );
+      expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l3_dead_" + cname + "_erase", cfile, "erase", "by zero");
+      expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l3_dead_" + cname + "_check", cfile, "check", "by zero")
+    };
+
+    // -----------------------------------------------------------------------
+    // 2. Layer 4 Core IR Verified Partial Evaluation & Strict Isolation
+    // -----------------------------------------------------------------------
+    let l4Src = pathJoin(tmp, "pco_l4_pe.sdr");
+    let l4Ll = pathJoin(tmp, "pco_l4_pe.ll");
+    let l4Core = pathJoin(tmp, "pco_l4_pe.core");
+    writeFileOrFail(l4Src, l4PeSrc());
+    let rL4 = runCmd(sidra, ["-O2", "-e", "--dump-core", l4Core, "-o", l4Ll, l4Src], None, pcoEnv(cacheDir, [("SIDRA_PCO_STATS", "1")]));
+    assertEqInt("l4_emit_rc", 0, rL4.rc);
+    match parseStatsLastWinsAfterTag(rL4.stderr, "[sidra-pco]") {
+      Err(e) -> failTest("missing [sidra-pco] stats (" + e + "): " + rL4.stderr),
+      Ok(kvs) -> assertStatGe("pe_folded_ge8", kvs, "pe_folded", 8, rL4.stderr),
+    };
+    let core4 = readFileOrFail(l4Core);
+    let showCore = extractCoreFn(core4, "peFoldShowcase");
+    for foldedFn in ["clampRange", "normDivPe", "condDivPe", "addWrap32", "shiftMask64", "boolXorPe", "makeOptPe", "unwrapOptPe"] {
+      assertNotContains("pe_folded_" + foldedFn, showCore, "(apply-dir \"" + foldedFn + "\"")
+    };
+    assertTrue("pe_add_wrap32_folded", !strContains(showCore, "(bin add") || strContains(showCore, "-2147483648"), showCore);
+    assertContains("pe_rec_unfolded", core4, "(apply-dir \"recSumPe\"");
+    assertContains("pe_float_div", core4, "divFloat");
+    assertContains("pe_float_eq", core4, "eqFloat");
+    assertContains("pe_float_neg", core4, "negFloat");
+    assertContains("pe_float_add", core4, "addFloat");
+
+    let l4O0 = exePath(tmp, "l4_o0");
+    let l4O2 = exePath(tmp, "l4_o2");
+    let l4Chk = exePath(tmp, "l4_chk");
+    let _ = runOkStdout("b_l4_o0", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, "-o", l4O0, l4Src], None, pcoEnv(cacheDir, Nil));
+    let _ = runOkStdout("b_l4_o2", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", l4O2, l4Src], None, pcoEnv(cacheDir, Nil));
+    let _ = runOkStdout("b_l4_chk", sidra, ["build", "--no-project", "--no-cache", "-O2", "--contracts=check", "--runtime", rt, "-o", l4Chk, l4Src], None, pcoEnv(cacheDir, Nil));
+    let l4Out0 = stripCr(runOkStdout("r_l4_o0", l4O0, Nil, None, OverrideEnv(Nil)));
+    let l4Out2 = stripCr(runOkStdout("r_l4_o2", l4O2, Nil, None, OverrideEnv(Nil)));
+    let l4OutChk = stripCr(runOkStdout("r_l4_chk", l4Chk, Nil, None, OverrideEnv(Nil)));
+    assertEqCmdSubst("l4_parity_o0_o2", l4Out0, l4Out2);
+    assertEqCmdSubst("l4_parity_o0_chk", l4Out0, l4OutChk);
+    assertEqCmdSubst("l4_value", "94,4334,false,-9223372036854775808,true,15", l4Out2);
+
+    let l4DivZ = pathJoin(tmp, "l4_div_zero_fail.sdr");
+    writeFileOrFail(l4DivZ, "use std.str.intToStr\npub verified def condDivZero(x: Int, d: Int): Int\n    requires d >= 1\n= x / d\ndef main(): Void = printLn(intToStr(condDivZero(100, 0)))\n");
+    expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l4_div_zero_erase", l4DivZ, "erase", "by zero");
+    expectNonzeroStderr(sidra, rt, cacheDir, tmp, "l4_div_zero_check", l4DivZ, "check", "requires");
+
+    let l4Min = pathJoin(tmp, "l4_intmin_div_neg1.sdr");
+    writeFileOrFail(l4Min, "use std.str.intToStr\npub verified def divPair(x: Int, y: Int): Int = x / y\ndef main(): Void = { let mn: Int = (-9223372036854775807) - 1; printLn(intToStr(divPair(mn, -1))) }\n");
+    let minO0 = exePath(tmp, "l4_min_o0");
+    let minO2 = exePath(tmp, "l4_min_o2");
+    let _ = runOkStdout("b_l4_min_o0", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, "-o", minO0, l4Min], None, pcoEnv(cacheDir, Nil));
+    let _ = runOkStdout("b_l4_min_o2", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", minO2, l4Min], None, pcoEnv(cacheDir, Nil));
+    assertEqCmdSubst("l4_intmin_div_neg1", stripCr(runOkStdout("r_min0", minO0, Nil, None, OverrideEnv(Nil))), stripCr(runOkStdout("r_min2", minO2, Nil, None, OverrideEnv(Nil))));
+
+    // -----------------------------------------------------------------------
+    // 3. Multi-CGU Incremental Cache Invalidation & SIDRA_JOBS=1 vs 4
+    // -----------------------------------------------------------------------
+    let projDir = pathJoin(tmp, "cgu_proj");
+    let projSrc = pathJoin(projDir, "src");
+    let _ = mkdirAll(projSrc);
+    writeFileOrFail(pathJoin(projDir, "sidra.toml"), "[package]\nname = \"pco_l34_cgu\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(projSrc, "helper.sdr"), "pub verified def safeOp(x: Int, y: Int): Int = { let d = if (y <= 0) 1 else y; let a = if (x < 0) 0 else x; a / d + a % d }\n");
+    writeFileOrFail(pathJoin(projSrc, "main.sdr"), "use helper.safeOp\nuse std.str.intToStr\ndef opaque(x: Int): Int = { let c = cell x; @c }\ndef main(): Void = printLn(intToStr(safeOp(100, 7)) + \",\" + intToStr(safeOp(opaque(50), opaque(6))))\n");
+    let cguCache = pathJoin(tmp, "cgu_cache");
+    let binJ1 = exePath(tmp, "cgu_j1");
+    let binJ4 = exePath(tmp, "cgu_j4");
+    let _ = runOkStdout("cgu_b_j1", sidra, ["build", "-O2", "--runtime", rt, "-o", binJ1], Some(projDir), OverrideEnv([("SIDRA_CACHE_DIR", cguCache), ("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("cgu_b_j4", sidra, ["build", "-O2", "--runtime", rt, "-o", binJ4], Some(projDir), OverrideEnv([("SIDRA_CACHE_DIR", cguCache), ("SIDRA_JOBS", "4")]));
+    assertEqCmdSubst("cgu_initial_j1", "16,10", stripCr(runOkStdout("cgu_r_j1", binJ1, Nil, None, OverrideEnv(Nil))));
+    assertEqCmdSubst("cgu_initial_j4", "16,10", stripCr(runOkStdout("cgu_r_j4", binJ4, Nil, None, OverrideEnv(Nil))));
+    writeFileOrFail(pathJoin(projSrc, "helper.sdr"), "pub verified def safeOp(x: Int, y: Int): Int = { let c = cell x; c <- @c + y; @c }\n");
+    let _ = runOkStdout("cgu_b_mut", sidra, ["build", "-O2", "--runtime", rt, "-o", binJ4], Some(projDir), OverrideEnv([("SIDRA_CACHE_DIR", cguCache), ("SIDRA_JOBS", "4")]));
+    assertEqCmdSubst("cgu_invalidation", "107,56", stripCr(runOkStdout("cgu_r_mut", binJ4, Nil, None, OverrideEnv(Nil))));
+
+    // -----------------------------------------------------------------------
+    // 4. Cold Z3 (--no-cache), --equiv, & 14 Body-Only Negative Mutants
+    // -----------------------------------------------------------------------
+    if (!skipVerify()) {
+      let kj = runOkStdout("verify_kernel", sidra, ["verify", "--no-cache", "--json", "src/core/pco/kernel.sdr"], None, pcoEnv(cacheDir, Nil));
+      let tj = runOkStdout("verify_theorems", sidra, ["verify", "--no-cache", "--json", "--src-root", "src", "verify/pco_soundness_theorems.sdr"], None, pcoEnv(cacheDir, Nil));
+      let ej = runOkStdout(
+        "verify_equiv",
+        sidra,
+        [
+          "verify", "--no-cache", "--json", "--src-root", "src",
+          "--equiv", "peEvalDivSafeImpl=peEvalDivSafeSpec",
+          "--equiv", "peEvalRemSafeImpl=peEvalRemSafeSpec",
+          "--equiv", "peEvalShiftMaskImpl=peEvalShiftMaskSpec",
+          "--equiv", "clampRangeFast0_100=clampRangeSpec0_100",
+          "--equiv", "safeDivPairConstFoldFast=safeDivPairConstFoldSpec",
+          "--equiv", "optScoreConstFast=optScoreConstSpec",
+          "verify/pco_l34_equiv.sdr",
+        ],
+        None,
+        pcoEnv(cacheDir, Nil)
+      );
+      assertTrue("kernel_ok", verifyJsonBool(kj, "ok") == Some(true), kj);
+      assertEqInt("kernel_failed", 0, match verifyJsonInt(kj, "failed") { Some(v) -> v, None -> -1 });
+      assertEqInt("kernel_unknown", 0, match verifyJsonInt(kj, "unknown") { Some(v) -> v, None -> -1 });
+      assertTrue("kernel_proved_ge33", (match verifyJsonInt(kj, "proved") { Some(v) -> v, None -> -1 }) >= 33, kj);
+
+      assertTrue("theorems_ok", verifyJsonBool(tj, "ok") == Some(true), tj);
+      assertEqInt("theorems_failed", 0, match verifyJsonInt(tj, "failed") { Some(v) -> v, None -> -1 });
+      assertEqInt("theorems_unknown", 0, match verifyJsonInt(tj, "unknown") { Some(v) -> v, None -> -1 });
+      assertTrue("theorems_proved_ge22", (match verifyJsonInt(tj, "proved") { Some(v) -> v, None -> -1 }) >= 22, tj);
+
+      assertTrue("equiv_ok", verifyJsonBool(ej, "ok") == Some(true), ej);
+      assertEqInt("equiv_failed", 0, match verifyJsonInt(ej, "failed") { Some(v) -> v, None -> -1 });
+      assertEqInt("equiv_unknown", 0, match verifyJsonInt(ej, "unknown") { Some(v) -> v, None -> -1 });
+      assertTrue("equiv_proved_ge6", (match verifyJsonInt(ej, "proved") { Some(v) -> v, None -> -1 }) >= 6, ej);
+
+      let kernelOrig = readFileOrFail("src/core/pco/kernel.sdr");
+      let mutants = [
+        ("pcoTotalPureDecision", "allReachableChecked;", "true;"),
+        ("pcoCorePurityUpgrade", "basePurityRank == 1 && vrsSound", "basePurityRank >= 1 && vrsSound"),
+        ("pcoDceAllowsElim", "isTotalPure && (!isUsed || isVoidDiscard)", "(!isUsed || isVoidDiscard)"),
+        ("pcoLlvmBodyAttrPlan", "vrsSound && !hasActiveCheckContracts && fnCanHaveAttrs;", "vrsSound && fnCanHaveAttrs;"),
+        ("pcoLlvmCallSiteAttrPlan", "(condPostRcRank == 0 || condPostRcRank == 1)", "(condPostRcRank >= 0 && condPostRcRank <= 4)"),
+        ("pcoPeTypeAllowed", "PtkFloat64 -> false,", "PtkFloat64 -> true,"),
+        ("pcoPeDivRemSafe", "rhs != 0 && !(lhs == wMin && rhs == -1)", "rhs != 0"),
+        ("pcoPeShiftAmount", "if (is32) rawAmt & 31 else rawAmt & 63", "if (is32) rawAmt & 63 else rawAmt & 63"),
+        ("pcoPeCallBudgetOk", "!hasActiveCheckContracts", "true"),
+        ("pcoPeStepTransition", "(true, stepsLeft - 1)", "(true, stepsLeft)"),
+        ("pcoPeOutNodeBudget", "needed >= 1 && needed <= outNodesLeft", "needed >= 0 && needed <= outNodesLeft"),
+        ("pcoPeSpecializationAllowed", "argsConstAllowed && retTypeAllowed", "argsConstAllowed"),
+        ("pcoPeEvalInt64DivRem", "if (pcoPeDivRemSafe(false, a, b))", "if (b != 0)"),
+        ("pcoPeEvalInt64Shift", "PskUshr -> a >>> cnt,", "PskUshr -> a >> cnt,"),
+      ];
+      for (fnName, needle, repl) in mutants {
+        let mutated = mutateKernelBody(kernelOrig, fnName, needle, repl);
+        let mfile = pathJoin(tmp, "mut_" + fnName + ".sdr");
+        writeFileOrFail(mfile, mutated);
+        let rm = runCmd(sidra, ["verify", "--no-cache", "--json", "--fn", fnName, mfile], None, pcoEnv(cacheDir, Nil));
+        assertTrue("mut_" + fnName + "_rc", rm.rc != 0, "mutant for " + fnName + " unexpectedly passed:\n" + rm.stdout);
+        let failed = match verifyJsonInt(rm.stdout, "failed") { Some(v) -> v, None -> 0 };
+        assertTrue("mut_" + fnName + "_failed", failed >= 1, "mutant for " + fnName + " did not report failed>=1:\n" + rm.stdout)
+      }
+    }
+  })
+}
