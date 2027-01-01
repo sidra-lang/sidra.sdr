@@ -952,6 +952,9 @@ done
 grep -q '^\[lints\]$' "$APP_DIR/sidra.toml" || { echo "FAIL [init_lints]: missing [lints] in sidra.toml" >&2; exit 1; }
 grep -q 'Zero `while`' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_while]: AGENTS.md missing zero-while rule" >&2; exit 1; }
 grep -q 'sidra verify --check-wired' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_verify]: AGENTS.md missing verify workflow" >&2; exit 1; }
+grep -q 'sidra doc <module|file.sdr>' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_doc]: AGENTS.md missing sidra doc guidance" >&2; exit 1; }
+grep -q 'def test_\*(): Void' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_pure_test]: AGENTS.md missing pure-Sidra test rule" >&2; exit 1; }
+grep -q 'sidra fmt' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_fmt]: AGENTS.md missing sidra fmt workflow" >&2; exit 1; }
 
 HOOK_PATH="$APP_DIR/.git/hooks/pre-commit"
 [ -f "$HOOK_PATH" ] || { echo "FAIL [init_hook_missing]: pre-commit hook missing at $HOOK_PATH" >&2; exit 1; }
