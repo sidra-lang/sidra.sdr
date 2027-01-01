@@ -21095,7 +21095,8 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("flag_drop_contracts_check", "classifyUnityRunFlag", '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=check"\n  ) UrfContracts', '  else if (\n      rawTok == "--contracts=erase"\n  ) UrfContracts'),
             ("run_allow_export", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasTopLevelGlobal"),
             ("run_allow_global", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && hasValidZeroArgVoidMain"),
-            ("run_ignore_void_main", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal"),
+            ("run_ignore_void_main", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain\n    && !hasReservedUnityEnv", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && !hasReservedUnityEnv"),
+            ("run_allow_reserved_unity_env", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain\n    && !hasReservedUnityEnv", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain"),
             ("outcome_retry_after_launch", "decideUnityRunCaseOutcome", "else if (casePassedInUnity) UroAcceptPass\n  else UroReportFail", "else if (casePassedInUnity) UroAcceptPass\n  else UroFallbackStandalone"),
             ("outcome_ignore_launch", "decideUnityRunCaseOutcome", "= if (!batchCompiledOk || !caseLaunched) UroFallbackStandalone", "= if (!batchCompiledOk) UroFallbackStandalone"),
             ("outcome_ignore_pass", "decideUnityRunCaseOutcome", "else if (casePassedInUnity) UroAcceptPass\n  else UroReportFail", "else UroAcceptPass"),
@@ -21208,10 +21209,67 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         assert "[verify-batch-trace] id=mut_good mode=overlay_incremental" in r_ov.stderr, r_ov.stderr
         assert "[verify-batch-trace] id=clean_2 mode=exact_hit" in r_ov.stderr, r_ov.stderr
 
+        # 1b. Incremental overlay under `--all` preserves unannotated private fns in untouched dep modules!
+        priv_proj = tmp / "ov_priv_all"
+        (priv_proj / "src").mkdir(parents=True)
+        (priv_proj / "sidra.toml").write_text('name = "ov_priv_all"\nversion = "0.1.0"\n', encoding="utf-8")
+        (priv_proj / "src" / "helper.sdr").write_text(
+            "def privUnannBad(x) = { assert(x == x + 1); x }\n"
+            "pub def addOne(x: Int): Int = x + 1\n",
+            encoding="utf-8",
+        )
+        priv_main = priv_proj / "src" / "main.sdr"
+        priv_main.write_text(
+            "use helper.addOne\n"
+            "pub def runOk(x: Int): Int = addOne(x)\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        priv_jobs = [
+            {"id": "p_base", "file": str(priv_main), "no_cache": True, "fn": ["runOk"]},
+            {
+                "id": "p_mut_all",
+                "file": str(priv_main),
+                "no_cache": True,
+                "src_root": str(priv_proj / "src"),
+                "all": True,
+                "replacements": [{"path": str(priv_main), "old": "addOne(x)", "new": "addOne(x) + 0"}],
+            },
+        ]
+        # Verify incremental overlay on main.sdr with `--all` still refutes helper.privUnannBad.
+        priv_res = _run_verify_batch(sidra, z3_bin, [
+            {"id": "p_base_all", "file": str(priv_main), "no_cache": True, "src_root": str(priv_proj / "src"), "fn": ["runOk"]},
+            priv_jobs[1],
+        ], cwd=priv_proj)
+        assert priv_res["p_base_all"][0] == 0 and priv_res["p_base_all"][1]["ok"] is True, priv_res["p_base_all"]
+        assert priv_res["p_mut_all"][0] != 0 and priv_res["p_mut_all"][1]["ok"] is False, priv_res["p_mut_all"]
+        assert any("privUnannBad" in o.get("fn", "") and o.get("verdict") == "refuted" for o in priv_res["p_mut_all"][1].get("obligations", [])), priv_res["p_mut_all"]
+
         # 2. Mixed verify mode order regression (>= 256 defs) proving pruned cores NEVER alias
         # wider modes (default -> --all -> --check-wired -> --equiv, and --equiv -> --all).
         mix_p = tmp / "mixed_scope_260.sdr"
         pad_defs = "\n".join(f"def padFn{i}(x: Int): Int = x + {i}" for i in range(260))
+        # Also verify excluded `verified def __helper` does NOT poison `hasMarked` and drop unmarked failing fns!
+        dunder_p = tmp / "dunder_marked_260.sdr"
+        dunder_p.write_text(
+            pad_defs + "\n"
+            "verified def __internal_helper(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= x\n"
+            "def unmarkedBad(x: Int): Int\n"
+            "    requires x >= 0 && x < 100\n"
+            "    ensures r -> r == x + 2\n"
+            "= x + 1\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+        )
+        dunder_res = _run_verify_batch(sidra, z3_bin, [
+            {"id": "dunder_default", "file": str(dunder_p), "no_project": True, "no_cache": True},
+        ])
+        assert dunder_res["dunder_default"][0] != 0 and any(
+            o.get("fn") == "unmarkedBad" and o.get("verdict") == "refuted"
+            for o in dunder_res["dunder_default"][1].get("obligations", [])
+        ), dunder_res["dunder_default"]
         mix_src = (
             pad_defs + "\n"
             "verified def okVerified(x: Int): Int\n"
@@ -21435,7 +21493,8 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         )
         assert state_marker.exists(), "expected 02_fail_first_run to have launched once and created marker"
 
-        # 7. `--contracts=keep` CLI parity in `sidra compiletest`
+        # 7. `--contracts=keep` CLI parity, reserved `SIDRA_UNITY_CASE` env isolation, and
+        # `SIDRA_JOBS=1` in-process `check` fast-path real-hit assertion in `sidra compiletest`
         ct_bad_flag_dir = tmp / "ct_bad_contracts"
         ct_bad_flag_dir.mkdir()
         for nm in ("a.sdr", "b.sdr"):
@@ -21449,7 +21508,40 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         r_ct_bad = run([sidra, "compiletest", "--dir", str(ct_bad_flag_dir), "--runtime", runtime], cwd=ct_bad_flag_dir)
         assert r_ct_bad.returncode != 0, f"compiletest must reject --contracts=keep:\n{r_ct_bad.stdout}\n{r_ct_bad.stderr}"
 
-    print(f"PASS [verify_wave4_cold_perf_kernels]: 14 kernels + {len(expected_muts)} cold Z3 mutants + overlay/scope/poly/ctor/ret/no-retry/cache E2E verified")
+        ct_env_dir = tmp / "ct_env_inproc_and_unity"
+        ct_env_dir.mkdir()
+        (ct_env_dir / "jobs1_check.sdr").write_text(
+            '// @mode: check\n'
+            '// @env: SIDRA_JOBS=1\n'
+            'def f(x: Int): Int = x + 1\n'
+            'def main(): Void = ()\n',
+            encoding="utf-8",
+        )
+        (ct_env_dir / "reserved_unity_env_1.sdr").write_text(
+            '// @mode: run\n'
+            '// @env: SIDRA_UNITY_CASE=999\n'
+            '// @expect-stdout: 999\n'
+            'use sys.env.getEnv\n'
+            'use std.option.{Some, None}\n'
+            'def main(): Void = match getEnv("SIDRA_UNITY_CASE") { Some(v) -> printLn(v), None -> printLn("none") }\n',
+            encoding="utf-8",
+        )
+        (ct_env_dir / "reserved_unity_env_2.sdr").write_text(
+            '// @mode: run\n'
+            '// @env: SIDRA_UNITY_CASE=999\n'
+            '// @expect-stdout: 999\n'
+            'use sys.env.getEnv\n'
+            'use std.option.{Some, None}\n'
+            'def main(): Void = match getEnv("SIDRA_UNITY_CASE") { Some(v) -> printLn(v), None -> printLn("none") }\n',
+            encoding="utf-8",
+        )
+        env_ct_trace = os.environ.copy()
+        env_ct_trace["SIDRA_TRACE_COMPILETEST"] = "1"
+        r_ct_env = run([sidra, "compiletest", "--dir", str(ct_env_dir), "--runtime", runtime], cwd=ct_env_dir, env=env_ct_trace)
+        assert r_ct_env.returncode == 0, (r_ct_env.returncode, r_ct_env.stdout, r_ct_env.stderr)
+        assert "[compiletest-trace] inproc_check=jobs1_check.sdr" in r_ct_env.stderr, f"expected SIDRA_JOBS=1 check to run in-process:\n{r_ct_env.stderr}"
+
+    print(f"PASS [verify_wave4_cold_perf_kernels]: 14 kernels + {len(expected_muts)} cold Z3 mutants + overlay/priv/dunder/scope/poly/ctor/ret/no-retry/env/cache E2E verified")
 
 
 if __name__ == "__main__":
