@@ -21,8 +21,9 @@ use par_pool.{parMapChunksWithInit, immortalizeParReadOnly}
 use host_ffi.{resolveWorkerMaxJobs}
 use ast.{TyVoid, ScmMono, LitUnit, emptySpan, sortUniqueStrings}
 use infer.{AdtInfo, VariantInfo}
-use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, TaggedTerm, TmLit}
-use core.layout.{LayoutEnv, newLayoutEnvFromCoreProgram}
+use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopeRegion, RegionVariantLayout, TaggedTerm, TmLit}
+use core.layout.{LayoutEnv, newLayoutEnv}
+use core.escape.{InlineCellAdtSpec, InlineCellPlan}
 use core.rc.kernel.{BorrowMode, borrowModeRank}
 use fast_hash.{
   FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex
@@ -41,8 +42,8 @@ use backend.target.{
   targetSpecOf, nativeTargetKey, machOBuildVersionKey
 }
 use backend.roast.{
-  Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary,
-  collectNativeCallbackTargets, buildNativeBootDepSummary,
+  Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary, globalInitScopeKey,
+  collectNativeCallbackTargets, computeNativeNoreturnFns, buildNativeBootDepSummary,
   nativeBootKeyDepsWord, planNativeModInitVisibility, planCallbackTrampolineEmission,
   lowerCoreToRoastEx, optimizeModule
 }
@@ -154,11 +155,12 @@ pub data CoreOptBackendPlan {
 } : Eq
 
 /// Verified planner ensuring both backends run Core optimization, dead-function pruning,
-/// Perceus borrow analysis, and stack closures/cells/ADTs whenever `doOpt` is enabled,
-/// while gating LLVM-only allocation/layout plans (`unique_container`, `scope_regions`,
-/// `escFnScopedAllocs`, `InlineCellPlan`) strictly off for `native` so Perceus never omits
-/// `TmRcDrop` for an allocation plan Roast does not lower, and forcing all self-tail-rec
-/// functions to `TmJoin`/`TmJump` loops on `native` `-O1`/`-O2` (where LLVM relies on TCO).
+/// Perceus borrow analysis, stack closures/cells/ADTs, ScopeRegion escape specialization,
+/// and inline-cell ADT flattening whenever `doOpt` is enabled (with inline cells gated off in
+/// freestanding mode), while gating LLVM-only allocation/layout plans (`unique_container`,
+/// `escFnScopedAllocs`) strictly off for `native` so Perceus never omits `TmRcDrop` for an
+/// allocation plan Roast does not lower, and forcing all self-tail-rec functions to
+/// `TmJoin`/`TmJump` loops on `native` `-O1`/`-O2` (where LLVM relies on TCO).
 pub verified def planCoreOptForBackend(
   isNativeBackend: Bool,
   doOpt: Bool,
@@ -167,19 +169,37 @@ pub verified def planCoreOptForBackend(
   ensures p ->
   (p.cobRunCoreOpt <==> doOpt)
   && (p.cobRunUniqueContainers <==> (doOpt && !isNativeBackend))
-  && (p.cobRunScopeRegions <==> (doOpt && !isNativeBackend))
+  && (p.cobRunScopeRegions <==> doOpt)
   && (p.cobKeepScopedAllocs <==> !isNativeBackend)
-  && (p.cobEnableInlineCells <==> (doOpt && !isNativeBackend && !isFreestanding))
+  && (p.cobEnableInlineCells <==> (doOpt && !isFreestanding))
   && (p.cobForceAllSelfTailRec <==> (doOpt && isNativeBackend))
-  && (isNativeBackend ==> (!p.cobRunUniqueContainers && !p.cobRunScopeRegions && !p.cobKeepScopedAllocs && !p.cobEnableInlineCells))
+  && (isNativeBackend ==> (!p.cobRunUniqueContainers && !p.cobKeepScopedAllocs))
   = CoreOptBackendPlan {
     cobRunCoreOpt: doOpt,
     cobRunUniqueContainers: doOpt && !isNativeBackend,
-    cobRunScopeRegions: doOpt && !isNativeBackend,
+    cobRunScopeRegions: doOpt,
     cobKeepScopedAllocs: !isNativeBackend,
-    cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,
+    cobEnableInlineCells: doOpt && !isFreestanding,
     cobForceAllSelfTailRec: doOpt && isNativeBackend,
   }
+
+/// Verified external-callee summary byte hashed into caller CGU bucket keys:
+/// encodes `(hasOwnedParam, isNoreturn, hasRegionCallee)` injectively into bits 0..2 so
+/// flipping any external callee summary bit (including noreturn status) strictly changes the
+/// caller bucket hash and guarantees cache invalidation.
+pub verified def cguExtCalleeSummaryByte(
+  hasOwnedParam: Bool,
+  isNoreturn: Bool,
+  hasRegionCallee: Bool
+): Int
+  ensures code ->
+  0 <= code && code <= 7
+  && (((code & 1) != 0) <==> hasOwnedParam)
+  && (((code & 2) != 0) <==> isNoreturn)
+  && (((code & 4) != 0) <==> hasRegionCallee)
+  = (if (hasOwnedParam) 1 else 0)
+  | (if (isNoreturn) 2 else 0)
+  | (if (hasRegionCallee) 4 else 0)
 
 /// Verified fail-closed external linker configuration gate:
 /// any user/package `link_flags`, `LIBRARY_PATH`, or `CCC_OVERRIDE_OPTIONS`
@@ -389,6 +409,7 @@ def computeNativeCguBucketKey(
   envKeyPrefix: String,
   globalByName: Map String GlobalValDef,
   cbTargetSet: Map String Bool,
+  noreturnFns: Map String Bool,
   bootDep: NativeBootDepSummary,
   workerCanRefInitOnce: Bool,
   hasEarlyModInit: Bool,
@@ -408,7 +429,7 @@ def computeNativeCguBucketKey(
   };
   let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
 
-  fhUpdateStr(b, "ncgu-v5");
+  fhUpdateStr(b, "ncgu-v7");
   fhUpdateStr(b, nativeTargetKey(opts.neoTarget));
   fhUpdateStr(b, machOBuildVersionKey(opts.neoMachOBuildVer));
   fhUpdateInt(b, domId);
@@ -460,9 +481,24 @@ def computeNativeCguBucketKey(
     hashOpt(b, opts.neoBootSymOpt, s -> fhUpdateStr(b, s));
     hashStrList(b, opts.neoExports);
     hashList(b, prog.coreGlobals, (g: GlobalValDef) -> {
+      let gScope = globalInitScopeKey(g.gvName);
       fhUpdateStr(b, g.gvName);
       hashType(b, g.gvTy);
       collectTypeAdts(g.gvTy, prog.coreAdtReg, usedAdts);
+      match prog.coreEscape.escFnStackVars.get(gScope) {
+        Some(sm) if (mapLen(sm) > 0) -> {
+          fhUpdateByte(b, 1);
+          hashStrList(b, sortedMapKeys(sm))
+        },
+        _ -> fhUpdateByte(b, 0),
+      };
+      match skipClsFvsByFn.get(gScope) {
+        Some(sks) -> {
+          fhUpdateByte(b, 1);
+          hashStrList(b, sks)
+        },
+        None -> fhUpdateByte(b, 0),
+      };
       hashTaggedTermCollecting(b, g.gvInit, prog, false, usedFids, usedFns, usedGlobals, usedExterns, usedAdts)
     });
     hashList(b, prog.coreCtors, ((fnm, prio)) -> {
@@ -505,10 +541,13 @@ def computeNativeCguBucketKey(
           },
           None -> fhUpdateByte(b, 0),
         };
-        match opts.neoRcOwnedParamFnsOpt {
-          Some(om) -> fhUpdateBool(b, om.has(fnm)),
-          None -> fhUpdateBool(b, false),
-        }
+        let hasOwnedParam = match opts.neoRcOwnedParamFnsOpt {
+          Some(om) -> om.has(fnm),
+          None -> false,
+        };
+        let isNoreturn = noreturnFns.has(fnm);
+        let hasRegionCallee = prog.coreEscape.escRegionCallees.has(fnm);
+        fhUpdateByte(b, cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee))
       },
       None -> (),
     }
@@ -575,6 +614,88 @@ def computeNativeCguBucketKey(
     fhUpdateBool(b, esc.escRecAdts.has(anm));
     fhUpdateBool(b, esc.escInlineCycleAdts.has(anm))
   });
+  let hashScopeRegion = (sr: ScopeRegion) -> {
+    hashType(b, sr.srFamily);
+    hashStrList(b, sr.srBindings);
+    hashList(b, sr.srLayouts, (l: RegionVariantLayout) -> {
+      fhUpdateInt(b, l.rvlTag);
+      fhUpdateInt(b, l.rvlWords);
+      fhUpdateInt(b, l.rvlOutbound)
+    })
+  };
+  unit.ncuFns.forEach((fnm: String) -> {
+    match esc.escRegionScopes.get(fnm) {
+      Some(scopes) -> {
+        fhUpdateByte(b, 1);
+        hashList(b, scopes, ((bnm, sr)) -> {
+          fhUpdateStr(b, bnm);
+          hashScopeRegion(sr)
+        })
+      },
+      None -> fhUpdateByte(b, 0),
+    };
+    match esc.escRegionCallees.get(fnm) {
+      Some(sr) -> { fhUpdateByte(b, 1); hashScopeRegion(sr) },
+      None -> fhUpdateByte(b, 0),
+    }
+  });
+  let bootGlobalScopes =
+    if (unit.ncuIsBoot) prog.coreGlobals.map((g: GlobalValDef) -> globalInitScopeKey(g.gvName))
+    else Nil;
+  bootGlobalScopes.forEach((gScope: String) ->
+    match esc.escRegionScopes.get(gScope) {
+      Some(scopes) -> {
+        fhUpdateByte(b, 1);
+        hashList(b, scopes, ((bnm, sr)) -> {
+          fhUpdateStr(b, bnm);
+          hashScopeRegion(sr)
+        })
+      },
+      None -> fhUpdateByte(b, 0),
+    }
+  );
+  extFns.forEach((fnm: String) ->
+    match esc.escRegionCallees.get(fnm) {
+      Some(sr) -> { fhUpdateByte(b, 1); hashScopeRegion(sr) },
+      None -> fhUpdateByte(b, 0),
+    }
+  );
+  match opts.neoInlineCellPlanOpt {
+    Some(icp) -> {
+      fhUpdateByte(b, 1);
+      let relAdtSet: Map String Bool = mapNew();
+      relAdts.forEach(anm -> relAdtSet.insert(anm, true));
+      sortedMapKeys(icp.icpSpecs).forEach(k ->
+        match icp.icpSpecs.get(k) {
+          Some(sp) if (relAdtSet.has(sp.icaAdtName)) -> {
+            fhUpdateStr(b, sp.icaKey);
+            fhUpdateStr(b, sp.icaAdtName);
+            hashList(b, sp.icaFieldElems, opt -> hashOpt(b, opt, t -> hashType(b, t)))
+          },
+          _ -> (),
+        }
+      );
+      unit.ncuFns.forEach((fnm: String) ->
+        match icp.icpDeferredCells.get(fnm) {
+          Some(dm) -> {
+            fhUpdateByte(b, 1);
+            hashStrList(b, sortedMapKeys(dm))
+          },
+          None -> fhUpdateByte(b, 0),
+        }
+      );
+      bootGlobalScopes.forEach((gScope: String) ->
+        match icp.icpDeferredCells.get(gScope) {
+          Some(dm) -> {
+            fhUpdateByte(b, 1);
+            hashStrList(b, sortedMapKeys(dm))
+          },
+          None -> fhUpdateByte(b, 0),
+        }
+      )
+    },
+    None -> fhUpdateByte(b, 0),
+  };
 
   strSlice(fhFinishHex(b), 0, 24)
 }
@@ -637,10 +758,13 @@ data ParNativeCguSnapshot {
   pnsAdtNames: List String,
   pnsRecAdts: List String,
   pnsInlineCycleAdts: List String,
+  pnsRegionCallees: List (String, ScopeRegion),
   pnsCbTargets: List String,
   pnsHasAnyCallback: Bool,
+  pnsNoreturnFns: List String,
   pnsRcOwnedParamFns: List String,
   pnsRcFnParamModes: List (String, List BorrowMode),
+  pnsInlineCellSpecs: List (String, InlineCellAdtSpec),
 }
 
 data ParNativeCguTask {
@@ -651,6 +775,8 @@ data ParNativeCguTask {
   pnctPidStr: String,
   pnctUnitFns: List (String, FunDef),
   pnctUnitStackVars: List (String, List String),
+  pnctUnitRegionScopes: List (String, List (String, ScopeRegion)),
+  pnctUnitDeferredCells: List (String, List String),
   pnctUnitSkipClsFvs: List String,
 }
 
@@ -667,15 +793,18 @@ data ParNativeCguWorkerEnv {
   pnwFnStubs: Map String FunDef,
   pnwLayout: LayoutEnv,
   pnwCbTargetSet: Map String Bool,
+  pnwNoreturnFns: Map String Bool,
   pnwRcOwnedParamFns: Map String Bool,
   pnwRcFnParamModes: Map String (List BorrowMode),
+  pnwInlineCellSpecs: Map String InlineCellAdtSpec,
 }
 
 def buildParNativeCguSnapshot(
   prog: CoreProgram,
   opts: NativeEmitOpts,
   cbTargets: List String,
-  hasAnyCb: Bool
+  hasAnyCb: Bool,
+  noreturnFns: Map String Bool
 ): ParNativeCguSnapshot = {
   let stubsRev: Cell (List (String, FunDef)) = cell Nil;
   prog.coreFnNames.forEach((fnm: String) ->
@@ -701,10 +830,13 @@ def buildParNativeCguSnapshot(
     pnsAdtNames: prog.coreAdtNames,
     pnsRecAdts: vecToList(mapKeys(prog.coreEscape.escRecAdts)),
     pnsInlineCycleAdts: vecToList(mapKeys(prog.coreEscape.escInlineCycleAdts)),
+    pnsRegionCallees: vecToList(mapEntries(prog.coreEscape.escRegionCallees)),
     pnsCbTargets: cbTargets,
     pnsHasAnyCallback: hasAnyCb,
+    pnsNoreturnFns: vecToList(mapKeys(noreturnFns)),
     pnsRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> vecToList(mapKeys(m)), None -> Nil },
     pnsRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> vecToList(mapEntries(m)), None -> Nil },
+    pnsInlineCellSpecs: match opts.neoInlineCellPlanOpt { Some(p) -> vecToList(mapEntries(p.icpSpecs)), None -> Nil },
   }
 }
 
@@ -723,12 +855,22 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
   snap.pnsRecAdts.forEach(k -> wRecAdts.insert(k, true));
   let wInlineCycle: Map String Bool = mapWithCapacity(len(snap.pnsInlineCycleAdts) + 8);
   snap.pnsInlineCycleAdts.forEach(k -> wInlineCycle.insert(k, true));
+  let wRegionCallees: Map String ScopeRegion = mapWithCapacity(len(snap.pnsRegionCallees) + 8);
+  snap.pnsRegionCallees.forEach(((k, v)) -> wRegionCallees.insert(k, v));
   let wCbTargetSet: Map String Bool = mapWithCapacity(len(snap.pnsCbTargets) + 4);
   snap.pnsCbTargets.forEach(k -> wCbTargetSet.insert(k, true));
+  let wNoreturnFns: Map String Bool = mapWithCapacity(len(snap.pnsNoreturnFns) + 8);
+  snap.pnsNoreturnFns.forEach(k -> wNoreturnFns.insert(k, true));
   let wOwnedParamFns: Map String Bool = mapWithCapacity(len(snap.pnsRcOwnedParamFns) + 16);
   snap.pnsRcOwnedParamFns.forEach(k -> wOwnedParamFns.insert(k, true));
   let wFnParamModes: Map String (List BorrowMode) = mapWithCapacity(len(snap.pnsRcFnParamModes) + 16);
   snap.pnsRcFnParamModes.forEach(((k, v)) -> wFnParamModes.insert(k, v));
+  let wInlineSpecs: Map String InlineCellAdtSpec = mapWithCapacity(len(snap.pnsInlineCellSpecs) + 8);
+  let wInlineKeys: Map String Bool = mapWithCapacity(len(snap.pnsInlineCellSpecs) + 8);
+  snap.pnsInlineCellSpecs.forEach(((k, v)) -> {
+    wInlineSpecs.insert(k, v);
+    wInlineKeys.insert(k, true)
+  });
 
   let wProg = CoreProgram {
     coreFns: wFns,
@@ -753,7 +895,7 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
       escFnScopedAllocs: mapNew(),
       escContainerPlans: mapNew(),
       escRegionScopes: mapNew(),
-      escRegionCallees: mapNew(),
+      escRegionCallees: wRegionCallees,
     },
     coreVerifiedFns: mapNew(),
     coreOrigFnNames: mapNew(),
@@ -764,15 +906,20 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
     coreCtfeFolded: 0,
     corePrunedGlobDeps: Nil,
   };
-  let wLayout = newLayoutEnvFromCoreProgram(wProg, false);
+  let wLayout = newLayoutEnv(
+    wProg.coreAdtReg, wProg.coreEscape.escRecAdts, wProg.coreEscape.escInlineCycleAdts,
+    true, false, wInlineKeys, mapNew(), mapNew()
+  );
   ParNativeCguWorkerEnv {
     pnwSnap: snap,
     pnwProg: wProg,
     pnwFnStubs: wStubs,
     pnwLayout: wLayout,
     pnwCbTargetSet: wCbTargetSet,
+    pnwNoreturnFns: wNoreturnFns,
     pnwRcOwnedParamFns: wOwnedParamFns,
     pnwRcFnParamModes: wFnParamModes,
+    pnwInlineCellSpecs: wInlineSpecs,
   }
 }
 
@@ -797,19 +944,28 @@ def writeNativeObjAtomic(dstPath: String, pidStr: String, seq: Int, objBytes: By
 def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): ParNativeCguResult = {
   let wFns = wenv.pnwProg.coreFns;
   let wStackMap = wenv.pnwProg.coreEscape.escFnStackVars;
+  let wRegionScopes = wenv.pnwProg.coreEscape.escRegionScopes;
   task.pnctUnitFns.forEach(((fnm, fd)) -> wFns.insert(fnm, fd));
   task.pnctUnitStackVars.forEach(((fnm, vars)) -> {
     let vm: Map String Bool = mapWithCapacity(len(vars) + 4);
     vars.forEach(v -> vm.insert(v, true));
     wStackMap.insert(fnm, vm)
   });
+  task.pnctUnitRegionScopes.forEach(((fnm, scopes)) -> wRegionScopes.insert(fnm, scopes));
   let skipMap: Map String Bool = mapWithCapacity(len(task.pnctUnitSkipClsFvs) + 4);
   task.pnctUnitSkipClsFvs.forEach(k -> skipMap.insert(k, true));
+  let unitDefCells: Map String (Map String Bool) = mapWithCapacity(len(task.pnctUnitDeferredCells) + 4);
+  task.pnctUnitDeferredCells.forEach(((fnm, vars)) -> {
+    let vm: Map String Bool = mapWithCapacity(len(vars) + 4);
+    vars.forEach(v -> vm.insert(v, true));
+    unitDefCells.insert(fnm, vm)
+  });
 
   let pre = NativePrecomputed {
     npLayout: wenv.pnwLayout,
     npCbTargetSet: wenv.pnwCbTargetSet,
     npHasAnyCallback: wenv.pnwSnap.pnsHasAnyCallback,
+    npNoreturnFns: wenv.pnwNoreturnFns,
   };
   let unitOpts = NativeEmitOpts {
     neoTarget: wenv.pnwSnap.pnsTarget,
@@ -821,6 +977,7 @@ def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): Pa
     neoRcSkipClsFvsOpt: Some(skipMap),
     neoRcOwnedParamFnsOpt: Some(wenv.pnwRcOwnedParamFns),
     neoRcFnParamModesOpt: Some(wenv.pnwRcFnParamModes),
+    neoInlineCellPlanOpt: Some(InlineCellPlan { icpSpecs: wenv.pnwInlineCellSpecs, icpDeferredCells: unitDefCells }),
     neoPrecomputedOpt: Some(pre),
   };
 
@@ -848,6 +1005,7 @@ def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): Pa
     }
   );
   task.pnctUnitStackVars.forEach(((fnm, _)) -> { let _ = wStackMap.remove(fnm); () });
+  task.pnctUnitRegionScopes.forEach(((fnm, _)) -> { let _ = wRegionScopes.remove(fnm); () });
   res
 }
 
@@ -883,12 +1041,13 @@ pub def compileNativeCgusCached(
         let cbTargetSet: Map String Bool = mapNew();
         cbTargets.forEach(t -> cbTargetSet.insert(t, true));
         let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
+        let noreturnFns = computeNativeNoreturnFns(prog);
         let bootDep = buildNativeBootDepSummary(prog, opts, false, hasAnyCb);
         let bootPlan = planNativeModInitVisibility(bootDep, false);
         let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
         let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: sortUniqueStrings(prog.coreFnNames) };
         let h = computeNativeCguBucketKey(
-          prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+          prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, noreturnFns, bootDep,
           bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
         );
         let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
@@ -896,10 +1055,19 @@ pub def compileNativeCgusCached(
           lazyTouchCacheFile(objPath);
           Ok(([objPath], 1, 0, 1, Nil))
         } else {
+          let icKeys: Map String Bool = mapNew();
+          match opts.neoInlineCellPlanOpt {
+            Some(icp) -> vecToList(mapKeys(icp.icpSpecs)).forEach(k -> icKeys.insert(k, true)),
+            None -> (),
+          };
           let pre = NativePrecomputed {
-            npLayout: newLayoutEnvFromCoreProgram(prog, false),
+            npLayout: newLayoutEnv(
+              prog.coreAdtReg, prog.coreEscape.escRecAdts, prog.coreEscape.escInlineCycleAdts,
+              true, false, icKeys, mapNew(), mapNew()
+            ),
             npCbTargetSet: cbTargetSet,
             npHasAnyCallback: hasAnyCb,
+            npNoreturnFns: noreturnFns,
           };
           let singleOpts = NativeEmitOpts { ..opts, neoPrecomputedOpt: Some(pre) };
           let roastMod = lowerCoreToRoastEx(prog, singleOpts)?;
@@ -917,6 +1085,7 @@ pub def compileNativeCgusCached(
       let cbTargetSet: Map String Bool = mapNew();
       cbTargets.forEach(t -> cbTargetSet.insert(t, true));
       let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
+      let noreturnFns = computeNativeNoreturnFns(prog);
       let bootDep = buildNativeBootDepSummary(prog, opts, true, hasAnyCb);
       let bootPlan = planNativeModInitVisibility(bootDep, false);
       let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
@@ -939,7 +1108,7 @@ pub def compileNativeCgusCached(
         } else {
           let unitOpts = NativeEmitOpts { ..opts, neoCguUnitOpt: Some(unit) };
           let h = computeNativeCguBucketKey(
-            prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+            prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, noreturnFns, bootDep,
             bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
           );
           let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
@@ -962,10 +1131,19 @@ pub def compileNativeCgusCached(
       // Phase 2: Compile dirty CGUs (hoisting LayoutEnv + callback set once; parallel via par_pool when workers >= 2).
       if (dirtyCount == 0) ()
       else if (workers <= 1) {
+        let icKeys: Map String Bool = mapNew();
+        match opts.neoInlineCellPlanOpt {
+          Some(icp) -> vecToList(mapKeys(icp.icpSpecs)).forEach(k -> icKeys.insert(k, true)),
+          None -> (),
+        };
         let pre = NativePrecomputed {
-          npLayout: newLayoutEnvFromCoreProgram(prog, false),
+          npLayout: newLayoutEnv(
+            prog.coreAdtReg, prog.coreEscape.escRecAdts, prog.coreEscape.escInlineCycleAdts,
+            true, false, icKeys, mapNew(), mapNew()
+          ),
           npCbTargetSet: cbTargetSet,
           npHasAnyCallback: hasAnyCb,
+          npNoreturnFns: noreturnFns,
         };
         dirtyList.forEach(((idx, unit, dstPath, isTemp)) -> {
           if (match @errCell { None -> true, Some(_) -> false }) {
@@ -992,11 +1170,13 @@ pub def compileNativeCgusCached(
           }
         })
       } else {
-        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb);
+        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb, noreturnFns);
         immortalizeParReadOnly(snap);
         let parTasks = dirtyList.map(((idx, unit, dstPath, isTemp)) -> {
           let fnsRev: Cell (List (String, FunDef)) = cell Nil;
           let stksRev: Cell (List (String, List String)) = cell Nil;
+          let regsRev: Cell (List (String, List (String, ScopeRegion))) = cell Nil;
+          let defsRev: Cell (List (String, List String)) = cell Nil;
           let skipsRev: Cell (List String) = cell Nil;
           unit.ncuFns.forEach((fnm: String) -> {
             match prog.coreFns.get(fnm) {
@@ -1007,11 +1187,46 @@ pub def compileNativeCgusCached(
               Some(sm) if (mapLen(sm) > 0) -> stksRev <- Cons((fnm, vecToList(mapKeys(sm))), @stksRev),
               _ -> (),
             };
+            match prog.coreEscape.escRegionScopes.get(fnm) {
+              Some(sc) -> regsRev <- Cons((fnm, sc), @regsRev),
+              None -> (),
+            };
+            match opts.neoInlineCellPlanOpt {
+              Some(icp) -> match icp.icpDeferredCells.get(fnm) {
+                Some(dm) if (mapLen(dm) > 0) -> defsRev <- Cons((fnm, vecToList(mapKeys(dm))), @defsRev),
+                _ -> (),
+              },
+              None -> (),
+            };
             match skipClsFvsByFn.get(fnm) {
               Some(sks) -> sks.forEach(k -> skipsRev <- Cons(k, @skipsRev)),
               None -> (),
             }
           });
+          if (unit.ncuIsBoot) {
+            prog.coreGlobals.forEach((g: GlobalValDef) -> {
+              let gScope = globalInitScopeKey(g.gvName);
+              match prog.coreEscape.escFnStackVars.get(gScope) {
+                Some(sm) if (mapLen(sm) > 0) -> stksRev <- Cons((gScope, vecToList(mapKeys(sm))), @stksRev),
+                _ -> (),
+              };
+              match prog.coreEscape.escRegionScopes.get(gScope) {
+                Some(sc) -> regsRev <- Cons((gScope, sc), @regsRev),
+                None -> (),
+              };
+              match opts.neoInlineCellPlanOpt {
+                Some(icp) -> match icp.icpDeferredCells.get(gScope) {
+                  Some(dm) if (mapLen(dm) > 0) -> defsRev <- Cons((gScope, vecToList(mapKeys(dm))), @defsRev),
+                  _ -> (),
+                },
+                None -> (),
+              };
+              match skipClsFvsByFn.get(gScope) {
+                Some(sks) -> sks.forEach(k -> skipsRev <- Cons(k, @skipsRev)),
+                None -> (),
+              }
+            })
+          };
           ParNativeCguTask {
             pnctIdx: idx,
             pnctUnit: unit,
@@ -1020,6 +1235,8 @@ pub def compileNativeCgusCached(
             pnctPidStr: pidStr,
             pnctUnitFns: (@fnsRev).listRev(),
             pnctUnitStackVars: (@stksRev).listRev(),
+            pnctUnitRegionScopes: (@regsRev).listRev(),
+            pnctUnitDeferredCells: (@defsRev).listRev(),
             pnctUnitSkipClsFvs: (@skipsRev).listRev(),
           }
         });
@@ -1028,7 +1245,7 @@ pub def compileNativeCgusCached(
         let taskVec: Vec (Int, ParNativeCguTask) = vecNew();
         parTasks.forEach((t: ParNativeCguTask) -> vecPush(taskVec, (t.pnctUnit.ncuFns.len(), t)));
         let nTv = vecLen(taskVec);
-        let dummyTask = match parTasks { Cons(h, _) -> h, Nil -> ParNativeCguTask { pnctIdx: 0, pnctUnit: NativeCguUnit { ncuName: "", ncuIsBoot: false, ncuFns: Nil }, pnctDstPath: "", pnctIsTemp: false, pnctPidStr: "", pnctUnitFns: Nil, pnctUnitStackVars: Nil, pnctUnitSkipClsFvs: Nil } };
+        let dummyTask = match parTasks { Cons(h, _) -> h, Nil -> ParNativeCguTask { pnctIdx: 0, pnctUnit: NativeCguUnit { ncuName: "", ncuIsBoot: false, ncuFns: Nil }, pnctDstPath: "", pnctIsTemp: false, pnctPidStr: "", pnctUnitFns: Nil, pnctUnitStackVars: Nil, pnctUnitRegionScopes: Nil, pnctUnitDeferredCells: Nil, pnctUnitSkipClsFvs: Nil } };
         for (i = 1) {
           if (i < nTv) {
             let key = vecGetOr(taskVec, i, (0, dummyTask));

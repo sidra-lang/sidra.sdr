@@ -1,0 +1,1920 @@
+// Roast Wave N4 Optimization Passes & Verified Soundness Kernels (`backend.roast.opt.passes`)
+//
+// Modular linear-time SSA/CFG optimization passes consumed by `backend.roast.opt`:
+//   1. `mergeSinglePredBlocks`  : straight-line single-predecessor block merging
+//   2. `promoteStackSlots`      : non-escaping stack-slot SROA / mem2reg + dead stack-store removal
+//   3. `computeSignedDivMagic64`: exact 64-bit signed constant-division multiplier (Warren Ch. 10)
+//   4. `hoistLoopInvariants`    : exact-dominator natural-loop LICM (pure ops + no-write-loop loads)
+//   5. `foldSwitchChains`       : dense integer branch-chain -> PC-relative `Term.Switch` jump table
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
+use backend.roast.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntCmpCond, IcEq, IcNe,
+  FpBinOp, FbAdd, FbSub, FbMul, FbDiv, FbMinNum, FbMaxNum,
+  ConvOp, CvF64ToBits, CvBitsToF64,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block
+}
+
+// ============================================================================
+// 1. Spec-First Verified Soundness Kernels
+// ============================================================================
+
+/// Verified unsigned 64-bit `>=` comparison over signed `Int` bit patterns.
+pub verified def optU64Ge(a: Int, b: Int): Bool
+  ensures r -> {
+    let signBit = -9223372036854775807 - 1;
+    (r <==> ((a ^ signBit) >= (b ^ signBit)))
+      && ((a == b) ==> r)
+      && ((a >= 0 && b >= 0) ==> (r <==> (a >= b)))
+      && ((a < 0 && b >= 0) ==> r)
+      && ((a >= 0 && b < 0) ==> !r)
+  }
+= {
+  let signBit = -9223372036854775807 - 1;
+  (a ^ signBit) >= (b ^ signBit)
+}
+
+/// Verified unsigned 64-bit `<` comparison over signed `Int` bit patterns.
+pub verified def optU64Lt(a: Int, b: Int): Bool
+  ensures r ->
+  (r <==> !optU64Ge(a, b))
+  && ((a == b) ==> !r)
+  && ((a >= 0 && b >= 0) ==> (r <==> (a < b)))
+  && ((a >= 0 && b < 0) ==> r)
+  && ((a < 0 && b >= 0) ==> !r)
+  = !optU64Ge(a, b)
+
+/// Verified eligibility gate for 64-bit signed constant-divisor multiply-high strength reduction:
+/// requires 64-bit mode (`!is32`) and non-power-of-two `d` in `[3, 2^62]`.
+pub verified def optCanUseSignedConstDiv(d: Int, is32: Bool): Bool
+  ensures ok ->
+  (ok <==> (!is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0))
+  && (ok ==> (3 <= d && d <= 4611686018427387903))
+  && (is32 ==> !ok)
+  && ((d < 3) ==> !ok)
+  && ((d > 4611686018427387904) ==> !ok)
+  && ((d > 0 && (d & (d - 1)) == 0) ==> !ok)
+  = !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0
+
+/// Verified candidate admission predicate for non-escaping stack-slot SROA (before entry-liveness):
+pub verified def optCanAdmitStackPromoteCand(
+  escaped: Bool,
+  uniformOffAndSize: Bool,
+  supportedWidth: Bool,
+  storeCount: Int,
+  loadCount: Int
+): Bool
+  requires storeCount >= 0 && loadCount >= 0
+  ensures ok ->
+  (ok <==> (!escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1))
+  && (escaped ==> !ok)
+  && (!uniformOffAndSize ==> !ok)
+  && (!supportedWidth ==> !ok)
+  && ((storeCount == 0 || loadCount == 0) ==> !ok)
+  = !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1
+
+/// Verified non-escaping stack-slot scalar promotion (SROA / mem2reg) soundness gate:
+/// a stack byte range `[off, off + sz)` may be promoted to a virtual register iff it does not
+/// overlap any escaping `StackAddr` range, every access touching any byte in the range shares
+/// the exact same `(off, sz)` and compatible width, it has at least one store and one load,
+/// and it is not live-in at function entry (every path writes before reading).
+pub verified def optCanPromoteStackField(
+  escaped: Bool,
+  uniformOffAndSize: Bool,
+  supportedWidth: Bool,
+  storeCount: Int,
+  loadCount: Int,
+  liveAtEntry: Bool
+): Bool
+  requires storeCount >= 0 && loadCount >= 0
+  ensures ok ->
+  (ok <==> (optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry))
+  && (escaped ==> !ok)
+  && (!uniformOffAndSize ==> !ok)
+  && (!supportedWidth ==> !ok)
+  && ((storeCount == 0 || loadCount == 0) ==> !ok)
+  && (liveAtEntry ==> !ok)
+  = optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry
+
+/// Closed ADT classifying every operand role a tracked `StackAddr`-derived vreg can play.
+pub data StackAddrUseRole {
+  SaurLoadBase,
+  SaurStoreBase,
+  SaurStoreValue,
+  SaurTrackedCopyOrAdd,
+  SaurOtherUse,
+} : Eq
+
+/// Verified root-slot escape transition driven by operand role:
+///   - `SaurStoreValue` ALWAYS escapes its root slot (storing a stack address into memory makes
+///     the slot reachable via indirect loads)
+///   - `SaurOtherUse` ALWAYS escapes its root slot
+///   - `SaurLoadBase` / `SaurStoreBase` escape iff the access falls outside `[0, lfLocalBytes]`
+///   - `SaurTrackedCopyOrAdd` escapes iff its derived destination is not tracked
+pub verified def optStackUseEscapesRoot(
+  role: StackAddrUseRole,
+  addrInBounds: Bool,
+  derivedTracked: Bool
+): Bool
+  ensures esc -> match role {
+    SaurLoadBase -> esc <==> !addrInBounds,
+    SaurStoreBase -> esc <==> !addrInBounds,
+    SaurStoreValue -> esc,
+    SaurTrackedCopyOrAdd -> esc <==> !derivedTracked,
+    SaurOtherUse -> esc,
+  }
+= match role {
+  SaurLoadBase -> !addrInBounds,
+  SaurStoreBase -> !addrInBounds,
+  SaurStoreValue -> true,
+  SaurTrackedCopyOrAdd -> !derivedTracked,
+  SaurOtherUse -> true,
+}
+
+/// Verified step combining prior escape status with an escaped byte interval `[escOff, escOff + escSz)`:
+/// fails closed (`true`) if either range is outside `[0, 2^30]` / `[1, 2^30]` or overlaps.
+pub verified def optStackRangeEscapesStep(
+  prevEscaped: Bool,
+  off: Int,
+  sz: Int,
+  escOff: Int,
+  escSz: Int
+): Bool
+  ensures nextEsc -> {
+    let inBounds =
+      0 <= off && off <= 1073741824 && 1 <= sz && sz <= 1073741824
+      && 0 <= escOff && escOff <= 1073741824 && 1 <= escSz && escSz <= 1073741824;
+    (prevEscaped ==> nextEsc)
+      && (!inBounds ==> nextEsc)
+      && (inBounds ==> (nextEsc <==> (prevEscaped || !optRangeDisjointWide(off, sz, escOff, escSz))))
+  }
+= if (prevEscaped) true
+else if (
+  0 <= off && off <= 1073741824 && 1 <= sz && sz <= 1073741824
+  && 0 <= escOff && escOff <= 1073741824 && 1 <= escSz && escSz <= 1073741824
+) !optRangeDisjointWide(off, sz, escOff, escSz)
+else true
+
+/// Verified byte-ownership uniformity transition for stack-slot SROA:
+/// a field remains uniform across byte `b` iff it was previously uniform and `b` was either
+/// unowned (`prevOwnerOff == -1`) or owned by the exact same `(absOff, sz)` access.
+pub verified def optStackByteUniformStep(
+  prevUniform: Bool,
+  prevOwnerOff: Int,
+  prevOwnerSz: Int,
+  absOff: Int,
+  sz: Int
+): Bool
+  requires absOff >= 0 && sz >= 1
+  ensures nextU ->
+  (nextU <==> (prevUniform && (prevOwnerOff == -1 || (prevOwnerOff == absOff && prevOwnerSz == sz))))
+  && (!prevUniform ==> !nextU)
+  && ((prevOwnerOff != -1 && (prevOwnerOff != absOff || prevOwnerSz != sz)) ==> !nextU)
+  = prevUniform && (prevOwnerOff == -1 || (prevOwnerOff == absOff && prevOwnerSz == sz))
+
+/// Verified 64-bit bitmask backward liveness transition `useMask | (outMask & ~defMask)`.
+pub verified def optBitmaskLivenessStep(useMask: Int, outMask: Int, defMask: Int): Int
+  ensures nxt ->
+  (nxt == (useMask | (outMask & ~defMask)))
+  && ((nxt & useMask) == useMask)
+  && (((outMask & ~defMask) & ~nxt) == 0)
+  && ((nxt & defMask & ~useMask) == 0)
+  = useMask | (outMask & ~defMask)
+
+/// Verified 64-bit bitmask bit query for index `idx in [0, 63]`.
+pub verified def optBitmaskTestBit(mask: Int, idx: Int): Bool
+  requires 0 <= idx && idx < 64
+  ensures bit ->
+  (bit <==> (((mask >>> idx) & 1) != 0))
+  && ((mask == 0) ==> !bit)
+  = ((mask >>> idx) & 1) != 0
+
+/// Verified dead non-escaping stack-store elimination gate:
+/// a store to a non-escaping stack byte range whose bytes have zero loads anywhere in the
+/// function is unobservable and may be eliminated.
+pub verified def optCanDeleteDeadStackStore(escaped: Bool, loadCount: Int): Bool
+  requires loadCount >= 0
+  ensures ok ->
+  (ok <==> (!escaped && loadCount == 0))
+  && (escaped ==> !ok)
+  && ((loadCount > 0) ==> !ok)
+  = !escaped && loadCount == 0
+
+/// Verified natural-loop LICM hoisting gate:
+/// an instruction may be hoisted into a dedicated loop preheader (`Jump(header)`) iff:
+///   - its destination has a single static definition (`defCount == 1`),
+///   - all operands are loop-invariant (`allUsesLoopInv`),
+///   - its block dominates all loop latches (`dominatesAllLatches`), AND
+///   - either it is pure non-trapping (`isPure`), OR it is a `Load` inside a write-free loop
+///     (`!loopHasMemWrite`) situated directly in the loop header (`isLoopHeader`) with zero
+///     unhoisted trapping/effectful instructions preceding it in the header (`noPriorTrapInHeader`),
+///     guaranteeing unconditional execution on iteration 0 in exact original order.
+pub verified def optCanHoistLoopInst(
+  isPure: Bool,
+  isLoad: Bool,
+  loopHasMemWrite: Bool,
+  allUsesLoopInv: Bool,
+  defCount: Int,
+  dominatesAllLatches: Bool,
+  isLoopHeader: Bool,
+  noPriorTrapInHeader: Bool
+): Bool
+  requires defCount >= 0
+  ensures ok ->
+  (ok <==> (
+    defCount == 1
+    && allUsesLoopInv
+    && dominatesAllLatches
+    && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))
+  ))
+  && ((defCount != 1) ==> !ok)
+  && (!allUsesLoopInv ==> !ok)
+  && (!dominatesAllLatches ==> !ok)
+  && ((!isPure && !isLoad) ==> !ok)
+  && ((!isPure && loopHasMemWrite) ==> !ok)
+  && ((!isPure && !isLoopHeader) ==> !ok)
+  && ((!isPure && !noPriorTrapInHeader) ==> !ok)
+  = defCount == 1
+  && allUsesLoopInv
+  && dominatesAllLatches
+  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))
+
+/// Verified dense integer jump-table admission predicate (`Term.Switch`):
+/// requires at least 4 distinct cases, non-empty span `<= 256` entries (`maxVal - minVal <= 255`),
+/// and table density `>= 40%` (`caseCount * 5 >= span * 2`) to prevent sparse table bloat.
+pub verified def optPlanSwitchTable(caseCount: Int, minVal: Int, maxVal: Int): Bool
+  requires caseCount >= 0
+  requires -1073741824 <= minVal && minVal <= 1073741824
+  requires -1073741824 <= maxVal && maxVal <= 1073741824
+  ensures ok ->
+  (ok <==> (
+    caseCount >= 4
+    && minVal <= maxVal
+    && (maxVal - minVal) <= 255
+    && caseCount * 5 >= (maxVal - minVal + 1) * 2
+  ))
+  && ((caseCount < 4) ==> !ok)
+  && ((maxVal < minVal) ==> !ok)
+  && ((maxVal - minVal > 255) ==> !ok)
+  = caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2
+
+/// Verified single-predecessor dominating load-CSE inheritance gate:
+/// a block `bid` may inherit single-def surviving heap-load facts from its unique predecessor `p`
+/// iff `bid != 0` (not function entry), `predCount == 1`, and `p` was already processed earlier
+/// in RPO (`predProcessed`, ruling out self-loops and back-edges so `p` strictly dominates `bid`
+/// with zero intervening instructions).
+pub verified def optCanInheritPredMem(bid: Int, predCount: Int, predProcessed: Bool): Bool
+  requires bid >= 0 && predCount >= 0
+  ensures ok ->
+  (ok <==> (bid != 0 && predCount == 1 && predProcessed))
+  && ((bid == 0) ==> !ok)
+  && ((predCount != 1) ==> !ok)
+  && (!predProcessed ==> !ok)
+  = bid != 0 && predCount == 1 && predProcessed
+
+/// Verified stack-frame byte-range disjointness helper (shared with SROA escape checks).
+pub verified def optRangeDisjointWide(offA: Int, sizeA: Int, offB: Int, sizeB: Int): Bool
+  requires 0 <= offA && offA <= 1073741824 && 1 <= sizeA && sizeA <= 1073741824
+  requires 0 <= offB && offB <= 1073741824 && 1 <= sizeB && sizeB <= 1073741824
+  ensures disj ->
+  (disj <==> (offA + sizeA <= offB || offB + sizeB <= offA))
+  && ((offA == offB) ==> !disj)
+  && ((offA + sizeA == offB) ==> disj)
+  = offA + sizeA <= offB || offB + sizeB <= offA
+
+// ============================================================================
+// 2. Exact 64-bit Signed Constant-Division Magic Multiplier (Warren Ch. 10)
+// ============================================================================
+
+/// Shared verified lowering plan for 64-bit signed constant division/remainder via `SMULH`:
+///   `t = smulh(x, scdpMagicM); if (scdpAddInput) t = t + x;`
+///   `q = (t >> scdpShift) + (x >>> scdpSignShift);`
+///   `r = x - q * d` (via `IntMadd(dst, q, d, x, scdpRemSubMul, false)`).
+pub data SignedConstDivPlan {
+  scdpMagicM: Int,
+  scdpShift: Int,
+  scdpAddInput: Bool,
+  scdpMulHighOp: IntBinOp,
+  scdpAddOp: IntBinOp,
+  scdpShiftOp: IntBinOp,
+  scdpSignShiftOp: IntBinOp,
+  scdpSignShift: Int,
+  scdpRemSubMul: Bool,
+} : Eq
+
+/// Verified Warren Ch. 10 initial state at `p = 63` (`2^63 = i64Max + 1`):
+/// locks both quotient/remainder decompositions (`2^63 = q2*d + r2` and `2^63 = q1*anc + r1`)
+/// with non-zero `q2 >= 1` (`q2Base = i64Max / d`) and `0 <= r2 < d`, `anc = i64Max - r2`.
+pub data SignedDivMagicInit {
+  sdmiAnc: Int,
+  sdmiQ1: Int,
+  sdmiR1: Int,
+  sdmiQ2: Int,
+  sdmiR2: Int,
+} : Eq
+
+pub verified def optInitSignedDivMagic(d: Int): SignedDivMagicInit
+  requires 3 <= d && d <= 4611686018427387903
+  ensures init -> 0 <= init.sdmiR2 && init.sdmiR2 < d
+  ensures init -> 1 <= init.sdmiQ2 && init.sdmiQ2 <= 3074457345618258602
+  ensures init -> init.sdmiQ2 * d + init.sdmiR2 == -9223372036854775807 - 1
+  ensures init -> init.sdmiAnc == 9223372036854775807 - init.sdmiR2
+  ensures init -> init.sdmiQ1 == 1 && init.sdmiR1 == init.sdmiR2 + 1
+  ensures init -> 1 <= init.sdmiR1 && init.sdmiR1 <= d && init.sdmiR1 < init.sdmiAnc
+  ensures init -> 4611686018427387904 <= init.sdmiAnc && init.sdmiAnc <= 9223372036854775807
+  ensures init -> init.sdmiQ1 * init.sdmiAnc + init.sdmiR1 == -9223372036854775807 - 1
+= {
+  let i64Max = 9223372036854775807;
+  let remMax = i64Max % d;
+  let remT = if (remMax + 1 == d) 0 else remMax + 1;
+  let anc = i64Max - remT;
+  let q2Base = i64Max / d;
+  let (q2Init, r2Init) = if (remMax + 1 == d) (q2Base + 1, 0) else (q2Base, remMax + 1);
+  SignedDivMagicInit {
+    sdmiAnc: anc,
+    sdmiQ1: 1,
+    sdmiR1: remT + 1,
+    sdmiQ2: q2Init,
+    sdmiR2: r2Init,
+  }
+}
+
+/// Verified single bit-doubling Euclidean quotient/remainder step for `(q, r)` with modulus `m`:
+/// doubles the represented dividend `q * m + r` (modulo `2^64`) while preserving `0 <= nr < m`,
+/// `nq * m + nr == 0 (mod 2^64)`, and `(nq + 1) * m == m - nr (mod 2^64)`.
+pub verified def optDivMagicDoublePair(q: Int, r: Int, m: Int, isInitStep: Bool): (Int, Int)
+  requires 3 <= m && m <= 9223372036854775807
+  requires 0 <= r && r < m
+  requires q * m + r == (if (isInitStep) -9223372036854775807 - 1 else 0)
+  ensures res -> match res { (nq, nr) -> 0 <= nr && nr < m }
+  ensures res -> match res { (nq, nr) -> nq * m + nr == 0 }
+  ensures res -> match res { (nq, nr) -> (nq + 1) * m == m - nr }
+  ensures res -> match res {
+    (nq, nr) ->
+      if (r >= m - r) (nq == (q + q) + 1 && nr == r - (m - r))
+      else (nq == q + q && nr == r + r)
+  }
+= {
+  let qa = q + q;
+  let qm = q * m;
+  let qr = qm + r;
+  assert(qr + qr == 0);
+  assert(qa * m == qm + qm);
+  if (r >= m - r) {
+    let nq = qa + 1;
+    let nr = r - (m - r);
+    assert(nq * m == qa * m + m);
+    assert(nq * m + nr == qr + qr);
+    assert(nq * m + nr == 0);
+    (nq, nr)
+  } else {
+    let nr = r + r;
+    assert(qa * m + nr == qr + qr);
+    assert(qa * m + nr == 0);
+    (qa, nr)
+  }
+}
+
+/// Verified single-step doubling transition for Warren Ch. 10 signed magic multiplier search:
+/// preserves both Euclidean decompositions (`nq1 * anc + nr1 == 0`, `nq2 * d + nr2 == 0` mod `2^64`),
+/// both remainder bounds (`0 <= nr1 < anc`, `0 <= nr2 < d`), excess identity `(nq2 + 1) * d == d - nr2`,
+/// continuation bound `1 <= nq1 <= d`, and Warren termination excess condition `delta < nq1 || (nq1 == delta && nr1 != 0)`.
+pub verified def optSignedDivMagicStep(
+  p: Int,
+  q1: Int,
+  r1: Int,
+  q2: Int,
+  r2: Int,
+  anc: Int,
+  d: Int
+): (Int, Int, Int, Int, Int, Bool)
+  requires 63 <= p && p <= 126
+  requires 3 <= d && d <= 4611686018427387903
+  requires 4611686018427387904 <= anc && anc <= 9223372036854775807
+  requires 1 <= q1 && q1 <= d
+  requires 0 <= r1 && r1 < anc
+  requires 0 <= r2 && r2 < d
+  requires q1 * anc + r1 == (if (p == 63) -9223372036854775807 - 1 else 0)
+  requires q2 * d + r2 == (if (p == 63) -9223372036854775807 - 1 else 0)
+  ensures res -> match res { (np, _, _, _, _, _) -> np == p + 1 && 64 <= np && np <= 127 }
+  ensures res -> match res { (_, nq1, nr1, _, _, _) -> 2 <= nq1 && 0 <= nr1 && nr1 < anc }
+  ensures res -> match res { (_, _, _, _, nr2, _) -> 0 <= nr2 && nr2 < d }
+  ensures res -> match res { (_, nq1, nr1, _, _, _) -> nq1 * anc + nr1 == 0 }
+  ensures res -> match res { (_, _, _, nq2, nr2, _) -> nq2 * d + nr2 == 0 }
+  ensures res -> match res { (_, _, _, nq2, nr2, _) -> (nq2 + 1) * d == d - nr2 }
+  ensures res -> match res {
+    (_, nq1, nr1, nq2, nr2, _) ->
+      (if (r1 >= anc - r1) (nq1 == (q1 + q1) + 1 && nr1 == r1 - (anc - r1))
+        else (nq1 == q1 + q1 && nr1 == r1 + r1))
+      && (if (r2 >= d - r2) (nq2 == (q2 + q2) + 1 && nr2 == r2 - (d - r2))
+        else (nq2 == q2 + q2 && nr2 == r2 + r2))
+  }
+  ensures res -> match res {
+    (np, nq1, nr1, _, nr2, keepGoing) -> {
+      let delta = d - nr2;
+      (keepGoing <==> (np < 127 && (nq1 < delta || (nq1 == delta && nr1 == 0))))
+        && (keepGoing ==> (1 <= nq1 && nq1 <= d))
+        && ((np == 127) ==> !keepGoing)
+        && ((!keepGoing && np < 127) ==> (delta < nq1 || (nq1 == delta && nr1 != 0)))
+    },
+  }
+= {
+  let np = p + 1;
+  let isInit = p == 63;
+  let (nq1, nr1) = optDivMagicDoublePair(q1, r1, anc, isInit);
+  let (nq2, nr2) = optDivMagicDoublePair(q2, r2, d, isInit);
+  let delta = d - nr2;
+  let keepGoing = np < 127 && (nq1 < delta || (nq1 == delta && nr1 == 0));
+  (np, nq1, nr1, nq2, nr2, keepGoing)
+}
+
+/// Verified finalization of `(np, nq2)` into the shared `SignedConstDivPlan`:
+/// locks exact shift `np - 64 in [0, 63]`, multiplier `nq2 + 1`, signed-overflow add-input flag
+/// (`m < 0`), and all lowering opcodes consumed by `roast/opt.sdr`.
+pub verified def optFinalizeSignedDivMagic(np: Int, nq2: Int): SignedConstDivPlan
+  requires 64 <= np && np <= 127
+  ensures plan -> {
+    let m = nq2 + 1;
+    plan.scdpMagicM == m
+      && plan.scdpShift == np - 64
+      && 0 <= plan.scdpShift && plan.scdpShift <= 63
+      && (plan.scdpAddInput <==> (m < 0))
+      && plan.scdpMulHighOp == IbSMulH
+      && plan.scdpAddOp == IbAdd
+      && plan.scdpShiftOp == IbAShr
+      && plan.scdpSignShiftOp == IbLShr
+      && plan.scdpSignShift == 63
+      && plan.scdpRemSubMul
+  }
+= {
+  let m = nq2 + 1;
+  SignedConstDivPlan {
+    scdpMagicM: m,
+    scdpShift: np - 64,
+    scdpAddInput: m < 0,
+    scdpMulHighOp: IbSMulH,
+    scdpAddOp: IbAdd,
+    scdpShiftOp: IbAShr,
+    scdpSignShiftOp: IbLShr,
+    scdpSignShift: 63,
+    scdpRemSubMul: true,
+  }
+}
+
+/// Verified inductive state-threading loop for Warren Ch. 10 signed 64-bit magic search
+/// (bounded depth `<= 64`, `decreases 127 - p`): enforces exact state forwarding of `(np, nq1, nr1, nq2, nr2)`
+/// across every iteration and proves the final plan satisfies `1 <= scdpMagicM * d <= d` (mod `2^64`).
+pub verified def optSignedDivMagicLoop(
+  p: Int,
+  q1: Int,
+  r1: Int,
+  q2: Int,
+  r2: Int,
+  anc: Int,
+  d: Int
+): SignedConstDivPlan
+  requires 63 <= p && p <= 126
+  requires 3 <= d && d <= 4611686018427387903
+  requires 4611686018427387904 <= anc && anc <= 9223372036854775807
+  requires 1 <= q1 && q1 <= d
+  requires 0 <= r1 && r1 < anc
+  requires 0 <= r2 && r2 < d
+  requires q1 * anc + r1 == (if (p == 63) -9223372036854775807 - 1 else 0)
+  requires q2 * d + r2 == (if (p == 63) -9223372036854775807 - 1 else 0)
+  decreases 127 - p
+  ensures plan -> 0 <= plan.scdpShift && plan.scdpShift <= 63
+  ensures plan -> (plan.scdpAddInput <==> (plan.scdpMagicM < 0))
+  ensures plan -> 1 <= plan.scdpMagicM * d && plan.scdpMagicM * d <= d
+  ensures plan ->
+  plan.scdpMulHighOp == IbSMulH
+  && plan.scdpAddOp == IbAdd
+  && plan.scdpShiftOp == IbAShr
+  && plan.scdpSignShiftOp == IbLShr
+  && plan.scdpSignShift == 63
+  && plan.scdpRemSubMul
+  = {
+    let (np, nq1, nr1, nq2, nr2, keepGoing) = optSignedDivMagicStep(p, q1, r1, q2, r2, anc, d);
+    if (keepGoing) {
+      optSignedDivMagicLoop(np, nq1, nr1, nq2, nr2, anc, d)
+    } else {
+      optFinalizeSignedDivMagic(np, nq2)
+    }
+  }
+
+/// Compute the shared `SignedConstDivPlan` for signed 64-bit `x / d` (`optCanUseSignedConstDiv(d, false)`).
+pub verified def computeSignedDivMagic64(d: Int): SignedConstDivPlan
+  requires 3 <= d && d <= 4611686018427387903
+  ensures plan -> 0 <= plan.scdpShift && plan.scdpShift <= 63
+  ensures plan -> (plan.scdpAddInput <==> (plan.scdpMagicM < 0))
+  ensures plan -> 1 <= plan.scdpMagicM * d && plan.scdpMagicM * d <= d
+  ensures plan ->
+  plan.scdpMulHighOp == IbSMulH
+  && plan.scdpAddOp == IbAdd
+  && plan.scdpShiftOp == IbAShr
+  && plan.scdpSignShiftOp == IbLShr
+  && plan.scdpSignShift == 63
+  && plan.scdpRemSubMul
+  = {
+    let init = optInitSignedDivMagic(d);
+    optSignedDivMagicLoop(63, init.sdmiQ1, init.sdmiR1, init.sdmiQ2, init.sdmiR2, init.sdmiAnc, d)
+  }
+
+// ============================================================================
+// 3. Shared Local CFG/Inst Utilities for Wave N4 Passes
+// ============================================================================
+
+def dummyBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def widthBytesLocal(w: LoadWidth): Int = match w {
+  Lw8S -> 1,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 2,
+  Lw32S -> 4,
+  Lw32U -> 4,
+  Lw64 -> 8,
+  LwF32 -> 4,
+  LwF64 -> 8,
+}
+
+def termForEachSucc(term: Term, f: Int -> Void): Void = match term {
+  Jump(t) -> f(t),
+  Branch(_, t, fb) -> { f(t); f(fb) },
+  BranchIntCmp(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  BranchIntCmpImm(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  BranchFpCmp(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  Switch(_, _, targets, defBid) -> {
+    f(defBid);
+    targets.forEach(t -> f(t))
+  },
+  Ret(_) -> (),
+  Unreachable -> (),
+}
+
+def computeRpoIds(blocks: Vec Block): List Int = {
+  let nBlocks = blocks.len();
+  let visited: Vec Bool = vecNew();
+  for (i = 0) {
+    if (i < nBlocks) { visited.push(false); continue(i + 1) }
+  };
+  let postRev: Cell (List Int) = cell Nil;
+  let dummy = dummyBlock();
+  let dfs = (bid: Int) -> {
+    if (bid >= 0 && bid < nBlocks && !visited.getOr(bid, true)) {
+      visited.set(bid, true);
+      let blk = blocks.getOr(bid, dummy);
+      match @blk.lbTerm {
+        Jump(t) -> dfs(t),
+        Branch(_, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmpImm(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchFpCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        Switch(_, _, targets, defBid) -> {
+          dfs(defBid);
+          targets.forEach(t -> dfs(t))
+        },
+        Ret(_) -> (),
+        Unreachable -> (),
+      };
+      postRev <- Cons(bid, @postRev)
+    }
+  };
+  if (nBlocks > 0) dfs(0);
+  @postRev
+}
+
+def instDefLocal(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  Store(_, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _) -> None,
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  Conv(d, _, _) -> Some(d),
+  CallDir(dOpt, _, _, _, _, _) -> dOpt,
+  CallInd(dOpt, _, _, _, _, _) -> dOpt,
+  Select(d, _, _, _, _) -> Some(d),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+}
+
+def instForEachUseLocal(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, base, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _) -> { f(base); f(idx) },
+  LoadAcquire(_, base, _) -> f(base),
+  Store(v, base, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _) -> { f(v); f(base); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  SimdCmp128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdShift128(dst, s, amt, _, _, _) -> { f(dst); f(s); f(amt) },
+  SimdTer128(dst, a, b, c, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  SimdDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  SimdTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def termForEachUseLocal(term: Term, f: Int -> Void): Void = match term {
+  Jump(_) -> (),
+  Branch(c, _, _) -> f(c),
+  BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
+  BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  Switch(s, _, _, _) -> f(s),
+  Ret(Some((v, _))) -> f(v),
+  Ret(None) -> (),
+  Unreachable -> (),
+}
+
+// ============================================================================
+// 4. Pass A: Straight-Line Single-Predecessor Block Merging
+// ============================================================================
+
+/// Merge `B1 -> Jump(B2)` whenever `B2 != 0`, `B2 != B1`, and `B2` has exactly one predecessor.
+/// Unlocks intra-block Load CSE, stack forwarding, and MADD/LoadIdx across lowered block splits.
+pub def mergeSinglePredBlocks(blocks: Vec Block): Void = {
+  let nBlocks = blocks.len();
+  if (nBlocks < 2) ()
+  else {
+    let dummy = dummyBlock();
+    let rpo = computeRpoIds(blocks);
+    let predCount: Vec Int = vecNew();
+    let mergedAway: Vec Bool = vecNew();
+    for (i = 0) {
+      if (i < nBlocks) {
+        predCount.push(0);
+        mergedAway.push(false);
+        continue(i + 1)
+      }
+    };
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      termForEachSucc(@blk.lbTerm, s ->
+        if (s >= 0 && s < nBlocks) predCount.set(s, predCount.getOr(s, 0) + 1)
+      )
+    });
+    rpo.forEach(bid -> {
+      if (!mergedAway.getOr(bid, false)) {
+        let blk = blocks.getOr(bid, dummy);
+        for () {
+          match @blk.lbTerm {
+            Jump(t) if (t > 0 && t < nBlocks && t != bid && predCount.getOr(t, 0) == 1 && !mergedAway.getOr(t, false)) -> {
+              let tBlk = blocks.getOr(t, dummy);
+              let nt = tBlk.lbInsts.len();
+              for (k = 0) {
+                if (k < nt) {
+                  blk.lbInsts.push(tBlk.lbInsts.getOr(k, ConstI64(0, 0)));
+                  continue(k + 1)
+                }
+              };
+              blk.lbTerm <- @tBlk.lbTerm;
+              mergedAway.set(t, true);
+              predCount.set(t, 0);
+              continue()
+            },
+            Jump(_) -> (),
+            Branch(_, _, _) -> (),
+            BranchIntCmp(_, _, _, _, _, _) -> (),
+            BranchIntCmpImm(_, _, _, _, _, _) -> (),
+            BranchFpCmp(_, _, _, _, _, _) -> (),
+            Switch(_, _, _, _) -> (),
+            Ret(_) -> (),
+            Unreachable -> (),
+          }
+        }
+      }
+    })
+  }
+}
+
+// ============================================================================
+// 5. Pass B: Non-Escaping Stack-Slot SROA / Mem2Reg + Dead Stack-Store Removal
+// ============================================================================
+
+data StackFieldMeta {
+  sfmOff: Int,
+  sfmBytes: Int,
+  sfmFirstW: LoadWidth,
+  sfmEscaped: Cell Bool,
+  sfmHasLw64: Cell Bool,
+  sfmHasLwF64: Cell Bool,
+  sfmHasLwF32: Cell Bool,
+  sfmHasOtherW: Cell Bool,
+  sfmUniform: Cell Bool,
+  sfmStoreCount: Cell Int,
+  sfmLoadCount: Cell Int,
+}
+
+/// Promote non-escaping constant-offset scalar stack slots (`Lw64`/`LwF64`/`LwF32`) directly
+/// into virtual registers across all blocks, and eliminate dead non-escaping stack stores
+/// (such as unused stack-cell RC headers).
+pub def promoteStackSlots(
+  blocks: Vec Block,
+  lfParams: List (Int, CallArgKind, Option Int),
+  lfLocalBytes: Int,
+  lfSlotMaxSizes: Map Int Int,
+  vregClasses: Vec RegClass,
+  defCount: Vec Int,
+  nextVReg: Cell Int
+): Void = {
+  if (lfLocalBytes <= 0 || lfLocalBytes > 65536) ()
+  else {
+    let dummy = dummyBlock();
+    let rpo = computeRpoIds(blocks);
+    let nRpo = rpo.len();
+    let nV = @nextVReg;
+
+    // 1. Track single-def `ConstI64` and `StackAddr`-derived vregs: vreg -> (rootSlotOff, absByteOff)
+    let constI64Map: Map Int Int = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            ConstI64(d, imm) if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1) ->
+              constI64Map.insert(d, imm),
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+    let stkRoot: Map Int Int = mapNew();
+    let stkOff: Map Int Int = mapNew();
+    let escapedRoots: Map Int Bool = mapNew();
+
+    // Composite C-ABI parameter stack slots are written in prologue before blk0.
+    lfParams.forEach(((_, _, slotOpt)) -> match slotOpt {
+      Some(sOff) if (sOff >= 0) -> escapedRoots.insert(sOff, true),
+      _ -> (),
+    });
+
+    // Two sweeps in RPO collect `StackAddr`, `StackAddr + imm`, `StackAddr + constV`, and single-def `Mov` aliases.
+    for (pass = 0) {
+      if (pass < 2) {
+        rpo.forEach(bid -> {
+          let blk = blocks.getOr(bid, dummy);
+          let nI = blk.lbInsts.len();
+          for (k = 0) {
+            if (k < nI) {
+              match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                StackAddr(d, slotOff) ->
+                  if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1 && slotOff >= 0) {
+                    stkRoot.insert(d, slotOff);
+                    stkOff.insert(d, slotOff)
+                  } else if (slotOff >= 0) {
+                    escapedRoots.insert(slotOff, true)
+                  },
+                IntBinImm(d, IbAdd, l, imm, false) ->
+                  match (stkRoot.get(l), stkOff.get(l)) {
+                    (Some(rOff), Some(curOff)) ->
+                      if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1 && curOff + imm >= 0 && curOff + imm <= lfLocalBytes) {
+                        stkRoot.insert(d, rOff);
+                        stkOff.insert(d, curOff + imm)
+                      } else {
+                        escapedRoots.insert(rOff, true)
+                      },
+                    _ -> (),
+                  },
+                IntBin(d, IbAdd, l, r, false) ->
+                  match (stkRoot.get(l), stkOff.get(l), constI64Map.get(r)) {
+                    (Some(rOff), Some(curOff), Some(imm)) ->
+                      if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1 && curOff + imm >= 0 && curOff + imm <= lfLocalBytes) {
+                        stkRoot.insert(d, rOff);
+                        stkOff.insert(d, curOff + imm)
+                      } else {
+                        escapedRoots.insert(rOff, true)
+                      },
+                    _ -> match (stkRoot.get(r), stkOff.get(r), constI64Map.get(l)) {
+                      (Some(rOff), Some(curOff), Some(imm)) ->
+                        if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1 && curOff + imm >= 0 && curOff + imm <= lfLocalBytes) {
+                          stkRoot.insert(d, rOff);
+                          stkOff.insert(d, curOff + imm)
+                        } else {
+                          escapedRoots.insert(rOff, true)
+                        },
+                      _ -> (),
+                    },
+                  },
+                Mov(d, s, RcGp) ->
+                  match (stkRoot.get(s), stkOff.get(s)) {
+                    (Some(rOff), Some(curOff)) ->
+                      if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1) {
+                        stkRoot.insert(d, rOff);
+                        stkOff.insert(d, curOff)
+                      } else {
+                        escapedRoots.insert(rOff, true)
+                      },
+                    _ -> (),
+                  },
+                _ -> (),
+              };
+              continue(k + 1)
+            }
+          }
+        });
+        continue(pass + 1)
+      }
+    };
+
+    if (stkOff.len() == 0) ()
+    else {
+      // 2. Escape analysis: drive every operand use through verified `optStackUseEscapesRoot`.
+      let markEsc = (v: Int) -> match stkRoot.get(v) {
+        Some(rOff) -> escapedRoots.insert(rOff, true),
+        None -> (),
+      };
+      let checkRole = (v: Int, role: StackAddrUseRole, inBounds: Bool, derivedTracked: Bool) ->
+        if (optStackUseEscapesRoot(role, inBounds, derivedTracked)) markEsc(v);
+      let checkOtherUse = (v: Int) -> checkRole(v, SaurOtherUse, true, false);
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            match inst {
+              Load(_, base, off, w) -> match stkOff.get(base) {
+                Some(bOff) -> {
+                  let absOff = bOff + off;
+                  let sz = widthBytesLocal(w);
+                  checkRole(base, SaurLoadBase, absOff >= 0 && absOff + sz <= lfLocalBytes, true)
+                },
+                None -> (),
+              },
+              Store(valV, base, off, w) -> {
+                checkRole(valV, SaurStoreValue, true, false);
+                match stkOff.get(base) {
+                  Some(bOff) -> {
+                    let absOff = bOff + off;
+                    let sz = widthBytesLocal(w);
+                    checkRole(base, SaurStoreBase, absOff >= 0 && absOff + sz <= lfLocalBytes, true)
+                  },
+                  None -> (),
+                }
+              },
+              IntBinImm(d, IbAdd, l, _, false) ->
+                checkRole(l, SaurTrackedCopyOrAdd, true, stkOff.has(d)),
+              IntBin(d, IbAdd, l, r, false) -> {
+                let trk = stkOff.has(d);
+                checkRole(l, SaurTrackedCopyOrAdd, true, trk);
+                checkRole(r, SaurTrackedCopyOrAdd, true, trk)
+              },
+              Mov(d, s, RcGp) ->
+                checkRole(s, SaurTrackedCopyOrAdd, true, stkOff.has(d)),
+              _ -> instForEachUseLocal(inst, checkOtherUse),
+            };
+            continue(k + 1)
+          }
+        };
+        termForEachUseLocal(@blk.lbTerm, checkOtherUse)
+      });
+
+      // Materialize conservative escaped byte intervals `[eOff, eOff + eSz)`.
+      let escRanges: Vec (Int, Int) = vecNew();
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              StackAddr(_, sOff) if (sOff >= 0 && escapedRoots.has(sOff)) -> {
+                let rawSz = lfSlotMaxSizes.get(sOff) ?? (lfLocalBytes - sOff);
+                let effSz = if (rawSz >= 1 && sOff + rawSz <= lfLocalBytes) rawSz else lfLocalBytes - sOff;
+                if (effSz >= 1) escRanges.push((sOff, effSz))
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+      lfParams.forEach(((_, _, slotOpt)) -> match slotOpt {
+        Some(sOff) if (sOff >= 0 && sOff < lfLocalBytes) -> {
+          let rawSz = lfSlotMaxSizes.get(sOff) ?? (lfLocalBytes - sOff);
+          let effSz = if (rawSz >= 1 && sOff + rawSz <= lfLocalBytes) rawSz else lfLocalBytes - sOff;
+          if (effSz >= 1) escRanges.push((sOff, effSz))
+        },
+        _ -> (),
+      });
+
+      let nEsc = escRanges.len();
+      let isRangeEscaped = (off: Int, sz: Int) -> {
+        let hit = cell false;
+        for (ei = 0) {
+          if (ei < nEsc && !@hit) {
+            let (eOff, eSz) = escRanges.getOr(ei, (0, 1));
+            hit <- optStackRangeEscapesStep(@hit, off, sz, eOff, eSz);
+            continue(ei + 1)
+          }
+        };
+        @hit
+      };
+
+      // 3. Collect per-byte load/store counts, escape flags, and field-level uniformity.
+      let byteOwnerOff: Vec Int = vecNew();
+      let byteOwnerSz: Vec Int = vecNew();
+      let byteLoads: Vec Int = vecNew();
+      for (b = 0) {
+        if (b < lfLocalBytes) {
+          byteOwnerOff.push(-1);
+          byteOwnerSz.push(0);
+          byteLoads.push(0);
+          continue(b + 1)
+        }
+      };
+      let fieldsByOff: Map Int StackFieldMeta = mapNew();
+      let fieldOffs: Vec Int = vecNew();
+
+      let recordAccess = (absOff: Int, w: LoadWidth, isLoad: Bool) -> {
+        let sz = widthBytesLocal(w);
+        if (absOff >= 0 && absOff + sz <= lfLocalBytes) {
+          let meta = match fieldsByOff.get(absOff) {
+            Some(m) -> m,
+            None -> {
+              let m = StackFieldMeta {
+                sfmOff: absOff,
+                sfmBytes: sz,
+                sfmFirstW: w,
+                sfmEscaped: cell false,
+                sfmHasLw64: cell false,
+                sfmHasLwF64: cell false,
+                sfmHasLwF32: cell false,
+                sfmHasOtherW: cell false,
+                sfmUniform: cell true,
+                sfmStoreCount: cell 0,
+                sfmLoadCount: cell 0,
+              };
+              fieldsByOff.insert(absOff, m);
+              fieldOffs.push(absOff);
+              m
+            },
+          };
+          if (isRangeEscaped(absOff, sz)) meta.sfmEscaped <- true;
+          if (meta.sfmBytes != sz) meta.sfmUniform <- false;
+          match w {
+            Lw64 -> meta.sfmHasLw64 <- true,
+            LwF64 -> meta.sfmHasLwF64 <- true,
+            LwF32 -> meta.sfmHasLwF32 <- true,
+            Lw8S -> meta.sfmHasOtherW <- true,
+            Lw8U -> meta.sfmHasOtherW <- true,
+            Lw16S -> meta.sfmHasOtherW <- true,
+            Lw16U -> meta.sfmHasOtherW <- true,
+            Lw32S -> meta.sfmHasOtherW <- true,
+            Lw32U -> meta.sfmHasOtherW <- true,
+          };
+          if (isLoad) meta.sfmLoadCount <- @meta.sfmLoadCount + 1
+          else meta.sfmStoreCount <- @meta.sfmStoreCount + 1;
+          for (b = absOff) {
+            if (b < absOff + sz) {
+              if (isLoad) byteLoads.set(b, byteLoads.getOr(b, 0) + 1);
+              let prevO = byteOwnerOff.getOr(b, -1);
+              let prevS = byteOwnerSz.getOr(b, 0);
+              let nextU = optStackByteUniformStep(@meta.sfmUniform, prevO, prevS, absOff, sz);
+              meta.sfmUniform <- nextU;
+              if (prevO == -1) {
+                byteOwnerOff.set(b, absOff);
+                byteOwnerSz.set(b, sz)
+              } else if (prevO != absOff || prevS != sz) {
+                match fieldsByOff.get(prevO) {
+                  Some(pm) -> pm.sfmUniform <- false,
+                  None -> (),
+                }
+              };
+              continue(b + 1)
+            }
+          }
+        }
+      };
+
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              Load(_, base, off, w) -> match stkOff.get(base) {
+                Some(bOff) -> recordAccess(bOff + off, w, true),
+                None -> (),
+              },
+              Store(_, base, off, w) -> match stkOff.get(base) {
+                Some(bOff) -> recordAccess(bOff + off, w, false),
+                None -> (),
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+
+      // 4. Select up to 63 promotable candidate fields (1 single 64-bit liveness mask word!)
+      //    and check entry-block liveness so no uninitialized path can ever be promoted.
+      let candOffToIdx: Map Int Int = mapNew();
+      let candMetas: Vec StackFieldMeta = vecNew();
+      let nFieldOffs = fieldOffs.len();
+      for (fi = 0) {
+        if (fi < nFieldOffs && candMetas.len() < 63) {
+          let fOff = fieldOffs.getOr(fi, 0);
+          match fieldsByOff.get(fOff) {
+            Some(m) -> {
+              let supportedW = !@m.sfmHasOtherW && !(@m.sfmHasLwF32 && (@m.sfmHasLw64 || @m.sfmHasLwF64));
+              if (optCanAdmitStackPromoteCand(@m.sfmEscaped, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount)) {
+                candOffToIdx.insert(fOff, candMetas.len());
+                candMetas.push(m)
+              }
+            },
+            None -> (),
+          };
+          continue(fi + 1)
+        }
+      };
+
+      let nCands = candMetas.len();
+      let promotedVReg: Map Int (Int, RegClass) = mapNew();
+      if (nCands > 0) {
+        // Compute exact 1-word bitmask liveness for candidate fields over RPO blocks.
+        let nBlocks = blocks.len();
+        let blkToRpo: Vec Int = vecNew();
+        for (i = 0) { if (i < nBlocks) { blkToRpo.push(-1); continue(i + 1) } };
+        let rpoVec: Vec Int = vecNew();
+        let riInit = cell 0;
+        rpo.forEach(bid -> {
+          blkToRpo.set(bid, @riInit);
+          rpoVec.push(bid);
+          riInit <- @riInit + 1
+        });
+        let blkUseMask: Vec Int = vecNew();
+        let blkDefMask: Vec Int = vecNew();
+        let blkInMask: Vec Int = vecNew();
+        for (ri = 0) {
+          if (ri < nRpo) {
+            let bid = rpoVec.getOr(ri, 0);
+            let blk = blocks.getOr(bid, dummy);
+            let uM = cell 0;
+            let dM = cell 0;
+            let nI = blk.lbInsts.len();
+            for (k = 0) {
+              if (k < nI) {
+                match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                  Load(_, base, off, _) -> match stkOff.get(base) {
+                    Some(bOff) -> match candOffToIdx.get(bOff + off) {
+                      Some(ci) -> {
+                        let bit = 1 << ci;
+                        if ((@dM & bit) == 0) uM <- @uM | bit
+                      },
+                      None -> (),
+                    },
+                    None -> (),
+                  },
+                  Store(_, base, off, _) -> match stkOff.get(base) {
+                    Some(bOff) -> match candOffToIdx.get(bOff + off) {
+                      Some(ci) -> dM <- @dM | (1 << ci),
+                      None -> (),
+                    },
+                    None -> (),
+                  },
+                  _ -> (),
+                };
+                continue(k + 1)
+              }
+            };
+            blkUseMask.push(@uM);
+            blkDefMask.push(@dM);
+            blkInMask.push(@uM);
+            continue(ri + 1)
+          }
+        };
+        let changed = cell true;
+        for () {
+          if (@changed) {
+            changed <- false;
+            for (ri = nRpo - 1) {
+              if (ri >= 0) {
+                let bid = rpoVec.getOr(ri, 0);
+                let blk = blocks.getOr(bid, dummy);
+                let outM = cell 0;
+                termForEachSucc(@blk.lbTerm, s -> {
+                  let sRi = blkToRpo.getOr(s, -1);
+                  if (sRi >= 0) outM <- @outM | blkInMask.getOr(sRi, 0)
+                });
+                let nxtIn = optBitmaskLivenessStep(blkUseMask.getOr(ri, 0), @outM, blkDefMask.getOr(ri, 0));
+                if (nxtIn != blkInMask.getOr(ri, 0)) {
+                  blkInMask.set(ri, nxtIn);
+                  changed <- true
+                };
+                continue(ri - 1)
+              }
+            };
+            continue()
+          }
+        };
+        let entryLiveMask = blkInMask.getOr(0, 0);
+        for (ci = 0) {
+          if (ci < nCands) {
+            let m = candMetas.getOr(ci, StackFieldMeta {
+              sfmOff: 0, sfmBytes: 8, sfmFirstW: Lw64, sfmEscaped: cell true,
+              sfmHasLw64: cell false, sfmHasLwF64: cell false, sfmHasLwF32: cell false, sfmHasOtherW: cell false,
+              sfmUniform: cell false, sfmStoreCount: cell 0, sfmLoadCount: cell 0,
+            });
+            let liveEntry = optBitmaskTestBit(entryLiveMask, ci);
+            let supportedW = !@m.sfmHasOtherW && !(@m.sfmHasLwF32 && (@m.sfmHasLw64 || @m.sfmHasLwF64));
+            if (optCanPromoteStackField(@m.sfmEscaped, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount, liveEntry)) {
+              let rc =
+                if (@m.sfmHasLwF64) RcFp64
+                else if (@m.sfmHasLwF32) RcFp32
+                else RcGp;
+              let vSlot = @nextVReg;
+              nextVReg <- vSlot + 1;
+              vregClasses.push(rc);
+              defCount.push(@m.sfmStoreCount);
+              promotedVReg.insert(m.sfmOff, (vSlot, rc))
+            };
+            continue(ci + 1)
+          }
+        }
+      };
+
+      // 5. Rewrite promoted Loads/Stores and drop dead non-escaping stack stores.
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        let outInsts: Vec Inst = vecNew();
+        for (k = 0) {
+          if (k < nI) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            match inst {
+              Load(dst, base, off, w) -> match stkOff.get(base) {
+                Some(bOff) -> match promotedVReg.get(bOff + off) {
+                  Some((vSlot, RcFp64)) -> match w {
+                    LwF64 -> outInsts.push(Mov(dst, vSlot, RcFp64)),
+                    Lw64 -> outInsts.push(Conv(dst, CvF64ToBits, vSlot)),
+                    _ -> outInsts.push(inst),
+                  },
+                  Some((vSlot, RcFp32)) -> outInsts.push(Mov(dst, vSlot, RcFp32)),
+                  Some((vSlot, RcGp)) -> match w {
+                    Lw64 -> outInsts.push(Mov(dst, vSlot, RcGp)),
+                    LwF64 -> outInsts.push(Conv(dst, CvBitsToF64, vSlot)),
+                    _ -> outInsts.push(inst),
+                  },
+                  None -> outInsts.push(inst),
+                },
+                None -> outInsts.push(inst),
+              },
+              Store(valV, base, off, w) -> match stkOff.get(base) {
+                Some(bOff) -> {
+                  let absOff = bOff + off;
+                  let sz = widthBytesLocal(w);
+                  match promotedVReg.get(absOff) {
+                    Some((vSlot, RcFp64)) -> match w {
+                      LwF64 -> outInsts.push(Mov(vSlot, valV, RcFp64)),
+                      Lw64 -> outInsts.push(Conv(vSlot, CvBitsToF64, valV)),
+                      _ -> outInsts.push(inst),
+                    },
+                    Some((vSlot, RcFp32)) -> outInsts.push(Mov(vSlot, valV, RcFp32)),
+                    Some((vSlot, RcGp)) -> match w {
+                      Lw64 -> outInsts.push(Mov(vSlot, valV, RcGp)),
+                      LwF64 -> outInsts.push(Conv(vSlot, CvF64ToBits, valV)),
+                      _ -> outInsts.push(inst),
+                    },
+                    None -> {
+                      let esc = absOff < 0 || absOff + sz > lfLocalBytes || isRangeEscaped(absOff, sz);
+                      let sumLoads =
+                        if (esc) 1
+                        else {
+                          let tot = cell 0;
+                          for (b = absOff) {
+                            if (b < absOff + sz) {
+                              tot <- @tot + byteLoads.getOr(b, 0);
+                              continue(b + 1)
+                            }
+                          };
+                          @tot
+                        };
+                      if (!optCanDeleteDeadStackStore(esc, sumLoads)) outInsts.push(inst)
+                    },
+                  }
+                },
+                None -> outInsts.push(inst),
+              },
+              _ -> outInsts.push(inst),
+            };
+            continue(k + 1)
+          }
+        };
+        vecClear(blk.lbInsts);
+        let nOut = outInsts.len();
+        for (i = 0) {
+          if (i < nOut) { blk.lbInsts.push(outInsts.getOr(i, ConstI64(0, 0))); continue(i + 1) }
+        }
+      })
+    }
+  }
+}
+
+// ============================================================================
+// 6. Pass C: Natural-Loop LICM (Exact Dominators + Preheader Hoisting)
+// ============================================================================
+
+/// Count the minimum number of 16-bit MOVZ/MOVK/MOVN chunks needed to materialize `imm` on ARM64.
+/// Single/two-chunk constants (`<= 2` insns, e.g. `0x2000000000`) are cheaper to rematerialize
+/// than to occupy a callee-saved register or spill slot across a loop.
+def immMinArm64Chunks(imm: Int): Int = {
+  let nzPos =
+    (if ((imm & 65535) != 0) 1 else 0)
+    + (if (((imm >>> 16) & 65535) != 0) 1 else 0)
+    + (if (((imm >>> 32) & 65535) != 0) 1 else 0)
+    + (if (((imm >>> 48) & 65535) != 0) 1 else 0);
+  let inv = ~imm;
+  let nzNeg =
+    (if ((inv & 65535) != 0) 1 else 0)
+    + (if (((inv >>> 16) & 65535) != 0) 1 else 0)
+    + (if (((inv >>> 32) & 65535) != 0) 1 else 0)
+    + (if (((inv >>> 48) & 65535) != 0) 1 else 0);
+  if (nzPos < nzNeg) nzPos else nzNeg
+}
+
+def instIsHoistablePure(inst: Inst): Bool = match inst {
+  ConstI64(_, imm) -> immMinArm64Chunks(imm) >= 3,
+  ConstF64(_, bits) -> bits != 0, // 0.0 is cheap (`movi d, #0` / `fmov d, xzr`)
+  ConstF32(_, bits) -> bits != 0,
+  SymAddr(_, _) -> true,
+  IntBin(_, op, _, _, _) -> match op {
+    IbSDiv -> false, IbUDiv -> false, IbSRem -> false, IbURem -> false,
+    IbAdd -> true, IbSub -> true, IbMul -> true, IbSMulH -> true, IbUMulH -> true,
+    IbAnd -> true, IbOr -> true, IbXor -> true, IbShl -> true, IbAShr -> true, IbLShr -> true,
+  },
+  IntBinImm(_, op, _, _, _) -> match op {
+    IbSDiv -> false, IbUDiv -> false, IbSRem -> false, IbURem -> false,
+    IbAdd -> true, IbSub -> true, IbMul -> true, IbSMulH -> true, IbUMulH -> true,
+    IbAnd -> true, IbOr -> true, IbXor -> true, IbShl -> true, IbAShr -> true, IbLShr -> true,
+  },
+  IntMadd(_, _, _, _, _, _) -> true,
+  IntUn(_, _, _, _) -> true,
+  IntCmp(_, _, _, _, _) -> true,
+  IntCmpImm(_, _, _, _, _) -> true,
+  FpBin(_, op, _, _, _) -> match op {
+    FbAdd -> true, FbSub -> true, FbMul -> true, FbDiv -> true, FbMinNum -> true, FbMaxNum -> true,
+  },
+  FpUn(_, _, _, _) -> true,
+  FpCmp(_, _, _, _, _) -> true,
+  Conv(_, _, _) -> true,
+  Select(_, _, _, _, _) -> true,
+  Mov(_, _, _) -> false,
+  StackAddr(_, _) -> false,
+  Load(_, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _) -> false,
+  LoadAcquire(_, _, _) -> false,
+  Store(_, _, _, _) -> false,
+  StoreIdx(_, _, _, _, _, _) -> false,
+  CallDir(_, _, _, _, _, _) -> false,
+  CallInd(_, _, _, _, _, _) -> false,
+  SimdBin128(_, _, _, _, _, _, _, _) -> false,
+  SimdUn128(_, _, _, _, _, _) -> false,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> false,
+  SimdShift128(_, _, _, _, _, _) -> false,
+  SimdTer128(_, _, _, _, _, _, _) -> false,
+  SimdDupGp128(_, _, _, _) -> false,
+  SimdTbl128(_, _, _, _) -> false,
+  SimdReduce128(_, _, _, _, _) -> false,
+}
+
+def instMayWriteMem(inst: Inst): Bool = match inst {
+  Store(_, _, _, _) -> true,
+  StoreIdx(_, _, _, _, _, _) -> true,
+  LoadAcquire(_, _, _) -> true,
+  CallDir(_, _, _, _, _, _) -> true,
+  CallInd(_, _, _, _, _, _) -> true,
+  SimdBin128(_, _, _, _, _, _, _, _) -> true,
+  SimdUn128(_, _, _, _, _, _) -> true,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> true,
+  SimdShift128(_, _, _, _, _, _) -> true,
+  SimdTer128(_, _, _, _, _, _, _) -> true,
+  SimdDupGp128(_, _, _, _) -> true,
+  SimdTbl128(_, _, _, _) -> true,
+  SimdReduce128(_, _, _, _, _) -> false,
+  Mov(_, _, _) -> false,
+  ConstI64(_, _) -> false,
+  ConstF64(_, _) -> false,
+  ConstF32(_, _) -> false,
+  SymAddr(_, _) -> false,
+  StackAddr(_, _) -> false,
+  Load(_, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _) -> false,
+  IntBin(_, _, _, _, _) -> false,
+  IntBinImm(_, _, _, _, _) -> false,
+  IntMadd(_, _, _, _, _, _) -> false,
+  IntUn(_, _, _, _) -> false,
+  IntCmp(_, _, _, _, _) -> false,
+  IntCmpImm(_, _, _, _, _) -> false,
+  FpBin(_, _, _, _, _) -> false,
+  FpUn(_, _, _, _) -> false,
+  FpCmp(_, _, _, _, _) -> false,
+  Conv(_, _, _) -> false,
+  Select(_, _, _, _, _) -> false,
+}
+
+def instMayTrapOrMem(inst: Inst): Bool = match inst {
+  Load(_, _, _, _) -> true,
+  LoadIdx(_, _, _, _, _, _) -> true,
+  LoadAcquire(_, _, _) -> true,
+  Store(_, _, _, _) -> true,
+  StoreIdx(_, _, _, _, _, _) -> true,
+  CallDir(_, _, _, _, _, _) -> true,
+  CallInd(_, _, _, _, _, _) -> true,
+  IntBin(_, op, _, _, _) -> match op {
+    IbSDiv -> true, IbUDiv -> true, IbSRem -> true, IbURem -> true,
+    IbAdd -> false, IbSub -> false, IbMul -> false, IbSMulH -> false, IbUMulH -> false,
+    IbAnd -> false, IbOr -> false, IbXor -> false, IbShl -> false, IbAShr -> false, IbLShr -> false,
+  },
+  IntBinImm(_, op, _, _, _) -> match op {
+    IbSDiv -> true, IbUDiv -> true, IbSRem -> true, IbURem -> true,
+    IbAdd -> false, IbSub -> false, IbMul -> false, IbSMulH -> false, IbUMulH -> false,
+    IbAnd -> false, IbOr -> false, IbXor -> false, IbShl -> false, IbAShr -> false, IbLShr -> false,
+  },
+  SimdBin128(_, _, _, _, _, _, _, _) -> true,
+  SimdUn128(_, _, _, _, _, _) -> true,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> true,
+  SimdShift128(_, _, _, _, _, _) -> true,
+  SimdTer128(_, _, _, _, _, _, _) -> true,
+  SimdDupGp128(_, _, _, _) -> true,
+  SimdTbl128(_, _, _, _) -> true,
+  SimdReduce128(_, _, _, _, _) -> true,
+  Mov(_, _, _) -> false,
+  ConstI64(_, _) -> false,
+  ConstF64(_, _) -> false,
+  ConstF32(_, _) -> false,
+  SymAddr(_, _) -> false,
+  StackAddr(_, _) -> false,
+  IntMadd(_, _, _, _, _, _) -> false,
+  IntUn(_, _, _, _) -> false,
+  IntCmp(_, _, _, _, _) -> false,
+  IntCmpImm(_, _, _, _, _) -> false,
+  FpBin(_, _, _, _, _) -> false,
+  FpUn(_, _, _, _) -> false,
+  FpCmp(_, _, _, _, _) -> false,
+  Conv(_, _, _) -> false,
+  Select(_, _, _, _, _) -> false,
+}
+
+/// Hoist loop-invariant pure instructions (and unconditional loop-header loads inside write-free loops)
+/// into dedicated `Jump(header)` preheaders, capped at 6 hoisted instructions per loop.
+pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): Void = {
+  let nBlocks = blocks.len();
+  if (nBlocks < 2 || nBlocks > 1024) ()
+  else {
+    let dummy = dummyBlock();
+    let rpo = computeRpoIds(blocks);
+    let nRpo = rpo.len();
+    if (nRpo < 2) ()
+    else {
+      let blkToRpo: Vec Int = vecNew();
+      let preds: Vec (List Int) = vecNew();
+      for (i = 0) {
+        if (i < nBlocks) {
+          blkToRpo.push(-1);
+          preds.push(Nil);
+          continue(i + 1)
+        }
+      };
+      let rpoVec: Vec Int = vecNew();
+      let ri0 = cell 0;
+      rpo.forEach(bid -> {
+        blkToRpo.set(bid, @ri0);
+        rpoVec.push(bid);
+        ri0 <- @ri0 + 1
+      });
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        termForEachSucc(@blk.lbTerm, s ->
+          if (s >= 0 && s < nBlocks && blkToRpo.getOr(s, -1) >= 0) {
+            preds.set(s, Cons(bid, preds.getOr(s, Nil)))
+          }
+        )
+      });
+
+      // Cooper-Harvey-Kennedy iterative immediate dominators over RPO indices `0..nRpo-1`.
+      let idom: Vec Int = vecNew();
+      for (ri = 0) {
+        if (ri < nRpo) { idom.push(if (ri == 0) 0 else -1); continue(ri + 1) }
+      };
+      let intersect = (a0: Int, b0: Int) ->
+        for (a = a0, b = b0) {
+          if (a == b) a
+          else if (a > b) continue(idom.getOr(a, 0), b)
+          else continue(a, idom.getOr(b, 0))
+        };
+      let domChanged = cell true;
+      for () {
+        if (@domChanged) {
+          domChanged <- false;
+          for (ri = 1) {
+            if (ri < nRpo) {
+              let bid = rpoVec.getOr(ri, 0);
+              let newIdom = cell -1;
+              preds.getOr(bid, Nil).forEach(pBid -> {
+                let pRi = blkToRpo.getOr(pBid, -1);
+                if (pRi >= 0 && idom.getOr(pRi, -1) >= 0) {
+                  if (@newIdom < 0) newIdom <- pRi
+                  else newIdom <- intersect(pRi, @newIdom)
+                }
+              });
+              if (@newIdom >= 0 && @newIdom != idom.getOr(ri, -1)) {
+                idom.set(ri, @newIdom);
+                domChanged <- true
+              };
+              continue(ri + 1)
+            }
+          };
+          continue()
+        }
+      };
+
+      let dominates = (aBid: Int, bBid: Int) -> {
+        let aRi = blkToRpo.getOr(aBid, -1);
+        let bRi = blkToRpo.getOr(bBid, -1);
+        if (aRi < 0 || bRi < 0) false
+        else for (cur = bRi) {
+          if (cur == aRi) true
+          else if (cur <= aRi || cur == 0) false
+          else continue(idom.getOr(cur, 0))
+        }
+      };
+
+      // Collect natural-loop latches per header (`headerBid -> List latchBid`).
+      let headerLatches: Map Int (List Int) = mapNew();
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        termForEachSucc(@blk.lbTerm, s ->
+          if (s >= 0 && s < nBlocks && dominates(s, bid)) {
+            headerLatches.insert(s, Cons(bid, headerLatches.get(s) ?? Nil))
+          }
+        )
+      });
+
+      // Process headers in reverse RPO (innermost loops first so hoisted values cascade outward).
+      for (ri = nRpo - 1) {
+        if (ri >= 0) {
+          let hBid = rpoVec.getOr(ri, 0);
+          match headerLatches.get(hBid) {
+            None -> (),
+            Some(latches) -> {
+              // Build natural loop body by backward walk from latches stopping at `hBid`.
+              let inLoop: Map Int Bool = mapNew();
+              inLoop.insert(hBid, true);
+              let work: Vec Int = vecNew();
+              latches.forEach(lb ->
+                if (!inLoop.has(lb)) {
+                  inLoop.insert(lb, true);
+                  work.push(lb)
+                }
+              );
+              for (wi = 0) {
+                if (wi < work.len()) {
+                  let curB = work.getOr(wi, 0);
+                  preds.getOr(curB, Nil).forEach(pBid ->
+                    if (!inLoop.has(pBid)) {
+                      inLoop.insert(pBid, true);
+                      work.push(pBid)
+                    }
+                  );
+                  continue(wi + 1)
+                }
+              };
+
+              // Require a unique outside predecessor `P` ending in `Jump(hBid)`.
+              let preheaderOpt: Cell (Option Int) = cell None;
+              let preheaderOk = cell true;
+              preds.getOr(hBid, Nil).forEach(pBid ->
+                if (!inLoop.has(pBid)) {
+                  match @preheaderOpt {
+                    None -> preheaderOpt <- Some(pBid),
+                    Some(prevP) if (prevP != pBid) -> preheaderOk <- false,
+                    _ -> (),
+                  }
+                }
+              );
+              match @preheaderOpt {
+                Some(pBid) if (@preheaderOk && pBid != hBid) -> {
+                  let pBlk = blocks.getOr(pBid, dummy);
+                  let isDedicatedJump = match @pBlk.lbTerm {
+                    Jump(t) -> t == hBid,
+                    Branch(_, _, _) -> false,
+                    BranchIntCmp(_, _, _, _, _, _) -> false,
+                    BranchIntCmpImm(_, _, _, _, _, _) -> false,
+                    BranchFpCmp(_, _, _, _, _, _) -> false,
+                    Switch(_, _, _, _) -> false,
+                    Ret(_) -> false,
+                    Unreachable -> false,
+                  };
+                  if (isDedicatedJump) {
+                    // Collect all vregs defined in loop & whether loop writes memory.
+                    let loopDefs: Map Int Bool = mapNew();
+                    let loopHasWrite = cell false;
+                    let loopRpoBlocks: Vec Int = vecNew();
+                    rpo.forEach(b ->
+                      if (inLoop.has(b)) {
+                        loopRpoBlocks.push(b);
+                        let blk = blocks.getOr(b, dummy);
+                        let nI = blk.lbInsts.len();
+                        for (k = 0) {
+                          if (k < nI) {
+                            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+                            if (instMayWriteMem(inst)) loopHasWrite <- true;
+                            match instDefLocal(inst) {
+                              Some(d) -> loopDefs.insert(d, true),
+                              None -> (),
+                            };
+                            continue(k + 1)
+                          }
+                        }
+                      }
+                    );
+                    let nLoopB = loopRpoBlocks.len();
+                    let hoistedCount = cell 0;
+                    let hoistedI64: Map Int Int = mapNew();
+                    let hoistedF64: Map Int Int = mapNew();
+                    let hoistedF32: Map Int Int = mapNew();
+                    let hoistedSym: Map String Int = mapNew();
+                    for (sweep = 0) {
+                      if (sweep < 2 && @hoistedCount < 6) {
+                        for (li = 0) {
+                          if (li < nLoopB) {
+                            let b = loopRpoBlocks.getOr(li, 0);
+                            let domAll = cell true;
+                            latches.forEach(lb -> if (!dominates(b, lb)) domAll <- false);
+                            let isHeader = b == hBid;
+                            let blk = blocks.getOr(b, dummy);
+                            let nI = blk.lbInsts.len();
+                            let kept: Vec Inst = vecNew();
+                            let changed = cell false;
+                            let seenUnhoistedTrap = cell false;
+                            for (k = 0) {
+                              if (k < nI) {
+                                let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+                                // First check whether an identical hoisted constant already exists in this preheader.
+                                let dedupRepl: Option Inst = match inst {
+                                  ConstI64(d, imm) -> match hoistedI64.get(imm) {
+                                    Some(hv) -> Some(Mov(d, hv, RcGp)),
+                                    None -> None,
+                                  },
+                                  ConstF64(d, bits) -> match hoistedF64.get(bits) {
+                                    Some(hv) -> Some(Mov(d, hv, RcFp64)),
+                                    None -> None,
+                                  },
+                                  ConstF32(d, bits) -> match hoistedF32.get(bits) {
+                                    Some(hv) -> Some(Mov(d, hv, RcFp32)),
+                                    None -> None,
+                                  },
+                                  SymAddr(d, nm) -> match hoistedSym.get(nm) {
+                                    Some(hv) -> Some(Mov(d, hv, RcGp)),
+                                    None -> None,
+                                  },
+                                  Mov(_, _, _) -> None,
+                                  StackAddr(_, _) -> None,
+                                  Load(_, _, _, _) -> None,
+                                  LoadIdx(_, _, _, _, _, _) -> None,
+                                  LoadAcquire(_, _, _) -> None,
+                                  Store(_, _, _, _) -> None,
+                                  StoreIdx(_, _, _, _, _, _) -> None,
+                                  IntBin(_, _, _, _, _) -> None,
+                                  IntBinImm(_, _, _, _, _) -> None,
+                                  IntMadd(_, _, _, _, _, _) -> None,
+                                  IntUn(_, _, _, _) -> None,
+                                  IntCmp(_, _, _, _, _) -> None,
+                                  IntCmpImm(_, _, _, _, _) -> None,
+                                  FpBin(_, _, _, _, _) -> None,
+                                  FpUn(_, _, _, _) -> None,
+                                  FpCmp(_, _, _, _, _) -> None,
+                                  Conv(_, _, _) -> None,
+                                  CallDir(_, _, _, _, _, _) -> None,
+                                  CallInd(_, _, _, _, _, _) -> None,
+                                  Select(_, _, _, _, _) -> None,
+                                  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+                                  SimdUn128(_, _, _, _, _, _) -> None,
+                                  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+                                  SimdShift128(_, _, _, _, _, _) -> None,
+                                  SimdTer128(_, _, _, _, _, _, _) -> None,
+                                  SimdDupGp128(_, _, _, _) -> None,
+                                  SimdTbl128(_, _, _, _) -> None,
+                                  SimdReduce128(_, _, _, _, _) -> None,
+                                };
+                                match dedupRepl {
+                                  Some(mv) -> {
+                                    kept.push(mv);
+                                    changed <- true
+                                  },
+                                  None -> {
+                                    let canTry = @hoistedCount < 6;
+                                    let hoisted =
+                                      if (!canTry) false
+                                      else match instDefLocal(inst) {
+                                        Some(d) if (d >= 0 && d < nVRegs) -> {
+                                          let isPure = instIsHoistablePure(inst);
+                                          let isLoad = match inst {
+                                            Load(_, _, _, _) -> true,
+                                            Mov(_, _, _) -> false,
+                                            ConstI64(_, _) -> false,
+                                            ConstF64(_, _) -> false,
+                                            ConstF32(_, _) -> false,
+                                            SymAddr(_, _) -> false,
+                                            StackAddr(_, _) -> false,
+                                            LoadIdx(_, _, _, _, _, _) -> false,
+                                            LoadAcquire(_, _, _) -> false,
+                                            Store(_, _, _, _) -> false,
+                                            StoreIdx(_, _, _, _, _, _) -> false,
+                                            IntBin(_, _, _, _, _) -> false,
+                                            IntBinImm(_, _, _, _, _) -> false,
+                                            IntMadd(_, _, _, _, _, _) -> false,
+                                            IntUn(_, _, _, _) -> false,
+                                            IntCmp(_, _, _, _, _) -> false,
+                                            IntCmpImm(_, _, _, _, _) -> false,
+                                            FpBin(_, _, _, _, _) -> false,
+                                            FpUn(_, _, _, _) -> false,
+                                            FpCmp(_, _, _, _, _) -> false,
+                                            Conv(_, _, _) -> false,
+                                            CallDir(_, _, _, _, _, _) -> false,
+                                            CallInd(_, _, _, _, _, _) -> false,
+                                            Select(_, _, _, _, _) -> false,
+                                            SimdBin128(_, _, _, _, _, _, _, _) -> false,
+                                            SimdUn128(_, _, _, _, _, _) -> false,
+                                            SimdCmp128(_, _, _, _, _, _, _, _) -> false,
+                                            SimdShift128(_, _, _, _, _, _) -> false,
+                                            SimdTer128(_, _, _, _, _, _, _) -> false,
+                                            SimdDupGp128(_, _, _, _) -> false,
+                                            SimdTbl128(_, _, _, _) -> false,
+                                            SimdReduce128(_, _, _, _, _) -> false,
+                                          };
+                                          let usesInv = cell true;
+                                          instForEachUseLocal(inst, u -> if (loopDefs.has(u)) usesInv <- false);
+                                          if (optCanHoistLoopInst(
+                                            isPure, isLoad, @loopHasWrite, @usesInv,
+                                            defCount.getOr(d, 0), @domAll, isHeader, !@seenUnhoistedTrap
+                                          )) {
+                                            pBlk.lbInsts.push(inst);
+                                            let _ = loopDefs.mapRemove(d);
+                                            hoistedCount <- @hoistedCount + 1;
+                                            match inst {
+                                              ConstI64(_, imm) -> hoistedI64.insert(imm, d),
+                                              ConstF64(_, bits) -> hoistedF64.insert(bits, d),
+                                              ConstF32(_, bits) -> hoistedF32.insert(bits, d),
+                                              SymAddr(_, nm) -> hoistedSym.insert(nm, d),
+                                              Mov(_, _, _) -> (),
+                                              StackAddr(_, _) -> (),
+                                              Load(_, _, _, _) -> (),
+                                              LoadIdx(_, _, _, _, _, _) -> (),
+                                              LoadAcquire(_, _, _) -> (),
+                                              Store(_, _, _, _) -> (),
+                                              StoreIdx(_, _, _, _, _, _) -> (),
+                                              IntBin(_, _, _, _, _) -> (),
+                                              IntBinImm(_, _, _, _, _) -> (),
+                                              IntMadd(_, _, _, _, _, _) -> (),
+                                              IntUn(_, _, _, _) -> (),
+                                              IntCmp(_, _, _, _, _) -> (),
+                                              IntCmpImm(_, _, _, _, _) -> (),
+                                              FpBin(_, _, _, _, _) -> (),
+                                              FpUn(_, _, _, _) -> (),
+                                              FpCmp(_, _, _, _, _) -> (),
+                                              Conv(_, _, _) -> (),
+                                              CallDir(_, _, _, _, _, _) -> (),
+                                              CallInd(_, _, _, _, _, _) -> (),
+                                              Select(_, _, _, _, _) -> (),
+                                              SimdBin128(_, _, _, _, _, _, _, _) -> (),
+                                              SimdUn128(_, _, _, _, _, _) -> (),
+                                              SimdCmp128(_, _, _, _, _, _, _, _) -> (),
+                                              SimdShift128(_, _, _, _, _, _) -> (),
+                                              SimdTer128(_, _, _, _, _, _, _) -> (),
+                                              SimdDupGp128(_, _, _, _) -> (),
+                                              SimdTbl128(_, _, _, _) -> (),
+                                              SimdReduce128(_, _, _, _, _) -> (),
+                                            };
+                                            true
+                                          } else false
+                                        },
+                                        _ -> false,
+                                      };
+                                    if (hoisted) {
+                                      changed <- true
+                                    } else {
+                                      if (instMayTrapOrMem(inst)) seenUnhoistedTrap <- true;
+                                      kept.push(inst)
+                                    }
+                                  },
+                                };
+                                continue(k + 1)
+                              }
+                            };
+                            if (@changed) {
+                              vecClear(blk.lbInsts);
+                              let nk = kept.len();
+                              for (j = 0) {
+                                if (j < nk) { blk.lbInsts.push(kept.getOr(j, ConstI64(0, 0))); continue(j + 1) }
+                              }
+                            };
+                            continue(li + 1)
+                          }
+                        };
+                        continue(sweep + 1)
+                      }
+                    }
+                  }
+                },
+                _ -> (),
+              }
+            },
+          };
+          continue(ri - 1)
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 7. Pass D: Dense Integer Branch-Chain -> PC-Relative Jump Table (`Term.Switch`)
+// ============================================================================
+
+/// Collapse linear `BranchIntCmpImm(IcEq | IcNe)` dispatch chains (including ADT tag-match
+/// chains with a single pure `Load(tmp, sameBase, sameOff, Lw64)`) into a single `Term.Switch`
+/// whenever `optPlanSwitchTable(caseCount, minVal, maxVal)` holds.
+pub def foldSwitchChains(blocks: Vec Block, defCount: Vec Int, useCount: Vec Int): Void = {
+  let nBlocks = blocks.len();
+  if (nBlocks < 5) ()
+  else {
+    let dummy = dummyBlock();
+    let rpo = computeRpoIds(blocks);
+    let predCount: Vec Int = vecNew();
+    for (i = 0) { if (i < nBlocks) { predCount.push(0); continue(i + 1) } };
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      termForEachSucc(@blk.lbTerm, s ->
+        if (s >= 0 && s < nBlocks) predCount.set(s, predCount.getOr(s, 0) + 1)
+      )
+    });
+
+    let consumed: Map Int Bool = mapNew();
+    rpo.forEach(hBid -> {
+      if (!consumed.has(hBid)) {
+        let hBlk = blocks.getOr(hBid, dummy);
+        match @hBlk.lbTerm {
+          BranchIntCmpImm(cond0, scrut0, imm0, false, t0, f0) if (
+            (cond0 == IcEq || cond0 == IcNe) && -1073741824 <= imm0 && imm0 <= 1073741824
+          ) -> {
+            let (target0, next0) = if (cond0 == IcEq) (t0, f0) else (f0, t0);
+            // Check if `scrut0` was loaded by a single-def base Load in `hBlk` so chained tag
+            // reload blocks (`Load(tmp, sameBase, sameOff, Lw64)`) can also be folded cleanly.
+            let nHI = hBlk.lbInsts.len();
+            let headLoadOpt = cell None;
+            if (nHI >= 1) {
+              match hBlk.lbInsts.getOr(nHI - 1, ConstI64(0, 0)) {
+                Load(ld, baseV, offV, Lw64) if (ld == scrut0 && defCount.getOr(baseV, 0) == 1) ->
+                  headLoadOpt <- Some((baseV, offV)),
+                _ -> (),
+              }
+            };
+
+            let caseMap: Map Int Int = mapNew();
+            caseMap.insert(imm0, target0);
+            let minV = cell imm0;
+            let maxV = cell imm0;
+            let caseCnt = cell 1;
+            let visitedChain: Map Int Bool = mapNew();
+            visitedChain.insert(hBid, true);
+
+            let defBid = for (cur = next0) {
+              if (cur <= 0 || cur >= nBlocks || visitedChain.has(cur) || consumed.has(cur) || predCount.getOr(cur, 0) != 1) {
+                cur
+              } else {
+                let cBlk = blocks.getOr(cur, dummy);
+                let nCI = cBlk.lbInsts.len();
+                let stepOpt = match @cBlk.lbTerm {
+                  BranchIntCmpImm(cCond, cScrut, cImm, false, cT, cF) if (
+                    (cCond == IcEq || cCond == IcNe) && -1073741824 <= cImm && cImm <= 1073741824
+                  ) ->
+                    if (nCI == 0 && cScrut == scrut0) {
+                      Some((cImm, if (cCond == IcEq) cT else cF, if (cCond == IcEq) cF else cT))
+                    } else if (nCI == 1) {
+                      match (@headLoadOpt, cBlk.lbInsts.getOr(0, ConstI64(0, 0))) {
+                        (Some((hb, ho)), Load(ld, lb, lo, Lw64)) if (
+                          ld == cScrut && lb == hb && lo == ho && useCount.getOr(ld, 0) == 1
+                        ) -> Some((cImm, if (cCond == IcEq) cT else cF, if (cCond == IcEq) cF else cT)),
+                        _ -> None,
+                      }
+                    } else None,
+                  _ -> None,
+                };
+                match stepOpt {
+                  Some((cImm, cTarget, cNext)) -> {
+                    visitedChain.insert(cur, true);
+                    if (!caseMap.has(cImm)) {
+                      caseMap.insert(cImm, cTarget);
+                      caseCnt <- @caseCnt + 1;
+                      if (cImm < @minV) minV <- cImm;
+                      if (cImm > @maxV) maxV <- cImm
+                    };
+                    continue(cNext)
+                  },
+                  None -> cur,
+                }
+              }
+            };
+
+            if (optPlanSwitchTable(@caseCnt, @minV, @maxV)) {
+              let lo = @minV;
+              let hi = @maxV;
+              let targetsRev: Cell (List Int) = cell Nil;
+              for (v = lo) {
+                if (v <= hi) {
+                  let tgt = caseMap.get(v) ?? defBid;
+                  targetsRev <- Cons(tgt, @targetsRev);
+                  continue(v + 1)
+                }
+              };
+              hBlk.lbTerm <- Switch(scrut0, lo, (@targetsRev).listRev(), defBid);
+              // Mark consumed intermediate chain blocks so we don't re-process them.
+              let curMark = cell next0;
+              for () {
+                let cm = @curMark;
+                if (cm > 0 && cm != defBid && visitedChain.has(cm)) {
+                  consumed.insert(cm, true);
+                  let cBlk = blocks.getOr(cm, dummy);
+                  match @cBlk.lbTerm {
+                    BranchIntCmpImm(cc, _, _, false, ct, cf) -> {
+                      curMark <- if (cc == IcEq) cf else ct;
+                      continue()
+                    },
+                    _ -> (),
+                  }
+                }
+              }
+            }
+          },
+          _ -> (),
+        }
+      }
+    })
+  }
+}

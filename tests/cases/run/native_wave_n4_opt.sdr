@@ -1,0 +1,315 @@
+// @mode: run
+// @flags: --backend=native --no-cache -O2
+// @expect-stdout: NATIVE_WAVE_N4_OK
+//
+// End-to-end correctness test for Sidra Roast Native Backend Wave N4:
+//   - Magic signed 64-bit constant division & remainder (`SMULH` + Div/Rem CSE) across full signed edge cases
+//   - Dense integer `match` PC-relative jump tables (`Term.Switch`: 0-based, shifted, negative, gaps/default)
+//   - Non-escaping stack `Cell` & `Float` struct SROA/mem2reg + dead header store elimination
+//   - Natural-loop LICM (multi-chunk constants & FP constants + preheader hoisting)
+//   - `ScopeRegion` recursive binary tree allocation & bulk release
+//   - `InlineCellPlan` flattened `Vec` / `Bytes` / custom multi-field record with `Cell Int` / `Cell Int32` / `Cell Bool`
+//   - `core.facts` relational BCE + pure leaf function frame omission
+
+use std.control.{forEach}
+use std.str.{intToStr}
+use std.vec.{Vec, vecNew, vecPush, vecAt, vecSet, vecLen}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesLen, bytesToString}
+use sys.env.{argCount}
+use sys.rc.{liveBytes, drainDrops}
+
+// R2 P1 #2 regression (`global-arr.sdr`): global initializer allocating deferred inline cells in a loop
+// MUST use `$global:<gvName>` scope key so 0 standalone Cells leak (`liveBytes() == 0`).
+data GlobalCellHolder {
+  gchItem: Cell Int,
+  gchFlag: Cell Int,
+}
+
+def globalInlineResult: Int = {
+  for (i = 0, s = 0) {
+    if (i < 500) {
+      let c1 = cell i;
+      let c2 = cell i;
+      let h = GlobalCellHolder { gchItem: c1, gchFlag: c2 };
+      let a = arrayNew(1, h);
+      c1 <- i + 1;
+      let v = arrayGet(a, 0);
+      continue(i + 1, s + @v.gchItem + @v.gchFlag)
+    } else s
+  }
+}
+
+data Tree {
+  Leaf,
+  Node(Int, Tree, Tree),
+}
+
+def buildTree(depth: Int, seed: Int): Tree =
+  if (depth <= 0) Leaf
+  else Node(seed, buildTree(depth - 1, seed * 2 + 1), buildTree(depth - 1, seed * 2 + 2))
+
+def sumTree(t: Tree): Int = match t {
+  Leaf -> 0,
+  Node(v, l, r) -> v + sumTree(l) + sumTree(r),
+}
+
+def testScopeRegionTree(): Int = {
+  let t = buildTree(10, 1);
+  sumTree(t)
+}
+
+data CustomInlineRec {
+  cirTag: String,
+  cirCount: Cell Int,
+  cirSmall: Cell Int32,
+  cirFlag: Cell Bool,
+}
+
+def testInlineCells(): Int = {
+  let r = CustomInlineRec {
+    cirTag: "wave-n4",
+    cirCount: cell 10,
+    cirSmall: cell 7i32,
+    cirFlag: cell false,
+  };
+  for (i = 0) {
+    if (i < 15) {
+      r.cirCount <- @r.cirCount + i;
+      r.cirSmall <- @r.cirSmall + 2i32;
+      r.cirFlag <- !@r.cirFlag;
+      continue(i + 1)
+    }
+  };
+  let v: Vec Int = vecNew();
+  for (i = 0) {
+    if (i < 16) {
+      v.vecPush(i * 3 + 1);
+      continue(i + 1)
+    }
+  };
+  let vSum = cell 0;
+  for (i = 0) {
+    if (i < v.vecLen()) {
+      vSum <- @vSum + v.vecAt(i);
+      continue(i + 1)
+    }
+  };
+  let b = bytesNew();
+  b.bytesPushStr(r.cirTag);
+  b.bytesPushByte(33);
+  let s = b.bytesToString();
+  @r.cirCount + i32ToInt(@r.cirSmall) + (if (@r.cirFlag) 1 else 0) + @vSum + strLen(s) + strByteAt(s, 7)
+}
+
+def switchZeroBased(op: Int, acc: Int): Int = match op {
+  0 -> acc + 1,
+  1 -> acc + 3,
+  2 -> acc * 5,
+  3 -> acc - 7,
+  4 -> acc ^ 11,
+  5 -> acc + 13,
+  6 -> acc * 15,
+  7 -> acc + 17,
+  8 -> acc - 19,
+  9 -> acc + 23,
+  10 -> acc * 24,
+  11 -> acc * 31,
+  _ -> acc + 99,
+}
+
+def switchShiftedAndGaps(code: Int): Int = match code {
+  100 -> 11,
+  101 -> 22,
+  103 -> 33,
+  104 -> 44,
+  106 -> 55,
+  107 -> 66,
+  _ -> -1,
+}
+
+def switchNegative(k: Int): Int = match k {
+  -5 -> 50,
+  -4 -> 40,
+  -3 -> 30,
+  -2 -> 20,
+  -1 -> 10,
+  0 -> 0,
+  1 -> -10,
+  _ -> 777,
+}
+
+def leafAddMul(a: Int, b: Int): Int = a * 3 + b * 7 + a * 10 + b * 24 + a * 31
+
+def checkDivRemOne(x: Int, d: Int, q: Int, r: Int): Void = {
+  if (q * d + r != x) panic("div/rem identity mismatch");
+  if (r != 0 && ((x < 0) != (r < 0))) panic("rem sign mismatch");
+  let absR = if (r < 0) -r else r;
+  if (absR >= d) panic("rem magnitude >= d")
+}
+
+def testMagicDivRem(): Int = {
+  let i64Min = -9223372036854775807 - 1;
+  let i64Max = 9223372036854775807;
+  let cases = [
+    i64Min, i64Min + 1, i64Min + 7, -1000000001, -1000000000, -999999999,
+    -31, -11, -10, -9, -8, -7, -6, -4, -3, -2, -1, 0,
+    1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 31,
+    999999999, 1000000000, 1000000001, i64Max - 7, i64Max - 1, i64Max
+  ];
+  let acc = cell 0;
+  cases.forEach((x: Int) -> {
+    let q3 = x / 3;
+    let r3 = x % 3;
+    checkDivRemOne(x, 3, q3, r3);
+    let q7 = x / 7;
+    let r7 = x % 7;
+    checkDivRemOne(x, 7, q7, r7);
+    if (x == 7 && (q7 != 1 || r7 != 0)) panic("7 / 7 magic div/rem mismatch");
+    if (x == -7 && (q7 != -1 || r7 != 0)) panic("-7 / 7 magic div/rem mismatch");
+    let q10 = x / 10;
+    let r10 = x % 10;
+    checkDivRemOne(x, 10, q10, r10);
+    let q1e9 = x / 1000000000;
+    let r1e9 = x % 1000000000;
+    checkDivRemOne(x, 1000000000, q1e9, r1e9);
+    let qMax = x / 4611686018427387903;
+    let rMax = x % 4611686018427387903;
+    checkDivRemOne(x, 4611686018427387903, qMax, rMax);
+    acc <- @acc + (q3 ^ r3 ^ q7 ^ r7 ^ q10 ^ r10 ^ q1e9 ^ r1e9 ^ qMax ^ rMax)
+  });
+  @acc
+}
+
+def testStackCellFloatLoop(n: Int): Int = {
+  let sum = cell 0.0;
+  for i in range(0, n) {
+    sum <- @sum + intToFloat(i) * 0.01 + 0.01
+  };
+  floatToInt(@sum * 1000.0 + 0.5)
+}
+
+// R1 P1 #1 regression: failing match guard mutates a Cell (and a Vec) before falling through to next arm.
+def testMatchGuardFailCellAndVec(tag: Int): Int = {
+  let x = cell 1;
+  let v: Vec Int = vecNew();
+  v.vecPush(10);
+  v.vecPush(20);
+  let r1 = match tag {
+    1 if ({ x <- -2; false }) -> 999,
+    _ -> {
+      let y = @x;
+      if (y < 0) 22 else 11
+    },
+  };
+  let r2 = match tag {
+    1 if ({ v.vecPush(30); false }) -> 888,
+    _ -> v.vecLen(),
+  };
+  r1 * 10 + r2
+}
+
+// R1 P1 #2 regression: two deferred inline `Cell (Int, Int)` fields must keep distinct stack slots until host init.
+data PairHost {
+  phA: Cell (Int, Int),
+  phB: Cell (Int, Int),
+}
+
+def testDeferredInlineTupleCells(base: Int): Int = {
+  let c1 = cell (base, base + 1);
+  let c2 = cell (base + 20, base + 21);
+  let h = PairHost { phA: c1, phB: c2 };
+  let (a0, a1) = @h.phA;
+  let (b0, b1) = @h.phB;
+  (b0 - a0) * 100 + (b1 - a1)
+}
+
+// R1 P1 #3 regression: loop-invariant body load `arr[0]` must NEVER hoist above zero-trip loop guard on empty array.
+def testLicmZeroTripEmptyArray(arr: MutArray Int): Int = {
+  let acc = cell 0;
+  for (i = 0) {
+    if (i < arrayLen(arr)) {
+      acc <- @acc + arrayGet(arr, 0) + arrayGet(arr, i);
+      continue(i + 1)
+    }
+  };
+  @acc
+}
+
+// R2 P1 #1 regression (`short4.sdr` & `or.sdr`): short-circuit `&&` / `||` whose RHS panics
+// still has a reachable normal skip edge and MUST NOT mark the enclosing `if` arm diverged.
+def testShortCircuitAndPanic(n: Int, c: Bool): Int = {
+  if (n > 0) {
+    let _ = c && panic("unreachable");
+    ()
+  };
+  if (n > 0) 1 else 2
+}
+
+def testShortCircuitOrPanic(n: Int, c: Bool): Int = {
+  if (n > 0) {
+    let _ = !c || panic("unreachable");
+    ()
+  };
+  if (n > 0) 1 else 2
+}
+
+// R3 P1 #1 regression (`fallback.sdr`): failing guard mutating the match scrutinee `Cell` (`@x`)
+// MUST merge its write set into the cumulative scrutinee dirty set so a subsequent literal arm `1 -> ...`
+// never re-narrows `@x` back to the stale pre-guard value `1`.
+def testMatchGuardScrutCellFallback(n: Int): Int = {
+  let x = cell n;
+  match @x {
+    0 if (n > 2) -> 77,
+    _ if ({ x <- -2; n == 3 }) -> 99,
+    1 -> if (@x < 0) 22 else 11,
+    _ -> { let k = @x + n; if (k == 0) 3 else k },
+  }
+}
+
+// R2 P1 #6 regression (`widen.sdr`): 32-bit negative result returned via 64-bit `Ret` must sign-extend.
+def testReturnNegI32(x: Int32): Int32 = x - 1i32
+
+pub def main(): Void = {
+  let _ = drainDrops(100000);
+  let globLive = liveBytes();
+  if (globalInlineResult != 250000 || globLive != 0) panic("global deferred inline cell leak or sum mismatch");
+  let dynN = argCount() + 1;
+  let dynFalse = argCount() == 99;
+  if (testShortCircuitAndPanic(dynN, dynFalse) != 1) panic("short-circuit && panic divergence mismatch");
+  if (testShortCircuitOrPanic(dynN, dynFalse) != 1) panic("short-circuit || panic divergence mismatch");
+  if (testMatchGuardScrutCellFallback(if (dynFalse) 3 else 1) != 22) panic("match guard scrutinee cell fallback mismatch");
+  if (i32ToInt(testReturnNegI32(0i32)) != -1) panic("32-bit negative return sign-extension mismatch");
+  let tSum = testScopeRegionTree();
+  let icSum = testInlineCells();
+  let sw1 = cell 1;
+  for (i = -1) {
+    if (i <= 13) {
+      sw1 <- switchZeroBased(i, @sw1);
+      continue(i + 1)
+    }
+  };
+  let sw2 = switchShiftedAndGaps(99) + switchShiftedAndGaps(100) + switchShiftedAndGaps(102)
+    + switchShiftedAndGaps(104) + switchShiftedAndGaps(107) + switchShiftedAndGaps(108);
+  let sw3 = switchNegative(-6) + switchNegative(-5) + switchNegative(-2) + switchNegative(0)
+    + switchNegative(1) + switchNegative(2);
+  let leaf = leafAddMul(11, 13);
+  let divHash = testMagicDivRem();
+  let fpSum = testStackCellFloatLoop(100);
+  let guardRes = testMatchGuardFailCellAndVec(1);
+  let defRes = testDeferredInlineTupleCells(10);
+  let emptyArr: MutArray Int = arrayNew(0, 0);
+  let licmEmpty = testLicmZeroTripEmptyArray(emptyArr);
+  let nonEmptyArr: MutArray Int = arrayNew(3, 7);
+  let licmNonEmpty = testLicmZeroTripEmptyArray(nonEmptyArr);
+  if (tSum != 872278) panic("tree sum mismatch");
+  if (icSum != 570) panic("inline cell sum mismatch");
+  if (sw2 != 118) panic("shifted switch mismatch");
+  if (sw3 != 1614) panic("negative switch mismatch");
+  if (leaf != 887) panic("leaf small mul mismatch");
+  if (fpSum != 50500) panic("float cell loop mismatch");
+  if (guardRes != 223) panic("match guard fail fact mismatch");
+  if (defRes != 2020) panic("deferred inline tuple cell slot mismatch");
+  if (licmEmpty != 0 || licmNonEmpty != 42) panic("licm zero-trip empty array mismatch");
+  if (@sw1 == 0 || divHash == 0) panic("unexpected zero hash");
+  printLn("NATIVE_WAVE_N4_OK")
+}

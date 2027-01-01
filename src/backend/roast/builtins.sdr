@@ -10,7 +10,11 @@ use std.map.{mapGet as get, mapContains as has}
 use std.str.{strStartsWith}
 use ast.{Type, TyVoid, TyCon, TyComp, LitInt, LitStr, schemeBody}
 use diag.{diagGetFile}
-use core.ir.{TaggedTerm, TmLit}
+use core.ir.{TaggedTerm, TmLit, TmVar}
+use core.facts.{
+  factMarkWritesOpt, factWritesSince, factOnCellSet, factOnContainerMutationOpt,
+  factIsSafeContainerIndex, factApplyAssumeTerm, factMarkDiverged
+}
 use core.rc.classify.{RtkNone, RtkHeapPtr}
 use core.rc.kernel.{BmOwned}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
@@ -43,14 +47,15 @@ use backend.roast.types.{
   CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvI32ToF64, CvF64ToI32,
   CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
   Inst, Mov, StackAddr, Load, Store, IntUn, FpUn, Conv, CallInd,
-  Jump, Branch, Ret, Unreachable
+  Jump, Branch, Ret, Unreachable,
+  RicDeferred
 }
 use backend.roast.emit.{
-  Ask, Emit, RoastMod, RoastFn, withRoastFn, curMod,
+  Ask, Emit, RoastMod, RoastFn, withRoastFn, curMod, curFn,
   emitStringLitAddr, newLowerFnCtx,
   freshVReg, newBlock, setBlock, emit, emitTerm, ensureDynAllocaHeadSlot,
   emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp,
-  emitVoidCall, emitCall, emitZeroWords, finishFn
+  emitVoidCall, emitCall, emitZeroWords, finishFn, lookupInlineCellBinding
 }
 use backend.roast.abi.{
   gcHandleNeedsBox, rcKindOf, rcMayCycleOf, isStackAggTy, aggWordCount, retClassOfTy,
@@ -420,17 +425,38 @@ pub def tryLowerBuiltinCall(
     setBlock(doneBlk);
     Some(emitConstI64(0))
   } else if (baseName == "$rc_borrow_cell_get") {
-    let c = ea(0);
-    Some(emitLoadCellPayload(retTy, c))
+    let defOpt = match lookup(args, 0) {
+      Some(a0) -> match a0.tnode {
+        TmVar(vn) -> match lookupInlineCellBinding(@(curFn().lfcInlineCells), vn) {
+          Some(RicDeferred(initV, _)) -> Some(initV),
+          _ -> None,
+        },
+        _ -> None,
+      },
+      None -> None,
+    };
+    match defOpt {
+      Some(initV) -> Some(initV),
+      None -> {
+        let c = ea(0);
+        Some(emitLoadCellPayload(retTy, c))
+      },
+    }
   } else if (baseName == "$rc_borrow_array_get" || baseName == "$rc_borrow_imm_array_get") {
+    let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+      (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+      _ -> false,
+    };
     let arr = ea(0);
     let idx = ea(1);
-    let lenReg = freshVReg(RcGp);
-    emit(Load(lenReg, arr, 0, Lw64));
-    emitBoundsCheck(idx, lenReg);
+    if (!bceSafe) {
+      let lenReg = freshVReg(RcGp);
+      emit(Load(lenReg, arr, 0, Lw64));
+      emitBoundsCheck(idx, lenReg)
+    };
     let elemBytes = aggWordCount(retTy) * 8;
-    let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-    let slotPtr = emitIntBin(IbAdd, arr, off, false);
+    let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
+    let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
     Some(emitLoadFieldInline(retTy, slotPtr, 0))
   } else if (baseName == "printLn") {
     let s = ea(0);
@@ -545,12 +571,31 @@ pub def tryLowerBuiltinCall(
               },
               BiGsLocalData -> Some(ea(0)),
               BiCellGet -> {
-                let c = ea(0);
-                let dst = emitLoadCellPayload(retTy, c);
-                emitRcDupOrDropVal(dst, retTy, false);
-                Some(dst)
+                let defOpt = match lookup(args, 0) {
+                  Some(a0) -> match a0.tnode {
+                    TmVar(vn) -> match lookupInlineCellBinding(@(curFn().lfcInlineCells), vn) {
+                      Some(RicDeferred(initV, _)) -> Some(initV),
+                      _ -> None,
+                    },
+                    _ -> None,
+                  },
+                  None -> None,
+                };
+                match defOpt {
+                  Some(initV) -> {
+                    emitRcDupOrDropVal(initV, retTy, false);
+                    Some(initV)
+                  },
+                  None -> {
+                    let c = ea(0);
+                    let dst = emitLoadCellPayload(retTy, c);
+                    emitRcDupOrDropVal(dst, retTy, false);
+                    Some(dst)
+                  },
+                }
               },
               BiCellSet -> {
+                let logBeforeVal = factMarkWritesOpt(@(curFn().lfcFactState));
                 let c = ea(0);
                 let nv = ea(1);
                 let elemTy = argTy(1);
@@ -560,6 +605,14 @@ pub def tryLowerBuiltinCall(
                   emitRcDupOrDropVal(oldV, elemTy, true)
                 } else {
                   emitStoreCellPayload(nv, elemTy, c)
+                };
+                match (@(curFn().lfcFactState), lookup(args, 0), lookup(args, 1)) {
+                  (Some(st), Some(a0), Some(a1)) -> match a0.tnode {
+                    TmVar(cellNm) -> factOnCellSet(st, cellNm, a1, factWritesSince(st, logBeforeVal)),
+                    _ -> factOnContainerMutationOpt(@(curFn().lfcFactState)),
+                  },
+                  (Some(_), _, _) -> factOnContainerMutationOpt(@(curFn().lfcFactState)),
+                  _ -> (),
                 };
                 Some(emitConstI64(0))
               },
@@ -640,42 +693,60 @@ pub def tryLowerBuiltinCall(
                 Some(dst)
               },
               BiArrayGet -> {
+                let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+                  (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+                  _ -> false,
+                };
                 let arr = ea(0);
                 let idx = ea(1);
-                let lenReg = freshVReg(RcGp);
-                emit(Load(lenReg, arr, 0, Lw64));
-                emitBoundsCheck(idx, lenReg);
+                if (!bceSafe) {
+                  let lenReg = freshVReg(RcGp);
+                  emit(Load(lenReg, arr, 0, Lw64));
+                  emitBoundsCheck(idx, lenReg)
+                };
                 let elemBytes = aggWordCount(retTy) * 8;
-                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
+                let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 let dst = emitLoadFieldInline(retTy, slotPtr, 0);
                 emitRcDupOrDropVal(dst, retTy, false);
                 Some(dst)
               },
               BiImmArrayGet -> {
+                let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+                  (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+                  _ -> false,
+                };
                 let arr = ea(0);
                 let idx = ea(1);
-                let lenReg = freshVReg(RcGp);
-                emit(Load(lenReg, arr, 0, Lw64));
-                emitBoundsCheck(idx, lenReg);
+                if (!bceSafe) {
+                  let lenReg = freshVReg(RcGp);
+                  emit(Load(lenReg, arr, 0, Lw64));
+                  emitBoundsCheck(idx, lenReg)
+                };
                 let elemBytes = aggWordCount(retTy) * 8;
-                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
+                let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 let dst = emitLoadFieldInline(retTy, slotPtr, 0);
                 emitRcDupOrDropVal(dst, retTy, false);
                 Some(dst)
               },
               BiArraySet -> {
+                let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+                  (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+                  _ -> false,
+                };
                 let arr = ea(0);
                 let idx = ea(1);
                 let nv = ea(2);
                 let elemTy = argTy(2);
                 let elemBytes = aggWordCount(elemTy) * 8;
-                let lenReg = freshVReg(RcGp);
-                emit(Load(lenReg, arr, 0, Lw64));
-                emitBoundsCheck(idx, lenReg);
-                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                if (!bceSafe) {
+                  let lenReg = freshVReg(RcGp);
+                  emit(Load(lenReg, arr, 0, Lw64));
+                  emitBoundsCheck(idx, lenReg)
+                };
+                let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
+                let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 if (rcKindOf(elemTy) != RtkNone) {
                   let oldV = emitLoadFieldInline(elemTy, slotPtr, 0);
                   emitStoreFieldInline(nv, elemTy, slotPtr, 0);
@@ -686,16 +757,22 @@ pub def tryLowerBuiltinCall(
                 Some(emitConstI64(0))
               },
               BiArrayClearSlot -> {
+                let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+                  (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+                  _ -> false,
+                };
                 let arr = ea(0);
                 let idx = ea(1);
                 let elemTy = match argTy(0) { TyComp(_, et) -> et, _ -> TyVoid };
                 let words = aggWordCount(elemTy);
                 let elemBytes = words * 8;
-                let lenReg = freshVReg(RcGp);
-                emit(Load(lenReg, arr, 0, Lw64));
-                emitBoundsCheck(idx, lenReg);
-                let off = emitIntBin(IbAdd, emitConstI64(8), emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let slotPtr = emitIntBin(IbAdd, arr, off, false);
+                if (!bceSafe) {
+                  let lenReg = freshVReg(RcGp);
+                  emit(Load(lenReg, arr, 0, Lw64));
+                  emitBoundsCheck(idx, lenReg)
+                };
+                let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
+                let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 if (rcKindOf(elemTy) != RtkNone) {
                   let oldV = emitLoadFieldInline(elemTy, slotPtr, 0);
                   emitZeroWords(slotPtr, words);
@@ -859,11 +936,17 @@ pub def tryLowerBuiltinCall(
                 Some(r)
               },
               BiStrByteAt -> {
+                let bceSafe = match (lookup(args, 0), lookup(args, 1)) {
+                  (Some(a0), Some(a1)) -> factIsSafeContainerIndex(@(curFn().lfcFactState), a0, a1),
+                  _ -> false,
+                };
                 let s = ea(0);
                 let idx = ea(1);
-                let slen = freshVReg(RcGp);
-                emit(Load(slen, s, 0, Lw64));
-                emitBoundsCheck(idx, slen);
+                if (!bceSafe) {
+                  let slen = freshVReg(RcGp);
+                  emit(Load(slen, s, 0, Lw64));
+                  emitBoundsCheck(idx, slen)
+                };
                 let addr = emitIntBin(IbAdd, emitIntBin(IbAdd, s, emitConstI64(8), false), idx, false);
                 let r = freshVReg(RcGp);
                 emit(Load(r, addr, 0, Lw8U));
@@ -1097,12 +1180,14 @@ pub def tryLowerBuiltinCall(
               },
               BiGsPtrIsNull -> Some(emitIntCmp(IcEq, ea(0), emitConstI64(0), false)),
               BiGsContractFail -> {
+                match @(curFn().lfcFactState) { Some(st) -> factMarkDiverged(st), None -> () };
                 let s = ea(0);
                 emitVoidCall("sdr_contract_fail_len", [(s, RcGp)]);
                 emitTerm(Unreachable);
                 Some(emitConstI64(0))
               },
               BiPanic -> {
+                match @(curFn().lfcFactState) { Some(st) -> factMarkDiverged(st), None -> () };
                 let s = ea(0);
                 emitVoidCall("sdr_panic_len", [(s, RcGp)]);
                 emitTerm(Unreachable);
@@ -1125,7 +1210,13 @@ pub def tryLowerBuiltinCall(
                 setBlock(okBlk);
                 Some(emitConstI64(0))
               },
-              BiAssume -> Some(emitConstI64(0)),
+              BiAssume -> {
+                match (@(curFn().lfcFactState), lookup(args, 0)) {
+                  (Some(st), Some(a0)) -> factApplyAssumeTerm(st, a0, false),
+                  _ -> (),
+                };
+                Some(emitConstI64(0))
+              },
               BiSdrRequires -> Some(emitConstI64(0)),
               BiSdrEnsures -> Some(emitConstI64(0)),
               BiSdrInvariant -> Some(emitConstI64(0)),

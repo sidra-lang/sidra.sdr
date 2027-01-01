@@ -10,7 +10,9 @@ use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushStr as p
 use std.str.{intToStr}
 use ast.{Type, assocLookup}
 use infer.{AdtInfo}
-use core.ir.{CoreProgram}
+use core.ir.{CoreProgram, ScopeRegion}
+use core.escape.{InlineCellPlan}
+use core.facts.{FactFnState}
 use core.layout.{LayoutEnv, UnboxedAdtSpec, NullableBoxedSpec}
 use core.rc.classify.{RcTypeKind}
 use core.rc.kernel.{BorrowMode}
@@ -72,11 +74,12 @@ pub data NativeCguUnit {
 }
 
 /// Precomputed program-wide metadata hoisted out of multi-CGU lowering loops
-/// (eliminating N× full-AST callback scans and `LayoutEnv` rebuilds).
+/// (eliminating N× full-AST callback scans, noreturn scans, and `LayoutEnv` rebuilds).
 pub data NativePrecomputed {
   npLayout: LayoutEnv,
   npCbTargetSet: Map String Bool,
   npHasAnyCallback: Bool,
+  npNoreturnFns: Map String Bool,
 }
 
 pub data NativeEmitOpts {
@@ -89,6 +92,7 @@ pub data NativeEmitOpts {
   neoRcSkipClsFvsOpt: Option (Map String Bool),
   neoRcOwnedParamFnsOpt: Option (Map String Bool),
   neoRcFnParamModesOpt: Option (Map String (List BorrowMode)),
+  neoInlineCellPlanOpt: Option InlineCellPlan,
   neoPrecomputedOpt: Option NativePrecomputed,
 }
 
@@ -102,6 +106,7 @@ pub def defaultNativeEmitOpts(): NativeEmitOpts = NativeEmitOpts {
   neoRcSkipClsFvsOpt: None,
   neoRcOwnedParamFnsOpt: None,
   neoRcFnParamModesOpt: None,
+  neoInlineCellPlanOpt: None,
   neoPrecomputedOpt: None,
 }
 
@@ -115,6 +120,7 @@ pub def nativeEmitOptsForTarget(t: NativeTarget): NativeEmitOpts = NativeEmitOpt
   neoRcSkipClsFvsOpt: None,
   neoRcOwnedParamFnsOpt: None,
   neoRcFnParamModesOpt: None,
+  neoInlineCellPlanOpt: None,
   neoPrecomputedOpt: None,
 }
 
@@ -140,6 +146,8 @@ pub data IntBinOp {
   IbAdd,
   IbSub,
   IbMul,
+  IbSMulH,
+  IbUMulH,
   IbSDiv,
   IbUDiv,
   IbSRem,
@@ -178,6 +186,45 @@ pub data IntCmpCond {
   IcUGt,
   IcUGe,
 } : Eq
+
+/// Verified cross-architecture PC-relative jump-table dispatch plan (ARM64 + x86_64):
+/// compares unsigned `(key - minVal)` against `nTargets` using `IcUGe` (`>=`),
+/// routing out-of-range keys to `default` and indexing 4-byte (`1 << 2`) signed rel32 entries.
+pub data SwitchDispatchPlan {
+  sdpMinVal: Int,
+  sdpTableLen: Int,
+  sdpDefaultCmpCond: IntCmpCond,
+  sdpEntryStrideBytes: Int,
+  sdpEntryShiftLog2: Int,
+} : Eq
+
+pub verified def planSwitchTableDispatch(minVal: Int, nTargets: Int): SwitchDispatchPlan
+  requires -1073741824 <= minVal && minVal <= 1073741824
+  requires 1 <= nTargets && nTargets <= 256
+  ensures p ->
+  p.sdpMinVal == minVal
+  && p.sdpTableLen == nTargets
+  && p.sdpDefaultCmpCond == IcUGe
+  && p.sdpEntryStrideBytes == 4
+  && p.sdpEntryShiftLog2 == 2
+  && ((1 << p.sdpEntryShiftLog2) == p.sdpEntryStrideBytes)
+  = SwitchDispatchPlan {
+    sdpMinVal: minVal,
+    sdpTableLen: nTargets,
+    sdpDefaultCmpCond: IcUGe,
+    sdpEntryStrideBytes: 4,
+    sdpEntryShiftLog2: 2,
+  }
+
+/// Verified jump-table signed 32-bit PC-relative offset entry:
+/// proves `tblBaseBytes + delta == targetBytes` identically within +/-2 GiB.
+pub verified def computeSwitchRel32Entry(tblBaseBytes: Int, targetBytes: Int): Int
+  requires 0 <= tblBaseBytes && tblBaseBytes <= 1073741824
+  requires 0 <= targetBytes && targetBytes <= 1073741824
+  ensures delta ->
+  (tblBaseBytes + delta == targetBytes)
+  && (-2147483648 <= delta && delta <= 2147483647)
+  = targetBytes - tblBaseBytes
 
 pub data FpBinOp {
   FbAdd,
@@ -284,6 +331,7 @@ pub data Term {
   BranchIntCmp(IntCmpCond, Int, Int, Bool, Int, Int), // (cond, l, r, is32, tBid, fBid)
   BranchIntCmpImm(IntCmpCond, Int, Int, Bool, Int, Int), // (cond, l, imm, is32, tBid, fBid)
   BranchFpCmp(FpCmpCond, Int, Int, Bool, Int, Int), // (cond, l, r, isF64, tBid, fBid)
+  Switch(Int, Int, List Int, Int), // (scrutVReg, minVal, denseTargets, defaultBid)
   Ret(Option (Int, RetKind)),
   Unreachable,
 }
@@ -309,6 +357,7 @@ pub data Fn {
   lfNextVReg: Int,
   lfVRegClasses: Vec RegClass,
   lfLocalBytes: Int,
+  lfSlotMaxSizes: Map Int Int,
 }
 
 pub data ConstBlob {
@@ -386,6 +435,8 @@ pub data LowerModCtx {
   lmRcSkipClsFvs: Map String Bool,
   lmRcOwnedParamFns: Map String Bool,
   lmRcFnParamModes: Map String (List BorrowMode),
+  lmInlineCellPlan: InlineCellPlan,
+  lmNoreturnFns: Map String Bool,
   lmHasFmtI64Helper: Cell Bool,
   lmFnSymMap: Map String String,
   lmUsedSyms: Map String Bool,
@@ -404,9 +455,15 @@ pub data LowerModCtx {
   lmErr: Cell (Option String),
 }
 
+pub data InlineCellBinding {
+  RicDeferred(Int, Type),
+  RicActive(Int, Int, Type),
+}
+
 pub data NativeJoinCleanup {
   NjcDropCell(Int, Type),
   NjcDropStackAdt(Int, Type),
+  NjcRegion(Int),
 }
 
 pub data JoinTarget {
@@ -416,19 +473,28 @@ pub data JoinTarget {
   jtCleanupDepth: Int,
 }
 
+/// Canonical Core/Perceus/Roast scope key for a top-level global initializer (`$global:<gvName>`).
+pub def globalInitScopeKey(gvName: String): String = "$global:" + gvName
+
 pub data LowerFnCtx {
   lfcName: String,
-  lfcSidraName: String,
+  lfcSidraName: Cell String,
   lfcBlocks: Vec Block,
   lfcCurBlk: Cell Int,
   lfcVRegClasses: Vec RegClass,
   lfcLocalBytes: Cell Int,
   lfcLocalMaxBytes: Cell Int,
   lfcPinnedWater: Cell Int,
+  lfcSlotMaxSizes: Map Int Int,
   lfcDynAllocaSlot: Cell (Option Int),
   lfcJoins: Map String JoinTarget,
   lfcReuseToks: Map String (Type, Int),
   lfcJoinCleanups: Cell (List NativeJoinCleanup),
+  lfcRegionScopes: Cell (List (String, ScopeRegion)),
+  lfcRegions: Cell (List (ScopeRegion, Int)),
+  lfcInlineCells: Cell (List (String, InlineCellBinding)),
+  lfcPendingInlineHost: Cell (Option (Int, List (Int, Int, Type))),
+  lfcFactState: Cell (Option FactFnState),
   lfcLoopDepth: Cell Int,
   lfcIsSelfRec: Bool,
   lfcRcInlineUsed: Cell Int,
