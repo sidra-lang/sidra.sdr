@@ -1,6 +1,6 @@
 # The Sidra Language Specification
 
-**Version:** `0.11` (matches `sidra.sdr` `v0.11.x`)
+**Version:** `0.12` (matches `sidra.sdr` `v0.12.x`)
 **Status:** Living normative reference for the Sidra programming language, type system, memory & concurrency model, package manager, and compiler targets.
 **Formal Core:** See [`formal/SPEC.md`](../formal/SPEC.md) for the machine-checked Lean 4 formalization of Core Sidra.
 
@@ -26,7 +26,7 @@
 
 ## 1. Overview & Design Philosophy
 
-**Sidra** (`.sdr`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** (default `--backend=llvm`) or the **pure Sidra ARM64 Mach-O backend** (`--backend=native`, Phases 1–2) to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
+**Sidra** (`.sdr`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** (default `--backend=llvm`) or the **pure Sidra Roast native backend** (`--backend=native`: macOS/iOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF) to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
 
 Sidra is built around five core invariants:
 
@@ -488,7 +488,7 @@ web_assets = ["host/web/index.html"]
 
 - `sidra check [file.sdr] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, `Send`, contract purity, and lint checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + secondary `note:` provenance/derivation chains + `hint:` (including Levenshtein "did you mean" spelling suggestions).
 - `sidra verify [file.sdr|dir] [--all] [--fn <name> ...] [--check-wired] [--protocol [--steps N] [--induction]] [--equiv fast=spec] [--bound-adt D] [--float-model ieee|real] [--json] [--solver z3] [--timeout 5000] [--no-implicit]`: Runs Z3-backed SMT static verification on `verified def` functions (or all functions with `--all`) for `requires`/`ensures`/`invariant`/`decreases`/`modifies`/`assert`, division-by-zero, bounds safety, and 0-CFA kernel wiring.
-- `sidra version` / `--version` / `-V`: Prints the installed Sidra version (`sidra 0.11.0`).
+- `sidra version` / `--version` / `-V`: Prints the installed Sidra version (`sidra 0.12.0`).
 - `sidra test [--watch] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase]`: Runs `tests/*.sdr` or fenced `///` doctests (`--doc`) with `--contracts=check` enabled by default.
 - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).
 - `sidra doc [module|file] [--all] [--html [--out <dir>]] [--json]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules, emits JSON metadata (`--json`), or generates a static searchable HTML documentation site (`--html`).

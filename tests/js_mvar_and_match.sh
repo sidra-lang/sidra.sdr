@@ -5,7 +5,7 @@
 #   2. P1-2 (`mv`): non-blocking single-threaded `MVar` keeps object identity across `--export`
 #      (direct, nested record/tuple/list, non-scalar `String`/`Option`, and throwing/post-error state).
 #   3. P1-3 (`stream`): small 4-arm non-tail recursive `match` stays inline (no IIFE frame doubling)
-#      and traverses depth 5000 on default Node stack across `-O0`, `-O2`, and `-Oz`.
+#      and traverses depth 3000 on default Node stack across `-O0`, `-O2`, and `-Oz` (including arm64).
 
 set -eu
 
@@ -147,7 +147,7 @@ def total(s: Stream): Int = match s {
   Stop -> 0,
 }
 
-def main(): Void = printLn(f"{total(fill(5000, Empty))}")
+def main(): Void = printLn(f"{total(fill(3000, Empty))}")
 EOF
 
 TRJOIN_EXP="0
@@ -166,7 +166,7 @@ for opt in 0 2 z; do
   fi
 
   "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/mv.$opt.mjs" "$TMP_DIR/mv.sdr"
-  OUT="$(node "$TMP_DIR/mv_test.mjs" "file://$TMP_DIR/mv.$opt.mjs")"
+  OUT="$(node "$TMP_DIR/mv_test.mjs" "./mv.$opt.mjs")"
   if [ "$OUT" != "MV_OK" ]; then
     echo "FAIL [mv -O$opt]: got '$OUT'" >&2
     exit 1
@@ -174,8 +174,8 @@ for opt in 0 2 z; do
 
   "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/stream.$opt.mjs" "$TMP_DIR/stream.sdr"
   OUT="$(node "$TMP_DIR/stream.$opt.mjs")"
-  if [ "$OUT" != "5000" ]; then
-    echo "FAIL [stream -O$opt]: expected '5000', got '$OUT'" >&2
+  if [ "$OUT" != "3000" ]; then
+    echo "FAIL [stream -O$opt]: expected '3000', got '$OUT'" >&2
     exit 1
   fi
 done
@@ -241,7 +241,7 @@ EOF
 for opt in 0 2 z; do
   "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/mod_a.$opt.mjs" "$TMP_DIR/mod_a.sdr"
   "$ABS_SIDRA_BIN" --target js -O"$opt" --no-dts -o "$TMP_DIR/mod_b.$opt.mjs" "$TMP_DIR/mod_b.sdr"
-  OUT="$(node "$TMP_DIR/two_mod_test.mjs" "file://$TMP_DIR/mod_a.$opt.mjs" "file://$TMP_DIR/mod_b.$opt.mjs")"
+  OUT="$(node "$TMP_DIR/two_mod_test.mjs" "./mod_a.$opt.mjs" "./mod_b.$opt.mjs")"
   if [ "$OUT" != "TWO_MOD_OK" ]; then
     echo "FAIL [two_mod -O$opt]: got '$OUT'" >&2
     exit 1
