@@ -14562,6 +14562,12 @@ def main(): Void = ()
             1,
         )
         assert mut_le_overshoot != auto_infer_src
+        mut_ignore_polarity = auto_infer_src.replace(
+            "let polOp = if (guardPositive) rawOp else match rawOp {",
+            "let polOp = if (true) rawOp else match rawOp {",
+            1,
+        )
+        assert mut_ignore_polarity != auto_infer_src
         mut_ignore_swap = auto_infer_src.replace(
             "let normOp = if (varOnLeft) polOp else match polOp {",
             "let normOp = if (true) polOp else match polOp {",
@@ -14597,6 +14603,13 @@ def main(): Void = ()
                 "no_cache": True,
                 "fn": ["planMonotonicLoopGuard"],
                 "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_le_overshoot}],
+            },
+            {
+                "id": "mut_ignore_polarity",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_ignore_polarity}],
             },
             {
                 "id": "mut_ignore_swap",
@@ -14638,14 +14651,25 @@ def main(): Void = ()
         ec_sf, d_sf = sres["state_fail"]
         assert ec_sf == 1 and not d_sf["ok"], d_sf
         fail_by_fn = {f["fn"]: f for f in d_sf["fn_summaries"]}
-        for fn in ("sumOob", "wrongDir", "wrapLoop", "eqExitStride2Oob", "shadowStepFail", "mutVecLenNotInvariant", "multiEdgeEntryBadFail"):
+        for fn in (
+            "sumOob", "wrongDir", "wrapLoop", "eqExitStride2Oob", "shadowStepFail",
+            "mutVecLenNotInvariant", "multiEdgeEntryBadFail", "nestedShadowedLoopCounterexample",
+        ):
             assert fail_by_fn[fn]["status"] == "failed", (fn, fail_by_fn.get(fn))
+        nested_ce_obs = [
+            o for o in d_sf["obligations"]
+            if o["fn"] == "nestedShadowedLoopCounterexample" and o["kind"] == "assert" and o["verdict"] == "refuted"
+        ]
+        assert len(nested_ce_obs) == 1, nested_ce_obs
+        nested_ce = nested_ce_obs[0].get("counterexample", {})
+        assert nested_ce.get("i") == "0" and nested_ce.get("i@loop2") == "5", nested_ce
         for no_dec_fn in ("wrapLoop", "eqExitStride2Oob", "mutVecLenNotInvariant"):
             assert not any(o["fn"] == no_dec_fn and o["kind"] == "decreases" and o["verdict"] == "proved" for o in d_sf["obligations"]), (no_dec_fn, d_sf)
 
         for mname, target_fn in (
             ("mut_ne_stride2", "planMonotonicLoopGuard"),
             ("mut_le_overshoot", "planMonotonicLoopGuard"),
+            ("mut_ignore_polarity", "planMonotonicLoopGuard"),
             ("mut_ignore_swap", "planMonotonicLoopGuard"),
             ("mut_flip_dir", "planMonotonicLoopGuard"),
             ("mut_accept_init", "acceptAutoProbe"),
@@ -14662,7 +14686,11 @@ def main(): Void = ()
             env = {**os.environ, "SIDRA_JOBS": jobs_env}
             rsj = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(ok_fixture)], env=env)
             dsj = json.loads(rsj.stdout)
-            state_det.append((dsj["ok"], dsj["proved"], dsj["failed"], dsj["unknown"]))
+            obs_sig = sorted(
+                (o["fn"], o["line"], o["col"], o["kind"], o["verdict"])
+                for o in dsj["obligations"]
+            )
+            state_det.append((rsj.returncode, dsj["ok"], dsj["proved"], dsj["failed"], dsj["unknown"], obs_sig))
         assert state_det[0] == state_det[1], state_det
 
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
