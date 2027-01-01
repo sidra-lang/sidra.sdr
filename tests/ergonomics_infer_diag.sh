@@ -186,16 +186,14 @@ def testSyntax(): String = {
     let compat2 = if (a == 1) (10 + 5) else 0;
     let compat3 = if (a == 1) @c else 0;
 
-    let i = cell 0;
-    let sum = cell 0;
-    while (@i < 4) {
-        sum <- @sum + @i;
-        i <- @i + 1;
+    let (iFinal, sumFinal) = for (i = 0, sum = 0) {
+        if (i < 4) continue(i + 1, sum + i) else (i, sum)
     };
-    let j = cell 0;
-    while ((@j < 2) && true) {
-        j <- @j + 1;
-    };
+    let i = cell iFinal;
+    let sum = cell sumFinal;
+    let j = cell (for (j = 0) {
+        if ((j < 2) && true) continue(j + 1) else j
+    });
 
     // Disambiguate `Upper { lower }` inside `for` header vs `if (cond)`
     let flagRes = match On {
@@ -813,7 +811,7 @@ def runEdges(flag: Bool, x: Int, y: Int): String = {
     let r4 = if (flag) (==)(x, y) else false;
     let r5: Int32 = if (flag) -2147483648 else 0;
     let c = cell 0;
-    while (@c < 3) (c) <- @c + 1;
+    for () { if (@c < 3) { (c) <- @c + 1; continue() } };
     intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|" + (if (r4) { "t" } else { "f" }) + "|" + intToStr(i32ToInt(r5)) + "|" + intToStr(@c)
 }
 def main(): Void = printLn(runEdges(true, 3, 3))
@@ -947,9 +945,17 @@ def main(): Void = {
     let r7 = if (true)
         -@c else 0;
     let done = cell false;
-    while (!@done) {
-        while (@(@(@outer)) < 3) @@outer <- @(@(@outer)) + 1;
-        done <- true
+    for () {
+        if (!@done) {
+            for () {
+                if (@(@(@outer)) < 3) {
+                    @@outer <- @(@(@outer)) + 1;
+                    continue()
+                }
+            };
+            done <- true;
+            continue()
+        }
     };
     printLn(intToStr(r1) + "|" + (if (r2 && r3) { "t" } else { "f" }) + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(@inner))
 }
@@ -1014,8 +1020,10 @@ def main(): Void = {
     let r5 = if ((5)
         - 2 > 0) { 1 } else { 0 };
     let c = cell 0;
-    while ((@c)
-        @@ 0) { c <- 1 };
+    for () {
+        if ((@c)
+            @@ 0) { c <- 1; continue() }
+    };
     let inner = cell 0;
     let mid = cell inner;
     let outer = cell mid;
@@ -1074,15 +1082,19 @@ def fParenCmp(x: Box, value: Int): Int =
 def fTrueBlock(n: Int, value: Int): Int = if ((n)
     @@ Ready) { value } else 0
 
-def gWhileFlag: Cell Bool = cell true
-def gWhileRes: Cell String = cell "bad"
+def gLoopFlag: Cell Bool = cell true
+def gLoopRes: Cell String = cell "bad"
 def (<+>)(a: Int, b: Box): Void = {
-    gWhileFlag <- false;
-    gWhileRes <- if (a == b.value) "ok" else "bad"
+    gLoopFlag <- false;
+    gLoopRes <- if (a == b.value) "ok" else "bad"
 }
-def runWhileShort(c: Cell Int, value: Int): Void = {
-    while (@gWhileFlag)
-        -@c <+> Box { value }
+def runLoopShort(c: Cell Int, value: Int): Void = {
+    for () {
+        if (@gLoopFlag) {
+            -@c <+> Box { value };
+            continue()
+        }
+    }
 }
 
 def main(): Void = {
@@ -1092,8 +1104,8 @@ def main(): Void = {
     let r3 = if (fRhsBox(true, cell 0, b1, 1)) "1" else "0";
     let r4 = intToStr(fParenCmp(b1, 1));
     let r5 = intToStr(fTrueBlock(1, 7)) + ":" + intToStr(fTrueBlock(2, 7));
-    runWhileShort(cell 2, -2);
-    printLn(r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + @gWhileRes)
+    runLoopShort(cell 2, -2);
+    printLn(r1 + "|" + r2 + "|" + r3 + "|" + r4 + "|" + r5 + "|" + @gLoopRes)
 }
 EOF
 "$ABS_SIDRA" build --no-project --no-cache --runtime "$ABS_RT" "$TMP_DIR/if_while_struct_shorthand_unary.sdr" -o "$TMP_DIR/if_while_struct_shorthand_unary$EXE_EXT"
@@ -1150,7 +1162,7 @@ def main(): Void = printLn(if (f(true, cell 0, Box { value: 1 }, 1)) "ok" else "
 EOF
 assert_fmt_invariant "r7_rhs" "$TMP_DIR/r7_rhs.sdr" "ok"
 
-cat > "$TMP_DIR/r7_shortwhile.sdr" << 'EOF'
+cat > "$TMP_DIR/r7_shortloop.sdr" << 'EOF'
 data Box { value: Int }
 def flag: Cell Bool = cell true
 def (<+>)(a: Int, b: Box): Void = {
@@ -1158,12 +1170,16 @@ def (<+>)(a: Int, b: Box): Void = {
     printLn(if (a == b.value) "ok" else "bad")
 }
 def run(c: Cell Int, value: Int): Void = {
-    while (@flag)
-        -@c <+> Box { value }
+    for () {
+        if (@flag) {
+            -@c <+> Box { value };
+            continue()
+        }
+    }
 }
 def main(): Void = run(cell 2, -2)
 EOF
-assert_fmt_invariant "r7_shortwhile" "$TMP_DIR/r7_shortwhile.sdr" "ok"
+assert_fmt_invariant "r7_shortloop" "$TMP_DIR/r7_shortloop.sdr" "ok"
 
 cat > "$TMP_DIR/r7_rhs_paren.sdr" << 'EOF'
 data Box { value: Int } : Eq
@@ -1174,7 +1190,7 @@ def main(): Void = printLn(if (f(true, cell 0, Box { value: 1 }, 1)) "ok" else "
 EOF
 assert_fmt_invariant "r7_rhs_paren" "$TMP_DIR/r7_rhs_paren.sdr" "ok"
 
-cat > "$TMP_DIR/r7_whilefull.sdr" << 'EOF'
+cat > "$TMP_DIR/r7_loopfull.sdr" << 'EOF'
 data Box { value: Int }
 def flag: Cell Bool = cell true
 def (<+>)(a: Int, b: Box): Void = {
@@ -1182,12 +1198,16 @@ def (<+>)(a: Int, b: Box): Void = {
     printLn(if (a == b.value) "ok" else "bad")
 }
 def run(c: Cell Int, value: Int): Void = {
-    while (@flag)
-        -@c <+> Box { value: value }
+    for () {
+        if (@flag) {
+            -@c <+> Box { value: value };
+            continue()
+        }
+    }
 }
 def main(): Void = run(cell 2, -2)
 EOF
-assert_fmt_invariant "r7_whilefull" "$TMP_DIR/r7_whilefull.sdr" "ok"
+assert_fmt_invariant "r7_loopfull" "$TMP_DIR/r7_loopfull.sdr" "ok"
 
 cat > "$TMP_DIR/r7_extended_edges.sdr" << 'EOF'
 use std.str.intToStr
@@ -1199,7 +1219,7 @@ def (<+>)(x: Void, y: Box): Int = y.value
 def (<*>)(x: Void, y: Int): Int = y
 
 def fIfBox(t: Tag, tick: Void, value: Int): Int = (if (t == Ready) { tick }) <+> Box { value }
-def fWhileBox(t: Tag, tick: Void, value: Int): Int = (while (t == Done) { tick }) <+> Box { value }
+def fLoopBox(t: Tag, tick: Void, value: Int): Int = (for () { if (t == Done) { tick; continue() } }) <+> Box { value }
 def fForMatchBox(tick: Void, value: Int): Int = for _ in Nil { tick } <*> match Box { value } { Box { value } -> value }
 def fForIf(tick: Void): Int = for _ in Nil { tick } <*> if (true) { 7 } else { 0 }
 def fMinusBoolField(w: FlagWrap, n: Int, x: Box, value: Int): Bool =
@@ -1216,7 +1236,7 @@ def fChainBoxes(value: Int): Int =
 def main(): Void = {
     let b = Box { value: 7 };
     let r1 = intToStr(fIfBox(Ready, (), 7));
-    let r2 = intToStr(fWhileBox(Ready, (), 8));
+    let r2 = intToStr(fLoopBox(Ready, (), 8));
     let r3 = intToStr(fForMatchBox((), 9));
     let r4 = intToStr(fForIf(()));
     let r5 = if (fMinusBoolField(FlagWrap { flag: true }, 5, b, 7)) "1" else "0";
@@ -1237,7 +1257,7 @@ assert_fmt_invariant "r7_extended_edges" "$TMP_DIR/r7_extended_edges.sdr" "7|8|9
 # Migrated 1 case(s) to tests/cases/migrated/ergonomics_infer_diag/ (nested_loop_lam_cont)
 
 # =========================================================================
-# 14. Scheme B `if (cond)` / `while (cond)` Positive & Negative Parser Suite
+# 14. Scheme B `if (cond)` Positive & Negative Parser Suite
 # =========================================================================
 
 cat > "$TMP_DIR/cond_paren_positive.sdr" << 'EOF'
@@ -1252,33 +1272,29 @@ def checkStructEq(a: Bool): Int = if (Foo { a } == Foo { a: true }) 2 else 0
 def checkBareElseIf(c1: Bool, c2: Bool): Int =
     if (c1) 10 else if (c2) 20 else 30
 
-def countBareWhile(limit: Int): Int = {
-    let i = cell 0;
-    let step = () -> { i <- @i + 1 };
-    while (@i < limit) step();
-    @i
+def countStateLoop(limit: Int): Int = for (i = 0) {
+    if (i < limit) continue(i + 1) else i
 }
 
-def countContractWhile(n: Int): Int = {
+def countContractLoop(n: Int): Int = for (i = 0, acc = 0)
+    invariant i >= 0 && i <= n
+    decreases n - i
+{
+    if (i < n) continue(i + 1, acc + i) else acc
+}
+
+def countContractCellLoop(n: Int): Int = {
     let i = cell 0;
-    let acc = cell 0;
-    while (@i < n)
+    let step = () -> { i <- @i + 1 };
+    for ()
         invariant @i >= 0 && @i <= n
         decreases n - @i
     {
-        acc <- @acc + @i;
-        i <- @i + 1
+        if (@i < n) {
+            step();
+            continue()
+        }
     };
-    @acc
-}
-
-def countContractBareWhile(n: Int): Int = {
-    let i = cell 0;
-    let step = () -> { i <- @i + 1 };
-    while (@i < n)
-        invariant @i >= 0 && @i <= n
-        decreases n - @i
-        step();
     @i
 }
 
@@ -1288,9 +1304,9 @@ def main(): Void = {
     let r3 = checkStructCond(true);
     let r4 = checkStructEq(true);
     let r5 = checkBareElseIf(false, true);
-    let r6 = countBareWhile(4);
-    let r7 = countContractWhile(5);
-    let r8 = countContractBareWhile(3);
+    let r6 = countStateLoop(4);
+    let r7 = countContractLoop(5);
+    let r8 = countContractCellLoop(3);
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3) + "|"
         + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7) + "|" + intToStr(r8)

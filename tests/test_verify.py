@@ -965,14 +965,18 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "def main() = ()\n",
             ),
             (
-                "s4_while_cond_side_effect",
+                "s4_loop_cond_side_effect",
                 "def f(): Void = {\n"
                 "    let c = cellNew(0);\n"
                 "    let i = cellNew(0);\n"
-                "    while ({ cellSet(c, 99); cellGet(i) < 1 })\n"
+                "    for ()\n"
                 "        invariant 0 <= cellGet(i) && cellGet(i) <= 1\n"
                 "    {\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        cellSet(c, 99);\n"
+                "        if (cellGet(i) < 1) {\n"
+                "            cellSet(i, cellGet(i) + 1);\n"
+                "            continue()\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 0)\n"
                 "}\n"
@@ -11815,9 +11819,11 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    ensures r -> r == 0\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                "    while (@x == 0) invariant (@x == 0) {\n"
-                "        x <- 1;\n"
-                "        break\n"
+                "    for () invariant (@x == 0) {\n"
+                "        if (@x == 0) {\n"
+                "            x <- 1;\n"
+                "            continue()\n"
+                "        }\n"
                 "    };\n"
                 "    @x\n"
                 "}\n"
@@ -11827,13 +11833,8 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "valid_break_verify",
                 "verified def validBreak(stop: Bool): Int\n"
                 "    ensures r -> r >= 0\n"
-                "= {\n"
-                "    let x = cell 0;\n"
-                "    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {\n"
-                "        if (stop) break;\n"
-                "        x <- @x + 1\n"
-                "    };\n"
-                "    @x\n"
+                "= for (x = 0) invariant (x >= 0) decreases (10 - x) {\n"
+                "    if (x < 10 && !stop) continue(x + 1) else x\n"
                 "}\n"
                 "def main(): Void = ()\n",
             ),
@@ -11841,11 +11842,11 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "verifiedcond",
                 "verified def loop(b: Bool): Void = {\n"
                 "    let i = cell (-1);\n"
-                "    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "    for () invariant (@i == -1) decreases (@i) { if (!b && @i >= 0) { i <- @i - 1; continue() } }\n"
                 "}\n"
                 "verified def loopControl(b: Bool): Void = {\n"
                 "    let i = cell (-1);\n"
-                "    while ({ @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "    for () invariant (@i == -1) decreases (@i) { if (@i >= 0) { i <- @i - 1; continue() } }\n"
                 "}\n"
                 "def main(): Void = { loop(false); loopControl(false) }\n",
             ),
@@ -11853,9 +11854,13 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "r3_gate",
                 "verified def run(): Void = {\n"
                 "    let i = cell 4;\n"
-                "    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })\n"
+                "    for ()\n"
                 "        invariant (@i >= 0 && @i <= 4)\n"
-                "        decreases (@i) { i <- @i + 1 }\n"
+                "        decreases (@i)\n"
+                "    {\n"
+                "        if (@i < 0) continue()\n"
+                "        else if (@i > 1) { i <- @i - 2; i <- @i + 1; continue() }\n"
+                "    }\n"
                 "}\n"
                 "def main(): Void = run()\n",
             ),
@@ -11865,7 +11870,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    requires !b\n"
                 "= {\n"
                 "    let i = cell (-1);\n"
-                "    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }\n"
+                "    for () invariant (@i == -1) decreases (@i) { if (b) continue() else if (@i >= 0) { i <- @i - 1; continue() } }\n"
                 "}\n"
                 "def main(): Void = run(false)\n",
             ),
@@ -11873,8 +11878,9 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "r3_contexit",
                 "verified def run(): Int = {\n"
                 "    let i = cell 0;\n"
-                "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
-                "        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };\n"
+                "    for () invariant (@i >= 0 && @i <= 2) decreases (2 - @i) {\n"
+                "        if (@i < 2) { i <- @i + 1; continue() }\n"
+                "    };\n"
                 "    @i\n"
                 "}\n"
                 "def main(): Void = ()\n",
@@ -11883,8 +11889,9 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "r3_contexit_nondec",
                 "verified def run(): Int = {\n"
                 "    let i = cell 0;\n"
-                "    while ({ if (@i < 2) { i <- @i + 1; continue }; false })\n"
-                "        invariant (@i >= 0 && @i <= 2) decreases (0) { () };\n"
+                "    for () invariant (@i >= 0 && @i <= 2) decreases (0) {\n"
+                "        if (@i < 2) { i <- @i + 1; continue() }\n"
+                "    };\n"
                 "    @i\n"
                 "}\n"
                 "def main(): Void = ()\n",
@@ -11895,7 +11902,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    requires !b\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                "    while ({ x <- 1; break; true }) invariant (@x == 0) { () };\n"
+                "    for () invariant (@x == 0) { x <- 1; continue() };\n"
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
@@ -11906,7 +11913,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    requires !b\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                "    while ({ if (b) continue; x <- 1; break; true }) invariant (@x == 0) { () };\n"
+                "    for () invariant (@x == 0) { if (b) continue() else { x <- 1; continue() } };\n"
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
@@ -11918,7 +11925,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    ensures r -> r == 0\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                "    while ({ if (b) continue; break; true }) invariant (@x == 0) { x <- 1 };\n"
+                "    for () invariant (@x == 0) { if (b) continue() };\n"
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
@@ -11933,19 +11940,23 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 f"    let {vname} = 90;\n"
                 "    let out = cell 1;\n"
                 "    let i = cell 1;\n"
-                "    while ({ if (@i < 0) break; @i > 0 })\n"
+                "    for ()\n"
                 "        invariant (@out == 1 && @i >= 0 && @i <= 1)\n"
-                "        decreases (@i) {\n"
+                "        decreases (@i)\n"
+                "    {\n"
+                "        if (@i > 0) {\n"
                 f"            out <- {vname};\n"
-                "            i <- @i - 1\n"
-                "        };\n"
+                "            i <- @i - 1;\n"
+                "            continue()\n"
+                "        }\n"
+                "    };\n"
                 "    @out\n"
                 "}\n"
                 "def main(): Void = ()\n",
             ))
-        for tag, cond_src in [
-            ("r4_normalfalse", "{ if (b) break; x <- 1; false }"),
-            ("r4_falsecontrol", "{ x <- 1; false }"),
+        for tag, body_src in [
+            ("r4_normalfalse", "{ if (!b) { x <- 1 } }"),
+            ("r4_falsecontrol", "{ x <- 1 }"),
         ]:
             cases.append((
                 tag,
@@ -11954,16 +11965,16 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
                 "    ensures r -> r == 1\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                f"    while ({cond_src}) invariant (@x == 0) {{ () }};\n"
+                f"    for () invariant (@x == 0) {body_src};\n"
                 "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
             ))
         for tag, body_hdr, loop_hdr in [
-            ("r5_frame", "", "while ({ if (b) break; false }) invariant (true) { () }"),
-            ("r5_framecontrol", "", "while ({ if (b) break; false }) { () }"),
-            ("r5_framemeasure", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) decreases (0) { () }"),
-            ("r5_framemeasurenodec", "    requires !b\n", "while ({ if (b) continue; false }) invariant (true) { () }"),
+            ("r5_frame", "", "for () invariant (true) { () }"),
+            ("r5_framecontrol", "", "for () { () }"),
+            ("r5_framemeasure", "    requires !b\n", "for () invariant (true) decreases (0) { if (b) continue() }"),
+            ("r5_framemeasurenodec", "    requires !b\n", "for () invariant (true) { if (b) continue() }"),
         ]:
             cases.append((
                 tag,
@@ -11983,7 +11994,7 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             "    ensures r -> r == 42\n"
             "= {\n"
             "    let s = cell 42;\n"
-            "    while ({ if (b) { s <- 41; break }; false }) invariant (true) { () };\n"
+            "    for () invariant (true) { if (b) { s <- 41 } };\n"
             "    @s\n"
             "}\n"
             "def main(): Void = ()\n",
@@ -14399,11 +14410,13 @@ verified def scanUntilZero(arr: ImmArray Int): Int =
 verified def sumPos(arr: ImmArray Int): Int = {
     let i = cell 0;
     let acc = cell 0;
-    while (@i < immArrayLen(arr)) {
-        let v = immArrayGet(arr, @i);
-        i <- @i + 1;
-        if (v < 0) continue;
-        acc <- @acc + v
+    for () {
+        if (@i < immArrayLen(arr)) {
+            let v = immArrayGet(arr, @i);
+            i <- @i + 1;
+            if (v >= 0) { acc <- @acc + v };
+            continue()
+        }
     };
     @acc
 }
@@ -14448,12 +14461,15 @@ verified def findFirst(arr: ImmArray Int, target: Int): Int
 = {
     let i = cell 0;
     let found = cell -1;
-    while (@i < immArrayLen(arr)) {
-        if (immArrayGet(arr, @i) == target) {
-            found <- @i;
-            break
-        };
-        i <- @i + 1
+    for () {
+        if (@i < immArrayLen(arr)) {
+            if (immArrayGet(arr, @i) == target) {
+                found <- @i
+            } else {
+                i <- @i + 1;
+                continue()
+            }
+        }
     };
     @found
 }
@@ -14617,9 +14633,14 @@ verified def continueNoStep(n: Int, flag: Bool): Int
     requires n >= 0
 = {
     let i = cell 0;
-    while (@i < n) {
-        if (flag) continue;
-        i <- @i + 1
+    for () {
+        if (@i < n) {
+            if (flag) continue()
+            else {
+                i <- @i + 1;
+                continue()
+            }
+        }
     };
     @i
 }

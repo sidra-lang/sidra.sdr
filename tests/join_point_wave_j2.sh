@@ -78,7 +78,7 @@ def runChoiceOne(stopAt: Int, useErr: Bool, pickVal: Bool): String = {
 def runChoiceBoth(stopAt: Int, useErr: Bool): String =
     runChoiceOne(stopAt, useErr, true) + " ; " + runChoiceOne(stopAt, useErr, false)
 
-// Nested defer LIFO + break/continue in cond + guarded match with ?
+// Nested defer LIFO + break/continue + guarded match with ?
 def condCtrlAndGuard(limit: Int, opt: Option Int, log: Vec String): Option Int = {
     let outer = "OUT";
     let res = {
@@ -86,13 +86,11 @@ def condCtrlAndGuard(limit: Int, opt: Option Int, log: Vec String): Option Int =
         let outer = "IN";
         let i = cell 0;
         let s = cell 0;
-        while ({
+        for _ in range(0, limit + 1) {
             let cur = @i;
             i <- cur + 1;
             if (cur == 2) continue;
             if (cur >= limit) break;
-            true
-        }) {
             defer { vecPush(log, "w" + intToStr(@i)) };
             let v = match opt {
                 Some(x) if (x == 99) -> opt?,
@@ -215,7 +213,7 @@ else
 fi
 
 if command -v z3 >/dev/null 2>&1; then
-    echo "[4/5] Running Wave J2 sidra verify tests (while + invariant + decreases + ?/break/continue)..."
+    echo "[4/5] Running Wave J2 sidra verify tests (for + invariant + decreases + ?/break/continue)..."
     cat > "$TMP_DIR/j2_verify.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.iter.range
@@ -237,16 +235,11 @@ pub verified def addRes(a: Result Int Int, b: Result Int Int): Result Int Int
 pub verified def loopBreakExact(n: Int): Int
     requires n >= 0
     ensures r -> r >= 0 && r <= 10
-= {
-    let i = cell 0;
-    while (@i < n)
-        invariant @i >= 0 && @i <= 10
-        decreases n - @i
-    {
-        if (@i == 10) break;
-        i <- @i + 1
-    };
-    @i
+= for (i = 0)
+    invariant i >= 0 && i <= 10
+    decreases n - i
+{
+    if (i < n && i < 10) continue(i + 1) else i
 }
 
 pub verified def loopTryWithInv(xs: Result Int Int, n: Int): Result Int Int
@@ -300,14 +293,16 @@ pub verified def f(n: Int): Int
 = {
     let c = cell 0;
     let d = cell 0;
-    let i = cell 0;
-    while (@i < n)
-        invariant @i >= 0 && @i <= n
-        decreases n - @i
+    for (i = 0)
+        invariant i >= 0 && i <= n
+        decreases n - i
     {
-        i <- @i + 1;
-        let c = if (@i > 5) { if (@i > 100) break; d } else { d };
-        c <- 1
+        if (i < n) {
+            let i2 = i + 1;
+            let c = if (i2 > 5) d else d;
+            c <- 1;
+            continue(i2)
+        }
     };
     let _ = @c;
     @d
@@ -347,24 +342,24 @@ EOF
     echo "PASS [j2_verify_dec_unmodeled_cond]"
 
     # P2-3 regression (aligned with CoreSidra.VCG `sampleLoopHeaderDec`):
-    # `continue` inside loop condition must enforce header-sampled `decreases`.
+    # `continue(...)` inside loop must enforce header-sampled `decreases`.
     cat > "$TMP_DIR/j2_verify_condcont.sdr" << 'EOF'
 pub verified def g(n: Int): Int
     requires n >= 0
 = {
     let i = cell 0;
-    while ({ if (@i < n) continue; false })
+    for ()
         invariant @i >= 0
         decreases n - @i
     {
-        i <- @i + 1
+        if (@i < n) continue()
     };
     @i
 }
 def main(): Void = ()
 EOF
     if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify_condcont.sdr" >/dev/null 2>&1; then
-        echo "FAIL [j2_verify_dec_condcont]: sidra verify accepted non-decreasing cond-continue!" >&2
+        echo "FAIL [j2_verify_dec_condcont]: sidra verify accepted non-decreasing continue!" >&2
         exit 1
     fi
     echo "PASS [j2_verify_dec_condcont]"
@@ -373,9 +368,17 @@ EOF
     cat > "$TMP_DIR/j2_parity_gate.sdr" << 'EOF'
 pub verified def run(): Void = {
     let i = cell 4;
-    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+    for ()
         invariant (@i >= 0 && @i <= 4)
-        decreases (@i) { i <- @i + 1 }
+        decreases (@i)
+    {
+        if (@i < 0) continue()
+        else if (@i > 1) {
+            i <- @i - 2;
+            i <- @i + 1;
+            continue()
+        }
+    }
 }
 def main(): Void = { run(); printLn("ok") }
 EOF
@@ -386,7 +389,7 @@ EOF
     cat > "$TMP_DIR/j2_parity_negbrk.sdr" << 'EOF'
 pub verified def run(): Int = {
     let i = cell 0;
-    while (true) decreases (0 - 1) { i <- 1; break };
+    for () decreases (0 - 1) { i <- 1 };
     @i
 }
 def main(): Void = { let _ = run(); printLn("ok") }
@@ -399,8 +402,9 @@ EOF
 use std.str.intToStr
 pub verified def run(): Int = {
     let i = cell 0;
-    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
+    for () invariant (@i >= 0 && @i <= 2) decreases (2 - @i) {
+        if (@i < 2) { i <- @i + 1; continue() }
+    };
     @i
 }
 def main(): Void = printLn(intToStr(run()))
@@ -413,8 +417,9 @@ EOF
 use std.str.intToStr
 pub verified def run(): Int = {
     let i = cell 0;
-    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (0) { () };
+    for () invariant (@i >= 0 && @i <= 2) decreases (0) {
+        if (@i < 2) { i <- @i + 1; continue() }
+    };
     @i
 }
 def main(): Void = printLn(intToStr(run()))

@@ -33847,8 +33847,7 @@ EOF
 t100_compile_fails "erg_reject_break_in_assert" "$T100_DIR/bad_break_assert.sdr"
 cat > "$T100_DIR/bad_continue_inv.sdr" << 'EOF'
 def main(): Void = {
-    let i = cell 0;
-    while (@i < 2) invariant ({ continue; @i >= 0 }) { i <- @i + 1 }
+    for x in [1, 2] invariant ({ continue; x >= 0 }) { () }
 }
 EOF
 t100_compile_fails "erg_reject_continue_in_invariant" "$T100_DIR/bad_continue_inv.sdr"
@@ -33919,12 +33918,16 @@ def main(): Void = {
         if (false && { break; sideBool(c, "SC1", true) }) { () };
         if (true || { break; sideBool(c, "SC2", true) }) { () };
         c <- @c + "OK";
-        while ({ break; false }) { c <- @c + "WNEVER" };
+        for _ in [1] { break; c <- @c + "WNEVER" };
         c <- @c + "AFTERW"
     };
     c <- @c + "|";
     let i = cell 0;
-    while ({ i <- @i + 1; if (@i == 2) continue; if (@i == 4) break; c <- @c + "W" + intToStr(@i); @i < 10 }) {
+    for _ in [1, 2, 3, 4, 5] {
+        i <- @i + 1;
+        if (@i == 2) continue;
+        if (@i == 4) break;
+        c <- @c + "W" + intToStr(@i);
         c <- @c + "B" + intToStr(@i);
         for _ in { if (@i == 3) break; [1] } { c <- @c + "F" }
     };
@@ -34045,12 +34048,17 @@ def flag(): Bool = true
 
 verified def loopCondBrk(b: Bool): Void = {
     let i = cell (-1);
-    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+    for () invariant (@i == -1) decreases (@i) {
+        if (!b && @i >= 0) { i <- @i - 1; continue() }
+    }
 }
 
 def loopCondCont(b: Bool): Void = {
     let i = cell (-1);
-    while ({ if (b) continue; @i >= 0 }) invariant (@i >= -1) decreases (@i) { i <- @i - 1 }
+    for () invariant (@i >= -1) decreases (@i) {
+        if (b) continue()
+        else if (@i >= 0) { i <- @i - 1; continue() }
+    }
 }
 
 def closureTryWork(): Result Int String = {
@@ -34316,9 +34324,17 @@ assert_eq "t100_r3_capslots_eval" "30" "$("$SIDRA_BIN" eval --no-project - < "$T
 cat > "$T100_DIR/r3_gate.sdr" << 'EOF'
 verified def run(): Void = {
     let i = cell 4;
-    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+    for ()
         invariant (@i >= 0 && @i <= 4)
-        decreases (@i) { i <- @i + 1 }
+        decreases (@i)
+    {
+        if (@i < 0) continue()
+        else if (@i > 1) {
+            i <- @i - 2;
+            i <- @i + 1;
+            continue()
+        }
+    }
 }
 def main(): Void = { run(); printLn("ok") }
 EOF
@@ -34330,7 +34346,10 @@ verified def run(b: Bool): Void
     requires !b
 = {
     let i = cell (-1);
-    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+    for () invariant (@i == -1) decreases (@i) {
+        if (b) continue()
+        else if (@i >= 0) { i <- @i - 1; continue() }
+    }
 }
 def main(): Void = { run(false); printLn("ok") }
 EOF
@@ -34341,8 +34360,9 @@ cat > "$T100_DIR/r3_contexit.sdr" << 'EOF'
 use std.str.intToStr
 verified def run(): Int = {
     let i = cell 0;
-    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
+    for () invariant (@i >= 0 && @i <= 2) decreases (2 - @i) {
+        if (@i < 2) { i <- @i + 1; continue() }
+    };
     @i
 }
 def main(): Void = printLn(intToStr(run()))
@@ -34356,7 +34376,7 @@ verified def run(b: Bool): Int
     requires !b
 = {
     let x = cell 0;
-    while ({ x <- 1; break; true }) invariant (@x == 0) { () };
+    for _ in [1] invariant (@x == 0) { x <- 1; break };
     @x
 }
 def main(): Void = printLn(intToStr(run(false)))
@@ -34367,7 +34387,7 @@ verified def run(b: Bool): Int
     requires !b
 = {
     let x = cell 0;
-    while ({ if (b) continue; x <- 1; break; true }) invariant (@x == 0) { () };
+    for _ in [1] invariant (@x == 0) { if (b) continue; x <- 1; break };
     @x
 }
 def main(): Void = printLn(intToStr(run(false)))
@@ -34413,12 +34433,16 @@ verified def score(): Int
     let __sdr_dec_2 = 90;
     let out = cell 1;
     let i = cell 1;
-    while ({ if (@i < 0) break; @i > 0 })
+    for ()
         invariant (@out == 1 && @i >= 0 && @i <= 1)
-        decreases (@i) {
+        decreases (@i)
+    {
+        if (@i > 0) {
             out <- __sdr_dec_2;
-            i <- @i - 1
-        };
+            i <- @i - 1;
+            continue()
+        }
+    };
     @out
 }
 def main(): Void = printLn(intToStr(score()))
@@ -34505,7 +34529,9 @@ verified def run(b: Bool): Int
     ensures r -> r == 1
 = {
     let x = cell 0;
-    while ({ if (b) break; x <- 1; false }) invariant (@x == 0) { () };
+    for () invariant (@x == 0) {
+        if (!b) { x <- 1 }
+    };
     @x
 }
 def main(): Void = printLn(intToStr(run(false)))
@@ -34517,7 +34543,7 @@ verified def run(b: Bool): Int
     ensures r -> r == 1
 = {
     let x = cell 0;
-    while ({ x <- 1; false }) invariant (@x == 0) { () };
+    for () invariant (@x == 0) { x <- 1 };
     @x
 }
 def main(): Void = printLn(intToStr(run(false)))
@@ -34684,14 +34710,14 @@ def test(): String = {
     let i = cell 0;
     let n = cell 0;
     let log = cell "";
-    while ({
+    for _ in [1, 2, 3, 4, 5, 6, 7] invariant (@i >= @n) decreases (7 - @i) {
         i <- @i + 1;
         log <- @log + "H" + intToStr(@i);
-        match @i {
+        let go = match @i {
             k if ({ if (k == 2) continue; k == 4 }) -> { break; true },
             k -> k < 7,
-        }
-    }) invariant (@i >= @n) decreases (7 - @i) {
+        };
+        if (!go) break;
         n <- @n + 1;
         log <- @log + "B" + intToStr(@i);
         if (@i == 3) continue
@@ -34703,12 +34729,11 @@ EOF
 cat > "$T100_DIR/r5_trycontrol.sdr" << 'EOF'
 def test(x: Option Int): Option Int = {
     let n = cell 0;
-    while ({
+    for _ in [1, 2, 3, 4, 5] invariant (@n >= 0) {
         n <- @n + 1;
         if (@n == 1) continue;
         if (@n == 3) break;
-        x? > 0
-    }) invariant (@n >= 0) {
+        if (!(x? > 0)) break;
         let y = x?;
         if (y == 1) continue
     };
@@ -35169,9 +35194,9 @@ def f(g: Option Bool, b: Bool): Option Int = {
 }
 def main(): Void = ()
 EOF
-cat > "$T100_DIR/r7_spec_while.sdr" << 'EOF'
+cat > "$T100_DIR/r7_spec_statefor.sdr" << 'EOF'
 def f(g: Option Bool, b: Bool): Option Int = {
-    if (b) { while (false) invariant (g?) { () } };
+    if (b) { for () invariant (g?) { () } };
     Some(1)
 }
 def main(): Void = ()
@@ -35183,7 +35208,7 @@ for neg7_spec in \
     "r7_unitmatch:has type \`Int\`, expected \`Void\`" \
     "r7_unitifcontrol:has type \`Int\`, expected \`Void\`" \
     "r7_spec:error[Contract error]: '?' operator is not allowed inside contract clauses" \
-    "r7_spec_while:error[Contract error]: '?' operator is not allowed inside contract clauses"
+    "r7_spec_statefor:error[Contract error]: '?' operator is not allowed inside contract clauses"
 do
     neg7_tag="${neg7_spec%%:*}"
     neg7_pat="${neg7_spec#*:}"
@@ -38597,27 +38622,25 @@ EOF
 assert_eq "defer_shadow_gchandle_o0" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o0$EXE_EXT")"
 "$SIDRA_BIN" --no-project -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$T129_DIR/shadow_gchandle_defer.sdr" -o "$T129_DIR/shadow_gchandle_o2$EXE_EXT"
 assert_eq "defer_shadow_gchandle_o2" "outer freed|inner freed" "$("$T129_DIR/shadow_gchandle_o2$EXE_EXT")"
-# P1-2 regression: while-condition `break` must execute `defer` BEFORE checking loop `invariant`
+# P1-2 regression: loop `break` must execute `defer` BEFORE checking loop `invariant`
 cat > "$T129_DIR/cond_break_defer_breaks_inv.sdr" << 'EOF'
 def main(): Void = {
     let x = cell 0;
-    while ({
+    for _ in [1] invariant (@x == 0) {
         defer { x <- 1 };
-        break;
-        false
-    }) invariant (@x == 0) { () };
+        break
+    };
     printLn(if (@x == 1) "broken" else "ok")
 }
 EOF
 cat > "$T129_DIR/cond_break_defer_restores_inv.sdr" << 'EOF'
 def main(): Void = {
     let x = cell 0;
-    while ({
+    for _ in [1] invariant (@x == 0) {
         defer { x <- 0 };
         x <- 1;
-        break;
-        false
-    }) invariant (@x == 0) { () };
+        break
+    };
     printLn(if (@x == 0) "ok" else "broken")
 }
 EOF

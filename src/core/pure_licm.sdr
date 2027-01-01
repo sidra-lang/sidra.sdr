@@ -7,7 +7,7 @@
 //      and recognizing strictly local non-escaping `Cell`s inside pure query helpers
 //      (e.g. `strHash`, `strStartsWith`, `strContains`, `frozenMapGet`).
 //   2. Pass A (LICM): hoists `PureTotal`, non-heavy-alloc, loop-invariant subexpressions
-//      out of `TmWhile(cond, body)` loops (0-trip safe, deduplicated per loop).
+//      out of recursive `TmJoin` (`joinrec`) loops (0-trip safe, deduplicated per loop).
 //   3. Pass B (CSE): dominator-based pure expression reuse across GC safepoints,
 //      `printLn`, allocations, and `Cell`/`MutArray` mutations, with exact lexical
 //      shadowing eviction and branch dominance isolation.
@@ -42,13 +42,13 @@ use core.{
   TaggedTerm, CoreArm, JoinSpec,
   TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
   TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
-  TmLet, TmIf, TmWhile, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
+  TmLet, TmIf, TmJoin, TmJump, TmMatch, TmMakeData, TmGetTag,
   TmRcDup, TmRcDrop, TmRcReset, TmRcReuse,
   FunDef, GlobalValDef, ExternDef,
   withFunBody, isShadowedBuiltin,
   allocFreshCoreBinder, termMentionsFreeVar, termNodeCountBounded
 }
-use core.walk.{termHasWhile, substSingleVarTerm}
+use core.walk.{termHasLoop, substSingleVarTerm}
 use core.purity.{
   Purity,
   purityIsTotal, purityIsPure,
@@ -515,7 +515,6 @@ def licmHoistInLoop(
                   });
                   TmMatch(s2, arms2)
                 },
-                TmWhile(c, b) -> TmWhile(hoistBr(c), hoistBr(b)),
                 TmJoin(js, entry) -> {
                   let pvs = map(js.jsParams, (vd: VarDecl) -> vd.vname);
                   let lb2 = listAppend(pvs, loopBound);
@@ -543,21 +542,6 @@ def licmHoistInLoop(
 def licmRewriteTerm(ctx: PureOptCtx, fnLocalSafeCells: Map String Bool, tm: TaggedTerm): TaggedTerm = {
   let mapped = mapChildren(tm, c -> licmRewriteTerm(ctx, fnLocalSafeCells, c));
   match mapped.tnode {
-    TmWhile(cond, body) -> {
-      let canHoistC =
-        !termMayWriteNonLocalCell(cond, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns)
-        && !termMayWriteNonLocalCell(body, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns);
-      let hoistedRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-      let hoistedMap: Map String String = mapNew();
-      let hoistedCount = cell 0;
-      let cond2 = licmHoistInLoop(ctx, cond, Nil, Nil, false, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
-      let body2 = licmHoistInLoop(ctx, body, Nil, Nil, false, canHoistC, Nil, hoistedRev, hoistedMap, hoistedCount);
-      let while2 = TaggedTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmWhile(cond2, body2) };
-      foldl(@hoistedRev, while2, (acc, entry) -> {
-        let (vd, rhs) = entry;
-        TaggedTerm { tspan: mapped.tspan, tscm: mapped.tscm, tnode: TmLet(vd, rhs, acc) }
-      })
-    },
     TmJoin(js, entry) if (js.jsIsRec) -> {
       let canHoistC =
         !termMayWriteNonLocalCell(js.jsBody, fnLocalSafeCells, ctx.poFnMayWriteNonLocalCell, ctx.poFns, ctx.poExterns)
@@ -1020,8 +1004,6 @@ def cseRewriteTerm(env: CseEnv, tm: TaggedTerm, allowFloat: Bool): (TaggedTerm, 
         let (c2, cFloats) = cseRewriteTerm(env, c, allowFloat);
         (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(c2, cseRewriteScoped(env, t), cseRewriteScoped(env, e)) }, cFloats)
       },
-      TmWhile(c, b) ->
-        (TaggedTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmWhile(cseRewriteScoped(env, c), cseRewriteScoped(env, b)) }, Nil),
       TmJoin(js, entry) -> {
         let entry2 = cseRewriteScoped(env, entry);
         let mark = cseTrailMark(env.ceScan);
@@ -1288,18 +1270,18 @@ pub def optimizePureLicmAndCse(
     poKeyHits: cell 0,
   };
   let optOne = (tm: TaggedTerm, safeCells: Map String Bool) ->
-    dceEliminateDeadPureTerms(ctx, cseOptimizeTerm(ctx, if (termHasWhile(tm)) licmRewriteTerm(ctx, safeCells, tm) else tm));
+    dceEliminateDeadPureTerms(ctx, cseOptimizeTerm(ctx, if (termHasLoop(tm)) licmRewriteTerm(ctx, safeCells, tm) else tm));
   forEach(fnNames, fnm ->
     forEach(mapGet(fns, fnm), (fd: FunDef) -> {
       let safeCells =
-        if (termHasWhile(fd.fnBody)) collectNonEscapingLocalCells(fd.fnBody, fd.fnParams, fd.fnFvs, fns, externs)
+        if (termHasLoop(fd.fnBody)) collectNonEscapingLocalCells(fd.fnBody, fd.fnParams, fd.fnFvs, fns, externs)
         else mapNew();
       mapInsert(fns, fnm, withFunBody(fd, optOne(fd.fnBody, safeCells)))
     })
   );
   let outGlobs = map(globals, (gv: GlobalValDef) -> {
     let safeCells =
-      if (termHasWhile(gv.gvInit)) collectNonEscapingLocalCells(gv.gvInit, Nil, Nil, fns, externs)
+      if (termHasLoop(gv.gvInit)) collectNonEscapingLocalCells(gv.gvInit, Nil, Nil, fns, externs)
       else mapNew();
     GlobalValDef { gvName: gv.gvName, gvSpan: gv.gvSpan, gvTy: gv.gvTy, gvInit: optOne(gv.gvInit, safeCells) }
   });
