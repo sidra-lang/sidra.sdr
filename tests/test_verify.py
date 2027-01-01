@@ -14544,6 +14544,156 @@ def main(): Void = ()
         ec_eg, d_eg = err_allowed["batch_err_guard"]
         assert ec_eg == 1 and d_eg["ok"] is False and "undefinedIdent123" in d_eg.get("error", ""), d_eg
 
+        # Wave W0 parity: `for (state = init, ...)` achieves 100% auto-infer parity with `while`,
+        # including inverted guards, De Morgan conjuncts, unit-stride equality exits, nested loops,
+        # `strLen`/`vecLen` bounds, `Int32`, hybrid Cell+param loops, and fail-closed soundness.
+        repo_root = Path(__file__).resolve().parent.parent
+        ok_fixture = repo_root / "tests/cases/verify/state_for_auto_infer_ok.sdr"
+        fail_fixture = repo_root / "tests/cases/verify/state_for_auto_infer_fail.sdr"
+        auto_infer_src = (repo_root / "src/verify/auto_infer.sdr").read_text(encoding="utf-8")
+        mut_ne_stride2 = auto_infer_src.replace(
+            "AciNe if (stepK == 1) -> MbpAccept { mbpIncreasing: true, mbpExtra: 0 },",
+            "AciNe -> MbpAccept { mbpIncreasing: true, mbpExtra: 0 },",
+            1,
+        )
+        assert mut_ne_stride2 != auto_infer_src
+        mut_le_overshoot = auto_infer_src.replace(
+            "AciLe -> MbpAccept { mbpIncreasing: true, mbpExtra: stepK },",
+            "AciLe -> MbpAccept { mbpIncreasing: true, mbpExtra: stepK - 1 },",
+            1,
+        )
+        assert mut_le_overshoot != auto_infer_src
+        mut_ignore_polarity = auto_infer_src.replace(
+            "let polOp = if (guardPositive) rawOp else match rawOp {",
+            "let polOp = if (true) rawOp else match rawOp {",
+            1,
+        )
+        assert mut_ignore_polarity != auto_infer_src
+        mut_ignore_swap = auto_infer_src.replace(
+            "let normOp = if (varOnLeft) polOp else match polOp {",
+            "let normOp = if (true) polOp else match polOp {",
+            1,
+        )
+        assert mut_ignore_swap != auto_infer_src
+        mut_flip_dir = auto_infer_src.replace(
+            "if (stepDir == 1) match normOp {",
+            "if (stepDir == -1) match normOp {",
+            1,
+        )
+        assert mut_flip_dir != auto_infer_src
+        mut_accept_init = auto_infer_src.replace(
+            "ProbeInv -> minInitObs > 0 && minPreserveObs > 0 && initObs >= minInitObs && preserveObs >= minPreserveObs,",
+            "ProbeInv -> minPreserveObs > 0 && preserveObs >= minPreserveObs,",
+            1,
+        )
+        assert mut_accept_init != auto_infer_src
+
+        state_jobs = [
+            {"id": "state_ok", "file": str(ok_fixture), "no_project": True, "no_cache": True},
+            {"id": "state_fail", "file": str(fail_fixture), "no_project": True, "no_cache": True},
+            {
+                "id": "mut_ne_stride2",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_ne_stride2}],
+            },
+            {
+                "id": "mut_le_overshoot",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_le_overshoot}],
+            },
+            {
+                "id": "mut_ignore_polarity",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_ignore_polarity}],
+            },
+            {
+                "id": "mut_ignore_swap",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_ignore_swap}],
+            },
+            {
+                "id": "mut_flip_dir",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_flip_dir}],
+            },
+            {
+                "id": "mut_accept_init",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["acceptAutoProbe"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_accept_init}],
+            },
+        ]
+        sres = _run_verify_batch(sidra, z3_bin, state_jobs)
+        ec_so, d_so = sres["state_ok"]
+        assert ec_so == 0 and d_so["ok"] and d_so["failed"] == 0 and d_so["unknown"] == 0 and d_so["proved"] >= 63, d_so
+        for no_dec_fn in ("continueNoStepSafe", "leMaxSafe", "geMinSafe", "unboundedStride2Safe", "shadowBoundParamSafe"):
+            assert not any(o["fn"] == no_dec_fn and o["kind"] == "decreases" for o in d_so["obligations"]), (no_dec_fn, d_so)
+        for req_dec_fn in (
+            "sumArr", "countToN", "sumArrRev", "sumEvenIdx", "sumArrInverted",
+            "sumArrEqExit", "countdownEqExit", "sumUpTo", "nestedSum",
+            "sumStrBytes", "sumVecReadOnly", "i32StateLoop", "multiEdgeEntryAgreedOk",
+            "conjOrderNeThenLtStride2", "conjOrderLtThenNeStride2",
+            "conjOrderGeThenLt", "conjOrderLtThenGe",
+            "conjOrderNeNegThenLt", "conjOrderLtThenNeNeg",
+        ):
+            assert any(o["fn"] == req_dec_fn and o["kind"] == "decreases" and o["verdict"] == "proved" for o in d_so["obligations"]), (req_dec_fn, d_so)
+
+        ec_sf, d_sf = sres["state_fail"]
+        assert ec_sf == 1 and not d_sf["ok"], d_sf
+        fail_by_fn = {f["fn"]: f for f in d_sf["fn_summaries"]}
+        for fn in (
+            "sumOob", "wrongDir", "wrapLoop", "eqExitStride2Oob", "shadowStepFail",
+            "mutVecLenNotInvariant", "multiEdgeEntryBadFail", "nestedShadowedLoopCounterexample",
+        ):
+            assert fail_by_fn[fn]["status"] == "failed", (fn, fail_by_fn.get(fn))
+        nested_ce_obs = [
+            o for o in d_sf["obligations"]
+            if o["fn"] == "nestedShadowedLoopCounterexample" and o["kind"] == "assert" and o["verdict"] == "refuted"
+        ]
+        assert len(nested_ce_obs) == 1, nested_ce_obs
+        nested_ce = nested_ce_obs[0].get("counterexample", {})
+        assert nested_ce.get("i") == "0" and nested_ce.get("i@loop2") == "5", nested_ce
+        for no_dec_fn in ("wrapLoop", "eqExitStride2Oob", "mutVecLenNotInvariant"):
+            assert not any(o["fn"] == no_dec_fn and o["kind"] == "decreases" and o["verdict"] == "proved" for o in d_sf["obligations"]), (no_dec_fn, d_sf)
+
+        for mname, target_fn in (
+            ("mut_ne_stride2", "planMonotonicLoopGuard"),
+            ("mut_le_overshoot", "planMonotonicLoopGuard"),
+            ("mut_ignore_polarity", "planMonotonicLoopGuard"),
+            ("mut_ignore_swap", "planMonotonicLoopGuard"),
+            ("mut_flip_dir", "planMonotonicLoopGuard"),
+            ("mut_accept_init", "acceptAutoProbe"),
+        ):
+            ec_m, d_m = sres[mname]
+            assert ec_m == 1 and any(
+                o["fn"] == target_fn and o["kind"] == "ensures" and o["verdict"] == "refuted"
+                for o in d_m["obligations"]
+            ), (mname, d_m)
+
+        # Cross-concurrency determinism on state-for auto-inference (`SIDRA_JOBS=1` vs `4`)
+        state_det = []
+        for jobs_env in ("1", "4"):
+            env = {**os.environ, "SIDRA_JOBS": jobs_env}
+            rsj = run([sidra, "verify", "--no-project", "--no-cache", "--json", "--solver", z3_bin, str(ok_fixture)], env=env)
+            dsj = json.loads(rsj.stdout)
+            obs_sig = sorted(
+                (o["fn"], o["line"], o["col"], o["kind"], o["verdict"])
+                for o in dsj["obligations"]
+            )
+            state_det.append((rsj.returncode, dsj["ok"], dsj["proved"], dsj["failed"], dsj["unknown"], obs_sig))
+        assert state_det[0] == state_det[1], state_det
+
     print("PASS [verify_v3_auto_infer]: monotonic loop invariant/decreases & private helper auto-summaries verified")
 
 
