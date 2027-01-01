@@ -931,6 +931,106 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# 12. R1 Review-to-Verify: whole-project cache tracks direct link input files (`libfoo.a`),
+#     fails closed on search-path `-L/-l`, and preserves flag-list boundaries (`["-DX=1,-DY=2"]` vs `["-DX=1", "-DY=2"]`).
+if python3 - "$SIDRA" "$RUNTIME" "$CC" "$TMPDIR_P3A" <<'PY'
+import os, subprocess, sys
+
+sidra, runtime, cc, root = [os.path.abspath(x) if i != 2 else x for i, x in enumerate(sys.argv[1:5])]
+
+def make_archive(work_dir, lib_path, val):
+    c_path = os.path.join(work_dir, f"foo_{val}.c")
+    o_path = os.path.join(work_dir, f"foo_{val}.o")
+    with open(c_path, "w") as f:
+        f.write(f"#include <stdint.h>\nint64_t r1_foo_val(void) {{ return {val}; }}\n")
+    subprocess.check_call([cc, "-c", c_path, "-o", o_path])
+    if os.path.exists(lib_path):
+        os.remove(lib_path)
+    subprocess.check_call(["ar", "rcs", lib_path, o_path])
+
+def build_and_run(proj_dir, cache_dir, out_bin):
+    env = dict(os.environ, SIDRA_CACHE_DIR=cache_dir, SIDRA_CACHE_STATS="1")
+    p = subprocess.run(
+        [sidra, "build", "--backend=native", "--runtime", runtime, "-o", out_bin],
+        cwd=proj_dir, env=env, capture_output=True, text=True,
+    )
+    assert p.returncode == 0, f"build failed:\n{p.stdout}\n{p.stderr}"
+    out = subprocess.check_output([out_bin], text=True).strip()
+    return out, p.stdout + p.stderr
+
+# 12a. Direct archive replacement at same path invalidates `project_hit=1`, unchanged hits `project_hit=1`
+d_arc = os.path.join(root, "r1_arc_proj")
+os.makedirs(os.path.join(d_arc, "src"))
+lib_foo = os.path.join(d_arc, "libfoo.a")
+cache_arc = os.path.join(root, "r1_arc_cache")
+out_arc = os.path.join(d_arc, "app")
+make_archive(d_arc, lib_foo, 111)
+with open(os.path.join(d_arc, "sidra.toml"), "w") as f:
+    f.write(f'[package]\nname = "r1_arc"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nlink_flags = ["{lib_foo}"]\n')
+with open(os.path.join(d_arc, "src", "main.sdr"), "w") as f:
+    f.write('use std.str.intToStr\nextern "r1_foo_val" def fooVal(): Int\ndef main(): Void = printLn(intToStr(fooVal()))\n')
+
+o1, l1 = build_and_run(d_arc, cache_arc, out_arc)
+assert o1 == "111" and "project_hit=1" not in l1, (o1, l1)
+o2, l2 = build_and_run(d_arc, cache_arc, out_arc)
+assert o2 == "111" and "project_hit=1" in l2, (o2, l2)
+make_archive(d_arc, lib_foo, 222)
+o3, l3 = build_and_run(d_arc, cache_arc, out_arc)
+assert o3 == "222" and "project_hit=1" not in l3, (o3, l3)
+o4, l4 = build_and_run(d_arc, cache_arc, out_arc)
+assert o4 == "222" and "project_hit=1" in l4, (o4, l4)
+
+# 12b. `-L <dir> -lfoo` fails closed (never skips link via `project_hit=1`) and reflects replaced archive
+make_archive(d_arc, lib_foo, 333)
+with open(os.path.join(d_arc, "sidra.toml"), "w") as f:
+    f.write(f'[package]\nname = "r1_arc"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nlink_flags = ["-L", "{d_arc}", "-lfoo"]\n')
+o5, l5 = build_and_run(d_arc, cache_arc, out_arc)
+assert o5 == "333" and "project_hit=1" not in l5, (o5, l5)
+o6, l6 = build_and_run(d_arc, cache_arc, out_arc)
+assert o6 == "333" and "project_hit=1" not in l6, (o6, l6)
+make_archive(d_arc, lib_foo, 444)
+o7, l7 = build_and_run(d_arc, cache_arc, out_arc)
+assert o7 == "444" and "project_hit=1" not in l7, (o7, l7)
+
+# 12c. Flag-list boundary preservation: `["-DX=1,-DY=2"]` vs `["-DX=1", "-DY=2"]` must produce distinct project keys
+d_flg = os.path.join(root, "r1_flag_proj")
+os.makedirs(os.path.join(d_flg, "src"))
+cache_flg = os.path.join(root, "r1_flag_cache")
+out_flg = os.path.join(d_flg, "app")
+with open(os.path.join(d_flg, "helper.c"), "w") as f:
+    f.write("#include <stdint.h>\n#ifdef Y\nint64_t r1_flag_val(void) { return 200; }\n#else\nint64_t r1_flag_val(void) { return 100; }\n#endif\n")
+with open(os.path.join(d_flg, "src", "main.sdr"), "w") as f:
+    f.write('use std.str.intToStr\nextern "r1_flag_val" def flagVal(): Int\ndef main(): Void = printLn(intToStr(flagVal()))\n')
+
+def write_flags_toml(flags_toml):
+    with open(os.path.join(d_flg, "sidra.toml"), "w") as f:
+        f.write(f'[package]\nname = "r1_flag"\nversion = "0.1.0"\nentry = "src/main.sdr"\n\n[target.native]\nc_sources = ["helper.c"]\nc_flags = {flags_toml}\n')
+
+write_flags_toml('["-DX=1,-DY=2"]')
+f1, fl1 = build_and_run(d_flg, cache_flg, out_flg)
+assert f1 == "100" and "project_hit=1" not in fl1, (f1, fl1)
+write_flags_toml('["-DX=1", "-DY=2"]')
+f2, fl2 = build_and_run(d_flg, cache_flg, out_flg)
+assert f2 == "200" and "project_hit=1" not in fl2, (f2, fl2)
+write_flags_toml('["-DX=1,-DY=2"]')
+f3, fl3 = build_and_run(d_flg, cache_flg, out_flg)
+assert f3 == "100" and "project_hit=1" not in fl3, (f3, fl3)
+
+deps_files = []
+for dirpath, _dirs, fns in os.walk(cache_flg):
+    for fn in fns:
+        if fn.startswith("p_") and fn.endswith(".deps"):
+            deps_files.append(fn)
+assert len(set(deps_files)) >= 2, f"expected distinct project cache keys for distinct flag boundaries, got {deps_files}"
+PY
+then
+    echo "[PASS] 12_r1_proj_cache_link_inputs_and_flag_boundaries (libfoo.a replace, -L/-l fail-closed, flag boundary keys)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 12_r1_proj_cache_link_inputs_and_flag_boundaries"
+    FAIL=$((FAIL + 1))
+fi
+
 echo ""
 echo "Native Backend Phase 3A Summary: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
