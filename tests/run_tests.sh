@@ -340,35 +340,6 @@ fi
 echo "PASS [removed_lib_path_rejected]: -L and --lib-path rejected cleanly"
 PASS=$((PASS + 1))
 
-# 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
-
-assert_compile_fails() {
-    name="$1"
-    src_file="$2"
-    if "$SIDRA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
-        echo "FAIL [$name]: compiler unexpectedly accepted unsound concurrent program" >&2
-        exit 1
-    fi
-    echo "PASS [$name]: rejected unsound !Send closure"
-    PASS=$((PASS + 1))
-}
-
-# 13a. Higher-order `runAsync(f)` wrapper around `spawn(f)` must reject `!Send` closure
-
-# 13b. Sending a closure that captures `Cell` over `Chan` must be rejected
-
-# 13c. Function-bearing ADT (`BoxFn`) holding a dirty closure must be rejected by `spawn`
-
-# 13d. Conditional capture (`makeGetter`) instantiated with `Cell` must be rejected by `spawn`
-
-# 13e. Returning a closure that captures a thread-local `Cell` out of `spawn` must be rejected
-
-# 13f. HKT `State` tainted via custom `LocalFunctor.fmap` with a dirty closure must be rejected by `spawn`
-
-# 13g. Forward/mutually-recursive top-level function touching `!Send` global passed to `runAsync`
-
-# 13h. `parMap` callback capturing `Cell` must be rejected
-
 # 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
 
 cat > "$TMP_DIR/t16_toml_codec.sdr" << 'EOF'
@@ -12531,6 +12502,75 @@ PASS=$((PASS + 1))
 
 
 
+# 60. D2 Generic decode deriving (KnownLabel + Field + Ctor) across native + js + wasm-gc
+# D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:` (P2 #13)
+cat > "$TMP_DIR/d2_pretty_label_err.sdr" << 'EOF'
+use std.generic.{Prod, Ctor, withCtor}
+concept Decode a {
+    def dec(s: String): Option a
+}
+instance (KnownLabel l, Decode a) => Decode (Ctor l a) {
+    def dec(s) = withCtor((k, wrap) -> match dec(s) { Some(x) -> Some(wrap(x)), None -> None })
+}
+instance (Decode a, Decode b) => Decode (Prod a b) {
+    def dec(s) = {
+        let a = dec(s)?;
+        let b = dec(s)?;
+        Some(Prod(a, b))
+    }
+}
+instance Decode Int { def dec(_) = Some(1) }
+instance Decode String { def dec(s) = Some(s) }
+data BadUser { email: String, id: Int } : Decode
+def main(): Void = ()
+EOF
+set +e
+D2_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_pretty_label_err.sdr" 2>&1)"
+D2_RC=$?
+set -e
+if [ "$D2_RC" -eq 0 ] || ! printf '%s' "$D2_ERR" | grep -q '"email"' || printf '%s' "$D2_ERR" | grep -q '\$label:'; then
+    echo "FAIL [d2_pretty_label_err]: expected error containing \"email\" without raw \$label: prefix, got rc=$D2_RC: $D2_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/d2_knownlabel_spoof_reject.sdr" << 'EOF'
+use std.generic.{Field, fieldName}
+concept KnownLabel a {
+    def display(x: a): String
+}
+instance KnownLabel Int {
+    def display(_) = "spoof"
+}
+def main(): Void = {
+    let f: Field Int Int = Field(1);
+    printLn(fieldName(f))
+}
+EOF
+set +e
+D2_SPOOF_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_knownlabel_spoof_reject.sdr" 2>&1)"
+D2_SPOOF_RC=$?
+set -e
+if [ "$D2_SPOOF_RC" -eq 0 ] || ! printf '%s' "$D2_SPOOF_ERR" | grep -q "not a compile-time generic label" || printf '%s' "$D2_SPOOF_ERR" | grep -q '\$builtin\.'; then
+    echo "FAIL [d2_knownlabel_spoof_reject]: expected check to reject fieldName(Field Int Int) cleanly, got rc=$D2_SPOOF_RC: $D2_SPOOF_ERR" >&2
+    exit 1
+fi
+
+# Round 5 P2 #2: Constraint arity mismatch diagnostic for `KnownLabel` prints `'KnownLabel'` without `$builtin.` leak
+cat > "$TMP_DIR/d2_knownlabel_arity_err.sdr" << 'EOF'
+def (KnownLabel a b) => bad(x: a): a = x
+def main(): Void = ()
+EOF
+set +e
+D2_ARITY_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_knownlabel_arity_err.sdr" 2>&1)"
+D2_ARITY_RC=$?
+set -e
+if [ "$D2_ARITY_RC" -eq 0 ] || ! printf '%s' "$D2_ARITY_ERR" | grep -q "Concept 'KnownLabel' arity mismatch in constraint" || printf '%s' "$D2_ARITY_ERR" | grep -q '\$builtin\.'; then
+    echo "FAIL [d2_knownlabel_arity_err]: expected clean 'KnownLabel' arity mismatch without \$builtin. leak, got rc=$D2_ARITY_RC: $D2_ARITY_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 # 61. D3 sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
 
 # ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
@@ -12710,8 +12750,71 @@ for want_hint in "sys.ffi.withBytes" "sys.ffi.byteAt" "sys.gc.pin" "std.math.sin
         exit 1
     fi
 done
+cat > "$TMP_DIR/t65_dep_shadow.sdr" << 'EOF'
+def main(): Void = {
+    let mathSin = (x: Int) -> x + 1;
+    let _ = mathSin(41);
+    ()
+}
+EOF
+SHADOW_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t65_dep_shadow.sdr" 2>&1)"
+if printf '%s' "$SHADOW_OUT" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_dep_shadow]: locally shadowed mathSin should not emit deprecated warning: $SHADOW_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
 
 # (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce local escape checks
+cat > "$TMP_DIR/t65_canonical_apis.sdr" << 'EOF'
+use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use sys.ffi.{
+    withBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI32Le, readI32Le,
+    writeI64Le, readI64Le, writeF32Le, readF32Le, copyBytes, copyFromStr, sliceToString,
+    withStack, fnPtrTyped, fnPtrRaw
+}
+use sys.gc.{pin, deref, unpin}
+use sys.io.writeChar
+
+def addOne(x: Int): Int = x + 1
+
+def main(): Void = {
+    let (i8v, u16v, i64v, f32i) = withBytes(32, a -> {
+        setByte(a, 0, 251);
+        let i8v = readI8(a, 0);
+        writeU16Le(a, 2, 51321);
+        let u16v = readU16Le(a, 2);
+        writeI64Le(a, 8, 1234567890123);
+        let i64v = readI64Le(a, 8);
+        writeF32Le(a, 16, 3.5f32);
+        let f32i = f32ToInt(readF32Le(a, 16) * 2.0f32);
+        (i8v, u16v, i64v, f32i)
+    });
+    let s = withBytes(8, b -> {
+        copyFromStr(b, 0, "ok", 2);
+        withBytes(8, c -> {
+            copyBytes(c, 0, b, 0, 2);
+            sliceToString(c, 2)
+        })
+    });
+    let sv = withStack(8, sp -> {
+        writeI32Le(sp, 0, 99);
+        readI32Le(sp, 0)
+    });
+    let h = pin(42);
+    let hv = deref(h);
+    unpin(h);
+    let fp = fnPtrTyped(addOne);
+    let _ = fnPtrRaw(fp);
+    writeChar('>');
+    printLn(intToStr(i8v) + "|" + intToStr(u16v) + "|" + intToStr(i64v) + "|" + intToStr(f32i) + "|" + s + "|" + intToStr(sv) + "|" + intToStr(hv))
+}
+EOF
+CANON_WARN="$("$SIDRA_BIN" check "$TMP_DIR/t65_canonical_apis.sdr" 2>&1)"
+if printf '%s' "$CANON_WARN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_canonical_0warn]: unexpected deprecation warning: $CANON_WARN" >&2
+    exit 1
+fi
 
 
 # (d) User types named Unit / Field / Named no longer collide with global prelude while `: Eq, Ord` deriving still works
@@ -12769,6 +12872,20 @@ PASS=$((PASS + 1))
 
 # (h) Interpreter `putFloat`/`putF32` preserves `%g` formatting parity with Native, and shadowed `cFnPtrTyped` typechecks
 assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$SIDRA_BIN" eval --no-project 'putFloat(1.23456789); putChar('\''|'\''); putF32(1.2f32)')"
+
+cat > "$TMP_DIR/t65_shadow_cfnptr.sdr" << 'EOF'
+def main(): Void = {
+    let cFnPtrTyped = (x: Int) -> x + 1;
+    let _ = cFnPtrTyped(41);
+    ()
+}
+EOF
+SH_CFN="$("$SIDRA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.sdr" 2>&1)"
+if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
 
 
 # 66. Stage 2: Canonical Constraint/Concept/Instance/Eq Syntax & Deprecations
@@ -12862,8 +12979,40 @@ PASS=$((PASS + 1))
 
 
 # (e) P1 #2: Lexical `let eq = fn` and param `eq` must NOT be hijacked into `Eq` dispatch
+cat > "$TMP_DIR/t66_shadow_eq.sdr" << 'EOF'
+data N { N(Int) }
+instance Eq N { def (==)(a, b) = true }
+def viaLet(fn: (N, N) -> Bool, x: N, y: N): Bool = {
+    let eq = fn;
+    eq(x, y)
+}
+def viaParam(eq: (N, N) -> Bool, x: N, y: N): Bool = eq(x, y)
+def main(): Void = {
+    let a = if (viaLet((x, y) -> false, N(1), N(2))) "builtin" else "shadow";
+    let b = if (viaParam((x, y) -> false, N(1), N(2))) "builtin" else "shadow";
+    printLn(a + "|" + b)
+}
+EOF
+T66_SHADOW_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_shadow_eq.sdr" 2>&1)"
+if printf '%s' "$T66_SHADOW_CHK" | grep -q "warning"; then
+    echo "FAIL [stage2_shadow_eq_zero_warn]: unexpected warning: $T66_SHADOW_CHK" >&2
+    exit 1
+fi
 
 # (f) P2 #1: User top-level `def eq` and custom concept `def eq` emit zero deprecation warnings
+cat > "$TMP_DIR/t66_user_eq.sdr" << 'EOF'
+def eq(x: Int, y: Int): Bool = false
+data K { K(Int) }
+concept CustomEq a { def eq(a: a, b: a): Bool }
+instance CustomEq K { def eq(a, b) = false }
+def main(): Void = printLn(if (eq(1, 1)) "bad" else "ok")
+EOF
+T66_UEQ_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_user_eq.sdr" 2>&1)"
+if printf '%s' "$T66_UEQ_CHK" | grep -q "warning"; then
+    echo "FAIL [stage2_user_eq_zero_warn]: unexpected warning: $T66_UEQ_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
 
 # (g) P2 #2: Script Option-retry must not duplicate deprecation warnings
 cat > "$TMP_DIR/t66_retry_script.sdr" << 'EOF'
@@ -14591,6 +14740,73 @@ if ! printf '%s' "$T71_DEP" | grep -q "sys.ffi.withForeign"; then
     exit 1
 fi
 echo "PASS [stage5_doc_and_dep_hints]: sidra doc sys.ffi named params/docs & withForeign deprecation hints verified"
+PASS=$((PASS + 1))
+
+# 72. Stage 6: Unified growable `std.bytes.Bytes`, deprecated `std.buf` alias, & retired `strFromBytes`
+cat > "$TMP_DIR/t72_stage6_bytes_pos.sdr" << 'EOF'
+use std.str.intToStr
+use std.control.{len, isEmpty}
+use std.bytes.{
+    Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesClear,
+    bytesGet, bytesSet, bytesPushByte, bytesPushChar, bytesPushStr,
+    bytesPushLine, bytesPushInt, bytesPushBytes, bytesPushSlice,
+    bytesCopy, bytesSlice, bytesFromString, bytesToString,
+    bytesSliceToString, bytesWithPtr
+}
+use sys.ffi.byteAt
+
+def main(): Void = {
+    let b = bytesNew();
+    let e0 = if (isEmpty(b)) 1 else 0;
+    bytesPushStr(b, "Si");
+    bytesPushByte(b, 0);
+    bytesPushChar(b, 'd');
+    bytesPushInt(b, -42);
+    // Self-aliasing push must safely double buffer without corruption
+    bytesPushBytes(b, b);
+    let doubledLen = len(b);
+    let midNul = bytesGet(b, 2);
+    let midNul2 = bytesGet(b, 9);
+    // Slice & Eq check
+    let left = bytesSlice(b, 0, 7);
+    let right = bytesSlice(b, 7, 14);
+    let eqSame = if (left == right) 1 else 0;
+    let z = bytesZeroed(4);
+    bytesCopy(z, 1, left, 0, 2);
+    bytesSet(z, 3, 99);
+    let eqDiff = if (left == z) 1 else 0;
+    let scVal = bytesWithPtr(z, (p, n) -> byteAt(p, 1) + byteAt(p, 3) + n);
+    // Round-trip NUL-containing Bytes <-> String & bytesPushLine / bytesClear
+    let s = bytesToString(left);
+    let rt = bytesFromString(s);
+    let rtEq = if (rt == left && bytesSliceToString(rt, 3, 4) == "d-42") 1 else 0;
+    let c = bytesWithCap(8);
+    bytesPushLine(c, "ok");
+    let lineLen = bytesLen(c);
+    bytesClear(c);
+    let afterClear = if (isEmpty(c) && bytesLen(c) == 0) 1 else 0;
+    // Grow beyond initial capacity
+    let big = bytesWithCap(32);
+    for (k = 0) {
+        if (k < 100) {
+            bytesPushByte(big, k & 255);
+            continue(k + 1)
+        }
+    };
+    printLn(
+        intToStr(e0) + "|" + intToStr(doubledLen) + "|" + intToStr(midNul) + "|" + intToStr(midNul2)
+        + "|" + intToStr(eqSame) + "|" + intToStr(eqDiff) + "|" + intToStr(scVal)
+        + "|" + intToStr(rtEq) + "|" + intToStr(lineLen) + "|" + intToStr(afterClear)
+        + "|" + intToStr(bytesLen(big)) + "|" + intToStr(bytesGet(big, 99))
+    )
+}
+EOF
+T72_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t72_stage6_bytes_pos.sdr" 2>&1)"
+if printf '%s' "$T72_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage6_bytes_check]: unexpected diagnostic: $T72_CHK" >&2
+    exit 1
+fi
+echo "PASS [stage6_bytes_check]: combined stdout+stderr free of error/warning"
 PASS=$((PASS + 1))
 
 # 73. Pointer-Broken Recursive Small Struct & Null-Niche Unboxing (<= 16B cap, inline-cycle safety)
@@ -28033,17 +28249,6 @@ for expect in "=> Pt { x: 9, y: 2 } : Pt" "=> 4 : Int"; do
 done
 
 # 100c. Negative compile_fail suite covering all constraints
-t100_compile_fails() {
-    name="$1"
-    src_file="$2"
-    if "$SIDRA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
-        echo "FAIL [$name]: compiler unexpectedly accepted invalid program ($src_file)" >&2
-        exit 1
-    fi
-}
-
-# (1) Multi-variant sum type record update rejected
-
 # (2) Cross-module `pub opaque data` record update rejected
 cat > "$T100_DIR/bad_opaque_update.sdr" << 'EOF'
 use types.{Secret, mkSecret}
