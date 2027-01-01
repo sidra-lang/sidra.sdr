@@ -305,15 +305,14 @@ pub verified def nativeModShardCount(modWeight: Int): Int
   else if (modWeight <= 140000) 4
   else 8
 
-/// Verified cross-CGU small inline-candidate eligibility gate:
-/// a non-local function may be carried into another CGU as an `lfInlineOnly` template
-/// iff it belongs to a stable stdlib/sys namespace (`isStdlibOrSys`, preserving strict
-/// per-user-module incremental CGU cache isolation), is not local, not an extern, not
-/// `main`/ctor, not noreturn, not a C export, not a callback target, has zero free
-/// variables, is not directly self-recursive, and its Core body weight is within `maxWeight`.
+/// Verified per-program eligibility gate for cross-CGU small inline-only templates:
+/// a function may be considered as an `lfInlineOnly` template iff it belongs to a stable
+/// stdlib/sys namespace (`isStdlibOrSys`, preserving strict per-user-module incremental CGU
+/// cache isolation), is not an extern, not `main`/ctor, not noreturn, not a C export,
+/// not a callback target, has zero free variables, is not directly self-recursive, and
+/// its Core body weight is within `maxWeight`.
 pub verified def cguCanCarryInlineCandidate(
   isStdlibOrSys: Bool,
-  isLocal: Bool,
   isExtern: Bool,
   isMainOrCtor: Bool,
   isNoreturn: Bool,
@@ -327,16 +326,53 @@ pub verified def cguCanCarryInlineCandidate(
   requires termWeight >= 0 && maxWeight >= 0
   ensures ok ->
   (ok <==> (
-    isStdlibOrSys && !isLocal && !isExtern && !isMainOrCtor && !isNoreturn
+    isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn
     && !isCExport && !isCallback && !hasFreeVars && !callsSelf
     && termWeight <= maxWeight
   ))
-  && ((!isStdlibOrSys || isLocal || isExtern || isMainOrCtor || isNoreturn) ==> !ok)
+  && ((!isStdlibOrSys || isExtern || isMainOrCtor || isNoreturn) ==> !ok)
   && ((isCExport || isCallback || hasFreeVars || callsSelf) ==> !ok)
   && ((termWeight > maxWeight) ==> !ok)
-  = isStdlibOrSys && !isLocal && !isExtern && !isMainOrCtor && !isNoreturn
+  = isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn
   && !isCExport && !isCallback && !hasFreeVars && !callsSelf
   && termWeight <= maxWeight
+
+/// Verified per-CGU attachment gate for cross-CGU inline-only templates:
+/// attaches `callee` to a unit iff `isEligible`, `!isLocalToUnit`, `!alreadyPicked`,
+/// and `pickedCount < maxPicked`.
+pub verified def cguShouldAttachInlineToUnit(
+  isEligible: Bool,
+  isLocalToUnit: Bool,
+  alreadyPicked: Bool,
+  pickedCount: Int,
+  maxPicked: Int
+): Bool
+  requires pickedCount >= 0 && maxPicked >= 0
+  ensures ok ->
+  (ok <==> (isEligible && !isLocalToUnit && !alreadyPicked && pickedCount < maxPicked))
+  && ((!isEligible || isLocalToUnit || alreadyPicked || pickedCount >= maxPicked) ==> !ok)
+  = isEligible && !isLocalToUnit && !alreadyPicked && pickedCount < maxPicked
+
+/// Verified cache-key summary word for a cross-CGU inline-only template:
+/// injectively packs `(hasOwnedParam, isNoreturn, hasRegionCallee, hasParamModes, modeDigest6)`
+/// into bits `0..9`, guaranteeing that any change to Perceus parameter borrow modes, owned-param
+/// status, noreturn status, or region-callee status strictly changes the caller CGU cache key.
+pub verified def cguInlineTemplateSummaryWord(
+  hasOwnedParam: Bool,
+  isNoreturn: Bool,
+  hasRegionCallee: Bool,
+  hasParamModes: Bool,
+  modeDigest6: Int
+): Int
+  requires 0 <= modeDigest6 && modeDigest6 <= 63
+  ensures w ->
+  0 <= w && w <= 1023
+  && ((w & 7) == cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee))
+  && ((((w >>> 3) & 1) != 0) <==> hasParamModes)
+  && (((w >>> 4) & 63) == modeDigest6)
+  = cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee)
+  | ((if (hasParamModes) 1 else 0) << 3)
+  | (modeDigest6 << 4)
 
 // ============================================================================
 // 2. Program Partitioning (`partitionProgramForNativeCgus`)
@@ -468,7 +504,6 @@ def attachCguInlineCandidates(
         let hasFvs = match fd.fnFvs { Nil -> false, _ -> true };
         let ok = cguCanCarryInlineCandidate(
           strStartsWith(fnm, "std.") || strStartsWith(fnm, "sys."),
-          false,
           prog.coreExterns.has(fnm),
           isMainEntryFnName(fnm) || ctorSet.has(fnm),
           noreturnFns.has(fnm),
@@ -499,7 +534,7 @@ def attachCguInlineCandidates(
         (@frontier).forEach(caller ->
           match callsByFn.get(caller) {
             Some(cs) -> cs.forEach(callee ->
-              if (@pickedCount < 48 && !localSet.has(callee) && !pickedSet.has(callee) && eligibleBase.has(callee)) {
+              if (cguShouldAttachInlineToUnit(eligibleBase.has(callee), localSet.has(callee), pickedSet.has(callee), @pickedCount, 48)) {
                 pickedSet.insert(callee, true);
                 pickedRev <- Cons(callee, @pickedRev);
                 pickedCount <- @pickedCount + 1;
@@ -548,7 +583,7 @@ def computeNativeCguBucketKey(
   };
   let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
 
-  fhUpdateStr(b, "ncgu-v8");
+  fhUpdateStr(b, "ncgu-v9");
   fhUpdateStr(b, nativeTargetKey(opts.neoTarget));
   fhUpdateStr(b, machOBuildVersionKey(opts.neoMachOBuildVer));
   fhUpdateInt(b, domId);
@@ -593,10 +628,32 @@ def computeNativeCguBucketKey(
     _ -> fhUpdateBool(b, workerCanRefInitOnce),
   };
 
-  // 1b. Cross-CGU inline-only callee templates (full body + stack/skip metadata hashed deterministically)
+  // 1b. Cross-CGU inline-only callee templates (full body + stack/skip + borrow/owned/region summary)
   hashList(b, unit.ncuInlineOnlyFns, (fnm: String) -> {
     localDefined.insert(fnm, true);
     fhUpdateStr(b, fnm);
+    let (hasParamModes, modeDigest6) = match opts.neoRcFnParamModesOpt {
+      Some(pmMap) -> match pmMap.get(fnm) {
+        Some(ms) -> {
+          let dig = cell 0;
+          hashList(b, ms, (m: BorrowMode) -> {
+            let rk = borrowModeRank(m);
+            fhUpdateByte(b, rk);
+            dig <- (@dig * 5 + rk + 1) & 63
+          });
+          (true, @dig)
+        },
+        None -> (false, 0),
+      },
+      None -> (false, 0),
+    };
+    let hasOwnedParam = match opts.neoRcOwnedParamFnsOpt {
+      Some(om) -> om.has(fnm),
+      None -> false,
+    };
+    let isNoreturn = noreturnFns.has(fnm);
+    let hasRegionCallee = prog.coreEscape.escRegionCallees.has(fnm);
+    fhUpdateInt(b, cguInlineTemplateSummaryWord(hasOwnedParam, isNoreturn, hasRegionCallee, hasParamModes, modeDigest6));
     match prog.coreEscape.escFnStackVars.get(fnm) {
       Some(sm) if (mapLen(sm) > 0) -> {
         fhUpdateByte(b, 1);

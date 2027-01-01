@@ -22083,6 +22083,8 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
     inline_cgu_n5_src = (
         slice_between("src/backend/roast/opt/inline.sdr", "pub verified def optInlineMaxCalleeInsts(", "// ============================================================================\n// 2. Call-Graph Helpers")
         + "\n"
+        + slice_between("src/backend/cgu.sdr", "pub verified def cguExtCalleeSummaryByte(", "/// Verified fail-closed external linker")
+        + "\n"
         + slice_between("src/backend/cgu.sdr", "pub verified def cguCanCarryInlineCandidate(", "// ============================================================================\n// 2. Program Partitioning")
         + "\n"
         + slice_between("src/backend/roast/emit.sdr", "pub verified def roastForeignPtrRawOff(", "\n/// Inline null-checked")
@@ -22123,8 +22125,10 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("inline_allow_self_rec", "optCanInlineCallee", "  && calleeArgArityMatches\n  && !calleeCallsSelf\n  && !calleeOnActiveStack", "  && calleeArgArityMatches\n  && !calleeOnActiveStack"),
             ("inline_remap_stack_unaligned", "optInlineRemapStackOff", "let alignedBase = (callerLocalBytes + 15) & (0 - 16);", "let alignedBase = callerLocalBytes;"),
             ("inline_remap_id_drop_base", "optInlineRemapId", "\n= baseId + localId", "\n= localId"),
-            ("cgu_carry_allow_user_mod", "cguCanCarryInlineCandidate", "  = isStdlibOrSys && !isLocal && !isExtern && !isMainOrCtor && !isNoreturn", "  = !isLocal && !isExtern && !isMainOrCtor && !isNoreturn"),
-            ("cgu_carry_allow_extern", "cguCanCarryInlineCandidate", "  = isStdlibOrSys && !isLocal && !isExtern && !isMainOrCtor && !isNoreturn", "  = isStdlibOrSys && !isLocal && !isMainOrCtor && !isNoreturn"),
+            ("cgu_carry_allow_user_mod", "cguCanCarryInlineCandidate", "  = isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn", "  = !isExtern && !isMainOrCtor && !isNoreturn"),
+            ("cgu_carry_allow_extern", "cguCanCarryInlineCandidate", "  = isStdlibOrSys && !isExtern && !isMainOrCtor && !isNoreturn", "  = isStdlibOrSys && !isMainOrCtor && !isNoreturn"),
+            ("cgu_attach_allow_local", "cguShouldAttachInlineToUnit", "= isEligible && !isLocalToUnit && !alreadyPicked && pickedCount < maxPicked", "= isEligible && !alreadyPicked && pickedCount < maxPicked"),
+            ("cgu_tpl_summary_drop_modes", "cguInlineTemplateSummaryWord", "| (modeDigest6 << 4)", "| 0"),
             ("fp_raw_off_nonzero", "roastForeignPtrRawOff", "ensures off -> off == 0\n= 0", "ensures off -> off == 0\n= 8"),
             ("zero_arr_allow_rc_elem", "roastCanZeroInitArrayAlloc", "= elemIsNonRc && initIsAllZeroConst", "= initIsAllZeroConst"),
         ]),
@@ -22142,8 +22146,9 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("licm_semantic_ignore_alias", "optCanHoistLoopLoadSemantic", "  = isLoad\n  && !loadAliasedByLoop\n  && baseLoopInv", "  = isLoad\n  && true\n  && baseLoopInv"),
             ("fuse_f64_allow_non_lw64", "optCanFuseLoadBitsToF64", "\n  = loadWidth == Lw64 && convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber", "\n  = convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber"),
             ("drop_fused_allow_multi_use", "optCanDropFusedGpLoad", "\n  = fusedOk && tmpUseCount == 1", "\n  = fusedOk && tmpUseCount >= 1"),
+            ("chain_madd_ignore_ml_def", "optChainMaddEntrySurvivesDef", "= defV != entryMl && defV != entryMr && defV != entryAcc && defV != entryDst", "= defV != entryMr && defV != entryAcc && defV != entryDst"),
             ("store_back_allow_multi_def", "optCanElideRedundantStoreBack", "\n  = hasMatchingLoad && sameWidth && baseDefCount == 1 && valDefCount == 1", "\n  = hasMatchingLoad && sameWidth && baseDefCount == 1"),
-            ("strided_disj_allow_oob", "optStridedFieldDisjoint", "  = off1 >= 0 && off1 <= stride - sz1\n  && off2 >= 0 && off2 <= stride - sz2", "  = off1 >= 0 && off1 <= stride - sz1\n  && off2 >= 0"),
+            ("strided_disj_drop_gcd_mod", "optStridedFieldDisjoint", "    && m1 + sz1 <= g && m2 + sz2 <= g\n    && (m1 + sz1 <= m2 || m2 + sz2 <= m1)", "    && (off1 + sz1 <= off2 || off2 + sz2 <= off1)"),
             ("inherit_dom_ignore_clean", "optCanInheritDomLoad", "= domAllPathsClean && baseDefCount == 1", "= baseDefCount == 1"),
             ("split_inv_allow_call_loop", "optCanSplitLoopInvVReg", "\n  = loopCallFree && hasUniquePreheader && vDefCount == 1 && !vDefinedInLoop", "\n  = hasUniquePreheader && vDefCount == 1 && !vDefinedInLoop"),
             ("const_pred_allow_nonempty", "optCanThreadConstPredJump", "= mergeInstCount == 0 && predDefinesConst", "= mergeInstCount <= 1 && predDefinesConst"),
@@ -22157,7 +22162,8 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("bce_allow_non_unreach", "optPlanLoopBoundsCheckHoist", "    && trapIsUnreachable\n    && trapOutsideLoop", "    && true\n    && trapOutsideLoop"),
             ("vec_trip_wrong_mask", "optPlanVecLoopTrip", "let vecTrip = trip & (0 - laneWidth);", "let vecTrip = trip;"),
             ("vec_dot_allow_writes", "optPlanF64DotVectorize", "    && !hasCall\n    && writeMask == 0\n    && bodyInstCount >= 5", "    && !hasCall\n    && true\n    && bodyInstCount >= 5"),
-            ("vec_dot_allow_prod_left", "optPlanF64DotVectorize", "    && basesLoopInv\n    && addAccIsLeft\n    && accRecurrenceClosed;", "    && basesLoopInv\n    && true\n    && accRecurrenceClosed;"),
+            ("vec_dot_allow_load_after_iv_inc", "optPlanF64DotVectorize", "    && basesLoopInv\n    && bothLoadsBeforeIvUpdate\n    && addAccIsLeft", "    && basesLoopInv\n    && true\n    && addAccIsLeft"),
+            ("vec_dot_allow_prod_left", "optPlanF64DotVectorize", "    && bothLoadsBeforeIvUpdate\n    && addAccIsLeft\n    && accRecurrenceClosed;", "    && bothLoadsBeforeIvUpdate\n    && true\n    && accRecurrenceClosed;"),
             ("vec_dot_wrong_shift", "optPlanF64DotVectorize", "    vdpLaneWidth: 4,\n    vdpShiftLog2: 2,", "    vdpLaneWidth: 4,\n    vdpShiftLog2: 1,"),
             ("unroll4_wrong_stride", "optUnroll4SafeLimit", "\n  = limit - 3 * step", "\n  = limit - 2 * step"),
             ("unroll4_def_liveout_copy0", "optPlanUnroll4DefTarget", "  else if (isLiveOut) (if (copyIdx == 3) U4KeepOrig else U4FreshTemp)", "  else if (isLiveOut) (if (copyIdx == 0) U4KeepOrig else U4FreshTemp)"),
@@ -22168,7 +22174,7 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("block_weight_ignore_cold", "raBlockSpillWeight", "= if (isColdBlock) 1", "= if (false) 1"),
             ("cold_sink_ex_allow_live_in_def", "raIsColdSinkBlockEx", "= raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) || (bid != 0 && termIsUnreachable && !hasAnyLiveIn)", "= raIsColdSinkBlock(bid, termIsUnreachable, hasAnyDef) || (bid != 0 && termIsUnreachable)"),
             ("neon_dup_d1_wrong_imm5", "arm64EncNeonDupD1", "= 1578632192 // 0x5E180400", "= 1578107904 // 0x5E100400"),
-            ("fpdot4_reload_after_addr", "arm64PlanFpDot4Step", "    afdReloadStage: 0,\n    afdAddrStage: 1,", "    afdReloadStage: 2,\n    afdAddrStage: 1,"),
+            ("fpdot4_reload_after_addr", "arm64PlanFpDot4Step", "    afdStep0: AfdReloadAcc,\n    afdStep1: AfdMaterializeAddrs,", "    afdStep0: AfdMaterializeAddrs,\n    afdStep1: AfdReloadAcc,"),
             ("fpdot4_addr_reg_collide", "arm64PlanFpDot4Step", "    afdAddrAReg: 8,\n    afdAddrBReg: 16,", "    afdAddrAReg: 16,\n    afdAddrBReg: 16,"),
         ]),
     ]
@@ -22219,7 +22225,7 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
     assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
         f"verify/roast_wave_n5_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
-    print("PASS [verify_roast_wave_n5_theorems]: 10 universal Wave N5 soundness theorems proved over production kernels")
+    print("PASS [verify_roast_wave_n5_theorems]: 11 universal Wave N5 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":

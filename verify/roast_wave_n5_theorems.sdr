@@ -13,7 +13,7 @@ use backend.roast.types.{
 }
 use backend.roast.emit.{roastForeignPtrRawOff}
 use backend.roast.builtins.{roastCanZeroInitArrayAlloc}
-use backend.cgu.{cguCanCarryInlineCandidate}
+use backend.cgu.{cguCanCarryInlineCandidate, cguShouldAttachInlineToUnit, cguInlineTemplateSummaryWord}
 use backend.roast.opt.{
   optCanThreadConstPredJump, optCanThreadSmallMovBlock, optCanElideDeadSameBaseLoad
 }
@@ -28,8 +28,8 @@ use backend.roast.opt.passes.{
   optCanHoistLoopLoadSemantic, optCanSplitLoopInvVReg
 }
 use backend.roast.opt.gvn.{
-  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optCanElideRedundantStoreBack,
-  optStridedFieldDisjoint, optCanInheritDomLoad
+  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optChainMaddEntrySurvivesDef,
+  optCanElideRedundantStoreBack, optStridedFieldDisjoint, optCanInheritDomLoad
 }
 use backend.roast.opt.loops.{
   optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
@@ -40,7 +40,11 @@ use backend.roast.opt.loops.{
 use backend.regalloc.{
   raLoopWeight, raBlockSpillWeight, raIsColdSinkBlock, raIsColdSinkBlockEx
 }
-use backend.arm64_enc.{arm64EncNeonDupD1, Arm64FpDot4Plan, arm64PlanFpDot4Step}
+use backend.arm64_enc.{
+  arm64EncNeonDupD1,
+  Arm64FpDot4Action, AfdReloadAcc, AfdMaterializeAddrs, AfdEmitNeonDot4, AfdCommitAcc,
+  Arm64FpDot4Plan, arm64PlanFpDot4Step
+}
 
 /// Universal `MemKind` alias symmetry, semantic disjointness, and write-mask soundness theorem:
 /// proves `optMemMayAlias` is symmetric for all `(a, b)`, `MemImm` never aliases mutable
@@ -232,10 +236,13 @@ pub verified def unroll4SafeAndExitStateUniversal(
   (uLim + 3 * step == limit) && incOk && excOk && (s3 == x3) && dynMultOk && plan.u4pCanUnroll
 }
 
-/// Universal strided struct-array field non-aliasing theorem over `optStridedFieldDisjoint`:
-/// proves symmetry and overflow-free containment for arbitrary `1 <= stride <= 4096`, plus
-/// exact byte-range disjointness across ANY element indices `idxA, idxB` for representative
-/// struct strides `{16, 24, 56, 64}` (covering `Pair`, 24B triples, `nbody.Body`, 64B cachelines).
+/// Universal true 64-bit modular (`mod 2^64`) strided struct-array field non-aliasing theorem
+/// over `optStridedFieldDisjoint`:
+/// proves symmetry for arbitrary `1 <= stride <= 4096`, explicit rejection of non-pow2
+/// wrap-aliasing 8-byte fields (`stride = 24, 56`), AND true 64-bit wrapping byte-address
+/// disjointness `(idxA * stride + off1 + k1) != (idxB * stride + off2 + k2)` over ALL
+/// unbounded 64-bit integers `idxA, idxB` and offsets `k1 in 0..sz1-1`, `k2 in 0..sz2-1`
+/// for representative strides `{16, 24, 56, 64}`.
 pub verified def stridedFieldDisjointUniversal(
   stride: Int,
   off1: Int,
@@ -243,34 +250,56 @@ pub verified def stridedFieldDisjointUniversal(
   off2: Int,
   sz2: Int,
   idxA: Int,
-  idxB: Int
+  idxB: Int,
+  k1: Int,
+  k2: Int
 ): Bool
   requires 1 <= stride && stride <= 4096
   requires 1 <= sz1 && sz1 <= 16 && 1 <= sz2 && sz2 <= 16
-  requires -1000000 <= idxA && idxA <= 1000000
-  requires -1000000 <= idxB && idxB <= 1000000
+  requires 0 <= k1 && k1 < sz1 && 0 <= k2 && k2 < sz2
   ensures ok -> ok
 = {
   let d12 = optStridedFieldDisjoint(stride, off1, sz1, off2, sz2);
   let d21 = optStridedFieldDisjoint(stride, off2, sz2, off1, sz1);
   let symOk = d12 == d21;
+  let rejectNonPow2Wrap =
+    !optStridedFieldDisjoint(24, 0, 8, 8, 8)
+    && !optStridedFieldDisjoint(56, 0, 8, 24, 8)
+    && optStridedFieldDisjoint(24, 0, 4, 4, 4)
+    && optStridedFieldDisjoint(64, 0, 8, 24, 8);
   let d16 = optStridedFieldDisjoint(16, off1, sz1, off2, sz2);
-  let a16S = idxA * 16 + off1;
-  let b16S = idxB * 16 + off2;
-  let disj16 = d16 ==> (a16S + sz1 <= b16S || b16S + sz2 <= a16S);
+  let disj16 = d16 ==> ((idxA * 16 + off1 + k1) != (idxB * 16 + off2 + k2));
   let d24 = optStridedFieldDisjoint(24, off1, sz1, off2, sz2);
-  let a24S = idxA * 24 + off1;
-  let b24S = idxB * 24 + off2;
-  let disj24 = d24 ==> (a24S + sz1 <= b24S || b24S + sz2 <= a24S);
+  let disj24 = d24 ==> ((idxA * 24 + off1 + k1) != (idxB * 24 + off2 + k2));
   let d56 = optStridedFieldDisjoint(56, off1, sz1, off2, sz2);
-  let a56S = idxA * 56 + off1;
-  let b56S = idxB * 56 + off2;
-  let disj56 = d56 ==> (a56S + sz1 <= b56S || b56S + sz2 <= a56S);
+  let disj56 = d56 ==> ((idxA * 56 + off1 + k1) != (idxB * 56 + off2 + k2));
   let d64 = optStridedFieldDisjoint(64, off1, sz1, off2, sz2);
-  let a64S = idxA * 64 + off1;
-  let b64S = idxB * 64 + off2;
-  let disj64 = d64 ==> (a64S + sz1 <= b64S || b64S + sz2 <= a64S);
-  symOk && disj16 && disj24 && disj56 && disj64
+  let disj64 = d64 ==> ((idxA * 64 + off1 + k1) != (idxB * 64 + off2 + k2));
+  symOk && rejectNonPow2Wrap && disj16 && disj24 && disj56 && disj64
+}
+
+/// Universal `cguInlineTemplateSummaryWord` injectivity & `optChainMaddEntrySurvivesDef`
+/// operand-version consistency theorem:
+///   - Any difference in `(hasOwned, isNoreturn, hasRegion, hasModes, digest)` strictly
+///     changes `cguInlineTemplateSummaryWord` (preventing stale cross-CGU template cache hits).
+///   - Any write to `defV` evicts every cached `IntMadd` entry mentioning `defV` in any operand
+///     or destination register (preserving operand version consistency across hit and miss paths).
+pub verified def cguSummaryInjectiveAndChainMaddVersionUniversal(
+  o1: Bool, n1: Bool, r1: Bool, m1: Bool, d1: Int,
+  o2: Bool, n2: Bool, r2: Bool, m2: Bool, d2: Int,
+  defV: Int, ml: Int, mr: Int, acc: Int, dst: Int
+): Bool
+  requires 0 <= d1 && d1 <= 63 && 0 <= d2 && d2 <= 63
+  ensures ok -> ok
+= {
+  let w1 = cguInlineTemplateSummaryWord(o1, n1, r1, m1, d1);
+  let w2 = cguInlineTemplateSummaryWord(o2, n2, r2, m2, d2);
+  let inj = (w1 == w2) ==> (o1 == o2 && n1 == n2 && r1 == r2 && m1 == m2 && d1 == d2);
+  let surv = optChainMaddEntrySurvivesDef(defV, ml, mr, acc, dst);
+  let verOk = surv ==> (defV != ml && defV != mr && defV != acc && defV != dst);
+  let selfEvict = !optChainMaddEntrySurvivesDef(ml, ml, mr, acc, dst)
+    && !optChainMaddEntrySurvivesDef(dst, ml, mr, acc, dst);
+  inj && verOk && selfEvict
 }
 
 /// Universal register-allocation cold-sink extension, cold-block weight override,
@@ -309,9 +338,10 @@ pub verified def waveN5NeonAndPlannerConsistencyUniversal(rn: Int, rd: Int, dstF
     && ((w & 4294966272) == 1578632192);
   let dotP = arm64PlanFpDot4Step(dstFpReg);
   let dotStageOk =
-    dotP.afdReloadStage < dotP.afdAddrStage
-    && dotP.afdAddrStage < dotP.afdLoadStage
-    && dotP.afdLoadStage < dotP.afdCommitStage
+    dotP.afdStep0 == AfdReloadAcc
+    && dotP.afdStep1 == AfdMaterializeAddrs
+    && dotP.afdStep2 == AfdEmitNeonDot4
+    && dotP.afdStep3 == AfdCommitAcc
     && dotP.afdAddrAReg != dotP.afdAddrBReg
     && dotP.afdAddrBReg != dotP.afdIdxScratchReg
     && dstFpReg != dotP.afdFpScratch0
@@ -332,8 +362,9 @@ pub verified def waveN5NeonAndPlannerConsistencyUniversal(rn: Int, rd: Int, dstF
     (optPlanLoopBoundsCheckHoist(true, true, 1, false, false, true, true, true, true, true, true, true, true, true, 4, false)).lbpCanHoist
     && !(optPlanLoopBoundsCheckHoist(true, true, 1, false, false, false, true, true, true, true, true, true, true, true, 4, false)).lbpCanHoist;
   let vecOk =
-    (optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, 0, 16)).vdpCanVectorize
-    && !(optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, 0, 16)).vdpCanVectorize;
+    (optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, true, 0, 16)).vdpCanVectorize
+    && !(optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, true, 0, 16)).vdpCanVectorize
+    && !(optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, false, true, true, 0, 16)).vdpCanVectorize;
   let ssaOk =
     optFoldStackAddrCmpImm(IcEq, 0, false) == 0
     && optFoldStackAddrCmpImm(IcNe, 0, false) == 1
@@ -345,7 +376,9 @@ pub verified def waveN5NeonAndPlannerConsistencyUniversal(rn: Int, rd: Int, dstF
     && !optCanThreadSmallMovBlock(4, true, true)
     && optCanSplitLoopInvVReg(true, true, 1, false, false, true, 1)
     && optCanHoistLoopLoadSemantic(true, false, true, 1, true, true, true, true)
-    && cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, false, 64, 128)
-    && !cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, false, 64, 128);
+    && cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, 64, 128)
+    && !cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, 64, 128)
+    && cguShouldAttachInlineToUnit(true, false, false, 0, 48)
+    && !cguShouldAttachInlineToUnit(true, true, false, 0, 48);
   encOk && dotStageOk && fpOffOk && zeroArrOk && gvnOk && bceOk && vecOk && ssaOk
 }

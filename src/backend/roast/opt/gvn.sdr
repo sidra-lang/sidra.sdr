@@ -82,11 +82,27 @@ pub verified def optCanDropFusedGpLoad(fusedOk: Bool, tmpUseCount: Int): Bool
   && ((tmpUseCount != 1) ==> !drop)
   = fusedOk && tmpUseCount == 1
 
-/// Verified strided-array struct-field non-aliasing theorem:
-/// given two element pointers `base + i * stride` and `base + j * stride` in the same
-/// `stride`-byte struct array (`1 <= stride <= 4096`), accesses at in-struct offsets
-/// `[off1, off1 + sz1)` and `[off2, off2 + sz2)` (`0 <= offk && offk + szk <= stride`)
-/// NEVER overlap for ANY indices `i, j` whenever `off1 + sz1 <= off2 || off2 + sz2 <= off1`.
+/// Verified `curChainMadds` invalidation predicate on any definition of `defV`:
+/// a cached `IntMadd` entry `(entryMl, entryMr, entryAcc, entryDst)` remains valid after
+/// `defV` is written iff `defV` matches none of its operand or destination registers.
+pub verified def optChainMaddEntrySurvivesDef(
+  defV: Int,
+  entryMl: Int,
+  entryMr: Int,
+  entryAcc: Int,
+  entryDst: Int
+): Bool
+  ensures keep ->
+  (keep <==> (defV != entryMl && defV != entryMr && defV != entryAcc && defV != entryDst))
+  && ((defV == entryMl || defV == entryMr || defV == entryAcc || defV == entryDst) ==> !keep)
+  = defV != entryMl && defV != entryMr && defV != entryAcc && defV != entryDst
+
+/// Verified modular `2^64` strided-array struct-field non-aliasing predicate:
+/// let `g = stride & (0 - stride) = gcd(stride, 2^64)` (the largest power of 2 dividing `stride`).
+/// Under arbitrary 64-bit modular multiplication `(idxA * stride) mod 2^64`, the address residue
+/// modulo `g` is always `0`. Thus two accesses `[off1, off1 + sz1)` and `[off2, off2 + sz2)`
+/// within `[0, stride)` are unconditionally disjoint modulo `2^64` for ALL 64-bit indices
+/// `(idxA, idxB)` whenever their modulo-`g` projections lie inside `[0, g)` and do not overlap.
 pub verified def optStridedFieldDisjoint(
   stride: Int,
   off1: Int,
@@ -96,18 +112,29 @@ pub verified def optStridedFieldDisjoint(
 ): Bool
   requires stride >= 1 && stride <= 4096
   requires 1 <= sz1 && sz1 <= 16 && 1 <= sz2 && sz2 <= 16
-  ensures disj ->
-  (disj <==> (
-    off1 >= 0 && off1 <= stride - sz1
+  ensures disj -> {
+    let g = stride & (0 - stride);
+    let m1 = off1 & (g - 1);
+    let m2 = off2 & (g - 1);
+    (disj <==> (
+      off1 >= 0 && off1 <= stride - sz1
+      && off2 >= 0 && off2 <= stride - sz2
+      && m1 + sz1 <= g && m2 + sz2 <= g
+      && (m1 + sz1 <= m2 || m2 + sz2 <= m1)
+    ))
+      && ((off1 < 0 || off2 < 0 || off1 > stride - sz1 || off2 > stride - sz2) ==> !disj)
+      && ((m1 == m2) ==> !disj)
+      && (disj ==> (g >= 1 && (g & (g - 1)) == 0 && (stride & (g - 1)) == 0))
+  }
+= {
+  let g = stride & (0 - stride);
+  let m1 = off1 & (g - 1);
+  let m2 = off2 & (g - 1);
+  off1 >= 0 && off1 <= stride - sz1
     && off2 >= 0 && off2 <= stride - sz2
-    && (off1 + sz1 <= off2 || off2 + sz2 <= off1)
-  ))
-  && ((off1 < 0 || off2 < 0 || off1 > stride - sz1 || off2 > stride - sz2) ==> !disj)
-  && ((off1 == off2) ==> !disj)
-  && (disj ==> (off1 + sz1 <= stride && off2 + sz2 <= stride))
-  = off1 >= 0 && off1 <= stride - sz1
-  && off2 >= 0 && off2 <= stride - sz2
-  && (off1 + sz1 <= off2 || off2 + sz2 <= off1)
+    && m1 + sz1 <= g && m2 + sz2 <= g
+    && (m1 + sz1 <= m2 || m2 + sz2 <= m1)
+}
 
 /// Verified redundant store-back elimination gate:
 /// a `Store(val, base, off, w, mk)` may be elided as a no-op iff the exact same `(base, off, w)`
@@ -463,7 +490,7 @@ pub def runDomTreeGvn(
           let keptM: Cell (List (Int, Int, Int, Bool, Bool, Int)) = cell Nil;
           (@curChainMadds).forEach(entry -> {
             let (eml, emr, eacc, _, _, ed) = entry;
-            if (eml != defV && emr != defV && eacc != defV && ed != defV) keptM <- Cons(entry, @keptM)
+            if (optChainMaddEntrySurvivesDef(defV, eml, emr, eacc, ed)) keptM <- Cons(entry, @keptM)
           });
           curChainMadds <- @keptM
         };
@@ -912,13 +939,18 @@ pub def runDomTreeGvn(
                   match @hitChain {
                     Some(prevV) -> {
                       blk.lbInsts.set(k, Mov(d, prevV, RcGp));
-                      bindAlias(d, prevV)
+                      bindAlias(d, prevV);
+                      matched <- true
                     },
-                    None -> {
-                      invalidateChainOnDef(d);
-                      if (isSingleDef(d)) curChainMadds <- Cons((ml, mr, acc, isSub, is32, d), @curChainMadds)
-                    },
+                    None -> (),
                   }
+                };
+                // Every path writes `d` (either via `Mov` on hit or original `IntMadd` on miss):
+                // unconditionally invalidate stale `curChainMadds` entries referencing `d` BEFORE
+                // recording a newly computed single-def `IntMadd`.
+                invalidateChainOnDef(d);
+                if (!@matched && isSingleDef(d)) {
+                  curChainMadds <- Cons((ml, mr, acc, isSub, is32, d), @curChainMadds)
                 }
               },
               FpCmp(_, _, _, _, _) -> (),

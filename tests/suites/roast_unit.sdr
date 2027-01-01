@@ -54,14 +54,15 @@ use backend.roast.opt.{
   optParCopyPairConflicts, optParCopyAccumCollision, optPlanParallelCopyMode, optParCopyCommitSrc,
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
-  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optCanElideRedundantStoreBack, optStridedFieldDisjoint,
+  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optChainMaddEntrySurvivesDef,
+  optCanElideRedundantStoreBack, optStridedFieldDisjoint,
   optCanInheritDomLoad, optCanHoistLoopLoadSemantic, optCanSplitLoopInvVReg,
   optCanElideDeadSameBaseLoad, optCanThreadSmallMovBlock,
   optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
   VecDot4Plan, optPlanF64DotVectorize, optUnroll4SafeLimit,
   Unroll4DefMode, U4KeepOrig, U4FreshTemp, optPlanUnroll4DefTarget,
   Unroll4Plan, optPlanCountedUnroll4,
-  hoistLoopBoundsChecks,
+  hoistLoopBoundsChecks, vectorizeF64DotLoops, runDomTreeGvn,
   StackAddrUseRole, SaurLoadBase, SaurStoreBase, SaurStoreValue, SaurTrackedCopyOrAdd, SaurOtherUse,
   optStackUseEscapesRoot,
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, computeSignedDivMagic64
@@ -70,7 +71,9 @@ use backend.arm64_enc.{
   ArmIdxDirectRegOff, ArmIdxShiftedBase, arm64PlanIdxAddr,
   ArmPairReject, ArmPairEmit, arm64PlanLdpStpPair,
   AsmMulImm, AsmAddLsl, AsmLslSub, AsmAddLslShl,
-  arm64PlanSmallMul, arm64NeedSext32AfterOp, arm64EncNeonDupD1, Arm64FpDot4Plan, arm64PlanFpDot4Step
+  arm64PlanSmallMul, arm64NeedSext32AfterOp, arm64EncNeonDupD1,
+  Arm64FpDot4Action, AfdReloadAcc, AfdMaterializeAddrs, AfdEmitNeonDot4, AfdCommitAcc,
+  Arm64FpDot4Plan, arm64PlanFpDot4Step
 }
 use backend.arm64_codegen.{
   arm64IntCmpToCc, arm64StoreValueReadsAs64, arm64IntUnReadsAs64,
@@ -85,7 +88,10 @@ use backend.regalloc.{
   raLivenessWordStep, raCallClobbersWordMask, raCanOmitFrame,
   allocateRegistersForTarget
 }
-use backend.cgu.{hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte, cguCanCarryInlineCandidate}
+use backend.cgu.{
+  hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte,
+  cguCanCarryInlineCandidate, cguShouldAttachInlineToUnit, cguInlineTemplateSummaryWord
+}
 use backend.roast.emit.{
   newLowerFnCtx, allocStackSlot, canRewindStackAfterLetVal, saveLocalStackCursor, restoreLocalStackCursor,
   ensureDynAllocaHeadSlot, freshVReg, newBlock, setBlock, emitConstI64, emitConstF64, emitIntBin, emitVoidCall, emitTerm, finishFn
@@ -1206,10 +1212,15 @@ def test_wave_n5_roast_opt(): Void = {
   let (cBase, cEnd) = optInlineRemapStackOff(24, 16);
   if (cBase != 32 || cEnd != 48) panic("optInlineRemapStackOff alignment mismatch");
   if (optInlineRemapId(100, 7) != 107) panic("optInlineRemapId mismatch");
-  if (!cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, false, 40, 128)
-    || cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, false, 40, 128)
-    || cguCanCarryInlineCandidate(true, true, false, false, false, false, false, false, false, 40, 128)) {
-    panic("cguCanCarryInlineCandidate gate mismatch")
+  if (!cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, 40, 128)
+    || cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, 40, 128)
+    || !cguShouldAttachInlineToUnit(true, false, false, 0, 48)
+    || cguShouldAttachInlineToUnit(true, true, false, 0, 48)) {
+    panic("cguCanCarryInlineCandidate / cguShouldAttachInlineToUnit gate mismatch")
+  };
+  if (cguInlineTemplateSummaryWord(false, false, false, true, 5) == cguInlineTemplateSummaryWord(false, false, false, true, 6)
+    || cguInlineTemplateSummaryWord(false, false, false, true, 5) == cguInlineTemplateSummaryWord(true, false, false, true, 5)) {
+    panic("cguInlineTemplateSummaryWord injectivity mismatch")
   };
   if (optFoldStackAddrCmpImm(IcEq, 0, false) != 0 || optFoldStackAddrCmpImm(IcNe, 0, false) != 1) {
     panic("optFoldStackAddrCmpImm must fold StackAddr != 0")
@@ -1244,8 +1255,16 @@ def test_wave_n5_roast_opt(): Void = {
   if (!optCanFuseLoadBitsToF64(Lw64, CvBitsToF64, 1, true) || !optCanDropFusedGpLoad(true, 1) || optCanDropFusedGpLoad(true, 2)) {
     panic("GP-to-FP load fusion gate mismatch")
   };
-  if (!optCanElideRedundantStoreBack(true, true, 1, 1) || !optStridedFieldDisjoint(56, 0, 8, 24, 8) || optStridedFieldDisjoint(56, 24, 8, 24, 8)) {
-    panic("store-back / strided field disjointness mismatch")
+  if (!optCanElideRedundantStoreBack(true, true, 1, 1)
+    || !optStridedFieldDisjoint(64, 0, 8, 24, 8)
+    || !optStridedFieldDisjoint(24, 0, 4, 4, 4)
+    || optStridedFieldDisjoint(24, 0, 8, 8, 8)
+    || optStridedFieldDisjoint(56, 0, 8, 24, 8)
+    || optStridedFieldDisjoint(64, 24, 8, 24, 8)) {
+    panic("store-back / modular strided field disjointness mismatch")
+  };
+  if (optChainMaddEntrySurvivesDef(7, 7, 2, 3, 4) || !optChainMaddEntrySurvivesDef(9, 7, 2, 3, 4)) {
+    panic("optChainMaddEntrySurvivesDef mismatch")
   };
   if (!optCanInheritDomLoad(true, 1) || !optCanHoistLoopLoadSemantic(true, false, true, 1, true, true, true, true)) {
     panic("dominator load inherit / semantic LICM gate mismatch")
@@ -1278,9 +1297,10 @@ def test_wave_n5_roast_opt(): Void = {
   let bceOkPlan = optPlanLoopBoundsCheckHoist(true, true, 1, false, false, true, true, true, true, true, true, true, true, true, 4, false);
   let bceBadMultiDef = optPlanLoopBoundsCheckHoist(true, true, 1, false, false, false, true, true, true, true, true, true, true, true, 4, false);
   if (!bceOkPlan.lbpCanHoist || bceBadMultiDef.lbpCanHoist) panic("optPlanLoopBoundsCheckHoist mismatch");
-  let vecOkPlan = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, 0, 16);
-  let vecBadOrder = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, 0, 16);
-  if (!vecOkPlan.vdpCanVectorize || vecOkPlan.vdpConstVecEnd != 16 || vecBadOrder.vdpCanVectorize) {
+  let vecOkPlan = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, true, true, true, 0, 16);
+  let vecBadOrder = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, true, false, true, true, 0, 16);
+  let vecBadIvOrder = optPlanF64DotVectorize(2, true, true, false, false, 0, 6, true, true, true, false, true, true, true, 0, 16);
+  if (!vecOkPlan.vdpCanVectorize || vecOkPlan.vdpConstVecEnd != 16 || vecBadOrder.vdpCanVectorize || vecBadIvOrder.vdpCanVectorize) {
     panic("optPlanF64DotVectorize mismatch")
   };
   let u4OkPlan = optPlanCountedUnroll4(2, true, false, false, true, 4, true, 3, false, true, 100);
@@ -1291,8 +1311,141 @@ def test_wave_n5_roast_opt(): Void = {
     panic("optPlanUnroll4DefTarget live-out exit mismatch")
   };
   let armDotPlan = arm64PlanFpDot4Step(0);
-  if (!(armDotPlan.afdReloadStage < armDotPlan.afdAddrStage)) {
-    panic("arm64PlanFpDot4Step reload must precede addr materialization")
+  if (armDotPlan.afdStep0 != AfdReloadAcc || armDotPlan.afdStep1 != AfdMaterializeAddrs
+    || armDotPlan.afdStep2 != AfdEmitNeonDot4 || armDotPlan.afdStep3 != AfdCommitAcc) {
+    panic("arm64PlanFpDot4Step action schedule mismatch")
+  };
+
+  // Regression test (R2 P1-1): multi-def `IntMadd` hit must still invalidate stale entries using `dst`
+  // (`t = a*b+c; a = a*b+c [hit -> Mov(a, t)]; u = a*b+c` must NOT rewrite `u` to `Mov(u, t)`!).
+  let maddChainFn = withRoastFn(newLowerFnCtx("n5_madd_hit_invalidate"), () -> {
+    let va = freshVReg(RcGp);
+    let vb = freshVReg(RcGp);
+    let vc = freshVReg(RcGp);
+    let vt = freshVReg(RcGp);
+    let vu = freshVReg(RcGp);
+    emit(IntMadd(vt, va, vb, vc, false, false));
+    emit(IntMadd(va, va, vb, vc, false, false));
+    emit(IntMadd(vu, va, vb, vc, false, false));
+    emitTerm(Ret(Some((vu, RetScalar(RcGp)))));
+    finishFn(false, [(va, RcGp), (vb, RcGp), (vc, RcGp)], Some(RcGp))
+  });
+  let mcDefCnt: Vec Int = vecNew();
+  // va has 2 defs (param + IntMadd), others 1
+  for (vi = 0) {
+    if (vi < maddChainFn.lfNextVReg) { mcDefCnt.push(if (vi == 0) 2 else 1); continue(vi + 1) }
+  };
+  runDomTreeGvn(maddChainFn.lfBlocks, mcDefCnt, maddChainFn.lfVRegClasses, maddChainFn.lfNextVReg);
+  let mcBlk0 = maddChainFn.lfBlocks.getOr(0, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+  match mcBlk0.lbInsts.getOr(2, ConstI64(0, 0)) {
+    IntMadd(d, ml, mr, acc, false, false) if (d == 4 && ml == 0 && mr == 1 && acc == 2) -> (),
+    _ -> panic("runDomTreeGvn wrongly reused stale IntMadd after hit-path overwrite of operand"),
+  };
+
+  // Regression test (R2 P1-5): `vectorizeF64DotLoops` must reject `a[i] * b[i + 1]` where `i += 1`
+  // occurs between the two `LoadIdx` instructions.
+  let shiftedDotFn = withRoastFn(newLowerFnCtx("n5_shifted_dot_reject"), () -> {
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let lim = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let acc = freshVReg(RcFp64);
+    let va = freshVReg(RcFp64);
+    let vb = freshVReg(RcFp64);
+    let prod = freshVReg(RcFp64);
+    let hdr = newBlock();
+    let body = newBlock();
+    let exitB = newBlock();
+    emit(ConstI64(iv, 0));
+    emit(ConstF64(acc, 0));
+    emitTerm(Jump(hdr));
+    setBlock(hdr);
+    emitTerm(BranchIntCmp(IcSLt, iv, lim, false, body, exitB));
+    setBlock(body);
+    emit(LoadIdx(va, baseA, iv, 3, 0, LwF64, MemArrayElem));
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emit(LoadIdx(vb, baseB, iv, 3, 0, LwF64, MemArrayElem));
+    emit(FpBin(prod, FbMul, va, vb, true));
+    emit(FpBin(acc, FbAdd, acc, prod, true));
+    emitTerm(Jump(hdr));
+    setBlock(exitB);
+    emitTerm(Ret(Some((acc, RetScalar(RcFp64)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (lim, RcGp)], Some(RcFp64))
+  });
+  let sdDefCnt: Vec Int = vecNew();
+  for (vi = 0) {
+    if (vi < shiftedDotFn.lfNextVReg) { sdDefCnt.push(if (vi == 3 || vi == 4) 2 else 1); continue(vi + 1) }
+  };
+  let sdNext = cell shiftedDotFn.lfNextVReg;
+  if (vectorizeF64DotLoops(shiftedDotFn.lfBlocks, sdDefCnt, sdNext, shiftedDotFn.lfVRegClasses)) {
+    panic("vectorizeF64DotLoops must reject loop where iv is incremented between the two loads")
+  };
+
+  // Regression test (R2 P1-3): `hoistLoopBoundsChecks` must keep `bv` Load in the fast loop when
+  // another preserved (non-hoisted) trap block still reads `bv` before `Unreachable`.
+  let keptTrapUseFn = withRoastFn(newLowerFnCtx("n5_bce_kept_trap_uses_bv"), () -> {
+    let arrA = freshVReg(RcGp);
+    let lim = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let bv = freshVReg(RcGp);
+    let cmpV = freshVReg(RcGp);
+    let hdr = newBlock();
+    let b0 = newBlock();
+    let b1 = newBlock();
+    let bTrap1 = newBlock();
+    let bTrap2 = newBlock();
+    let bLatch = newBlock();
+    let bExit = newBlock();
+    emit(ConstI64(iv, 0));
+    emitTerm(Jump(hdr));
+    setBlock(hdr);
+    emitTerm(BranchIntCmp(IcSLt, iv, lim, false, b0, bExit));
+    setBlock(b0);
+    emit(Load(bv, arrA, 0, Lw64, MemImm));
+    emitTerm(BranchIntCmp(IcSGe, iv, bv, false, bTrap1, b1));
+    setBlock(b1);
+    emit(IntBinImm(cmpV, IbAnd, iv, 7, false));
+    emitTerm(BranchIntCmpImm(IcEq, cmpV, 5, false, bTrap2, bLatch));
+    setBlock(bTrap1);
+    emitTerm(Unreachable);
+    setBlock(bTrap2);
+    emit(IntBinImm(cmpV, IbAdd, bv, 1, false));
+    emitTerm(Unreachable);
+    setBlock(bLatch);
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(hdr));
+    setBlock(bExit);
+    emitTerm(Ret(Some((iv, RetScalar(RcGp)))));
+    finishFn(false, [(arrA, RcGp), (lim, RcGp)], Some(RcGp))
+  });
+  let ktDefCnt: Vec Int = vecNew();
+  for (vi = 0) {
+    if (vi < keptTrapUseFn.lfNextVReg) { ktDefCnt.push(if (vi == 2 || vi == 4) 2 else 1); continue(vi + 1) }
+  };
+  let ktNext = cell keptTrapUseFn.lfNextVReg;
+  let ktOrigBlocks = keptTrapUseFn.lfBlocks.len();
+  if (!hoistLoopBoundsChecks(keptTrapUseFn.lfBlocks, ktDefCnt, ktNext, keptTrapUseFn.lfVRegClasses)) {
+    panic("expected hoistLoopBoundsChecks to hoist first MemImm check")
+  };
+  // Verify the cloned fast loop STILL contains `Load(bv=3, arrA=0, 0, Lw64, MemImm)` because `bTrap2` reads `bv`.
+  let sawClonedBvLoad = cell false;
+  for (bi = ktOrigBlocks) {
+    if (bi < keptTrapUseFn.lfBlocks.len()) {
+      let blk = keptTrapUseFn.lfBlocks.getOr(bi, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      for (ki = 0) {
+        if (ki < blk.lbInsts.len()) {
+          match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+            Load(3, 0, 0, Lw64, MemImm) -> sawClonedBvLoad <- true,
+            _ -> (),
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  if (!@sawClonedBvLoad) {
+    panic("hoistLoopBoundsChecks dropped bv Load even though preserved trap block bTrap2 still reads bv")
   };
 
   // Verify ARM64 NEON `DUP D17, V16.D[1]` encoding (`0x5E180611 = 1578632721`)
