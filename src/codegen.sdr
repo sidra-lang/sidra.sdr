@@ -66,6 +66,10 @@ use codegen.shared.{
 }
 use codegen.trmc.{TrmcCtorStep, TrmcHoleSite, TrmcPlan, analyzeTrmcFunction, tryMatchTrmcDirectCtorIn, tryMatchTrmcLetCtorIn}
 use codegen.dedup.{dedupSelfSentinel, dedupFmix64, dedupUfFind, runDedupWorklist}
+use codegen.interproc.{
+  InterprocFnSummary, InterprocParamRel, IprLeParamLen, IprParamLt, IprParamLe, IprParamMin,
+  computeInterprocSummary, lookupInterprocEntryBounds
+}
 use core.walk.eachChildRev
 use core.escape.{EscapeTable, ParamEscapeSeed, finalParamEscapeTables, lookupParamEscapeRank, InlineCellPlan, InlineCellAdtSpec, emptyInlineCellPlan, computeInlineCellPlan}
 use core.facts.{
@@ -80,6 +84,7 @@ use core.facts.{
   factSnapshotBranchOpt, factRestoreBranchArm, factFinishBranchOpt,
   factSetWhileCondDirty, factClearWhileCondDirty, factExtractLeadingWhileInvariants, factApplyAssumeTerm,
   factBindFresh, factBindPatVars, factBindLet, factBindLetWithVecAssume,
+  factSeedParamLeContainerLen, factSeedParamMin, factSeedParamOrder,
   factApplyCondGuard, factJoinCellsAfterIf,
   factEnterWhile, factEnterJoin, factExitWhile,
   isProvablyFiniteWhileLoop, isProvablyFiniteJoinLoop,
@@ -6084,6 +6089,22 @@ def initSingleCguAnalysis(mctx: ModEmitCtx, prog: CoreProgram, callbackFns: Map 
   mctx.mcMaySuspendFns <- if (mctx.mcUsesFibers) maySuspendMap else directSuspendMap;
   mctx.mcInterprocEffects <- Some(effMap);
   mctx.mcInterprocCondEffects <- Some(condEffMap);
+  mctx.mcInterprocSummary <- Some(computeInterprocSummary(
+    prog,
+    mctx.mcLayout.clcEnv,
+    mctx.mcParamEscapes,
+    Some(effMap),
+    mctx.mcExports,
+    mctx.mcCExportFns,
+    callbackFns,
+    mctx.mcOpts.coRcReuseMutatedParams,
+    mctx.mcOpts.coRcHeaderMutatedParams,
+    mctx.mcMarkImmortalFns,
+    mctx.mcDebug,
+    mctx.mcIsLayoutOnly,
+    isFreestandingMode(),
+    (ty: Type) -> getValLlvmType(mctx.mcLayout, ty) == "ptr"
+  ));
   cyclicSccMap
 }
 
@@ -6588,10 +6609,52 @@ def emitTopLevelFunctionCore(
   installContainerPlan(mctx, fctx, fd.fnName);
   installRegionPlans(mctx, fctx, fd.fnName);
   if (!mctx.mcIsLayoutOnly) {
-    fctx.fcRefState <- Some(factInitFnStateWithEffects(
+    let fState = factInitFnStateWithEffects(
       fd.fnBody, fd.fnParams, fd.fnFvs, mctx.mcFns, mctx.mcExterns, mctx.mcOrigFnNames, @mctx.mcInterprocEffects,
-      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries
-    ))
+      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries, isFreestandingMode()
+    );
+    let entryBounds = lookupInterprocEntryBounds(@mctx.mcInterprocSummary, fd.fnName);
+    match entryBounds {
+      Nil -> (),
+      _ -> {
+        let pArr: MutArray VarDecl = arrayNew(len(fd.fnParams), match fd.fnParams { Cons(h, _) -> h, Nil -> VarDecl { vname: "", vscm: ScmMono(TyVoid) } });
+        let pi = cell 0;
+        forEach(fd.fnParams, (vd: VarDecl) -> { arraySet(pArr, @pi, vd); pi <- @pi + 1 });
+        let nP = arrayLen(pArr);
+        // Seed container-length bounds and scalar lower bounds first so subsequent
+        // parameter order seeding (`a < b`) can propagate `b`'s upper bound onto `a`.
+        forEach(entryBounds, (rel: InterprocParamRel) -> match rel {
+          IprLeParamLen(vi, ai) if (vi >= 0 && vi < nP && ai >= 0 && ai < nP) -> {
+            let vVd = arrayGet(pArr, vi);
+            let aVd = arrayGet(pArr, ai);
+            let aTy = schemeBody(aVd.vscm);
+            let elemBytes = match aTy {
+              TyComp(TyCon(base), elemTy) if (base == "MutArray" || base == "ImmArray") ->
+                match elemTy {
+                  TyVar(_) -> 1,
+                  _ -> {
+                    let (rawSz, _) = typeSizeAndAlignFor(mctx.mcLayout, elemTy, mctx.mcPtrSize);
+                    if (rawSz < 1) 1 else rawSz
+                  },
+                },
+              _ -> 1,
+            };
+            factSeedParamLeContainerLen(fState, vVd.vname, aVd.vname, aTy, elemBytes)
+          },
+          IprParamMin(vi, mn) if (vi >= 0 && vi < nP) ->
+            factSeedParamMin(fState, arrayGet(pArr, vi).vname, mn),
+          _ -> (),
+        });
+        forEach(entryBounds, (rel: InterprocParamRel) -> match rel {
+          IprParamLe(ai, bi) if (ai >= 0 && ai < nP && bi >= 0 && bi < nP) ->
+            factSeedParamOrder(fState, arrayGet(pArr, ai).vname, arrayGet(pArr, bi).vname, false),
+          IprParamLt(ai, bi) if (ai >= 0 && ai < nP && bi >= 0 && bi < nP) ->
+            factSeedParamOrder(fState, arrayGet(pArr, ai).vname, arrayGet(pArr, bi).vname, true),
+          _ -> (),
+        })
+      },
+    };
+    fctx.fcRefState <- Some(fState)
   };
   if (isBuiltinStdlibRcMarkImmortal(mctx, fd.fnName)) {
     match fd.fnParams {
@@ -6850,7 +6913,7 @@ def emitMainBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Void = {
   if (!mctx.mcIsLayoutOnly) {
     fctx.fcRefState <- Some(factInitFnStateWithEffects(
       mainFd.fnBody, Nil, Nil, mctx.mcFns, mctx.mcExterns, mctx.mcOrigFnNames, @mctx.mcInterprocEffects,
-      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries
+      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries, isFreestandingMode()
     ))
   };
   let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
@@ -6894,7 +6957,7 @@ def emitMainExitCodeBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Opt
   if (!mctx.mcIsLayoutOnly) {
     fctx.fcRefState <- Some(factInitFnStateWithEffects(
       mainFd.fnBody, Nil, Nil, mctx.mcFns, mctx.mcExterns, mctx.mcOrigFnNames, @mctx.mcInterprocEffects,
-      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries
+      fctx.fcVerifiedSafe, mctx.mcOpts.coVerifiedSafeFns, mctx.mcOpts.coVerifiedRetSummaries, isFreestandingMode()
     ))
   };
   let sp = mainFd.fnSpan;
@@ -7090,6 +7153,7 @@ data CodegenModuleEnv {
   cmeMaySuspendFns: Map String Bool,
   cmeInterprocEffects: Option (Map String Int),
   cmeInterprocCondEffects: Option (Map String Int),
+  cmeInterprocSummary: Option (Map String InterprocFnSummary),
   cmeCyclicScc: Map String Int,
   cmeCallbackFns: Map String Bool,
   cmeRodataBadAdts: Map String Bool,
@@ -7471,6 +7535,7 @@ def makeRawModEmitCtx(
     mcMaySuspendFns: cell mapNew(),
     mcInterprocEffects: cell None,
     mcInterprocCondEffects: cell None,
+    mcInterprocSummary: cell None,
     mcClsThunks: cell Nil,
     mcRcDescs: cell Nil,
     mcRcDescMap: mapNew(),
@@ -7651,7 +7716,7 @@ def initCodegenModuleEnv(
       Some(uf) -> uf,
       None -> progUsesFibers(prog, noMain, exports, callbackFns),
     };
-  let (maySuspendFns, interprocEffsOpt, interprocCondEffsOpt, cyclicScc) =
+  let (maySuspendFns, interprocEffsOpt, interprocCondEffsOpt, interprocSummaryOpt, cyclicScc) =
     if (!isLayoutOnly) {
       let hasExports = noMain || mapLen(exportMap) > 0 || mapLen(cExportFnMap) > 0 || len(prog.coreCExports) > 0;
       let hasCallbacks = mapLen(callbackFns) > 0;
@@ -7661,9 +7726,9 @@ def initCodegenModuleEnv(
         isLayoutOnly, paramEscapes, rodataBadAdts, inlineCellPlan, mapNew(), false, false, mapNew(), mapNew(), usesFibers, envLayout, envFs, opts
       );
       let cyc = initSingleCguAnalysis(actx, prog, callbackFns);
-      (@actx.mcMaySuspendFns, @actx.mcInterprocEffects, @actx.mcInterprocCondEffects, cyc)
+      (@actx.mcMaySuspendFns, @actx.mcInterprocEffects, @actx.mcInterprocCondEffects, @actx.mcInterprocSummary, cyc)
     } else {
-      (mapNew(), None, None, mapNew())
+      (mapNew(), None, None, None, mapNew())
     };
   CodegenModuleEnv {
     cmeProg: prog,
@@ -7689,6 +7754,7 @@ def initCodegenModuleEnv(
     cmeMaySuspendFns: maySuspendFns,
     cmeInterprocEffects: interprocEffsOpt,
     cmeInterprocCondEffects: interprocCondEffsOpt,
+    cmeInterprocSummary: interprocSummaryOpt,
     cmeCyclicScc: cyclicScc,
     cmeCallbackFns: callbackFns,
     cmeRodataBadAdts: rodataBadAdts,
@@ -7748,6 +7814,7 @@ def newModEmitCtx(env: CodegenModuleEnv, multiCgu: Bool, isBoot: Bool, definedIn
   mctx.mcMaySuspendFns <- env.cmeMaySuspendFns;
   mctx.mcInterprocEffects <- env.cmeInterprocEffects;
   mctx.mcInterprocCondEffects <- env.cmeInterprocCondEffects;
+  mctx.mcInterprocSummary <- env.cmeInterprocSummary;
   mctx
 }
 
@@ -8490,6 +8557,7 @@ data ParCodegenSnapshot {
   pcsMaySuspendFns: List String,
   pcsInterprocEffects: Option (List (String, Int)),
   pcsInterprocCondEffects: Option (List (String, Int)),
+  pcsInterprocSummary: Option (List (String, InterprocFnSummary)),
   pcsRodataBadAdts: List String,
   pcsInlineCellPlan: FrozenCodegenInlineCellPlan,
   pcsUsesFibers: Bool,
@@ -8583,6 +8651,7 @@ data ParCodegenWorkerEnv {
   pcweMaySuspendFns: Map String Bool,
   pcweInterprocEffects: Option (Map String Int),
   pcweInterprocCondEffects: Option (Map String Int),
+  pcweInterprocSummary: Option (Map String InterprocFnSummary),
   pcweRodataBadAdts: Map String Bool,
   pcweInlineCellPlan: InlineCellPlan,
   pcweUsesFibers: Bool,
@@ -8845,6 +8914,10 @@ def buildParCodegenSnapshot(mctx: ModEmitCtx, stubFns: List (String, FunDef)): P
       Some(m) -> Some(vecToList(mapEntries(m))),
       None -> None,
     },
+    pcsInterprocSummary: match @mctx.mcInterprocSummary {
+      Some(m) -> Some(vecToList(mapEntries(m))),
+      None -> None,
+    },
     pcsRodataBadAdts: freezeKeys(mctx.mcRodataBadAdts),
     pcsInlineCellPlan: freezeInlineCellPlan(mctx.mcInlineCellPlan),
     pcsUsesFibers: mctx.mcUsesFibers,
@@ -8935,6 +9008,10 @@ def initParCodegenWorker(snap: ParCodegenSnapshot): ParCodegenWorkerEnv = {
       None -> None,
     },
     pcweInterprocCondEffects: match snap.pcsInterprocCondEffects {
+      Some(es) -> Some(thawStrMap(es)),
+      None -> None,
+    },
+    pcweInterprocSummary: match snap.pcsInterprocSummary {
       Some(es) -> Some(thawStrMap(es)),
       None -> None,
     },
@@ -9042,6 +9119,7 @@ def makeWorkerChunkModEmitCtx(wenv: ParCodegenWorkerEnv, log: ParCodegenLog): Mo
     mcMaySuspendFns: cell wenv.pcweMaySuspendFns,
     mcInterprocEffects: cell wenv.pcweInterprocEffects,
     mcInterprocCondEffects: cell wenv.pcweInterprocCondEffects,
+    mcInterprocSummary: cell wenv.pcweInterprocSummary,
     mcClsThunks: cell Nil,
     mcRcDescs: cell Nil,
     mcRcDescMap: mapClone(wenv.pcweBootRcDescMap),
@@ -10242,7 +10320,7 @@ pub def emitProgramLlvmIrCgusStreamCached(
             env.cmeUseGlobalsOnce, canUseDirectMemcmp(prog),
             opts.coPortableSimd, opts.coX64TargetFeatures, env.cmeUsesFibers, availExtEnabled,
             opts.coVerifiedSafeFns, retFpByFn,
-            env.cmeIsLayoutOnly, env.cmeInterprocEffects, env.cmeParamEscapes,
+            env.cmeIsLayoutOnly, env.cmeInterprocEffects, env.cmeInterprocSummary, env.cmeParamEscapes,
             env.cmeMaySuspendFns, env.cmeCyclicScc, env.cmeCallbackFns,
             env.cmeInlineCellPlan, env.cmeBakedGlobals,
             opts.coRcProgramHasConc, opts.coRcProgramHasGcPin, opts.coRcProgramHasMtGlobal, opts.coRcIsIncrementalDev, opts.coRcMtReachableKeys,
