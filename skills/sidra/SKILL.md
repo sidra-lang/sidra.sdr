@@ -64,7 +64,7 @@ Because Sidra is not in most LLM pretraining corpora, always inspect the live to
    - `sidra doc` — list all `std.*` / `sys.*` modules plus current project modules and dependencies
    - `sidra doc <module|file.sdr>` — print public types, concepts, instances, and function signatures with `///` doc comments (add `--all` for private items, `--json` for structured output, `--html` for a static site)
 3. **Fast typecheck & lint** (no LLVM/clang link):
-   - `sidra check [file.sdr] [--json] [--lint] [--deny-lint]` — checks lexing, parsing, imports, types, pattern exhaustiveness, `Send`, and contract purity; emits compact 1D diagnostics and lints (`warning[deprecated]`, `warning[style]`, `warning[unused-result]`, `warning[effect-accidental-l3]`). Pass `--lint` for advisory `hint[taste]` diagnostics (with structured `"lints"` in `--json`, exit code unchanged) flagging `mutable-ctx-bag`, `magic-int-dispatch`, `module-prefix-stutter`, and `while-loop`, or `--deny-lint` to fail CI on taste regressions. Resolve all warnings on new or modified code.
+   - `sidra check [file.sdr] [--json] [--lint] [--deny-lint]` — checks lexing, parsing, imports, types, pattern exhaustiveness, `Send`, and contract purity; emits compact 1D diagnostics and lints (`warning[deprecated]`, `warning[style]`, `warning[unused-result]`, `warning[effect-accidental-l3]`). Pass `--lint` for advisory `hint[taste]` diagnostics (with structured `"lints"` in `--json`, exit code unchanged) flagging `mutable-ctx-bag`, `magic-int-dispatch`, and `module-prefix-stutter`, or `--deny-lint` to fail CI on taste regressions. Resolve all warnings on new or modified code.
 4. **Formatting, IDE & scaffolding**:
    - `sidra fmt [--check|--write|--stdout] [paths...]` — canonical 2-space indentation with same-line opening braces (`code {`).
    - `sidra lsp` — built-in JSON-RPC 2.0 Language Server over stdio (diagnostics, hover with effect-tier cards, go-to-def, references, rename, inlay hints, code actions, formatting, completion).
@@ -122,7 +122,7 @@ Use Sidra's built-in test runners instead of wrapping ordinary tests in ad-hoc `
 - **Local mutable state**: `let c = cell 0; c <- @c + 1` (prefix `@` reads, `<-` writes; prefer immutable state loops when possible).
 - **State loops & traversal**:
   - Local accumulators: `for (i = 0, acc = seed) { if (i < n) continue(i + 1, acc + i) else acc }` (tail `continue(...)` passes every next state value; ordinary branches return the loop result).
-  - Collection traversal: `for x in xs { ... }` or `for (k, v) in pairs { ... }` (via `Iterable` / `Cursor`). Avoid `while` in new code.
+  - Collection traversal: `for x in xs { ... }` or `for (k, v) in pairs { ... }` (via `Iterable` / `Cursor`). `while` has been removed from Sidra.
 - **Direct-style algebraic effects (`std.eff`)**:
   - Standard L1 zero-overhead effects: `std.eff.{Emit, Fresh, Ask, State, Clock}` with 1-line handlers `collectVec`, `collectVecWith`, `collectList`, `forEachEmit`, `withFresh`, `runFresh`, `runAsk`, `localAsk`, `runState`, `evalState`, `execState` (plus L2 `Fail`/`Missing` and L3 `Yield`).
   - Custom effects: `effect Log { def log(msg: String): Void }`, call directly via `Log.log("ready")` (rows follow `/`: `def f(): Int / Log`), handle inline with `match expr { v -> v, effect Log.log(msg) -> { printLn(msg); resume(()) } }` (L1 tail-resumptive handlers compile with zero handler allocation; explicit `, k` binds `Resume a r e` for `resumeWith(k, v)`).

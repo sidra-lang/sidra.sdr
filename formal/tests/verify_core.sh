@@ -90,9 +90,12 @@ def makeAdder(base: Int): Int -> Int = (x) -> base + x
 def sumTo(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) <= n) {
+            cellSet(acc, cellGet(acc) + cellGet(i));
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(acc)
 }
@@ -786,11 +789,14 @@ def computeConformance(): String = {
     let sCmp = if ("ab" + "cd" == "abcd" && "abc" < "abd" && "z" > "a") 9 else 0;
     let acc = cellNew(0);
     let k = cellNew(1);
-    while (cellGet(k) <= 6) {
-        let cur = cellGet(k);
-        let f = (x: Int) -> x * cur + 1;
-        cellSet(acc, cellGet(acc) + f(2));
-        cellSet(k, cur + 1)
+    for () {
+        if (cellGet(k) <= 6) {
+            let cur = cellGet(k);
+            let f = (x: Int) -> x * cur + 1;
+            cellSet(acc, cellGet(acc) + f(2));
+            cellSet(k, cur + 1);
+            continue()
+        }
     };
     let treeVal = foldSeqTree(SBranch(SLeaf(4), SBranch(SLeaf(5), SLeaf(2))));
     let g1 = classifyGuard(MkPack(10, 3, "hi"));
@@ -838,22 +844,26 @@ def bumpGlobalAndShadow(x: Cell Int, n: Int): Int = {
     gCounter <- @gCounter + n;
     let x = cell (n * 2);
     let i = cell 0;
-    while (@i < 3) {
-        let loopCell = cell (@i + 1);
-        x <- @x + @loopCell;
-        i <- @i + 1
+    for () {
+        if (@i < 3) {
+            let loopCell = cell (@i + 1);
+            x <- @x + @loopCell;
+            i <- @i + 1;
+            continue()
+        }
     };
     @x
 }
 
-def scanWhileTry(xs: List Int): Result Int String = {
+def scanLoopTry(xs: List Int): Result Int String = {
     let acc = cell 0;
     let cur = cell xs;
-    while (match @cur { Nil -> false, _ -> true }) {
+    for () {
         match @cur {
             Cons(v, rest) if (v >= 0) -> {
                 acc <- @acc + v;
-                cur <- rest
+                cur <- rest;
+                continue()
             },
             Cons(_, _) -> {
                 let _ = Err("neg")?;
@@ -878,7 +888,7 @@ def main(): Void = {
     });
     let pBox = cell 1;
     let s1 = bumpGlobalAndShadow(pBox, stackByte - 70);
-    let s2 = match scanWhileTry([1, 2, 3]) {
+    let s2 = match scanLoopTry([1, 2, 3]) {
         Ok(v) -> v,
         Err(_) -> 0,
     };
@@ -999,20 +1009,23 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_float.sdrcore" 2>/dev/null; the
     exit 1
 fi
 
-cat > "$TMP_DIR/vcg_neg_while.sdr" << 'EOF'
+cat > "$TMP_DIR/vcg_neg_loop.sdr" << 'EOF'
 def unannotatedLoop(n: Int): Int = {
     let i = cellNew(0);
-    while (cellGet(i) < n) {
-        cellSet(i, cellGet(i) + 1)
+    for () {
+        if (cellGet(i) < n) {
+            cellSet(i, cellGet(i) + 1);
+            continue()
+        }
     };
     cellGet(i)
 }
 def main(): Void = ()
 EOF
-"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_while.sdrcore" "$TMP_DIR/vcg_neg_while.sdr" >/dev/null 2>&1 || true
-test -s "$TMP_DIR/vcg_neg_while.sdrcore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_while.sdrcore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_neg_while]: Lean VCG accepted unannotated while loop!" >&2
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_loop.sdrcore" "$TMP_DIR/vcg_neg_loop.sdr" >/dev/null 2>&1 || true
+test -s "$TMP_DIR/vcg_neg_loop.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_loop.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_neg_loop]: Lean VCG accepted unannotated loop!" >&2
     exit 1
 fi
 
@@ -1049,7 +1062,7 @@ fi
 
 cat > "$TMP_DIR/vcg_zero_bad_inv.sdr" << 'EOF'
 def zeroBadInv(): Void = {
-    while (false)
+    for ()
         invariant false
     { () }
 }
@@ -1065,13 +1078,13 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_zero_bad_inv.sdrcore" 2>/dev/null; 
     exit 1
 fi
 
-# T1: Local Cell<Int> across while loop (havocCells preserves cellTys -> typed sym, no .getD .int)
+# T1: Local Cell<Int> across loop (havocCells preserves cellTys -> typed sym, no .getD .int)
 cat > "$TMP_DIR/vcg_local_cell.sdr" << 'EOF'
-def localCellWhile(): Int
+def localCellLoop(): Int
     ensures r -> r == r
 = {
     let c = cellNew(0);
-    while (false)
+    for ()
         invariant true
     { () };
     cellGet(c)
@@ -1176,14 +1189,21 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_shadow_assume.sdrcore" 2>/dev/null;
     exit 1
 fi
 
-# PR #187 R1 P0 regression: `break` breaking `invariant` must fail BOTH `sidra verify` AND `sidra-check --verify-vcg`
+# PR #187 R1 P0 regression: `break` violating `invariant` must fail BOTH `sidra verify` AND `sidra-check --verify-vcg`
 cat > "$TMP_DIR/vcg_break_inv_unsound.sdr" << 'EOF'
+use std.iter.{Iterable, Cursor}
 use std.str.intToStr
+instance Iterable Bool Bool Void { def iterInit(b) = b }
+instance Cursor Bool Void {
+    def iterHasNext(b) = b
+    def iterElem(_) = ()
+    def iterAdvance(_) = ()
+}
 verified def observe(): Int
     ensures r -> r == 0
 = {
     let x = cell 0;
-    while (@x == 0) invariant (@x == 0) {
+    for _ in true invariant (@x == 0) {
         x <- 1;
         break
     };
@@ -1203,11 +1223,19 @@ fi
 
 # Valid `break` preserving `invariant` must be proved by BOTH `sidra verify` AND `sidra-check --verify-vcg`
 cat > "$TMP_DIR/vcg_break_inv_valid.sdr" << 'EOF'
+use std.iter.{Iterable, Cursor}
+instance Iterable Bool Bool Void { def iterInit(b) = b }
+instance Cursor Bool Void {
+    def iterHasNext(b) = b
+    def iterElem(_) = ()
+    def iterAdvance(_) = ()
+}
 verified def observeOk(): Int
     ensures r -> r >= 0
 = {
     let x = cell 0;
-    while (@x < 10) invariant (@x >= 0) decreases (10 - @x) {
+    for _ in true invariant (@x >= 0 && @x <= 10) decreases (10 - @x) {
+        if (@x >= 10) break;
         x <- @x + 1;
         if (@x == 1) break
     };
@@ -1218,11 +1246,13 @@ EOF
 "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_inv_valid.sdrcore" "$TMP_DIR/vcg_break_inv_valid.sdr" >/dev/null
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_inv_valid.sdrcore" >/dev/null
 
-# PR #187 R2 regression: `while` cond containing `break` with 0 iterations must NOT fail `decreases >= 0`
+# PR #187 R2 regression: loop early exit with 0 iterations must NOT fail `decreases >= 0`
 cat > "$TMP_DIR/vcg_break_cond_dec.sdr" << 'EOF'
 verified def loop(b: Bool): Void = {
     let i = cell (-1);
-    while ({ if (b) break; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+    for () invariant (@i == -1) decreases (@i) {
+        if (!b && @i >= 0) { i <- @i - 1; continue() }
+    }
 }
 def main(): Void = loop(false)
 EOF
@@ -1313,9 +1343,13 @@ fi
 cat > "$TMP_DIR/vcg_r3_gate.sdr" << 'EOF'
 verified def run(): Void = {
     let i = cell 4;
-    while ({ if (@i < 0) continue; if (@i > 1) { i <- @i - 2; true } else false })
+    for ()
         invariant (@i >= 0 && @i <= 4)
-        decreases (@i) { i <- @i + 1 }
+        decreases (@i)
+    {
+        if (@i < 0) continue()
+        else if (@i > 1) { i <- @i - 2; i <- @i + 1; continue() }
+    }
 }
 def main(): Void = run()
 EOF
@@ -1327,7 +1361,9 @@ verified def run(b: Bool): Void
     requires !b
 = {
     let i = cell (-1);
-    while ({ if (b) continue; @i >= 0 }) invariant (@i == -1) decreases (@i) { i <- @i - 1 }
+    for () invariant (@i == -1) decreases (@i) {
+        if (b) continue() else if (@i >= 0) { i <- @i - 1; continue() }
+    }
 }
 def main(): Void = run(false)
 EOF
@@ -1337,8 +1373,9 @@ EOF
 cat > "$TMP_DIR/vcg_r3_contexit.sdr" << 'EOF'
 verified def run(): Int = {
     let i = cell 0;
-    while ({ if (@i < 2) { i <- @i + 1; continue }; false })
-        invariant (@i >= 0 && @i <= 2) decreases (2 - @i) { () };
+    for () invariant (@i >= 0 && @i <= 2) decreases (2 - @i) {
+        if (@i < 2) { i <- @i + 1; continue() }
+    };
     @i
 }
 def main(): Void = ()
@@ -1348,16 +1385,16 @@ EOF
 
 for tag in invhead invheadcont; do
     if [ "$tag" = "invhead" ]; then
-        cond_expr="{ x <- 1; break; true }"
+        body_expr="{ x <- 1; continue() }"
     else
-        cond_expr="{ if (b) continue; x <- 1; break; true }"
+        body_expr="{ if (b) continue() else { x <- 1; continue() } }"
     fi
     cat > "$TMP_DIR/vcg_r3_${tag}.sdr" << EOF
 verified def run(b: Bool): Int
     requires !b
 = {
     let x = cell 0;
-    while ($cond_expr) invariant (@x == 0) { () };
+    for () invariant (@x == 0) $body_expr;
     @x
 }
 def main(): Void = ()
@@ -1385,12 +1422,16 @@ verified def score(): Int
     let $vname = 90;
     let out = cell 1;
     let i = cell 1;
-    while ({ if (@i < 0) break; @i > 0 })
+    for ()
         invariant (@out == 1 && @i >= 0 && @i <= 1)
-        decreases (@i) {
+        decreases (@i)
+    {
+        if (@i > 0) {
             out <- $vname;
-            i <- @i - 1
-        };
+            i <- @i - 1;
+            continue()
+        }
+    };
     @out
 }
 def main(): Void = ()
@@ -1474,9 +1515,9 @@ done
 # 3. normalfalse / falsecontrol: natural `cond == false` must verify in both Sidra and Lean VCG
 for tag in normalfalse falsecontrol; do
     if [ "$tag" = "normalfalse" ]; then
-        cond_expr="{ if (b) break; x <- 1; false }"
+        body_expr="{ if (!b) { x <- 1 } }"
     else
-        cond_expr="{ x <- 1; false }"
+        body_expr="{ x <- 1 }"
     fi
     cat > "$TMP_DIR/vcg_r4_${tag}.sdr" << EOF
 verified def run(b: Bool): Int
@@ -1484,7 +1525,7 @@ verified def run(b: Bool): Int
     ensures r -> r == 1
 = {
     let x = cell 0;
-    while ($cond_expr) invariant (@x == 0) { () };
+    for () invariant (@x == 0) $body_expr;
     @x
 }
 def main(): Void = ()
@@ -1589,14 +1630,14 @@ if [ "$R5_6G_LEAN" != "7" ]; then
     exit 1
 fi
 
-# 3. Lean VCG cross-check on cond-break/continue + invariant + decreases with explicit frame
+# 3. Lean VCG cross-check on loop + invariant + decreases with explicit frame
 cat > "$TMP_DIR/vcg_r5_frame_vcg.sdr" << 'EOF'
 verified def readSaved(b: Bool): Int
     requires !b
     ensures r -> r == 42
 = {
     let saved = cell 42;
-    while ({ if (b) continue; if (b) break; false }) invariant (@saved == 42) decreases (0) { () };
+    for () invariant (@saved == 42) decreases (0) { if (b) continue() };
     @saved
 }
 def main(): Void = ()
