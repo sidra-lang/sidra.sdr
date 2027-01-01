@@ -1,0 +1,716 @@
+// Migrated from tests/p7_4_multi_error.sh (Wave 5E).
+// P7.4 Multi-Error Recovery & Collection (cases a through p):
+//   (a) 3 top-level syntax errors, (b1) single-file & (b2) multi-module non-cascading type errors,
+//   (c) SIDRA_JOBS=1/4/8 determinism, (d)/(e) --json schema & single-error parity,
+//   (f) warm .sdri vs --no-cache parity & snapshot safety, (g) sidra build error gate,
+//   (h) subst rollback, (i) col-0 unclosed recovery, (j) sibling module parse errors,
+//   (k) script Option fallback, (l)/(o) partial/nested poison tuple exhaustiveness,
+//   (m)/(p) LSP first-error record & unmapped-error diagnostic range clearing,
+//   (n) closed concept/instance col-0 method def brace cascade avoidance.
+// Note: Original .sh passed SIDRA_BIN/EXE_EXT/PYTHON; resolved via harness helpers.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.codec.{Value, VBool, VInt, VStr, VArr}
+use std.list.{listRev, listAppend}
+use std.sha256.{sha256HexBytes}
+use std.str.{strContains, strStartsWith, strEndsWith, strTrim, strJoin}
+use std.path.{pathJoin, isWinHost}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFileBytes, chmod}
+use sys.proc.{
+  Command, OverrideEnv, Piped, Null, SigTerm, SigKill,
+  spawn as procSpawn, childStdin, childStdout, childWait, childWaitTimeout, childSignal, pipeClose,
+}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsInt, jsonAsStr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, exePath, fileUriOf,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd,
+  LspSession, lspSend, lspReadFrame,
+  assertEqInt, assertEqExact, assertContains, assertNotContains, assertTrue,
+}
+
+def listLenStr(xs: List String): Int = match xs {
+  Nil -> 0,
+  Cons(_, r) -> 1 + listLenStr(r),
+}
+
+def listEqPairs(a: List (String, String), b: List (String, String)): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons((k1, v1), r1), Cons((k2, v2), r2)) -> k1 == k2 && v1 == v2 && listEqPairs(r1, r2),
+  _ -> false,
+}
+
+def insertSortedPair(xs: List (String, String), item: (String, String)): List (String, String) =
+  match xs {
+    Nil -> [item],
+    Cons((k, v), rest) -> {
+      let (ik, _) = item;
+      if (ik <= k) Cons(item, xs) else Cons((k, v), insertSortedPair(rest, item))
+    },
+  }
+
+def snapSdriRec(root: String, relPrefix: String, acc: List (String, String)): List (String, String) / TestFail = {
+  let dir = if (relPrefix == "") root else pathJoin(root, relPrefix);
+  if (!isDir(dir)) acc
+  else match readDir(dir) {
+    Err(_) -> acc,
+    Ok(entries) -> {
+      let out = cell acc;
+      for name in entries {
+        let rel = if (relPrefix == "") name else pathJoin(relPrefix, name);
+        let full = pathJoin(root, rel);
+        if (isDir(full)) {
+          out <- snapSdriRec(root, rel, @out)
+        } else if (strEndsWith(name, ".sdri") || name == ".sdrmeta" || strEndsWith(name, ".sdrmeta")) {
+          let bs = match readFileBytes(full) {
+            Ok(b) -> b,
+            Err(e) -> failTest("snapSdri failed reading " + full + ": " + e),
+          };
+          out <- insertSortedPair(@out, (rel, sha256HexBytes(bs)))
+        }
+      };
+      @out
+    },
+  }
+}
+
+def listLenPairs(xs: List (String, String)): Int = match xs {
+  Nil -> 0,
+  Cons(_, r) -> 1 + listLenPairs(r),
+}
+
+def runSidraEnv(
+  sidra: String,
+  homeDir: String,
+  cacheDir: String,
+  args: List String,
+  cwdOpt: Option String,
+  jobs: String
+): suites.harness.CmdOut / TestFail =
+  runCmd(
+    sidra,
+    args,
+    cwdOpt,
+    OverrideEnv([
+      ("HOME", homeDir),
+      ("SIDRA_HOME", homeDir),
+      ("SIDRA_CACHE_DIR", cacheDir),
+      ("SIDRA_NO_COLOR", "1"),
+      ("SIDRA_JOBS", jobs),
+    ])
+  )
+
+def parseErrorsJson(label: String, stdout: String): (Bool, List String, Option String) / TestFail = {
+  let v = match parseJson(stdout) {
+    Ok(j) -> j,
+    Err(e) -> failTest(label + ": invalid JSON (" + e + "):\n" + stdout),
+  };
+  let ok = match jsonObjGet(v, "ok") {
+    Some(VBool(b)) -> b,
+    _ -> failTest(label + ": missing bool 'ok' in JSON:\n" + stdout),
+  };
+  let errs = match jsonObjGet(v, "errors") {
+    Some(VArr(xs)) -> {
+      let rev = cell Nil;
+      for item in xs {
+        match item {
+          VStr(s) -> rev <- Cons(s, @rev),
+          _ -> failTest(label + ": non-string element in 'errors'"),
+        }
+      };
+      listRev(@rev)
+    },
+    _ -> failTest(label + ": missing array 'errors' in JSON:\n" + stdout),
+  };
+  let errOpt = match jsonObjGet(v, "error") {
+    Some(VStr(s)) -> Some(s),
+    None -> None,
+    _ -> failTest(label + ": non-string 'error' field in JSON:\n" + stdout),
+  };
+  (ok, errs, errOpt)
+}
+
+def firstError(errs: List String): String / TestFail = match errs {
+  Cons(e, _) -> e,
+  Nil -> failTest("expected non-empty errors list"),
+}
+
+def anyContains(xs: List String, needle: String): Bool = {
+  let found = cell false;
+  for x in xs { if (strContains(x, needle)) found <- true };
+  @found
+}
+
+def withLspSessionEnv(
+  sidra: String,
+  cwd: String,
+  homeDir: String,
+  cacheDir: String,
+  jobs: String,
+  body: LspSession -> Void / TestFail
+): Void / TestFail = {
+  let cmd = Command {
+    program: sidra,
+    args: ["lsp"],
+    cwd: Some(cwd),
+    env: OverrideEnv([
+      ("HOME", homeDir),
+      ("SIDRA_HOME", homeDir),
+      ("SIDRA_CACHE_DIR", cacheDir),
+      ("SIDRA_NO_COLOR", "1"),
+      ("SIDRA_JOBS", jobs),
+    ]),
+    stdin: Piped,
+    stdout: Piped,
+    stderr: Null,
+    ownGroup: false,
+  };
+  match procSpawn(cmd) {
+    Err(e) -> failTest("withLspSessionEnv spawn failed: " + e),
+    Ok(child) -> match (childStdin(child), childStdout(child)) {
+      (Some(pin), Some(pout)) -> {
+        let sess = LspSession { child: child, pin: pin, pout: pout };
+        let res: Result Void String = match body(sess) {
+          v -> Ok(v),
+          effect TestFail.fail(msg) -> Err(msg),
+        };
+        pipeClose(pin);
+        pipeClose(pout);
+        match childWaitTimeout(child, 2000) {
+          Ok(Some(_)) -> (),
+          _ -> {
+            let _ = childSignal(child, SigTerm);
+            match childWaitTimeout(child, 2000) {
+              Ok(Some(_)) -> (),
+              _ -> {
+                let _ = childSignal(child, SigKill);
+                let _ = childWait(child);
+              },
+            }
+          },
+        };
+        match res {
+          Ok(()) -> (),
+          Err(msg) -> failTest(msg),
+        }
+      },
+      _ -> {
+        let _ = childSignal(child, SigKill);
+        let _ = childWait(child);
+        failTest("withLspSessionEnv: missing stdin/stdout pipe")
+      },
+    },
+  }
+}
+
+def lspWaitNotification(s: LspSession, wantMethod: String): Value / TestFail = {
+  for (step = 0) {
+    if (step > 500) failTest("lspWaitNotification: exceeded 500 frames waiting for " + wantMethod);
+    match lspReadFrame(s.pout) {
+      Err(e) -> failTest("lspWaitNotification failed: " + e),
+      Ok(body) -> match parseJson(body) {
+        Err(e) -> failTest("lspWaitNotification invalid JSON (" + e + "): " + body),
+        Ok(v) -> match jsonObjGet(v, "method") {
+          Some(VStr(m)) if (m == wantMethod) -> v,
+          _ -> continue(step + 1),
+        },
+      },
+    }
+  }
+}
+
+def jsonEscape(s: String): String = {
+  let n = strLen(s);
+  let out = cell "";
+  for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if (b == 34) out <- @out + "\\\""
+      else if (b == 92) out <- @out + "\\\\"
+      else if (b == 10) out <- @out + "\\n"
+      else if (b == 13) out <- @out + "\\r"
+      else if (b == 9) out <- @out + "\\t"
+      else out <- @out + strSlice(s, i, i + 1);
+      continue(i + 1)
+    }
+  };
+  @out
+}
+
+def padDefs(count: Int): String = {
+  let out = cell "";
+  for (i = 0) {
+    if (i < count) {
+      let s = toStr(i);
+      out <- @out + "def pad" + s + "(x: Int): Int = x + " + s + "\n";
+      continue(i + 1)
+    }
+  };
+  @out
+}
+
+def test_p7_4_multi_error(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("p7_4_tests", tmp -> {
+    let homeDir = pathJoin(tmp, "home");
+    let cacheDir = pathJoin(tmp, "cache");
+    let _ = mkdirAll(homeDir);
+    let _ = mkdirAll(cacheDir);
+
+    // (a) Single file: 3 independent top-level syntax errors reported together
+    let syn3 = pathJoin(tmp, "syn3.sdr");
+    writeFileOrFail(
+      syn3,
+      "def bad1(x: Int): Int = {\n    let a = x + ;\n    a\n}\n\n"
+      + "data Box = Box(Int\n\n"
+      + "pub def okHelper(n: Int): Int = n + 1\n\n"
+      + "def bad3(: Int): Int = 42\n\n"
+      + "def main(): Int = okHelper(1)\n"
+    );
+    let rSyn3Txt = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", syn3], Some(tmp), "1");
+    assertTrue("p74_a_txt_rc", rSyn3Txt.rc != 0, "expected failure for syn3");
+    let rSyn3Json = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", syn3], Some(tmp), "1");
+    assertTrue("p74_a_json_rc", rSyn3Json.rc != 0, "expected json failure for syn3");
+    let (okA, errsA, errOptA) = parseErrorsJson("p74_a", rSyn3Json.stdout);
+    assertTrue("p74_a_ok_false", !okA, "expected ok=false");
+    assertEqInt("p74_a_len", 3, listLenStr(errsA));
+    assertEqExact("p74_a_first_eq", firstError(errsA), match errOptA { Some(e) -> e, None -> "" });
+    assertEqExact("p74_a_txt_vs_json", strJoin(errsA, "\n\n"), strTrim(rSyn3Txt.stderr));
+    assertTrue("p74_a_line2", anyContains(errsA, ":2:"), "missing :2:");
+    assertTrue("p74_a_line6_8", anyContains(errsA, ":6:") || anyContains(errsA, ":8:"), "missing :6:/:8:");
+    assertTrue("p74_a_line10", anyContains(errsA, ":10:"), "missing :10:");
+
+    // (b1) Single file: 3 independent type errors, zero TyError cascade
+    let typ3 = pathJoin(tmp, "typ3.sdr");
+    writeFileOrFail(
+      typ3,
+      "def badExplicit(x: Int): Int = \"wrong\"\n\n"
+      + "def callerOfExplicit(n: Int): Int = badExplicit(n) + 1\n\n"
+      + "def badUnannot(x) = if (x > 0) 1 else \"oops\"\n\n"
+      + "def callerOfUnannot(y: Int): Int = badUnannot(y)\n\n"
+      + "def badThird(z: Int): Bool = z + 1\n\n"
+      + "def main(): Int = 0\n"
+    );
+    let rTyp3Txt = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", typ3], Some(tmp), "1");
+    assertTrue("p74_b1_txt_rc", rTyp3Txt.rc != 0, "expected failure for typ3");
+    let rTyp3Json = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", typ3], Some(tmp), "1");
+    assertTrue("p74_b1_json_rc", rTyp3Json.rc != 0, "expected json failure for typ3");
+    let (okB1, errsB1, errOptB1) = parseErrorsJson("p74_b1", rTyp3Json.stdout);
+    assertTrue("p74_b1_ok_false", !okB1, "expected ok=false");
+    assertEqInt("p74_b1_len", 3, listLenStr(errsB1));
+    assertEqExact("p74_b1_first_eq", firstError(errsB1), match errOptB1 { Some(e) -> e, None -> "" });
+    assertEqExact("p74_b1_txt_vs_json", strJoin(errsB1, "\n\n"), strTrim(rTyp3Txt.stderr));
+    for e in errsB1 {
+      assertNotContains("p74_b1_no_caller_exp", e, "callerOfExplicit");
+      assertNotContains("p74_b1_no_caller_unann", e, "callerOfUnannot")
+    };
+
+    // (b2) Multi-module project: 3 independent type errors across modules, zero cascade
+    let mproj = pathJoin(tmp, "multi_mod_typ");
+    let _ = mkdirAll(pathJoin(mproj, "src"));
+    writeFileOrFail(pathJoin(mproj, "sidra.toml"), "name = \"p74_multimod\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(mproj, "src/alpha.sdr"),
+      "pub def aExplicit(x: Int): Int = \"bad_alpha\"\n\n"
+      + "pub def aUnannot(x) = if (x > 0) 1 else \"bad_alpha_unannot\"\n\n"
+      + "pub def aGood(x: Int): Int = x + 1\n"
+    );
+    writeFileOrFail(
+      pathJoin(mproj, "src/beta.sdr"),
+      "use alpha.aExplicit\nuse alpha.aUnannot\n\n"
+      + "pub def bCallerExplicit(x: Int): Int = aExplicit(x) + 2\n\n"
+      + "pub def bCallerUnannot(x: Int): Int = aUnannot(x)\n\n"
+      + "pub def bBad(flag: Bool): Int = if (flag) \"str\" else 1\n"
+    );
+    writeFileOrFail(
+      pathJoin(mproj, "src/main.sdr"),
+      "use alpha.aGood\nuse beta.bCallerExplicit\nuse beta.bCallerUnannot\n\n"
+      + "def main(): Int = aGood(bCallerExplicit(1)) + bCallerUnannot(2)\n"
+    );
+    let rMproj = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json"], Some(mproj), "1");
+    assertTrue("p74_b2_rc", rMproj.rc != 0, "expected failure for mproj");
+    let (okB2, errsB2, errOptB2) = parseErrorsJson("p74_b2", rMproj.stdout);
+    assertTrue("p74_b2_ok_false", !okB2, "expected ok=false");
+    assertEqInt("p74_b2_len", 3, listLenStr(errsB2));
+    assertEqExact("p74_b2_first_eq", firstError(errsB2), match errOptB2 { Some(e) -> e, None -> "" });
+    for e in errsB2 {
+      assertNotContains("p74_b2_no_bcaller", e, "bCaller");
+      assertNotContains("p74_b2_no_main", e, "main.sdr")
+    };
+
+    // (c) Determinism: SIDRA_JOBS=1 vs 4 vs 8 identical across >=64 defs
+    let parPath = pathJoin(tmp, "par_multi.sdr");
+    let parBuf = cell "data Color { Red, Green, Blue }\n\n";
+    for (i = 0) {
+      if (i < 68) {
+        let s = toStr(i);
+        let ln = if (i == 5) "def f" + s + "(x: Int): Int = \"err5\"\n"
+          else if (i == 10) "def f" + s + "(c: Color): Int = match c { Red -> 1 }\n"
+          else if (i == 22) "def f" + s + "(x) = if (x > 0) 1 else \"err22\"\n"
+          else if (i == 41) "def f" + s + "(x: Int): Int = { let tmp: Int = \"err41\"; f22(x) + tmp }\n"
+          else if (i == 55) "def f" + s + "(c: Color): Int = match c { Blue -> 3 }\n"
+          else if (i == 64) "def f" + s + "(x: Int): Int = f5(x) + f22(x)\n"
+          else "def f" + s + "(x: Int): Int = x + " + s + "\n";
+        parBuf <- @parBuf + ln;
+        continue(i + 1)
+      }
+    };
+    writeFileOrFail(parPath, @parBuf + "def main(): Int = f64(1)\n");
+    let rj1 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", parPath], Some(tmp), "1");
+    let rj4 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", parPath], Some(tmp), "4");
+    let rj8 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", parPath], Some(tmp), "8");
+    let rt1 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", parPath], Some(tmp), "1");
+    let rt4 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", parPath], Some(tmp), "4");
+    let rt8 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", parPath], Some(tmp), "8");
+    assertTrue("p74_c_rc", rj1.rc != 0 && rj4.rc != 0 && rj8.rc != 0, "expected non-zero rc");
+    assertEqExact("p74_c_json_1_4", rj1.stdout, rj4.stdout);
+    assertEqExact("p74_c_json_1_8", rj1.stdout, rj8.stdout);
+    assertEqExact("p74_c_txt_1_4", rt1.stderr, rt4.stderr);
+    assertEqExact("p74_c_txt_1_8", rt1.stderr, rt8.stderr);
+    let (_, errsC, _) = parseErrorsJson("p74_c", rj1.stdout);
+    assertTrue("p74_c_len", listLenStr(errsC) >= 4, "expected >=4 errors across Pass 6 & Pass 7");
+    for e in errsC { assertNotContains("p74_c_no_f64", e, "f64") };
+
+    // (d) --json schema on ok:true ("errors": []) and (e) single-error parity
+    let okPath = pathJoin(tmp, "ok_only.sdr");
+    writeFileOrFail(okPath, "def main(): Int = 42\n");
+    let rOk = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", okPath], Some(tmp), "1");
+    assertEqInt("p74_d_rc", 0, rOk.rc);
+    let (okD, errsD, errOptD) = parseErrorsJson("p74_d", rOk.stdout);
+    assertTrue("p74_d_ok_true", okD, "expected ok=true");
+    assertEqInt("p74_d_empty_errs", 0, listLenStr(errsD));
+    assertTrue("p74_d_no_error_key", match errOptD { None -> true, Some(_) -> false }, "unexpected 'error' key on ok:true");
+
+    let sSyn = pathJoin(tmp, "single_syn.sdr");
+    writeFileOrFail(sSyn, "def broken(: Int): Int = 1\ndef main(): Int = 0\n");
+    let rSsT = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", sSyn], Some(tmp), "1");
+    let rSsJ = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", sSyn], Some(tmp), "1");
+    assertTrue("p74_e_syn_rc", rSsT.rc != 0 && rSsJ.rc != 0, "expected single syn failure");
+    let (okEs, errsEs, errOptEs) = parseErrorsJson("p74_e_syn", rSsJ.stdout);
+    assertTrue("p74_e_syn_ok", !okEs, "expected ok=false");
+    assertEqInt("p74_e_syn_len", 1, listLenStr(errsEs));
+    let es0 = firstError(errsEs);
+    assertEqExact("p74_e_syn_first", es0, match errOptEs { Some(e) -> e, None -> "" });
+    assertEqExact("p74_e_syn_txt", strTrim(es0), strTrim(rSsT.stderr));
+    assertNotContains("p74_e_syn_no_blank", strTrim(rSsT.stderr), "\n\n");
+
+    let sTyp = pathJoin(tmp, "single_typ.sdr");
+    writeFileOrFail(sTyp, "def broken(x: Int): Int = \"nope\"\ndef main(): Int = 0\n");
+    let rStT = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", sTyp], Some(tmp), "1");
+    let rStJ = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", sTyp], Some(tmp), "1");
+    assertTrue("p74_e_typ_rc", rStT.rc != 0 && rStJ.rc != 0, "expected single typ failure");
+    let (okEt, errsEt, errOptEt) = parseErrorsJson("p74_e_typ", rStJ.stdout);
+    assertTrue("p74_e_typ_ok", !okEt, "expected ok=false");
+    assertEqInt("p74_e_typ_len", 1, listLenStr(errsEt));
+    let et0 = firstError(errsEt);
+    assertEqExact("p74_e_typ_first", et0, match errOptEt { Some(e) -> e, None -> "" });
+    assertEqExact("p74_e_typ_txt", strTrim(et0), strTrim(rStT.stderr));
+    assertNotContains("p74_e_typ_no_blank", strTrim(rStT.stderr), "\n\n");
+
+    // (f) .sdri warm cache vs --no-cache parity & snapshot preservation
+    let sdriProj = pathJoin(tmp, "sdri_parity");
+    let _ = mkdirAll(pathJoin(sdriProj, "src"));
+    writeFileOrFail(pathJoin(sdriProj, "sidra.toml"), "name = \"p74_sdri\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let baseClean = "pub def addOne(x: Int): Int = x + 1\n\npub def mulTwo(x: Int): Int = x * 2\n";
+    let mainClean = "use helper.addOne\nuse helper.mulTwo\n\ndef main(): Int = addOne(mulTwo(3))\n";
+    writeFileOrFail(pathJoin(sdriProj, "src/helper.sdr"), baseClean);
+    writeFileOrFail(pathJoin(sdriProj, "src/main.sdr"), mainClean);
+
+    let rWarmInit = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--json"], Some(sdriProj), "1");
+    assertEqInt("p74_f_init_rc", 0, rWarmInit.rc);
+    let (okFi, errsFi, _) = parseErrorsJson("p74_f_init", rWarmInit.stdout);
+    assertTrue("p74_f_init_ok", okFi && listLenStr(errsFi) == 0, "expected clean init");
+    let snapBefore = snapSdriRec(cacheDir, "", Nil);
+    assertTrue("p74_f_snap_nonempty", listLenPairs(snapBefore) > 0, "expected .sdri snapshots in " + cacheDir);
+
+    let fCases = [
+      ("single_syn", "pub def addOne(: Int): Int = 1\npub def mulTwo(x: Int): Int = x * 2\n", 1),
+      ("multi_syn_3", "pub def bad1(x: Int): Int = x + ;\npub def bad2(: Int): Int = 2\npub def bad3(y: Int): Int = y * ;\n", 3),
+      ("multi_typ_3", "pub def addOne(x: Int): Int = \"t1\"\npub def mulTwo(x) = if (x > 0) 1 else \"t2\"\npub def bad3(x: Int): Bool = x + 3\n", 3),
+    ];
+    for (label, helperSrc, expN) in fCases {
+      writeFileOrFail(pathJoin(sdriProj, "src/helper.sdr"), helperSrc);
+      let rwT = runSidraEnv(sidra, homeDir, cacheDir, ["check"], Some(sdriProj), "1");
+      let rnT = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache"], Some(sdriProj), "1");
+      let rwJ = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--json"], Some(sdriProj), "1");
+      let rnJ = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json"], Some(sdriProj), "1");
+      assertTrue("p74_f_rc_t_" + label, rwT.rc == rnT.rc && rwT.rc != 0, label);
+      assertTrue("p74_f_rc_j_" + label, rwJ.rc == rnJ.rc && rwJ.rc != 0, label);
+      assertEqExact("p74_f_txt_" + label, rnT.stderr, rwT.stderr);
+      assertEqExact("p74_f_json_" + label, rnJ.stdout, rwJ.stdout);
+      let (_, errsFc, _) = parseErrorsJson("p74_f_" + label, rwJ.stdout);
+      assertEqInt("p74_f_len_" + label, expN, listLenStr(errsFc));
+      let snapAfter = snapSdriRec(cacheDir, "", Nil);
+      assertTrue("p74_f_snap_" + label, listEqPairs(snapBefore, snapAfter), label + ": .sdri snapshots mutated on failure!")
+    };
+    writeFileOrFail(pathJoin(sdriProj, "src/helper.sdr"), baseClean);
+    let rRec = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--json"], Some(sdriProj), "1");
+    assertEqInt("p74_f_rec_rc", 0, rRec.rc);
+    let (_, errsRec, _) = parseErrorsJson("p74_f_rec", rRec.stdout);
+    assertEqInt("p74_f_rec_empty", 0, listLenStr(errsRec));
+
+    // (g) sidra build rejects errored programs and never enters codegen
+    let buildOut = exePath(tmp, "should_not_exist");
+    let buildLl = pathJoin(tmp, "should_not_exist.ll");
+    let rbTyp = runSidraEnv(sidra, homeDir, cacheDir, ["build", typ3, "-o", buildOut], Some(tmp), "1");
+    assertTrue("p74_g_rc", rbTyp.rc != 0, "sidra build must fail on errored program");
+    assertTrue("p74_g_no_bin", !fileExists(buildOut), "binary unexpectedly created: " + buildOut);
+    assertTrue("p74_g_no_ll", !fileExists(buildLl), "LL unexpectedly created: " + buildLl);
+    assertTrue("p74_g_stderr", strLen(strTrim(rbTyp.stderr)) > 0, "expected error diagnostic from sidra build");
+
+    // (h) Round 2 P1-1: Failing def does not pollute shared subst
+    let fpSrc = "def bad(): Void = { let _ = later(0); \"bad\" }\ndef later(x) = if (x) 1 else 2\ndef main(): Int = later(true)\n";
+    let fpPath = pathJoin(tmp, "forward_pollution.sdr");
+    let fpLarge = pathJoin(tmp, "forward_pollution_par.sdr");
+    writeFileOrFail(fpPath, fpSrc);
+    writeFileOrFail(fpLarge, fpSrc + padDefs(72));
+    for (lbl, fpp) in [("seq", fpPath), ("par", fpLarge)] {
+      let o1 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", fpp], Some(tmp), "1");
+      let o4 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", fpp], Some(tmp), "4");
+      let o8 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", fpp], Some(tmp), "8");
+      assertTrue("p74_h_rc_" + lbl, o1.rc != 0 && o1.rc == o4.rc && o1.rc == o8.rc, "rc mismatch on " + lbl);
+      assertEqExact("p74_h_1_4_" + lbl, o1.stdout, o4.stdout);
+      assertEqExact("p74_h_1_8_" + lbl, o1.stdout, o8.stdout);
+      let (_, errsH, _) = parseErrorsJson("p74_h_" + lbl, o1.stdout);
+      assertEqInt("p74_h_len_" + lbl, 1, listLenStr(errsH));
+      let eh0 = firstError(errsH);
+      assertContains("p74_h_later_" + lbl, eh0, "later");
+      assertContains("p74_h_line1_" + lbl, eh0, ":1:")
+    };
+
+    // (i) Round 2 P1-2: Col-0 parser recovery through unclosed parens & concept
+    let suPath = pathJoin(tmp, "script_unclosed.sdr");
+    let cuPath = pathJoin(tmp, "concept_unclosed.sdr");
+    writeFileOrFail(suPath, "let bad = (1 + ;\ndef broken(: Int): Int = 0\npub def brokenTwo(: Int): Int = 0\n");
+    writeFileOrFail(cuPath, "concept Broken a {\n    def method(: a): Int\ndef broken(: Int): Int = 0\npub def brokenTwo(: Int): Int = 0\n");
+    for (lbl, pth) in [("script_unclosed", suPath), ("concept_unclosed", cuPath)] {
+      let rSu = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pth], Some(tmp), "1");
+      assertTrue("p74_i_rc_" + lbl, rSu.rc != 0, lbl);
+      let (_, errsI, _) = parseErrorsJson("p74_i_" + lbl, rSu.stdout);
+      assertEqInt("p74_i_len_" + lbl, 3, listLenStr(errsI))
+    };
+
+    // (j) Round 2 P1-3: Multi-module loader reports sibling syntax errors deterministically
+    let synMod = pathJoin(tmp, "syn_siblings");
+    let _ = mkdirAll(pathJoin(synMod, "src"));
+    writeFileOrFail(pathJoin(synMod, "sidra.toml"), "name = \"syn_sib\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(synMod, "src/alpha.sdr"), "pub def goodA(): Int = 1\n");
+    writeFileOrFail(pathJoin(synMod, "src/beta.sdr"), "pub def goodB(): Int = 2\n");
+    writeFileOrFail(pathJoin(synMod, "src/main.sdr"), "use alpha.goodA\nuse beta.goodB\ndef main(): Int = goodA() + goodB()\n");
+    let rJInit = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--json"], Some(synMod), "1");
+    assertEqInt("p74_j_init_rc", 0, rJInit.rc);
+    writeFileOrFail(pathJoin(synMod, "src/alpha.sdr"), "pub def goodA(: Int): Int = 0\n");
+    writeFileOrFail(pathJoin(synMod, "src/beta.sdr"), "pub def goodB(: Int): Int = 0\n");
+    let refJ = cell "";
+    for j in ["1", "4", "8"] {
+      let rw = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--json"], Some(synMod), j);
+      let rc = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json"], Some(synMod), j);
+      assertTrue("p74_j_rc_" + j, rw.rc != 0 && rw.rc == rc.rc, "rc mismatch jobs=" + j);
+      assertEqExact("p74_j_wc_" + j, rc.stdout, rw.stdout);
+      if (j == "1") refJ <- rw.stdout else assertEqExact("p74_j_det_" + j, @refJ, rw.stdout)
+    };
+    let (_, errsJ, _) = parseErrorsJson("p74_j", @refJ);
+    match errsJ {
+      Cons(e0, Cons(e1, Nil)) -> {
+        assertContains("p74_j_alpha", e0, "alpha.sdr");
+        assertContains("p74_j_beta", e1, "beta.sdr")
+      },
+      _ -> failTest("p74_j: expected 2 sibling errors"),
+    };
+
+    // (k) Round 2 P1-4: Script Result->Option fallback does not retain synthetic main error
+    let stSrc = "use std.option.Some\nlet n = Some(1)?\nprintLn(\"ok\")\ndef wrong(): Int = \"bad\"\ndef wrongTwo(): Bool = 1\n";
+    let stPath = pathJoin(tmp, "script_opt_multi.sdr");
+    let stPar = pathJoin(tmp, "script_opt_multi_par.sdr");
+    writeFileOrFail(stPath, stSrc);
+    writeFileOrFail(stPar, stSrc + padDefs(72));
+    for (lbl, pth) in [("seq", stPath), ("par", stPar)] {
+      let o1 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pth], Some(tmp), "1");
+      let o4 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pth], Some(tmp), "4");
+      let o8 = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pth], Some(tmp), "8");
+      assertTrue("p74_k_rc_" + lbl, o1.rc == o4.rc && o1.rc == o8.rc, "rc mismatch on " + lbl);
+      assertEqExact("p74_k_1_4_" + lbl, o1.stdout, o4.stdout);
+      assertEqExact("p74_k_1_8_" + lbl, o1.stdout, o8.stdout);
+      let (_, errsK, _) = parseErrorsJson("p74_k_" + lbl, o1.stdout);
+      assertEqInt("p74_k_len_" + lbl, 2, listLenStr(errsK));
+      for e in errsK {
+        assertNotContains("p74_k_no_tryfrom_" + lbl, e, "TryFrom");
+        assertNotContains("p74_k_no_script_ret_" + lbl, e, "$gs$script_ret_res")
+      }
+    };
+
+    // (l) Round 2 P2-6: Match tuple exhaustiveness only skips poisoned columns
+    let pePath = pathJoin(tmp, "poison_exhaustive.sdr");
+    writeFileOrFail(
+      pePath,
+      "data Color { Red, Blue }\n"
+      + "def bad(x) = if (x > 0) 0 else \"bad\"\n"
+      + "def missing(c: Color): Int = match (bad(0), c) { (_, Red) -> 1 }\n"
+      + "def main(): Int = 0\n"
+    );
+    let rPe = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pePath], Some(tmp), "1");
+    assertTrue("p74_l_rc", rPe.rc != 0, "expected failure");
+    let (_, errsL, _) = parseErrorsJson("p74_l", rPe.stdout);
+    assertEqInt("p74_l_len", 2, listLenStr(errsL));
+    let hasBlueL = cell false;
+    for e in errsL {
+      if (strContains(e, "Non-exhaustive pattern match") && strContains(e, "Blue")) hasBlueL <- true
+    };
+    assertTrue("p74_l_blue", @hasBlueL, "expected non-exhaustive Blue error");
+
+    // (m) Round 2 P2-5: diagLastError points to first error in LSP multi-error mode
+    let lspDir = pathJoin(tmp, "lsp_first_err");
+    let _ = mkdirAll(lspDir);
+    let lspFile = pathJoin(lspDir, "test.sdr");
+    let lspContent = "def broken(x: Int): Int = \"bad\"\ndef other(): Bool = 1\ndef main(): Int = 0\n" + padDefs(72);
+    writeFileOrFail(lspFile, lspContent);
+    let lspUri = fileUriOf(lspFile);
+    let lspRootUri = fileUriOf(lspDir);
+    for j in ["1", "4"] {
+      withLspSessionEnv(sidra, lspDir, homeDir, cacheDir, j, sess -> {
+        lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + jsonEscape(lspRootUri) + "\",\"capabilities\":{}}}");
+        let _ = lspReadFrame(sess.pout);
+        lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        lspSend(
+          sess,
+          "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\""
+          + jsonEscape(lspUri) + "\",\"languageId\":\"sidra\",\"version\":1,\"text\":\"" + jsonEscape(lspContent) + "\"}}}"
+        );
+        let noti = lspWaitNotification(sess, "textDocument/publishDiagnostics");
+        let diags = match jsonObjGet(noti, "params") {
+          Some(p) -> match jsonObjGet(p, "diagnostics") { Some(VArr(xs)) -> xs, _ -> Nil },
+          None -> Nil,
+        };
+        match diags {
+          Cons(d0, _) -> {
+            let line0 = match jsonObjGet(d0, "range") {
+              Some(rg) -> match jsonObjGet(rg, "start") {
+                Some(st) -> match jsonObjGet(st, "line") { Some(VInt(n)) -> n, _ -> -1 },
+                None -> -1,
+              },
+              None -> -1,
+            };
+            let msg0 = match jsonObjGet(d0, "message") { Some(VStr(s)) -> s, _ -> "" };
+            assertEqInt("p74_m_line0_j" + j, 0, line0);
+            assertContains("p74_m_msg_j" + j, msg0, "\"bad\"")
+          },
+          Nil -> failTest("p74_m: expected >=1 diagnostic for jobs=" + j),
+        }
+      })
+    };
+
+    // (n) Round 3 P1: Closed concept/instance with col-0 method def avoids brace cascade
+    let ccPath = pathJoin(tmp, "concept_closed_col0.sdr");
+    let icPath = pathJoin(tmp, "instance_closed_col0.sdr");
+    let ctmPath = pathJoin(tmp, "concept_true_multi.sdr");
+    writeFileOrFail(ccPath, "concept C a {\ndef bad(: a): Int\ndef good(x: a): Int\n}\ndef main(): Int = 0\n");
+    writeFileOrFail(icPath, "concept C a { def good(x: a): Int }\ninstance C Int {\ndef broken(: Int): Int = 9\ndef good(x: Int): Int = x\n}\ndef main(): Int = 0\n");
+    writeFileOrFail(ctmPath, "concept C a {\ndef bad(: a): Int\ndef good(x: a): Int\n}\ndef second(: Int): Int = 0\ndef main(): Int = 0\n");
+    for (lbl, pth, expN) in [("concept_closed_col0", ccPath, 1), ("instance_closed_col0", icPath, 1), ("concept_true_multi", ctmPath, 2)] {
+      let rC = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", pth], Some(tmp), "1");
+      assertTrue("p74_n_rc_" + lbl, rC.rc != 0, lbl);
+      let (_, errsN, _) = parseErrorsJson("p74_n_" + lbl, rC.stdout);
+      assertEqInt("p74_n_len_" + lbl, expN, listLenStr(errsN));
+      for e in errsN { assertNotContains("p74_n_no_brace_" + lbl, e, "found '}'") }
+    };
+
+    // (o) Round 3 P2-2: Nested tuple exhaustiveness recurses past poisoned elements
+    let ntPath = pathJoin(tmp, "nested_poison_tuple.sdr");
+    writeFileOrFail(
+      ntPath,
+      "data Color { Red, Blue }\n"
+      + "def bad(x) = if (x > 0) 0 else \"bad\"\n"
+      + "def missing(c: Color): Int = match ((bad(0), c), bad(0)) { ((_, Red), _) -> 1 }\n"
+      + "def main(): Int = 0\n"
+    );
+    let rNt = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json", ntPath], Some(tmp), "1");
+    assertTrue("p74_o_rc", rNt.rc != 0, "expected failure");
+    let (_, errsO, _) = parseErrorsJson("p74_o", rNt.stdout);
+    assertEqInt("p74_o_len", 2, listLenStr(errsO));
+    let hasBlueO = cell false;
+    for e in errsO {
+      if (strContains(e, "Non-exhaustive pattern match") && strContains(e, "Blue")) hasBlueO <- true
+    };
+    assertTrue("p74_o_blue", @hasBlueO, "expected non-exhaustive Blue error");
+
+    // (p) Round 3 P2-1: Unmapped first error clears stale diagLastError from later errors
+    if (!isWinHost()) {
+      let mrDir = pathJoin(tmp, "mixed_record_no_span");
+      let _ = mkdirAll(pathJoin(mrDir, "src"));
+      writeFileOrFail(pathJoin(mrDir, "sidra.toml"), "name = \"mr\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      let aFile = pathJoin(mrDir, "src/a.sdr");
+      let bFile = pathJoin(mrDir, "src/b.sdr");
+      let mFile = pathJoin(mrDir, "src/main.sdr");
+      let mContent = "use a.x\nuse b.y\ndef main(): Int = x() + y()\n";
+      writeFileOrFail(aFile, "pub def x(): Int = 1\n");
+      writeFileOrFail(bFile, "pub def y(: Int): Int = 2\n");
+      writeFileOrFail(mFile, mContent);
+      let pRes: Result Void String = match {
+        match chmod(aFile, 0) { Ok(()) -> (), Err(e) -> failTest("chmod 0 failed: " + e) };
+        let aUnreadable = match sys.fs.readFile(aFile) { Ok(_) -> false, Err(_) -> true };
+        if (aUnreadable) {
+          let mUri = fileUriOf(mFile);
+          let mrRootUri = fileUriOf(mrDir);
+          for j in ["1", "4"] {
+            let rCli = runSidraEnv(sidra, homeDir, cacheDir, ["check", "--no-cache", "--json"], Some(mrDir), j);
+            assertTrue("p74_p_cli_rc_j" + j, rCli.rc != 0, "expected failure");
+            let (_, errsP, _) = parseErrorsJson("p74_p_" + j, rCli.stdout);
+            match errsP {
+              Cons(e0, Cons(e1, Nil)) -> {
+                assertContains("p74_p_open_" + j, e0, "failed to open");
+                assertContains("p74_p_b_" + j, e1, "b.sdr")
+              },
+              _ -> failTest("p74_p: expected 2 errors for jobs=" + j),
+            };
+            withLspSessionEnv(sidra, mrDir, homeDir, cacheDir, j, sess -> {
+              lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + jsonEscape(mrRootUri) + "\",\"capabilities\":{}}}");
+              let _ = lspReadFrame(sess.pout);
+              lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+              lspSend(
+                sess,
+                "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\""
+                + jsonEscape(mUri) + "\",\"languageId\":\"sidra\",\"version\":1,\"text\":\"" + jsonEscape(mContent) + "\"}}}"
+              );
+              let noti = lspWaitNotification(sess, "textDocument/publishDiagnostics");
+              let diags = match jsonObjGet(noti, "params") {
+                Some(p) -> match jsonObjGet(p, "diagnostics") { Some(VArr(xs)) -> xs, _ -> Nil },
+                None -> Nil,
+              };
+              match diags {
+                Cons(d0, Nil) -> {
+                  let startLine = match jsonObjGet(d0, "range") {
+                    Some(rg) -> match jsonObjGet(rg, "start") {
+                      Some(st) -> match jsonObjGet(st, "line") { Some(VInt(n)) -> n, _ -> -1 },
+                      None -> -1,
+                    },
+                    None -> -1,
+                  };
+                  let startChar = match jsonObjGet(d0, "range") {
+                    Some(rg) -> match jsonObjGet(rg, "start") {
+                      Some(st) -> match jsonObjGet(st, "character") { Some(VInt(n)) -> n, _ -> -1 },
+                      None -> -1,
+                    },
+                    None -> -1,
+                  };
+                  let msg0 = match jsonObjGet(d0, "message") { Some(VStr(s)) -> s, _ -> "" };
+                  assertEqInt("p74_p_line_j" + j, 0, startLine);
+                  assertEqInt("p74_p_char_j" + j, 0, startChar);
+                  assertContains("p74_p_msg_j" + j, msg0, "failed to open")
+                },
+                _ -> failTest("p74_p: expected exactly 1 diagnostic for jobs=" + j),
+              }
+            })
+          }
+        }
+      } {
+        v -> Ok(v),
+        effect TestFail.fail(msg) -> Err(msg),
+      };
+      let _ = chmod(aFile, 0o644);
+      match pRes {
+        Ok(()) -> (),
+        Err(msg) -> failTest(msg),
+      }
+    }
+  })
+}

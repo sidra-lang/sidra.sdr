@@ -1,0 +1,826 @@
+// Migrated from tests/p7_6_llvm_abi_cfg.sh (Wave 5E).
+// LLVM internal ABI slimming (fastcc / dead %fvs), CFG simplification (2-variant br i1 / select),
+// stack pointer cell bare alloca, redundant post-call safepoint pruning, multi-CGU declare/define
+// parity, extLink $cls collision avoidance, hosted & freestanding C ABI callback trampolines.
+// Note: Original .sh passed SIDRA_BIN/SIDRA_RUNTIME/EXE_EXT/PYTHON; resolved via harness helpers.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listRev, listAppend}
+use std.str.{strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, strJoin, parseInt}
+use std.path.{pathJoin, isWinHost}
+use sys.fs.{mkdirAll, readDir, chmod}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir, writeFileOrFail,
+  readFileOrFail, runCmd, runOkStdout, verifyLlvmIrOrFail, linkLlvmIr,
+  requireLlvmFnNamed, fnHeaderLine, fnBodyAfterHeader, extractIrCallTarget, findSubstr,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def isWordChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def isUpperByte(b: Int): Bool = b >= 65 && b <= 90
+
+def isAlphaNumByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def listLenPairs(xs: List (String, String)): Int = match xs {
+  Nil -> 0,
+  Cons(_, rest) -> 1 + listLenPairs(rest),
+}
+
+def lastFourPairs(xs: List (String, String)): List (String, String) = {
+  let n = listLenPairs(xs);
+  let skip = if (n > 4) n - 4 else 0;
+  let cur = cell xs;
+  for (i = 0) {
+    if (i < skip) {
+      match @cur {
+        Cons(_, r) -> cur <- r,
+        Nil -> (),
+      };
+      continue(i + 1)
+    }
+  };
+  @cur
+}
+
+def parseOrdinalSampleCall(line: String): Option (String, String) = {
+  let n = strLen(line);
+  if (n < 10 || strByteAt(line, 0) != 37) None
+  else {
+    let regEnd = for (i = 1) {
+      if (i < n && isWordChar(strByteAt(line, i))) continue(i + 1) else i
+    };
+    if (regEnd <= 1) None
+    else {
+      let mid = "=call i64 @sample(i64 ";
+      if (regEnd + strLen(mid) >= n) None
+      else if (strSlice(line, regEnd, regEnd + strLen(mid)) != mid) None
+      else {
+        let numStart = regEnd + strLen(mid);
+        let numEnd = for (j = numStart) {
+          if (j < n && isDigitByte(strByteAt(line, j))) continue(j + 1) else j
+        };
+        if (numEnd > numStart && numEnd < n && strByteAt(line, numEnd) == 41) {
+          Some((strSlice(line, 0, regEnd), strSlice(line, numStart, numEnd)))
+        } else None
+      }
+    }
+  }
+}
+
+def hasCompactRegDef(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let n = strLen(raw);
+      if (n >= 5 && strByteAt(raw, 0) == 37 && isUpperByte(strByteAt(raw, 1))) {
+        let eqIdx = for (i = 2) {
+          if (i < n && isAlphaNumByte(strByteAt(raw, i))) continue(i + 1) else i
+        };
+        if (eqIdx > 2 && eqIdx + 1 < n && strByteAt(raw, eqIdx) == 61 && isWordChar(strByteAt(raw, eqIdx + 1))) {
+          found <- true
+        }
+      }
+    }
+  };
+  @found
+}
+
+def hasCompactBlockLabel(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let n = strLen(raw);
+      if (n >= 4 && strByteAt(raw, 0) == 95 && isUpperByte(strByteAt(raw, 1)) && strByteAt(raw, n - 1) == 58) {
+        let ok = for (i = 2) {
+          if (i >= n - 1) true
+          else if (isAlphaNumByte(strByteAt(raw, i))) continue(i + 1)
+          else false
+        };
+        if (ok && n - 1 > 2) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def hasReadableDbgAssign(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(raw, "  %r")) {
+      let n = strLen(raw);
+      let dEnd = for (i = 4) {
+        if (i < n && isDigitByte(strByteAt(raw, i))) continue(i + 1) else i
+      };
+      if (dEnd > 4 && strStartsWith(strSlice(raw, dEnd, n), " = ") && strContains(raw, "!dbg ")) {
+        found <- true
+      }
+    }
+  };
+  @found
+}
+
+def hasIfThenBlockLabel(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && strStartsWith(raw, "if.then.") && strEndsWith(raw, ":")) {
+      let mid = strSlice(raw, 8, strLen(raw) - 1);
+      if (strLen(mid) > 0) {
+        let ok = for (i = 0) {
+          if (i >= strLen(mid)) true
+          else if (isDigitByte(strByteAt(mid, i))) continue(i + 1)
+          else false
+        };
+        if (ok) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def hasInlinedHelperCall(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found && !strStartsWith(strTrim(raw), ";")) {
+      match extractIrCallTarget(raw) {
+        Some(t) -> {
+          if (t == ".poll" || t == ".wb" || t == ".wbs") found <- true
+          else if (strStartsWith(t, ".f") && strLen(t) >= 3 && isUpperByte(strByteAt(t, 2))) found <- true
+        },
+        None -> (),
+      }
+    }
+  };
+  @found
+}
+
+def isClsThunkTailCallingFastcc(sym: String, block: String): Bool = {
+  if (!strEndsWith(sym, "$cls")) false
+  else {
+    let lines = strSplitChar(stripCrBytes(block), '\n');
+    match lines {
+      Cons(h, Cons(l1, Cons(l2, Cons(l3, Cons(l4, _))))) -> {
+        let hOk = strStartsWith(h, "define internal i64 @\"")
+          && strEndsWith(h, "$cls\"(i64 %arg0, ptr readnone %fvs) nounwind {");
+        let l1Ok = l1 == "entry:";
+        let l2t = strTrim(l2);
+        let eqIdx = findSubstr(l2t, "=");
+        let l2Ok = if (eqIdx <= 1 || strByteAt(l2t, 0) != 37) false
+        else {
+          let reg = strTrim(strSlice(l2t, 0, eqIdx));
+          let rhs = strTrim(strSlice(l2t, eqIdx + 1, strLen(l2t)));
+          let retOk = strTrim(l3) == "ret i64 " + reg;
+          let closeOk = l4 == "}";
+          retOk && closeOk && strStartsWith(rhs, "tail call fastcc i64 @")
+        };
+        hOk && l1Ok && l2Ok
+      },
+      _ -> false,
+    }
+  }
+}
+
+def hasFastccCbMulCall(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBodyAfterHeader(fnBlock)), '\n') {
+    if (!@found) {
+      match extractIrCallTarget(raw) {
+        Some(t) if (t == "__sdr_fn_cbMul") -> {
+          if (strContains(raw, "call fastcc i32 @__sdr_fn_cbMul(i32") && strContains(raw, "%carg0)")) {
+            found <- true
+          }
+        },
+        _ -> (),
+      }
+    }
+  };
+  @found
+}
+
+def hasSelectI32Line(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found && strContains(raw, "select i1 %") && strContains(raw, ", i32 ")) {
+      found <- true
+    }
+  };
+  @found
+}
+
+def hasStorePtrNull(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found) {
+      let l = strTrim(raw);
+      let pfx = "store ptr null,";
+      if (strStartsWith(l, pfx)) {
+        let rest = strTrim(strSlice(l, strLen(pfx), strLen(l)));
+        if (strStartsWith(rest, "ptr") && strContains(rest, "%")) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def hasLoopBackEdgeLabel(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found) {
+      let l = strTrim(raw);
+      if (strStartsWith(l, "br label")) {
+        let rest = strTrim(strSlice(l, 8, strLen(l)));
+        if (strStartsWith(rest, "%while.cond.") || strStartsWith(rest, "%joinrec.")) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def ordinalSource(): String = {
+  let b = bytesNew();
+  let pushS = (s: String) -> {
+    let n = strLen(s);
+    for (i = 0) { if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) } }
+  };
+  pushS("extern \"sample\" def sample(i: Int): Int\ndef main(): Void = {\n");
+  for (i = 0) {
+    if (i < 1640) {
+      pushS("    let _ = sample(" + toStr(i) + ");\n");
+      continue(i + 1)
+    }
+  };
+  pushS("    ()\n}\n");
+  bytesToString(b)
+}
+
+def p76CoreSource(): String =
+  "use std.str.intToStr\n"
+  + "use std.conc.{spawn, await}\n"
+  + "use sys.env.argCount\n"
+  + "use sys.ffi.{toInt, fnPtrTyped, fnPtrRaw}\n\n"
+  + "data BoxedSum {\n"
+  + "    BsLeaf(Int, Int),\n"
+  + "    BsPair(Int, String),\n"
+  + "    BsBig(Int, Int, Int, Int),\n"
+  + "}\n\n"
+  + "def directAdd(x: Int, y: Int): Int = (x * 3) + (y ^ 7)\n"
+  + "def alsoClosureFn(x: Int): Int = (x * 5) + 11\n"
+  + "def altClosureFn(x: Int): Int = (x * 7) + 3\n\n"
+  + "def sumSatTree(step: Int, bias: Int, k0: Int, k1: Int, k2: Int, k3: Int, n: Int): Int =\n"
+  + "    if (n <= 0) bias + k0 + k1 + k2 + k3\n"
+  + "    else sumSatTree(step, bias, k0, k1, k2, k3, n - 1) + sumSatTree(step, bias, k0, k1, k2, k3, n - 2) + step\n\n"
+  + "def cbMul(a: Int32): Int32 = a * 3i32\n"
+  + "extern \"abs\" def cAbs(x: Int32): Int32\n"
+  + "pub extern \"p76_pub_entry\" def pubEntry(x: Int): Int = directAdd(x, 4)\n"
+  + "def applyTwiceCls(f: Int -> Int, x: Int): Int = f(f(x))\n"
+  + "def matchOptPure(o: Option String): Int = match o { Some(_) -> 11, None -> 3 }\n"
+  + "def optHeadOr(xs: List Int): Int = match xs { Cons(h, _) -> h, Nil -> -1 }\n"
+  + "def matchNicheBoxed(o: Option BoxedSum): Int = match o {\n"
+  + "    Some(BsLeaf(a, b)) -> a + b,\n"
+  + "    Some(BsPair(a, _)) -> a * 2,\n"
+  + "    Some(BsBig(a, _, _, _)) -> a,\n"
+  + "    None -> 9,\n"
+  + "}\n"
+  + "def guardedListMatch(xs: List Int, flag: Bool): Int = match xs {\n"
+  + "    Cons(h, _) if (flag && h > 10) -> h + 100,\n"
+  + "    Cons(h, _) -> h,\n"
+  + "    _ -> -5,\n"
+  + "}\n"
+  + "def nestedListHead(xs: List (Option Int)): Int = match xs {\n"
+  + "    Cons(Some(h), _) -> h,\n"
+  + "    Cons(None, _) -> 0,\n"
+  + "    Nil -> -1,\n"
+  + "}\n"
+  + "def trmcBump(xs: List Int, d: Int): List Int = match xs {\n"
+  + "    Nil -> Nil,\n"
+  + "    Cons(h, t) -> Cons(h + d, trmcBump(t, d)),\n"
+  + "}\n"
+  + "def pureIf(b: Bool, a: Int, c: Int): Int = if (b) a else c\n\n"
+  + "def localPtrCellStress(n: Int): Int = {\n"
+  + "    let cur = cell Nil;\n"
+  + "    let best: Cell (Option String) = cell None;\n"
+  + "    let early = cell 0;\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            cur <- Cons(k, @cur);\n"
+  + "            if (k == 42) { best <- Some(\"hit-\" + intToStr(k)); early <- 1 };\n"
+  + "            if (k % 17 == 0) { let _ = Cons(k * 2, Nil); () };\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    let lenSum = cell 0;\n"
+  + "    for () {\n"
+  + "        if (match @cur { Nil -> false, _ -> true }) {\n"
+  + "            match @cur {\n"
+  + "                Cons(h, t) -> { lenSum <- @lenSum + h; cur <- t },\n"
+  + "                Nil -> (),\n"
+  + "            };\n"
+  + "            continue()\n"
+  + "        }\n"
+  + "    };\n"
+  + "    let bonus = match @best { Some(s) -> strLen(s), None -> 0 };\n"
+  + "    @lenSum + bonus + @early\n"
+  + "}\n\n"
+  + "def earlyRetPtrCell(flag: Bool, n: Int): Int = {\n"
+  + "    let c: Cell (List Int) = cell [1, 2, 3];\n"
+  + "    if (flag) optHeadOr(@c) + 10\n"
+  + "    else { c <- Cons(n, @c); optHeadOr(@c) }\n"
+  + "}\n\n"
+  + "def recPtrCell(depth: Int): Int = {\n"
+  + "    let acc: Cell (List Int) = cell [depth];\n"
+  + "    if (depth <= 0) optHeadOr(@acc)\n"
+  + "    else { acc <- Cons(depth * 2, @acc); optHeadOr(@acc) + recPtrCell(depth - 1) }\n"
+  + "}\n\n"
+  + "def leafWork(x: Int): Int = {\n"
+  + "    let a = (x ^ 17) + 3;\n"
+  + "    let b = (a * 5) - (x & 7);\n"
+  + "    let c = (b ^ a) + (x >> 1);\n"
+  + "    let d = (c * 3) + (b & 15);\n"
+  + "    let e = (d ^ c) - (a & 31);\n"
+  + "    let f = (e + d) ^ (c * 2);\n"
+  + "    let g = (f - e) + (b ^ 9);\n"
+  + "    let h = (g ^ f) + (d - c);\n"
+  + "    let i = (h + g) ^ (e + 11);\n"
+  + "    (i - h) + (f & 63)\n"
+  + "}\n\n"
+  + "def shortElided(x: Int): Int = {\n"
+  + "    let a = leafWork(x); let b = leafWork(a + 1); let c = leafWork(b + 2); let d = leafWork(c + 3);\n"
+  + "    let e = leafWork(d + 4); let f = leafWork(e + 5); let g = leafWork(f + 6); let h = leafWork(g + 7);\n"
+  + "    a + b + c + h\n"
+  + "}\n\n"
+  + "def prunedWhileLoop(a: Int): Int = {\n"
+  + "    let s = for (s = a, i = 0) {\n"
+  + "        if (i < 3) { let s = s + leafWork(i); continue(s, i + 1) } else s\n"
+  + "    };\n"
+  + "    s\n"
+  + "}\n\n"
+  + "def callerWithPrunedPostCall(n: Int, mode: Int, f: Int -> Int): Int =\n"
+  + "    if (n <= 0) 0\n"
+  + "    else if (mode == 0) { let a = callerWithPrunedPostCall(n - 1, 0, f); let b = shortElided(a); f(b) }\n"
+  + "    else if (mode == 2) callerWithPrunedPostCall(n - 1, 2, f) + 7\n"
+  + "    else { let a = callerWithPrunedPostCall(n - 1, 1, f); prunedWhileLoop(a) + 1 }\n\n"
+  + "def gLoopCnt: Cell Int = cell 0\n"
+  + "def sccLoopCallee(n: Int): Int = if (n <= 0) 0 else sccLoopCaller(n - 1, x -> x + 1)\n"
+  + "def sccLoopCaller(n: Int, f: Int -> Int): Int =\n"
+  + "    if (n <= 0) f(1)\n"
+  + "    else {\n"
+  + "        gLoopCnt <- 2;\n"
+  + "        for () { if (@gLoopCnt > 0) { gLoopCnt <- @gLoopCnt - 1; let _ = sccLoopCallee(0); continue() } };\n"
+  + "        0\n"
+  + "    }\n\n"
+  + "def boundedUnwindWithShort(n: Int): Int =\n"
+  + "    if (n <= 0) 0 else { let r = boundedUnwindWithShort(n - 1); shortElided(r) }\n\n"
+  + "def boundedLoopCond(n: Int, st: Bool): Int =\n"
+  + "    if (n <= 0) 0\n"
+  + "    else if (st) boundedLoopCond(0, true)\n"
+  + "    else for (i = 0, acc = 0) {\n"
+  + "        if (i < 1 && boundedLoopCond(n - 1, false) >= 0) continue(i + 1, acc + shortElided(n))\n"
+  + "        else acc\n"
+  + "    }\n\n"
+  + "def main(): Void = {\n"
+  + "    let d0 = directAdd(5, 3);\n"
+  + "    let d1 = alsoClosureFn(4);\n"
+  + "    let dynFn: Cell (Int -> Int) = cell (if (argCount() > 100) altClosureFn else alsoClosureFn);\n"
+  + "    let c0 = applyTwiceCls(@dynFn, 2);\n"
+  + "    let b0 = argCount();\n"
+  + "    let s0 = sumSatTree(2 + b0, 1 + b0, b0 + 1, b0 + 2, b0 + 3, b0 + 4, 4);\n"
+  + "    let abs0 = i32ToInt(cAbs(-17i32));\n"
+  + "    let opt0 = matchOptPure(Some(\"abc\")) + matchOptPure(None);\n"
+  + "    let lst0 = optHeadOr([7, 8, 9]) + optHeadOr(Nil);\n"
+  + "    let niche0 = matchNicheBoxed(Some(BsLeaf(4, 5))) + matchNicheBoxed(Some(BsPair(6, \"x\"))) + matchNicheBoxed(None);\n"
+  + "    let grd0 = guardedListMatch([15, 2], true) + guardedListMatch([4], false) + guardedListMatch(Nil, true);\n"
+  + "    let part0 = nestedListHead([Some(33)]);\n"
+  + "    let trmc0 = optHeadOr(trmcBump([10, 20, 30], 5));\n"
+  + "    let pif0 = pureIf(true, 12, 99) + pureIf(false, 12, 99);\n"
+  + "    let cell0 = localPtrCellStress(120);\n"
+  + "    let cell1 = earlyRetPtrCell(true, 9) + earlyRetPtrCell(false, 9);\n"
+  + "    let cell2 = recPtrCell(5);\n"
+  + "    let t1 = spawn(() -> localPtrCellStress(80) + alsoClosureFn(3));\n"
+  + "    let t2 = spawn(() -> boundedUnwindWithShort(4) + localPtrCellStress(60));\n"
+  + "    let cppRes = callerWithPrunedPostCall(3, 1, @dynFn) + callerWithPrunedPostCall(2, 0, @dynFn) + callerWithPrunedPostCall(3, 2, @dynFn) + sccLoopCaller(1, @dynFn);\n"
+  + "    let arr = parTabulate(4, i -> alsoClosureFn(i) + localPtrCellStress(15));\n"
+  + "    let sumConc = await(t1) + await(t2) + cppRes + immArrayGet(arr, 0) + immArrayGet(arr, 1) + immArrayGet(arr, 2) + immArrayGet(arr, 3);\n"
+  + "    let blc = boundedLoopCond(2, false);\n"
+  + "    let cbPtr = fnPtrTyped(cbMul);\n"
+  + "    let cbOk = if (toInt(fnPtrRaw(cbPtr)) != 0) 1 else 0;\n"
+  + "    printLn(\n"
+  + "        intToStr(d0) + \"|\" + intToStr(d1) + \"|\" + intToStr(c0) + \"|\"\n"
+  + "        + intToStr(s0) + \"|\" + intToStr(abs0) + \"|\"\n"
+  + "        + intToStr(opt0) + \"|\" + intToStr(lst0) + \"|\" + intToStr(niche0) + \"|\"\n"
+  + "        + intToStr(grd0) + \"|\" + intToStr(part0) + \"|\" + intToStr(trmc0) + \"|\" + intToStr(pif0) + \"|\"\n"
+  + "        + intToStr(cell0) + \"|\" + intToStr(cell1) + \"|\" + intToStr(cell2) + \"|\"\n"
+  + "        + intToStr(sumConc) + \"|\" + intToStr(blc) + \"|\" + intToStr(cbOk)\n"
+  + "    )\n"
+  + "}\n"
+
+def test_p7_6_llvm_abi_cfg(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("p7_6_tests", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let env = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)]);
+
+    // 0. Ordinal SSA register naming (>1636 definitions)
+    let ordSrc = pathJoin(tmp, "ordinal.sdr");
+    let ordLl = pathJoin(tmp, "ordinal.ll");
+    writeFileOrFail(ordSrc, ordinalSource());
+    let _ = runOkStdout("ord_ll", sidra, ["--no-project", "-O0", "-e", ordSrc, "-o", ordLl], None, env);
+    verifyLlvmIrOrFail(ordLl);
+    let ordIr = readFileOrFail(ordLl);
+    let callsRev = cell Nil;
+    let seenRegs = cell Nil;
+    let dupReg = cell false;
+    for raw in strSplitChar(stripCrBytes(ordIr), '\n') {
+      match parseOrdinalSampleCall(raw) {
+        Some((reg, num)) -> {
+          if (strInList(@seenRegs, reg)) dupReg <- true;
+          seenRegs <- Cons(reg, @seenRegs);
+          callsRev <- Cons((reg, num), @callsRev)
+        },
+        None -> (),
+      }
+    };
+    let calls = listRev(@callsRev);
+    assertEqInt("ord_call_count", 1640, listLenPairs(calls));
+    assertTrue("ord_unique_regs", !@dupReg, "duplicate ordinal SSA register found");
+    let tail4 = lastFourPairs(calls);
+    assertTrue(
+      "ord_last_4",
+      match tail4 {
+        Cons(("%Y9", "1636"), Cons(("%Z9", "1637"), Cons(("%AAA", "1638"), Cons(("%BAA", "1639"), Nil)))) -> true,
+        _ -> false,
+      },
+      "unexpected last 4 ordinal registers"
+    );
+
+    // 1. Core P7.6 Single-CGU IR + Runtime + GC Stress + Debug
+    let coreSrc = pathJoin(tmp, "p76_core.sdr");
+    let coreLl = pathJoin(tmp, "p76_core.ll");
+    let coreDbgLl = pathJoin(tmp, "p76_core_dbg.ll");
+    let coreBin = exePath(tmp, "p76_core");
+    let coreDbgBin = exePath(tmp, "p76_core_dbg");
+    writeFileOrFail(coreSrc, p76CoreSource());
+
+    let _ = runOkStdout("core_ll", sidra, ["-c", "-e", "-o", coreLl, coreSrc], None, env);
+    verifyLlvmIrOrFail(coreLl);
+    let _ = runOkStdout("core_dbg_ll", sidra, ["-g", "-e", "-o", coreDbgLl, coreSrc], None, env);
+    verifyLlvmIrOrFail(coreDbgLl);
+
+    match findTool("opt") {
+      Some(optBin) -> {
+        let inlLl = pathJoin(tmp, "inlined.ll");
+        let _ = runOkStdout("opt_inline", optBin, ["-S", "-passes=always-inline,verify", coreLl, "-o", inlLl], None, env);
+        let inlIr = readFileOrFail(inlLl);
+        assertTrue("inline_no_helpers", !hasInlinedHelperCall(inlIr), "helper survived always-inline");
+        assertNotContains("inline_no_stw", inlIr, "@__sdr_gc_stw_requested");
+        assertNotContains("inline_no_sp_slow", inlIr, "@gc_safepoint_slow")
+      },
+      None -> (),
+    };
+
+    let ir = readFileOrFail(coreLl);
+    let dbg = readFileOrFail(coreDbgLl);
+    assertTrue("compact_reg", hasCompactRegDef(ir), "missing compact multi-character register");
+    assertTrue("compact_blk", hasCompactBlockLabel(ir), "missing compact multi-character block");
+    assertTrue("dbg_assign", hasReadableDbgAssign(dbg), "missing readable debug assignment");
+    assertTrue("dbg_blk", hasIfThenBlockLabel(dbg), "missing readable debug block");
+
+    let directAdd = requireLlvmFnNamed(ir, "directAdd");
+    let dh = fnHeaderLine(directAdd);
+    assertTrue("directAdd_fastcc", strStartsWith(dh, "define internal fastcc ") && !strContains(dh, "%fvs"), dh);
+    assertNotContains("no_directAdd_cls", ir, "directAdd$cls");
+
+    let alsoCls = requireLlvmFnNamed(ir, "alsoClosureFn");
+    let ah = fnHeaderLine(alsoCls);
+    assertTrue("alsoClosureFn_fastcc", strStartsWith(ah, "define internal fastcc ") && !strContains(ah, "%fvs"), ah);
+
+    let allCoreFns = extractLlvmFnBlocks(ir);
+    let foundClsThunk = cell false;
+    for (sym, blk) in allCoreFns {
+      if (!@foundClsThunk && isClsThunkTailCallingFastcc(sym, blk)) foundClsThunk <- true
+    };
+    assertTrue("cls_thunk_tail_fastcc", @foundClsThunk, "expected on-demand $cls thunk tail-calling fastcc in IR");
+
+    let cb = requireLlvmFnNamed(ir, "__sdr_cb_cbMul");
+    assertTrue("cb_trampoline_fastcc", hasFastccCbMulCall(cb), "C callback trampoline must call fastcc @__sdr_fn_cbMul:\n" + cb);
+
+    let wh = fnHeaderLine(requireLlvmFnNamed(ir, "sumSatTree"));
+    assertTrue("sumSatTree_fastcc", strContains(wh, "fastcc ") && !strContains(wh, "%fvs"), wh);
+
+    let eh = fnHeaderLine(requireLlvmFnNamed(ir, "pubEntry"));
+    let ehWrap = fnHeaderLine(requireLlvmFnNamed(ir, "p76_pub_entry"));
+    assertTrue("pubEntry_ccc_fvs", !strContains(eh, "fastcc") && strContains(eh, "%fvs)"), eh);
+    assertTrue("p76_pub_entry_ccc", !strContains(ehWrap, "fastcc"), ehWrap);
+
+    for nm in ["matchOptPure", "optHeadOr", "trmcBump"] {
+      let b = requireLlvmFnNamed(ir, nm);
+      assertNotContains(nm + "_no_switch", b, "switch i32 ");
+      assertContains(nm + "_icmp_ptr", b, "icmp eq ptr ")
+    };
+
+    let mn = requireLlvmFnNamed(ir, "matchNicheBoxed");
+    assertContains("niche_icmp", mn, "icmp eq ptr %arg0, inttoptr (i64 1 to ptr)");
+    assertContains("niche_br_i1", mn, "br i1 ");
+    assertTrue("niche_no_select_i32", !hasSelectI32Line(mn), "matchNicheBoxed must NOT select i32 tag for niche:\n" + mn);
+
+    let mop = requireLlvmFnNamed(ir, "matchOptPure");
+    assertContains("mop_select", mop, "select i1 ");
+    assertNotContains("mop_no_br", mop, "br i1 ");
+
+    let pif = requireLlvmFnNamed(ir, "pureIf");
+    assertContains("pif_select", pif, "select i1 ");
+    assertNotContains("pif_no_br", pif, "br i1 ");
+
+    let lpc = requireLlvmFnNamed(ir, "localPtrCellStress");
+    assertNotContains("lpc_no_boxed_alloca", lpc, "alloca { i64, ptr }");
+    assertContains("lpc_bare_alloca", lpc, "alloca ptr, align 8");
+    assertTrue("lpc_zero_init", hasStorePtrNull(lpc), "localPtrCellStress must zero-init bare alloca ptr:\n" + lpc);
+    assertNotContains("lpc_no_gc_wb", lpc, "@gc_write_barrier");
+    assertNotContains("lpc_no_dot_wb", lpc, "@.wb");
+
+    for fnNm in ["callerWithPrunedPostCall", "sccLoopCaller", "boundedLoopCond"] {
+      let fb = requireLlvmFnNamed(ir, fnNm);
+      assertNotContains(fnNm + "_no_poll", fb, "@.poll(");
+      assertNotContains(fnNm + "_no_sp_slow", fb, "@gc_safepoint_slow(")
+    };
+    let slc = requireLlvmFnNamed(ir, "sccLoopCaller");
+    assertTrue("sccLoopCaller_backedge", hasLoopBackEdgeLabel(slc), "expected loop back-edge in sccLoopCaller:\n" + slc);
+
+    let _ = runOkStdout("core_build", sidra, ["-O2", "--runtime", rt, "-o", coreBin, coreSrc], None, env);
+    linkLlvmIr(["-g", "-O0"], coreDbgLl, coreDbgBin);
+    let p76Out = runOkStdout("core_run", coreBin, Nil, None, env);
+    let dbgOut = runOkStdout("core_dbg_run", coreDbgBin, Nil, None, env);
+    assertEqCmdSubst("p76_core_dbg_parity", p76Out, dbgOut);
+    let stressEnv = OverrideEnv([
+      ("SIDRA_CACHE_DIR", cacheDir),
+      ("SIDRA_GC_STRESS", "1"),
+      ("SIDRA_GC_POISON", "1"),
+      ("SIDRA_GC_VERIFY_WB", "1"),
+    ]);
+    let stressOut = runOkStdout("core_stress_run", coreBin, Nil, None, stressEnv);
+    assertEqCmdSubst("p76_core_gc_stress", p76Out, stressOut);
+
+    // 2. Multi-CGU Cross-Module Declare/Define Parity & opt -passes=verify
+    let mcDir = pathJoin(tmp, "p76_mcgu");
+    let mcSrc = pathJoin(mcDir, "src");
+    let mcCache = pathJoin(mcDir, "cache");
+    let _ = mkdirAll(mcSrc);
+    writeFileOrFail(pathJoin(mcDir, "sidra.toml"), "[package]\nname = \"p76_mcgu\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    writeFileOrFail(
+      pathJoin(mcSrc, "callee.sdr"),
+      "pub def mcDirect(x: Int, o: Option String): Int = {\n"
+      + "    let base = match o { Some(_) -> x + 10, None -> x + 1 };\n"
+      + "    let t0 = base + 1; let t1 = t0 - 1; let t2 = t1 + 2; let t3 = t2 - 2;\n"
+      + "    let t4 = t3 + 3; let t5 = t4 - 3; let t6 = t5 + 4; let t7 = t6 - 4;\n"
+      + "    let t8 = t7 + 5; let t9 = t8 - 5; let t10 = t9 + 6; t10 - 6\n}\n"
+      + "pub def mcSharedCls(x: Int): Int = {\n"
+      + "    let v = x * 4 + 3;\n"
+      + "    let t0 = v + 1; let t1 = t0 - 1; let t2 = t1 + 2; let t3 = t2 - 2;\n"
+      + "    let t4 = t3 + 3; let t5 = t4 - 3; let t6 = t5 + 4; let t7 = t6 - 4;\n"
+      + "    let t8 = t7 + 5; let t9 = t8 - 5; let t10 = t9 + 6; t10 - 6\n}\n"
+    );
+    let mainBuf = bytesNew();
+    let pushM = (s: String) -> {
+      let n = strLen(s);
+      for (i = 0) { if (i < n) { bytesPushByte(mainBuf, strByteAt(s, i)); continue(i + 1) } }
+    };
+    pushM(
+      "use std.str.intToStr\nuse std.conc.{spawn, await}\nuse sys.env.argCount\nuse callee.{mcDirect, mcSharedCls}\n"
+      + "def callCls(f: Int -> Int, x: Int): Int = f(x)\n"
+      + "def mcAlt(x: Int): Int = x * 2\n"
+      + "def main(): Void = {\n"
+      + "    let a = mcDirect(5, Some(\"hi\")) + mcDirect(5, None);\n"
+      + "    let dynF: Cell (Int -> Int) = cell (if (argCount() > 100) mcAlt else mcSharedCls);\n"
+      + "    let b = mcSharedCls(3) + callCls(@dynF, 3);\n"
+      + "    let t = spawn(() -> mcSharedCls(4));\n"
+      + "    let c = await(t);\n"
+      + "    printLn(intToStr(a) + \"|\" + intToStr(b) + \"|\" + intToStr(c))\n}\n"
+    );
+    for (i = 1) {
+      if (i <= 16) {
+        let s = toStr(i);
+        pushM("pub def api" + s + "(x: Int): Int = x + " + s + "\n");
+        continue(i + 1)
+      }
+    };
+    writeFileOrFail(pathJoin(mcSrc, "main.sdr"), bytesToString(mainBuf));
+    let mcApp = exePath(mcDir, "app");
+
+    if (!isWinHost()) {
+      let shBin = match findTool("sh") { Some(p) -> p, None -> failTest("missing sh") };
+      let mkdirBin = match findTool("mkdir") { Some(p) -> p, None -> failTest("missing mkdir") };
+      let catBin = match findTool("cat") { Some(p) -> p, None -> failTest("missing cat") };
+      let cpBin = match findTool("cp") { Some(p) -> p, None -> failTest("missing cp") };
+      let irLogDir = pathJoin(mcDir, "ir");
+      let wrapPath = pathJoin(mcDir, "cc_wrap.sh");
+      writeFileOrFail(
+        wrapPath,
+        "#!" + shBin + "\n"
+        + "is_ir=0\nir_src=\"\"\n"
+        + "for arg in \"$@\"; do\n"
+        + "    if [ \"$is_ir\" -eq 1 ]; then ir_src=\"$arg\"; is_ir=0\n"
+        + "    elif [ \"$arg\" = \"ir\" ]; then is_ir=1; fi\n"
+        + "done\n"
+        + "if [ -n \"$ir_src\" ] && [ -n \"${P76_IR_LOG_DIR:-}\" ]; then\n"
+        + "    \"" + mkdirBin + "\" -p \"$P76_IR_LOG_DIR\"\n"
+        + "    tmp_ir=\"$P76_IR_LOG_DIR/cgu_$$_${RANDOM:-0}.ll\"\n"
+        + "    while [ -e \"$tmp_ir\" ]; do tmp_ir=\"${tmp_ir}.next.ll\"; done\n"
+        + "    if [ \"$ir_src\" = \"-\" ]; then\n"
+        + "        \"" + catBin + "\" > \"$tmp_ir\"\n"
+        + "        exec \"$REAL_CC\" \"$@\" < \"$tmp_ir\"\n"
+        + "    elif [ -f \"$ir_src\" ]; then\n"
+        + "        \"" + cpBin + "\" \"$ir_src\" \"$tmp_ir\"\n"
+        + "    fi\n"
+        + "fi\n"
+        + "exec \"$REAL_CC\" \"$@\"\n"
+      );
+      match chmod(wrapPath, 0o755) {
+        Ok(()) -> (),
+        Err(e) -> failTest("chmod cc_wrap.sh failed: " + e),
+      };
+      let mcEnv = OverrideEnv([
+        ("SIDRA_CACHE_DIR", mcCache),
+        ("REAL_CC", cc),
+        ("P76_IR_LOG_DIR", irLogDir),
+        ("CC", wrapPath),
+      ]);
+      let _ = runOkStdout("mcgu_build", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), mcEnv);
+      let entries = match readDir(irLogDir) {
+        Ok(es) -> es,
+        Err(e) -> failTest("readDir failed for " + irLogDir + ": " + e),
+      };
+      let combined = cell "";
+      let llCount = cell 0;
+      for name in entries {
+        if (strEndsWith(name, ".ll")) {
+          let llp = pathJoin(irLogDir, name);
+          verifyLlvmIrOrFail(llp);
+          combined <- @combined + "\n" + readFileOrFail(llp);
+          llCount <- @llCount + 1
+        }
+      };
+      assertTrue("mcgu_ll_count", @llCount > 0, "expected captured multi-CGU .ll files");
+      let mcIr = stripCrBytes(@combined);
+      for nm in ["callee.mcDirect", "callee.mcSharedCls"] {
+        let ownCount = cell 0;
+        let ownOk = cell true;
+        let crossCount = cell 0;
+        let crossOk = cell true;
+        for raw in strSplitChar(mcIr, '\n') {
+          if (strStartsWith(raw, "declare ") && strContains(raw, nm)) {
+            let atIdx = findSubstr(raw, "@");
+            let pIdx = if (atIdx >= 0) findSubstr(strSlice(raw, atIdx, strLen(raw)), "(") else -1;
+            if (pIdx >= 0 && strContains(strSlice(raw, atIdx, atIdx + pIdx), nm)) {
+              crossCount <- @crossCount + 1;
+              if (!strContains(raw, "fastcc ") || strContains(raw, "%fvs")) crossOk <- false
+            }
+          } else if (strStartsWith(raw, "define ") && strContains(raw, nm)) {
+            let atIdx = findSubstr(raw, "@");
+            let pIdx = if (atIdx >= 0) findSubstr(strSlice(raw, atIdx, strLen(raw)), "(") else -1;
+            if (pIdx >= 0 && strContains(strSlice(raw, atIdx, atIdx + pIdx), nm)) {
+              if (strContains(raw, "available_externally")) {
+                crossCount <- @crossCount + 1;
+                if (!strContains(raw, "fastcc ") || strContains(raw, "%fvs")) crossOk <- false
+              } else {
+                ownCount <- @ownCount + 1;
+                if (!strContains(raw, "fastcc ") || strContains(raw, "%fvs")) ownOk <- false
+              }
+            }
+          }
+        };
+        assertTrue("mcgu_own_" + nm, @ownCount > 0 && @ownOk, "expected fastcc own def without %fvs for " + nm);
+        assertTrue("mcgu_cross_" + nm, @crossCount > 0 && @crossOk, "expected fastcc declare/avail_ext without %fvs for " + nm)
+      };
+      let mcBlocks = extractLlvmFnBlocks(mcIr);
+      let mcClsFound = cell false;
+      for (sym, blk) in mcBlocks {
+        if (!@mcClsFound && strStartsWith(fnHeaderLine(blk), "define internal ") && strContains(sym, "$cls") && strContains(blk, "tail call fastcc")) {
+          mcClsFound <- true
+        }
+      };
+      assertTrue("mcgu_cls_thunk", @mcClsFound, "expected on-demand $cls thunk in multi-CGU IR")
+    } else {
+      let _ = runOkStdout("mcgu_build_win", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), OverrideEnv([("SIDRA_CACHE_DIR", mcCache)]))
+    };
+    let mcOut = runOkStdout("mcgu_run", mcApp, Nil, None, env);
+    assertEqCmdSubst("p76_mcgu_runtime", "21|30|19", mcOut);
+
+    // 3. extLink $cls collision avoidance + hosted & freestanding C ABI callback trampolines
+    let clashSrc = pathJoin(tmp, "p76_ext_clash.sdr");
+    let clashLl = pathJoin(tmp, "p76_ext_clash.ll");
+    writeFileOrFail(
+      clashSrc,
+      "use std.str.intToStr\nuse sys.env.argCount\n"
+      + "extern \"main.inner.closure.helper1$cls\" def cExtClash(x: Int): Int\n"
+      + "def takeF(f: Int -> Int, v: Int): Int = f(v)\n"
+      + "def main(): Void = {\n"
+      + "    let helper = (x: Int) -> x + 41;\n"
+      + "    let alt = (x: Int) -> x + 77;\n"
+      + "    let chosen = if (argCount() > 100) alt else helper;\n"
+      + "    let r = takeF(chosen, 1) + (if (argCount() < 0) cExtClash(5) else 0);\n"
+      + "    printLn(intToStr(r))\n}\n"
+    );
+    let _ = runOkStdout("clash_ll", sidra, ["-e", "-o", clashLl, clashSrc], None, env);
+    verifyLlvmIrOrFail(clashLl);
+    let clashIr = stripCrBytes(readFileOrFail(clashLl));
+    let hasClashDecl = cell false;
+    let hasClashDef0 = cell false;
+    for raw in strSplitChar(clashIr, '\n') {
+      if (strStartsWith(raw, "declare ") && strContains(raw, "@\"main.inner.closure.helper1$cls\"(")) hasClashDecl <- true;
+      if (strStartsWith(raw, "define internal ") && strContains(raw, "@\"main.inner.closure.helper1$cls$0\"(")) hasClashDef0 <- true
+    };
+    assertTrue("ext_clash_declare", @hasClashDecl, "missing colliding extLink declare");
+    assertTrue("ext_clash_rename0", @hasClashDef0, "expected collided $cls thunk renamed to main.inner.closure.helper1$cls$0");
+
+    // Hosted C ABI callback trampoline
+    let cbC = pathJoin(tmp, "p76_cb_helper.c");
+    let cbSrc = pathJoin(tmp, "p76_cabi_cb.sdr");
+    let cbLl = pathJoin(tmp, "p76_cabi_cb.ll");
+    let cbBin = exePath(tmp, "p76_cabi_cb");
+    writeFileOrFail(cbC, "#include <stdint.h>\nint32_t p76_invoke_cb(int32_t (*cb)(int32_t), int32_t x) { return cb(x) + 1; }\n");
+    writeFileOrFail(
+      cbSrc,
+      "use std.str.intToStr\nuse sys.ffi.fnPtrTyped\n"
+      + "extern \"p76_invoke_cb\" def cInvokeCb(cb: CFnPtr (Int32 -> Int32), x: Int32): Int32\n"
+      + "def cbFastTarget(a: Int32): Int32 = a * 3i32 + 2i32\n"
+      + "def main(): Void = {\n"
+      + "    let cb = fnPtrTyped(cbFastTarget);\n"
+      + "    let r1 = i32ToInt(cbFastTarget(5i32));\n"
+      + "    let r2 = i32ToInt(cInvokeCb(cb, 7i32));\n"
+      + "    printLn(intToStr(r1) + \"|\" + intToStr(r2))\n}\n"
+    );
+    let _ = runOkStdout("cb_ll", sidra, ["-e", "-o", cbLl, cbSrc], None, env);
+    verifyLlvmIrOrFail(cbLl);
+    let cbArgs = listAppend(
+      hostCcTargetFlags(),
+      listAppend(
+        ["-O2", "-Wno-override-module"],
+        listAppend(
+          hostCcPthreadFlags(),
+          listAppend(
+            ["-x", "ir", cbLl, "-x", "c", cbC, "-x", "none", rt],
+            listAppend(hostCcLibsFlags(), ["-o", cbBin])
+          )
+        )
+      )
+    );
+    let cbLink = runCmd(cc, cbArgs, None, env);
+    assertEqInt("cb_link_rc", 0, cbLink.rc);
+    let cbOut = runOkStdout("cb_run", cbBin, Nil, None, env);
+    assertEqCmdSubst("p76_cabi_trampoline_hosted", "17|24", cbOut);
+    let cbStressOut = runOkStdout("cb_stress_run", cbBin, Nil, None, stressEnv);
+    assertEqCmdSubst("p76_cabi_trampoline_hosted_gc_stress", "17|24", cbStressOut);
+
+    // Freestanding Mode Verification
+    let fsC = pathJoin(tmp, "p76_fs_probe.c");
+    let fsSrc = pathJoin(tmp, "p76_fs.sdr");
+    let fsLl = pathJoin(tmp, "p76_fs.ll");
+    let fsBin = exePath(tmp, "p76_fs");
+    writeFileOrFail(
+      fsC,
+      "#include <stdio.h>\n#include <stdint.h>\n"
+      + "extern int64_t p76_fs_entry(int64_t x);\n"
+      + "int32_t p76_fs_invoke_cb(int32_t (*cb)(int32_t), int32_t x) { return cb(x) + 1; }\n"
+      + "int main(void) { printf(\"%lld\\n\", (long long)p76_fs_entry(7)); return 0; }\n"
+    );
+    writeFileOrFail(
+      fsSrc,
+      "extern \"p76_fs_invoke_cb\" def fsInvokeCb(cb: CFnPtr (Int32 -> Int32), x: Int32): Int32\n"
+      + "def fsLeaf(x: Int): Int = (x * 3) + 5\n"
+      + "def fsCbMul(a: Int32): Int32 = a * 4i32 + 1i32\n"
+      + "def fsClosure(f: Int -> Int, v: Int): Int = f(v)\n"
+      + "pub extern \"p76_fs_entry\" def fsEntry(x: Int): Int = {\n"
+      + "    let c = for (c: Int = 10, i = 0) {\n"
+      + "        if (i < 3) { let c = c + fsLeaf(i); continue(c, i + 1) } else c\n"
+      + "    };\n"
+      + "    let cbRes = i32ToInt(fsInvokeCb(__rtFnPtr(fsCbMul), 5i32));\n"
+      + "    c + fsClosure(fsLeaf, x) + cbRes\n}\n"
+    );
+    let _ = runOkStdout("fs_ll", sidra, ["--freestanding", "-e", fsSrc, "-o", fsLl], None, env);
+    verifyLlvmIrOrFail(fsLl);
+    let fsArgs = listAppend(
+      hostCcTargetFlags(),
+      ["-O2", "-Wno-override-module", "-x", "ir", fsLl, "-x", "c", fsC, "-o", fsBin]
+    );
+    let fsLink = runCmd(cc, fsArgs, None, env);
+    assertEqInt("fs_link_rc", 0, fsLink.rc);
+    let fsOut = runOkStdout("fs_run", fsBin, Nil, None, env);
+    assertEqCmdSubst("p76_freestanding", "82", fsOut)
+  })
+}

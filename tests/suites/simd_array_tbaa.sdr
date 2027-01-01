@@ -1,0 +1,537 @@
+// Migrated from tests/simd_array_tbaa.sh (Wave 5E).
+// Comprehensive SIMD array/bytes/string, TBAA, BCE, masked load/store, noalias, OOB trap,
+// and Teddy/U32x4/U32x8 regression suite across Native (-O2/--dev), JS, and WasmGC.
+// Env vars from run_tests.sh: SIDRA_BIN, SIDRA_RUNTIME, SIDRA_CACHE_DIR (isolated per test).
+
+use std.option.{Some, None}
+use std.path.{pathJoin}
+use std.str.{strContains}
+use sys.env.{hostOs}
+use sys.proc.{EnvMode, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, findTool, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout, runWgc,
+  verifyLlvmIrOrFail, requireLlvmFnExact, fnHeaderLine, countSubstr, countIrCallsExact,
+  findSubstr, assertEqInt, assertEqExact, assertEqCmdSubst, assertTrue, assertContains,
+  assertNotContains, failTest,
+}
+
+def simdEnv(cacheDir: String, extra: List (String, String)): EnvMode = {
+  let withCache = Cons(("SIDRA_CACHE_DIR", cacheDir), extra);
+  let vars = if (hostOs() == "macos") Cons(("MACOSX_DEPLOYMENT_TARGET", "14.0"), withCache) else withCache;
+  OverrideEnv(vars)
+}
+
+def simdMainSrc(): String =
+  "use std.simd.{\n"
+  + "    F64x2, F64x4, F32x4, F32x8, I64x2, I64x4, U64x2, I32x4, I32x8, U32x4, I16x8, U16x8, I8x16, U8x16, U8x32,\n"
+  + "    Mask, Mask64x4, Mask32x4, Mask8x16,\n"
+  + "    splat, zero, iota, extract, replace, select, bitmask, simdFma, reduceAdd,\n"
+  + "    (<~), (==~), simdMaskFirst,\n"
+  + "    simdLoadArr, simdLoadImmArr, simdStoreArr,\n"
+  + "    simdLoadArrMasked, simdLoadImmArrMasked, simdStoreArrMasked,\n"
+  + "    simdLoadBytes, simdStoreBytes, simdLoadBytesMasked, simdStoreBytesMasked,\n"
+  + "    simdLoadStr, simdLoadStrTail, simdLoadStrMasked,\n"
+  + "    simdLoadPtrMasked, simdStorePtrMasked,\n"
+  + "    fromArray, toArray\n"
+  + "}\n"
+  + "use std.bytes.{Bytes, bytesZeroed, bytesFromString, bytesLen, bytesGet, bytesSet, bytesWithPtr}\n"
+  + "use std.show.show\n\n"
+  + "pub def makeF64Arr(n: Int, base: Float): MutArray Float = {\n"
+  + "    let out = arrayNew(n, 0.0);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(out, k, base + intToFloat(k));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    out\n"
+  + "}\n\n"
+  + "pub def dotSimd(a: ImmArray Float, b: ImmArray Float): Float = {\n"
+  + "    let na = immArrayLen(a);\n"
+  + "    let nb = immArrayLen(b);\n"
+  + "    let lim = if (na < nb) na else nb;\n"
+  + "    let z0: F64x4 = zero();\n"
+  + "    let (i, acc) = for (i = 0, acc = z0) {\n"
+  + "        if (i <= lim - 4) {\n"
+  + "            let k = i;\n"
+  + "            let va: F64x4 = simdLoadImmArr(a, k);\n"
+  + "            let vb: F64x4 = simdLoadImmArr(b, k);\n"
+  + "            let acc = simdFma(va, vb, acc);\n"
+  + "            continue(k + 4, acc)\n"
+  + "        } else (i, acc)\n"
+  + "    };\n"
+  + "    let rem = lim - i;\n"
+  + "    let tail = if (rem > 0) {\n"
+  + "        let m = simdMaskFirst(rem);\n"
+  + "        let va: F64x4 = simdLoadImmArrMasked(a, i, m, zero());\n"
+  + "        let vb: F64x4 = simdLoadImmArrMasked(b, i, m, zero());\n"
+  + "        simdFma(va, vb, acc)\n"
+  + "    } else acc;\n"
+  + "    reduceAdd(tail)\n"
+  + "}\n\n"
+  + "pub def saxpySimd(alpha: Float, x: ImmArray Float, y: MutArray Float): Void = {\n"
+  + "    let ny = arrayLen(y);\n"
+  + "    let nx = immArrayLen(x);\n"
+  + "    let lim = if (ny < nx) ny else nx;\n"
+  + "    let va: F64x4 = splat(alpha);\n"
+  + "    let i = for (i = 0) {\n"
+  + "        if (i <= lim - 4) {\n"
+  + "            let k = i;\n"
+  + "            let vx: F64x4 = simdLoadImmArr(x, k);\n"
+  + "            let vy: F64x4 = simdLoadArr(y, k);\n"
+  + "            simdStoreArr(y, k, simdFma(va, vx, vy));\n"
+  + "            continue(k + 4)\n"
+  + "        } else i\n"
+  + "    };\n"
+  + "    let rem = lim - i;\n"
+  + "    if (rem > 0) {\n"
+  + "        let m = simdMaskFirst(rem);\n"
+  + "        let vx: F64x4 = simdLoadImmArrMasked(x, i, m, zero());\n"
+  + "        let vy: F64x4 = simdLoadArrMasked(y, i, m, zero());\n"
+  + "        simdStoreArrMasked(y, i, m, simdFma(va, vx, vy))\n"
+  + "    }\n"
+  + "}\n\n"
+  + "pub def blendF64(a: F64x4, b: F64x4): F64x4 =\n"
+  + "    select(a <~ b, a, b)\n\n"
+  + "pub def mixedTbaaKernel(dst: MutArray Float, idxArr: MutArray Int, weights: ImmArray Float32, ptrArr: MutArray String): Int = {\n"
+  + "    let n = arrayLen(dst);\n"
+  + "    let n1 = arrayLen(idxArr);\n"
+  + "    let n2 = immArrayLen(weights);\n"
+  + "    let n3 = arrayLen(ptrArr);\n"
+  + "    let lim0 = if (n < n1) n else n1;\n"
+  + "    let lim1 = if (n2 < n3) n2 else n3;\n"
+  + "    let lim = if (lim0 < lim1) lim0 else lim1;\n"
+  + "    let (accF, accStr) = for (i = 0, accF = 0.0, accStr = 0) {\n"
+  + "        if (i < lim) {\n"
+  + "            let k = i;\n"
+  + "            let w = f32ToFloat(immArrayGet(weights, k));\n"
+  + "            let iv = intToFloat(arrayGet(idxArr, k));\n"
+  + "            let v = iv * w;\n"
+  + "            arraySet(dst, k, v);\n"
+  + "            let accF = accF + v;\n"
+  + "            let accStr = accStr + strLen(arrayGet(ptrArr, k));\n"
+  + "            continue(k + 1, accF, accStr)\n"
+  + "        } else (accF, accStr)\n"
+  + "    };\n"
+  + "    floatToInt(accF) + accStr\n"
+  + "}\n\n"
+  + "pub def overlapShiftF64(dst: MutArray Float, src: MutArray Float): Void = {\n"
+  + "    let n = arrayLen(dst);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n - 1) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(dst, k + 1, arrayGet(src, k) + 1.0);\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    }\n"
+  + "}\n\n"
+  + "pub def mixedScalarSimdAlias(a: MutArray Float): Float = {\n"
+  + "    let v0: F64x4 = splat(10.0) + iota();\n"
+  + "    simdStoreArr(a, 0, v0);\n"
+  + "    let mid = arrayGet(a, 2);\n"
+  + "    arraySet(a, 2, 100.0);\n"
+  + "    let v1: F64x4 = simdLoadArr(a, 0);\n"
+  + "    mid + reduceAdd(v1)\n"
+  + "}\n\n"
+  + "pub def freezeAndRead(v: Float): Float = {\n"
+  + "    let m = arrayNew(6, v);\n"
+  + "    arraySet(m, 3, v + 5.0);\n"
+  + "    let imm = arrayFreeze(m);\n"
+  + "    let vec: F64x4 = simdLoadImmArr(imm, 1);\n"
+  + "    immArrayGet(imm, 0) + reduceAdd(vec)\n"
+  + "}\n\n"
+  + "pub def wrapArithCheck(x: Int, y: Int): Int = {\n"
+  + "    let a = x + y;\n"
+  + "    let b = a - y;\n"
+  + "    let c = x * 3;\n"
+  + "    (b ^ c) & 0xFFFF\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let a = makeF64Arr(7, 1.0);\n"
+  + "    let b = arrayFreeze(makeF64Arr(7, 2.0));\n"
+  + "    let dSelf = dotSimd(b, b);\n"
+  + "    saxpySimd(2.0, b, a);\n"
+  + "    let dSaxpy = dotSimd(arrayFreeze(a), b);\n\n"
+  + "    let f64Unal: F64x4 = simdLoadArr(a, 1);\n"
+  + "    let f64Unal2: F64x2 = fromArray(a, 3);\n"
+  + "    let f64Back = toArray(f64Unal);\n"
+  + "    let toArrSum = arrayGet(f64Back, 0) + arrayGet(f64Back, 3);\n\n"
+  + "    let f32Arr = arrayNew(11, floatToF32(0.0));\n"
+  + "    for (fi = 0) {\n"
+  + "        if (fi < 11) { let k = fi; arraySet(f32Arr, k, intToF32(k + 1)); continue(k + 1) }\n"
+  + "    };\n"
+  + "    let f32v: F32x4 = simdLoadArr(f32Arr, 1);\n"
+  + "    let f32v8: F32x8 = simdLoadImmArr(arrayFreeze(f32Arr), 3);\n"
+  + "    simdStoreArr(f32Arr, 2, f32v + splat(floatToF32(10.0)));\n"
+  + "    let f32Check = f32ToInt(reduceAdd(f32v)) + f32ToInt(reduceAdd(f32v8)) + f32ToInt(arrayGet(f32Arr, 2)) + f32ToInt(arrayGet(f32Arr, 5));\n\n"
+  + "    let i32Arr = arrayNew(9, 0i32);\n"
+  + "    for (j = 0) {\n"
+  + "        if (j < 9) { let k = j; arraySet(i32Arr, k, intToI32(k * 3 - 5)); continue(k + 1) }\n"
+  + "    };\n"
+  + "    let v32a: I32x4 = simdLoadArr(i32Arr, 1);\n"
+  + "    let v32b: I32x8 = simdLoadImmArr(arrayFreeze(i32Arr), 1);\n"
+  + "    simdStoreArr(i32Arr, 3, v32a + splat(100));\n"
+  + "    let i32Check = reduceAdd(v32a) + reduceAdd(v32b) + i32ToInt(arrayGet(i32Arr, 3)) + i32ToInt(arrayGet(i32Arr, 6));\n\n"
+  + "    let intArr = arrayNew(17, 0);\n"
+  + "    for (ji = 0) { if (ji < 17) { let k = ji; arraySet(intArr, k, k - 3); continue(k + 1) } };\n"
+  + "    let vWide32: I32x4 = fromArray(intArr, 1);\n"
+  + "    let vWide16: I16x8 = simdLoadArr(intArr, 2);\n"
+  + "    let vWide8: I8x16 = simdLoadArr(intArr, 1);\n"
+  + "    let vWide64: I64x4 = simdLoadArr(intArr, 1);\n"
+  + "    let wideBack = toArray(vWide32);\n"
+  + "    let wideCheck = reduceAdd(vWide32) + reduceAdd(vWide16) + reduceAdd(vWide8) + reduceAdd(vWide64) + arrayGet(wideBack, 0) + arrayGet(wideBack, 3);\n\n"
+  + "    let chArr = arrayNew(19, 'a');\n"
+  + "    for (ci = 0) {\n"
+  + "        if (ci < 19) { let k = ci; arraySet(chArr, k, intToChar(65 + k)); continue(k + 1) }\n"
+  + "    };\n"
+  + "    let vCh: U8x16 = simdLoadArr(chArr, 1);\n"
+  + "    let vChOut: U8x16 = vCh + splat(1);\n"
+  + "    simdStoreArr(chArr, 2, vChOut);\n"
+  + "    let chCheck = reduceAdd(vCh) + charToInt(arrayGet(chArr, 2)) + charToInt(arrayGet(chArr, 17));\n\n"
+  + "    let mArr = arrayNew(5, 0.0);\n"
+  + "    arraySet(mArr, 0, 10.0); arraySet(mArr, 1, 20.0); arraySet(mArr, 2, 30.0); arraySet(mArr, 3, 40.0); arraySet(mArr, 4, 50.0);\n"
+  + "    let pt: F64x4 = splat(7.0);\n"
+  + "    let m0 = simdMaskFirst(0);\n"
+  + "    let noOpLoad: F64x4 = simdLoadArrMasked(mArr, -5, m0, pt);\n"
+  + "    simdStoreArrMasked(mArr, 99, m0, splat(999.0));\n"
+  + "    let mTail = simdMaskFirst(2);\n"
+  + "    let tailLoaded: F64x4 = simdLoadArrMasked(mArr, 3, mTail, pt);\n"
+  + "    let id4: F64x4 = iota();\n"
+  + "    let sparseMask = id4 ==~ 1.0;\n"
+  + "    simdStoreArrMasked(mArr, 3, sparseMask, splat(555.0));\n"
+  + "    let maskCheck = floatToInt(reduceAdd(noOpLoad)) + floatToInt(reduceAdd(tailLoaded)) + floatToInt(arrayGet(mArr, 3)) + floatToInt(arrayGet(mArr, 4));\n\n"
+  + "    let bbuf = bytesZeroed(19);\n"
+  + "    for (bi = 0) { if (bi < 19) { let k = bi; bytesSet(bbuf, k, k + 1); continue(k + 1) } };\n"
+  + "    let bv: U8x16 = simdLoadBytes(bbuf, 1);\n"
+  + "    simdStoreBytes(bbuf, 2, bv + splat(10));\n"
+  + "    let bm3: Mask8x16 = simdMaskFirst(3);\n"
+  + "    let bTail: U8x16 = simdLoadBytesMasked(bbuf, 16, bm3, splat(1));\n"
+  + "    let v99: U8x16 = splat(99);\n"
+  + "    simdStoreBytesMasked(bbuf, 16, bm3, v99);\n"
+  + "    let sTail: U8x16 = simdLoadStrTail(\"abcde\", 2, 3);\n"
+  + "    let sMask: U8x16 = simdLoadStrMasked(\"abcde\", 3, simdMaskFirst(2), splat(5));\n"
+  + "    let sMask0: U8x16 = simdLoadStrMasked(\"abc\", -10, simdMaskFirst(0), splat(3));\n"
+  + "    let bScoped = bytesWithPtr(bbuf, (p, _) -> {\n"
+  + "        let v: U8x16 = simdLoadPtrMasked(p, 16, simdMaskFirst(3), splat(2));\n"
+  + "        let s77: U8x16 = splat(77);\n"
+  + "        simdStorePtrMasked(p, 16, simdMaskFirst(1), s77);\n"
+  + "        reduceAdd(v) + bytesGet(bbuf, 16) + bytesGet(bbuf, 17)\n"
+  + "    });\n"
+  + "    let bytesStrCheck = reduceAdd(bv) + reduceAdd(bTail) + bytesGet(bbuf, 15) + reduceAdd(sTail) + reduceAdd(sMask) + reduceAdd(sMask0) + bScoped;\n\n"
+  + "    let bl = blendF64(splat(5.0), iota() + splat(3.5));\n\n"
+  + "    let ov = arrayNew(6, 0.0);\n"
+  + "    arraySet(ov, 0, 1.0);\n"
+  + "    overlapShiftF64(ov, ov);\n"
+  + "    let ovSum = arrayGet(ov, 0) + arrayGet(ov, 1) + arrayGet(ov, 2) + arrayGet(ov, 3) + arrayGet(ov, 4) + arrayGet(ov, 5);\n"
+  + "    let aliasMixed = mixedScalarSimdAlias(arrayNew(4, 0.0));\n"
+  + "    let frzVal = freezeAndRead(2.0);\n"
+  + "    let mixedRes = mixedTbaaKernel(arrayNew(4, 0.0), arrayNew(4, 3), arrayFreeze(arrayNew(4, floatToF32(2.0))), arrayNew(4, \"hi\"));\n"
+  + "    let maxI = 9223372036854775807;\n"
+  + "    let wrapOk = wrapArithCheck(maxI, 1);\n\n"
+  + "    printLn(\n"
+  + "        show(floatToInt(dSelf)) + \"|\" + show(floatToInt(dSaxpy)) + \"|\"\n"
+  + "        + show(floatToInt(reduceAdd(f64Unal))) + \"|\" + show(floatToInt(reduceAdd(f64Unal2))) + \"|\" + show(floatToInt(toArrSum)) + \"|\"\n"
+  + "        + show(f32Check) + \"|\" + show(i32Check) + \"|\" + show(wideCheck) + \"|\" + show(chCheck) + \"|\"\n"
+  + "        + show(maskCheck) + \"|\" + show(bytesStrCheck) + \"|\" + show(floatToInt(reduceAdd(bl))) + \"|\"\n"
+  + "        + show(floatToInt(ovSum)) + \"|\" + show(floatToInt(aliasMixed)) + \"|\" + show(floatToInt(frzVal)) + \"|\"\n"
+  + "        + show(mixedRes) + \"|\" + show(wrapOk)\n"
+  + "    )\n"
+  + "}\n"
+
+def teddyMainSrc(): String =
+  "use std.simd.{\n"
+  + "    U8x16, U8x32, U32x4, U32x8,\n"
+  + "    splat, zero, extract, replace, anyNonZero, (>=~),\n"
+  + "    simdU8x16Swizzle, simdU8x16Shr4, simdU8x16LoNib, simdU8x16Bitmask, simdU8x16NonZeroMask,\n"
+  + "    prev2Bytes16, prev3Bytes16, alignRightBytes16,\n"
+  + "    u8x16FromTwoI64, u8x16FromFourU32, u8x16FromBytes,\n"
+  + "    u32x4Pack, u32x4PackI32, u32x4Rotr, u32x4Rotl, u32x4Transpose4,\n"
+  + "    u32x8Pack, u32x8Rotr, u32x8Rotl,\n"
+  + "    simdLoadBytes4x16, simdLoadImmBytes4x16,\n"
+  + "    simdLoadBytes4U32x4Transpose, simdLoadImmBytes4U32x4Transpose,\n"
+  + "    simdLoadBytes8StridedU32x8Transpose, simdLoadImmBytes8StridedU32x8Transpose,\n"
+  + "    simdLoadBytes8Strided32U32x8Transpose, simdLoadImmBytes8Strided32U32x8Transpose\n"
+  + "}\n"
+  + "use std.bytes.{bytesZeroed, bytesSet, bytesToImm}\n"
+  + "use std.show.show\n\n"
+  + "def boolBit(b: Bool): Int = if (b) 1 else 0\n\n"
+  + "def main(): Void = {\n"
+  + "    let z16: U8x16 = zero();\n"
+  + "    let nz16: U8x16 = replace(z16, 15, 1);\n"
+  + "    let z32: U8x32 = zero();\n"
+  + "    let nz32Lo: U8x32 = replace(z32, 3, 7);\n"
+  + "    let nz32Hi: U8x32 = replace(z32, 29, 128);\n"
+  + "    let anyCheck = boolBit(anyNonZero(z16)) * 1 + boolBit(anyNonZero(nz16)) * 2 + boolBit(anyNonZero(z32)) * 4 + boolBit(anyNonZero(nz32Lo)) * 8 + boolBit(anyNonZero(nz32Hi)) * 16;\n\n"
+  + "    let tbl = u8x16FromBytes(10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25);\n"
+  + "    let idx = u8x16FromBytes(0, 15, 16, 255, 3, 4, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12);\n"
+  + "    let swz = simdU8x16Swizzle(tbl, idx);\n"
+  + "    let swzSum = extract(swz, 0) + extract(swz, 1) + extract(swz, 2) + extract(swz, 3) + extract(swz, 4);\n\n"
+  + "    let raw = u8x16FromTwoI64(0x8000FF017F102345, 0x00810000A55A0F00);\n"
+  + "    let loN = simdU8x16LoNib(raw);\n"
+  + "    let hiN = simdU8x16Shr4(raw);\n"
+  + "    let nibCheck = extract(loN, 0) + extract(hiN, 0) * 16 + extract(loN, 7) + extract(hiN, 7) * 16;\n"
+  + "    let bm = simdU8x16Bitmask(raw >=~ splat(128));\n"
+  + "    let nzm = simdU8x16NonZeroMask(raw);\n\n"
+  + "    let prev = u8x16FromFourU32(0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C);\n"
+  + "    let curr = u8x16FromFourU32(0x13121110, 0x17161514, 0x1B1A1918, 0x1F1E1D1C);\n"
+  + "    let p2 = prev2Bytes16(curr, prev);\n"
+  + "    let p3 = prev3Bytes16(curr, prev);\n"
+  + "    let a5 = alignRightBytes16(curr, prev, 5);\n"
+  + "    let a0 = alignRightBytes16(curr, prev, 0);\n"
+  + "    let a16 = alignRightBytes16(curr, prev, 16);\n"
+  + "    let alignCheck = extract(p2, 0) + extract(p2, 1) + extract(p2, 2) + extract(p3, 0) + extract(p3, 3) + extract(a5, 0) + extract(a5, 5) + extract(a0, 0) + extract(a16, 15);\n\n"
+  + "    let v4 = u32x4Pack(0x12345678, 0x89ABCDEF, 0xDEADBEEF, 0x00000001);\n"
+  + "    let v4i = u32x4PackI32(0x12345678i32, -1985229329i32, -559038737i32, 1i32);\n"
+  + "    let r4_16 = u32x4Rotr(v4, 16);\n"
+  + "    let r4_8 = u32x4Rotr(v4, 8);\n"
+  + "    let r4_12 = u32x4Rotr(v4, 12);\n"
+  + "    let r4_7 = u32x4Rotr(v4, 7);\n"
+  + "    let rt4 = u32x4Rotl(u32x4Rotr(v4, 12), 12);\n"
+  + "    let rt4_8 = u32x4Rotl(u32x4Rotr(v4, 8), 8);\n"
+  + "    let rot4Check = boolBit(extract(v4, 1) == extract(v4i, 1) && extract(v4, 2) == extract(v4i, 2)) + boolBit(extract(r4_16, 0) == 0x56781234) * 2 + boolBit(extract(r4_8, 0) == 0x78123456 && extract(r4_8, 3) == 0x01000000) * 4 + boolBit(extract(r4_12, 0) == 0x67812345) * 8 + boolBit(extract(r4_7, 3) == 0x02000000) * 16 + boolBit(extract(rt4, 1) == 0x89ABCDEF && extract(rt4_8, 2) == 0xDEADBEEF) * 32;\n\n"
+  + "    let v8 = u32x8Pack(0x12345678, 0x89ABCDEF, 0xDEADBEEF, 0x00000001, 0x11223344, 0x55667788, 0x99AABBCC, 0xCAFEBABE);\n"
+  + "    let r8_16 = u32x8Rotr(v8, 16);\n"
+  + "    let r8_8 = u32x8Rotr(v8, 8);\n"
+  + "    let r8_7 = u32x8Rotr(v8, 7);\n"
+  + "    let rt8_24 = u32x8Rotl(v8, 24);\n"
+  + "    let rot8Check = boolBit(extract(r8_16, 4) == 0x33441122 && extract(r8_16, 7) == 0xBABECAFE) + boolBit(extract(r8_8, 4) == 0x44112233 && extract(r8_8, 7) == 0xBECAFEBA) * 2 + boolBit(extract(rt8_24, 7) == extract(r8_8, 7)) * 4 + boolBit(extract(u32x8Rotl(r8_7, 7), 6) == 0x99AABBCC) * 8;\n\n"
+  + "    let (t0, t1, t2, t3) = u32x4Transpose4(u32x4Pack(1, 2, 3, 4), u32x4Pack(10, 20, 30, 40), u32x4Pack(100, 200, 300, 400), u32x4Pack(1000, 2000, 3000, 4000));\n"
+  + "    let tr4Sum = extract(t0, 0) + extract(t0, 3) + extract(t1, 1) + extract(t2, 2) + extract(t3, 3);\n\n"
+  + "    let buf = bytesZeroed(512);\n"
+  + "    for (k = 0) { if (k < 512) { let idx = k; bytesSet(buf, idx, (idx * 7 + 3) & 255); continue(idx + 1) } };\n"
+  + "    let imm = bytesToImm(buf);\n"
+  + "    let (b0, b1, b2, b3) = simdLoadBytes4x16(buf, 8);\n"
+  + "    let (ib0, ib1, ib2, ib3) = simdLoadImmBytes4x16(imm, 8);\n"
+  + "    let load4x16Ok = boolBit(extract(b0, 0) == extract(ib0, 0) && extract(b1, 5) == extract(ib1, 5) && extract(b2, 11) == extract(ib2, 11) && extract(b3, 15) == extract(ib3, 15) && extract(b3, 15) == (((8 + 63) * 7 + 3) & 255));\n\n"
+  + "    let (c0, c1, c2, c3) = simdLoadBytes4U32x4Transpose(buf, 0, 16, 32, 48);\n"
+  + "    let (ic0, ic1, ic2, ic3) = simdLoadImmBytes4U32x4Transpose(imm, 0, 16, 32, 48);\n"
+  + "    let load4TrOk = boolBit(extract(c0, 0) == extract(ic0, 0) && extract(c1, 1) == extract(ic1, 1) && extract(c2, 2) == extract(ic2, 2) && extract(c3, 3) == extract(ic3, 3) && extract(c0, 2) == (((3 + 32 * 7) & 255) | (((3 + 33 * 7) & 255) << 8) | (((3 + 34 * 7) & 255) << 16) | (((3 + 35 * 7) & 255) << 24)));\n\n"
+  + "    let (s0, s1, s2, s3) = simdLoadBytes8StridedU32x8Transpose(buf, 4, 64);\n"
+  + "    let (is0, is1, is2, is3) = simdLoadImmBytes8StridedU32x8Transpose(imm, 4, 64);\n"
+  + "    let (d0, d1, d2, d3, d4, d5, d6, d7) = simdLoadBytes8Strided32U32x8Transpose(buf, 4, 64);\n"
+  + "    let (id0, id1, id2, id3, id4, id5, id6, id7) = simdLoadImmBytes8Strided32U32x8Transpose(imm, 4, 64);\n"
+  + "    let (s4, s5, s6, s7) = simdLoadImmBytes8StridedU32x8Transpose(imm, 20, 64);\n"
+  + "    let load8Ok = boolBit(extract(s0, 0) == extract(is0, 0) && extract(s3, 7) == extract(is3, 7) && extract(d0, 0) == extract(s0, 0) && extract(d3, 7) == extract(s3, 7) && extract(d4, 0) == extract(s4, 0) && extract(d7, 7) == extract(s7, 7) && extract(d5, 3) == extract(id5, 3) && extract(d6, 5) == extract(id6, 5));\n\n"
+  + "    printLn(show(anyCheck) + \"|\" + show(swzSum) + \"|\" + show(nibCheck) + \"|\" + show(bm) + \"|\" + show(nzm) + \"|\" + show(alignCheck) + \"|\" + show(rot4Check) + \"|\" + show(rot8Check) + \"|\" + show(tr4Sum) + \"|\" + show(load4x16Ok) + \"|\" + show(load4TrOk) + \"|\" + show(load8Ok))\n"
+  + "}\n"
+
+def checkSpanNoBoundsFail(label: String, fnText: String, firstNeedle: String, midNeedle: String, endNeedle: String): Void / TestFail = {
+  let i1 = findSubstr(fnText, firstNeedle);
+  assertTrue(label + "_start", i1 >= 0, "missing '" + firstNeedle + "' in:\n" + fnText);
+  let rest1 = strSlice(fnText, i1 + strLen(firstNeedle), strLen(fnText));
+  let offsetMid = if (strLen(midNeedle) > 0) {
+    let im = findSubstr(rest1, midNeedle);
+    assertTrue(label + "_mid", im >= 0, "missing '" + midNeedle + "' after '" + firstNeedle + "'");
+    im + strLen(midNeedle)
+  } else 0;
+  let rest2 = strSlice(rest1, offsetMid, strLen(rest1));
+  let ie = findSubstr(rest2, endNeedle);
+  assertTrue(label + "_end", ie >= 0, "missing '" + endNeedle + "' in loop span");
+  let span = strSlice(rest1, 0, offsetMid + ie + strLen(endNeedle));
+  assertNotContains(label + "_bce", span, "sdr_bounds_fail64")
+}
+
+def checkOobCase(
+  sidra: String,
+  rt: String,
+  cacheDir: String,
+  nodeOpt: Option String,
+  tmp: String,
+  tag: String,
+  body: String
+): Void / TestFail = {
+  let srcPath = pathJoin(tmp, "oob_" + tag + ".sdr");
+  writeFileOrFail(
+    srcPath,
+    "use std.simd.{\n"
+    + "    F64x4, U8x16, Mask64x4, Mask8x16,\n"
+    + "    zero, splat, iota, extract, (==~), simdMaskFirst, reduceAdd,\n"
+    + "    simdLoadArr, simdLoadImmArr, simdStoreArr,\n"
+    + "    simdLoadArrMasked, simdStoreArrMasked,\n"
+    + "    simdLoadBytes, simdStoreBytes, simdLoadBytesMasked, simdStoreBytesMasked,\n"
+    + "    simdLoadBytes4x16, simdLoadImmBytes4U32x4Transpose,\n"
+    + "    simdLoadBytes8StridedU32x8Transpose, simdLoadImmBytes8Strided32U32x8Transpose,\n"
+    + "    simdLoadStrMasked\n"
+    + "}\n"
+    + "use std.bytes.{bytesZeroed, bytesGet, bytesFreeze}\n"
+    + "use std.show.show\n"
+    + "def main(): Void = {\n    " + body + "\n}\n"
+  );
+  let bin = exePath(tmp, "oob_" + tag);
+  let _ = runOkStdout("oob_build_" + tag, sidra, ["--runtime", rt, "-O2", "-o", bin, srcPath], None, simdEnv(cacheDir, Nil));
+  let rNat = runCmdMerged(bin, Nil, None, OverrideEnv(Nil));
+  assertTrue("simd_oob_" + tag + "_native", rNat.rc != 0, "expected native OOB trap, got rc=0 out=" + rNat.output);
+
+  match nodeOpt {
+    None -> (),
+    Some(nodeBin) -> {
+      let mjs = pathJoin(tmp, "oob_" + tag + ".mjs");
+      let _ = runOkStdout("oob_js_build_" + tag, sidra, ["--target", "js", "-o", mjs, srcPath], None, simdEnv(cacheDir, Nil));
+      let rJs = runCmdMerged(nodeBin, [mjs], None, OverrideEnv(Nil));
+      assertTrue("simd_oob_" + tag + "_js", rJs.rc != 0, "expected JS OOB trap, got rc=0 out=" + rJs.output);
+
+      let wasm = pathJoin(tmp, "oob_" + tag + "_wgc.wasm");
+      let wmjs = pathJoin(tmp, "oob_" + tag + "_wgc.mjs");
+      let _ = runOkStdout("oob_wgc_build_" + tag, sidra, ["--target", "wasm-gc", "-o", wasm, srcPath], None, simdEnv(cacheDir, Nil));
+      let rWgc = runWgc(nodeBin, wasm, wmjs);
+      assertTrue("simd_oob_" + tag + "_wgc", rWgc.rc != 0, "expected WasmGC OOB trap, got rc=0 out=" + rWgc.stdout + rWgc.stderr)
+    },
+  }
+}
+
+def test_simd_array_tbaa(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let nodeOpt = findTool("node");
+  withTempDir("simd_array_tbaa", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let src = pathJoin(tmp, "simd_array_tbaa.sdr");
+    writeFileOrFail(src, simdMainSrc());
+    let expected = "203|574|50|31|25|101|283|103|301|727|612|18|21|146|15|32|2";
+
+    // 1. Native -O2, --dev, JOBS=1 vs 4 IR determinism, JS, WasmGC
+    let binO2 = exePath(tmp, "t_o2");
+    let _ = runOkStdout("build_o2", sidra, ["--runtime", rt, "-O2", "-o", binO2, src], None, simdEnv(cacheDir, Nil));
+    assertEqCmdSubst("simd_array_tbaa_native_o2", expected, runOkStdout("run_o2", binO2, Nil, None, OverrideEnv(Nil)));
+
+    let binDev = exePath(tmp, "t_dev");
+    let _ = runOkStdout("build_dev", sidra, ["--dev", "--runtime", rt, "-o", binDev, src], None, simdEnv(cacheDir, Nil));
+    assertEqCmdSubst("simd_array_tbaa_native_dev", expected, runOkStdout("run_dev", binDev, Nil, None, OverrideEnv(Nil)));
+
+    let det1 = pathJoin(tmp, "det1.ll");
+    let det4 = pathJoin(tmp, "det4.ll");
+    let _ = runOkStdout("emit_det1", sidra, ["-e", "-o", det1, src], None, simdEnv(cacheDir, [("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("emit_det4", sidra, ["-e", "-o", det4, src], None, simdEnv(cacheDir, [("SIDRA_JOBS", "4")]));
+    let ir1 = readFileOrFail(det1);
+    let ir4 = readFileOrFail(det4);
+    assertEqExact("simd_array_tbaa_jobs_det", ir1, ir4);
+    verifyLlvmIrOrFail(det1);
+
+    match nodeOpt {
+      None -> (),
+      Some(nodeBin) -> {
+        let mjs = pathJoin(tmp, "t.mjs");
+        let _ = runOkStdout("build_js", sidra, ["--target", "js", "-o", mjs, src], None, simdEnv(cacheDir, Nil));
+        assertEqCmdSubst("simd_array_tbaa_js", expected, runOkStdout("run_js", nodeBin, [mjs], None, OverrideEnv(Nil)));
+
+        let wasm = pathJoin(tmp, "t_wgc.wasm");
+        let wmjs = pathJoin(tmp, "t_wgc.mjs");
+        let _ = runOkStdout("build_wgc", sidra, ["--target", "wasm-gc", "-o", wasm, src], None, simdEnv(cacheDir, Nil));
+        let rWgc = runWgc(nodeBin, wasm, wmjs);
+        assertEqInt("simd_array_tbaa_wgc_rc", 0, rWgc.rc);
+        assertEqCmdSubst("simd_array_tbaa_wasmgc", expected, rWgc.stdout)
+      },
+    };
+
+    // 2. LLVM IR structural assertions
+    for tag in [
+      "sidra_arr_len",
+      "sidra_arr_elem_f64",
+      "sidra_immarr_elem_f64",
+      "sidra_arr_elem_i64",
+      "sidra_immarr_elem_f32",
+      "sidra_arr_elem_ptr",
+      "sidra_str_bytes",
+    ] {
+      assertContains("tbaa_tag_" + tag, ir1, "!\"" + tag + "\"")
+    };
+
+    let dotFn = requireLlvmFnExact(ir1, "__sdr_fn_dotSimd");
+    assertContains("dot_vec_load", dotFn, "load <4 x double>, ptr");
+    assertContains("dot_align8", dotFn, "align 8");
+    assertContains("dot_masked_load", dotFn, "@llvm.masked.load.v4f64.p0");
+    assertContains("dot_nuw_nsw", dotFn, "add nuw nsw i64");
+    assertNotContains("dot_no_safepoint", dotFn, "__sdr_gc_stw_requested");
+    checkSpanNoBoundsFail("dot_loop", dotFn, "load <4 x double>, ptr ", "", "add nuw nsw i64");
+
+    let saxpyFn = requireLlvmFnExact(ir1, "__sdr_fn_saxpySimd");
+    assertContains("saxpy_vec_store", saxpyFn, "store <4 x double>");
+    assertContains("saxpy_masked_store", saxpyFn, "@llvm.masked.store.v4f64.p0");
+    assertContains("saxpy_nuw_nsw", saxpyFn, "add nuw nsw i64");
+    checkSpanNoBoundsFail("saxpy_loop", saxpyFn, "load <4 x double>, ptr ", "store <4 x double>", "add nuw nsw i64");
+
+    assertContains("select_v4i1", ir1, "select <4 x i1>");
+
+    let dotHdr = fnHeaderLine(dotFn);
+    assertTrue("dot_noalias_ge2", countSubstr(dotHdr, "noalias") >= 2, "expected >=2 noalias on dotSimd header: " + dotHdr);
+    let saxpyHdr = fnHeaderLine(saxpyFn);
+    assertContains("saxpy_noalias", saxpyHdr, "noalias");
+    let ovHdr = fnHeaderLine(requireLlvmFnExact(ir1, "__sdr_fn_overlapShiftF64"));
+    assertNotContains("overlap_no_noalias", ovHdr, "noalias");
+    let mkHdr = fnHeaderLine(requireLlvmFnExact(ir1, "__sdr_fn_makeF64Arr"));
+    let mkSymPos = findSubstr(mkHdr, "@__sdr_fn_makeF64Arr");
+    assertTrue("make_f64_sym_pos", mkSymPos >= 0, "missing @__sdr_fn_makeF64Arr in header: " + mkHdr);
+    assertContains("make_f64_ret_noalias", strSlice(mkHdr, 0, mkSymPos), "noalias");
+
+    assertContains("masked_load_v16i8", ir1, "@llvm.masked.load.v16i8.p0");
+    assertEqInt("no_black_box_mem", 0, countIrCallsExact(ir1, "sdr_bench_black_box_mem"));
+
+    // 3. Exact out-of-bounds traps across Native, JS, and WasmGC
+    let oobCases: List (String, String) = [
+      ("arr_neg", "let a = arrayNew(8, 1.0); let v: F64x4 = simdLoadArr(a, -1); printLn(show(reduceAdd(v)))"),
+      ("arr_hi", "let a = arrayNew(8, 1.0); let v: F64x4 = simdLoadArr(a, 5); printLn(show(reduceAdd(v)))"),
+      ("imm_hi", "let a = arrayFreeze(arrayNew(4, 1.0)); let v: F64x4 = simdLoadImmArr(a, 1); printLn(show(reduceAdd(v)))"),
+      ("store_hi", "let a = arrayNew(4, 1.0); let v: F64x4 = splat(2.0); simdStoreArr(a, 1, v); printLn(\"bad\")"),
+      ("mload_hi", "let a = arrayNew(5, 1.0); let v: F64x4 = simdLoadArrMasked(a, 4, simdMaskFirst(2), zero()); printLn(show(reduceAdd(v)))"),
+      ("mload_neg", "let a = arrayNew(5, 1.0); let v: F64x4 = simdLoadArrMasked(a, -1, simdMaskFirst(1), zero()); printLn(show(reduceAdd(v)))"),
+      ("mstore_hi", "let a = arrayNew(5, 1.0); let v: F64x4 = splat(9.0); simdStoreArrMasked(a, 4, simdMaskFirst(2), v); printLn(\"bad\")"),
+      ("str_masked_hi", "let v: U8x16 = simdLoadStrMasked(\"abc\", 2, simdMaskFirst(2), zero()); printLn(show(reduceAdd(v)))"),
+      ("bytes_hi", "let b = bytesZeroed(16); let v: U8x16 = simdLoadBytes(b, 1); printLn(show(reduceAdd(v)))"),
+      ("bytes_mload_hi", "let b = bytesZeroed(5); let v: U8x16 = simdLoadBytesMasked(b, 4, simdMaskFirst(2), zero()); printLn(show(reduceAdd(v)))"),
+      ("bytes4x16_hi", "let b = bytesZeroed(63); let (v0, _, _, _) = simdLoadBytes4x16(b, 0); printLn(show(reduceAdd(v0)))"),
+      ("immbytes4_u32x4_hi", "let b = bytesFreeze(bytesZeroed(32)); let (w0, _, _, _) = simdLoadImmBytes4U32x4Transpose(b, 0, 4, 8, 17); printLn(show(extract(w0, 0)))"),
+      ("bytes8_strided_hi", "let b = bytesZeroed(127); let (w0, _, _, _) = simdLoadBytes8StridedU32x8Transpose(b, 0, 16); printLn(show(extract(w0, 0)))"),
+      ("immbytes8_strided32_hi", "let b = bytesFreeze(bytesZeroed(255)); let (w0, _, _, _, _, _, _, _) = simdLoadImmBytes8Strided32U32x8Transpose(b, 0, 32); printLn(show(extract(w0, 0)))"),
+    ];
+    for (tag, body) in oobCases {
+      checkOobCase(sidra, rt, cacheDir, nodeOpt, tmp, tag, body)
+    };
+
+    // 4. Internal intrinsic `__gcKeepAlive` rejected in user code
+    let badKa = pathJoin(tmp, "bad_keepalive.sdr");
+    writeFileOrFail(badKa, "def main(): Void = __gcKeepAlive(1)\n");
+    let rKa = runCmdMerged(sidra, ["check", badKa], None, simdEnv(cacheDir, Nil));
+    assertTrue("simd_bad_keepalive", rKa.rc != 0, "expected __gcKeepAlive to be rejected in user code");
+
+    // 5. Teddy swizzle/align/anyNonZero & 4-way/8-way U32x4/U32x8 pack/rot/transpose
+    let teddySrc = pathJoin(tmp, "simd_teddy_u32_ops.sdr");
+    writeFileOrFail(teddySrc, teddyMainSrc());
+    let expectedTeddy = "26|48|197|18592|20159|132|63|15|5321|1|1|1";
+    let tj1 = exePath(tmp, "simd_teddy_j1");
+    let tj4 = exePath(tmp, "simd_teddy_j4");
+    let tdev = exePath(tmp, "simd_teddy_dev");
+    let _ = runOkStdout("teddy_build_j1", sidra, ["--runtime", rt, "-O2", "-o", tj1, teddySrc], None, simdEnv(cacheDir, [("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("teddy_build_j4", sidra, ["--runtime", rt, "-O2", "-o", tj4, teddySrc], None, simdEnv(cacheDir, [("SIDRA_JOBS", "4")]));
+    let _ = runOkStdout("teddy_build_dev", sidra, ["--runtime", rt, "--dev", "-o", tdev, teddySrc], None, simdEnv(cacheDir, Nil));
+    assertEqCmdSubst("simd_teddy_u32_native_j1", expectedTeddy, runOkStdout("teddy_run_j1", tj1, Nil, None, OverrideEnv(Nil)));
+    assertEqCmdSubst("simd_teddy_u32_native_j4", expectedTeddy, runOkStdout("teddy_run_j4", tj4, Nil, None, OverrideEnv(Nil)));
+    assertEqCmdSubst("simd_teddy_u32_native_dev", expectedTeddy, runOkStdout("teddy_run_dev", tdev, Nil, None, OverrideEnv(Nil)));
+
+    match nodeOpt {
+      None -> (),
+      Some(nodeBin) -> {
+        let tmjs = pathJoin(tmp, "simd_teddy.mjs");
+        let _ = runOkStdout("teddy_build_js", sidra, ["--target", "js", "-O2", "-o", tmjs, teddySrc], None, simdEnv(cacheDir, Nil));
+        assertEqCmdSubst("simd_teddy_u32_js", expectedTeddy, runOkStdout("teddy_run_js", nodeBin, [tmjs], None, OverrideEnv(Nil)));
+
+        for opt in ["2", "z"] {
+          let twasm = pathJoin(tmp, "simd_teddy_wgc_o" + opt + ".wasm");
+          let twmjs = pathJoin(tmp, "simd_teddy_wgc_o" + opt + ".mjs");
+          let _ = runOkStdout("teddy_build_wgc_o" + opt, sidra, ["--target", "wasm-gc", "-O" + opt, "-o", twasm, teddySrc], None, simdEnv(cacheDir, Nil));
+          let _ = runOkStdout(
+            "teddy_validate_wgc_o" + opt,
+            nodeBin,
+            ["-e", "const fs=require('fs'); if(!WebAssembly.validate(fs.readFileSync(process.argv[1]))){process.exit(1);}", twasm],
+            None,
+            OverrideEnv(Nil)
+          );
+          let rTw = runWgc(nodeBin, twasm, twmjs);
+          assertEqInt("simd_teddy_u32_wgc_o" + opt + "_rc", 0, rTw.rc);
+          assertEqCmdSubst("simd_teddy_u32_wgc_o" + opt, expectedTeddy, rTw.stdout)
+        }
+      },
+    }
+  })
+}

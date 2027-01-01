@@ -1,0 +1,779 @@
+// Migrated from tests/effects_pr4b_core.sh (Wave 5E).
+// Algebraic effects PR 4b core preserved subset:
+//   - `sidra doc std.eff` symbol contract;
+//   - `Fresh` Int64 max exhaustion panic on native `-O2`;
+//   - demand-driven zero-overhead effect gating when importing `std.conc` purely (`js`/`wasm-gc` Core IR);
+//   - interactive `sidra lsp` regression suite (all 13 checks: documentSymbol, hover, definition,
+//     references, dot-completion, publishDiagnostics, bare vs qualified op order independence,
+//     same-op disambiguation, continuation binder shadowing + rename+check, comments in arm headers
+//     + rename+check, cursor boundary).
+
+use std.option.{Option, Some, None}
+use std.list.listRev
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesToString}
+use std.path.pathJoin
+use std.str.{intToStr, strContains, strJoin}
+use sys.fs.mkdirAll
+use sys.proc.OverrideEnv
+use std.codec.Value
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsInt, jsonAsArr}
+use suites.harness.{
+  TestFail, LspSession, resolveSidraBin, resolveSidraRuntime, exePath, fileUriOf,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdMerged, runOkStdout,
+  withLspSession, lspSend, lspReadFrame, findSubstr,
+  assertEqInt, assertEqExact, assertContains, assertNotContains, assertTrue, failTest,
+}
+
+data Pos {
+  line: Int,
+  col: Int,
+} : Eq
+
+data LocKey {
+  line: Int,
+  startCol: Int,
+  endCol: Int,
+} : Eq
+
+data EditItem {
+  key: LocKey,
+  newText: String,
+}
+
+def locLt(a: LocKey, b: LocKey): Bool =
+  if (a.line != b.line) a.line < b.line
+  else if (a.startCol != b.startCol) a.startCol < b.startCol
+  else a.endCol < b.endCol
+
+def insertLoc(sorted: List LocKey, x: LocKey): List LocKey = match sorted {
+  Nil -> [x],
+  Cons(h, t) -> if (locLt(x, h)) Cons(x, sorted) else Cons(h, insertLoc(t, x)),
+}
+
+def sortLocs(xs: List LocKey): List LocKey = {
+  let acc: Cell (List LocKey) = cell Nil;
+  for x in xs { acc <- insertLoc(@acc, x) };
+  @acc
+}
+
+def insertEditDesc(sorted: List EditItem, x: EditItem): List EditItem = match sorted {
+  Nil -> [x],
+  Cons(h, t) -> if (locLt(h.key, x.key)) Cons(x, sorted) else Cons(h, insertEditDesc(t, x)),
+}
+
+def sortEditsDesc(xs: List EditItem): List EditItem = {
+  let acc: Cell (List EditItem) = cell Nil;
+  for x in xs { acc <- insertEditDesc(@acc, x) };
+  @acc
+}
+
+def locKeyStr(k: LocKey): String =
+  intToStr(k.line) + ":" + intToStr(k.startCol) + "-" + intToStr(k.endCol)
+
+def locListStr(xs: List LocKey): String = {
+  let parts: Cell (List String) = cell Nil;
+  for x in sortLocs(xs) { parts <- Cons(locKeyStr(x), @parts) };
+  strJoin(listRev(@parts), ",")
+}
+
+def pushStr(b: Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def jsonEscape(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) pushStr(b, "\\\"")
+      else if (c == 92) pushStr(b, "\\\\")
+      else if (c == 10) pushStr(b, "\\n")
+      else if (c == 13) pushStr(b, "\\r")
+      else if (c == 9) pushStr(b, "\\t")
+      else bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  "\"" + bytesToString(b) + "\""
+}
+
+def posOf(text: String, needle: String, colOffset: Int): Pos / TestFail = {
+  let base = findSubstr(text, needle);
+  if (base < 0) failTest("posOf: needle not found: " + needle);
+  let idx = base + colOffset;
+  let line = cell 0;
+  let lastNl = cell -1;
+  for (i = 0) {
+    if (i < idx) {
+      if (strByteAt(text, i) == 10) {
+        line <- @line + 1;
+        lastNl <- i
+      };
+      continue(i + 1)
+    }
+  };
+  let col = if (@lastNl < 0) idx else idx - @lastNl - 1;
+  Pos { line: @line, col: col }
+}
+
+def lineCountBefore(text: String, needle: String): Int / TestFail =
+  (posOf(text, needle, 0)).line
+
+def tokKey(text: String, needle: String, subOffset: Int, subLen: Int): LocKey / TestFail = {
+  let p = posOf(text, needle, subOffset);
+  LocKey { line: p.line, startCol: p.col, endCol: p.col + subLen }
+}
+
+def posJson(p: Pos): String =
+  "{\"line\":" + intToStr(p.line) + ",\"character\":" + intToStr(p.col) + "}"
+
+def lspReq(sess: LspSession, idCell: Cell Int, lastDiags: Cell (List String), method: String, paramsJson: String): Value / TestFail = {
+  let id = @idCell + 1;
+  idCell <- id;
+  let payload = "{\"jsonrpc\":\"2.0\",\"id\":" + intToStr(id)
+    + ",\"method\":" + jsonEscape(method)
+    + ",\"params\":" + paramsJson + "}";
+  lspSend(sess, payload);
+  for (step = 0) {
+    if (step > 500) failTest("lspReq: exceeded 500 frames waiting for id " + intToStr(id));
+    match lspReadFrame(sess.pout) {
+      Err(e) -> failTest("lspReq: failed reading frame: " + e),
+      Ok(body) -> match parseJson(body) {
+        Err(e) -> failTest("lspReq: invalid JSON (" + e + "): " + body),
+        Ok(v) -> {
+          match jsonObjGet(v, "method") {
+            Some(mVal) -> match jsonAsStr(mVal) {
+              Some("textDocument/publishDiagnostics") -> {
+                match jsonObjGet(v, "params") {
+                  Some(pv) -> match jsonObjGet(pv, "diagnostics") {
+                    Some(dv) -> match jsonAsArr(dv) {
+                      Some(ds) -> {
+                        let msgs: Cell (List String) = cell Nil;
+                        for d in ds {
+                          match jsonObjGet(d, "message") {
+                            Some(mv) -> match jsonAsStr(mv) {
+                              Some(ms) -> msgs <- Cons(ms, @msgs),
+                              None -> (),
+                            },
+                            None -> (),
+                          }
+                        };
+                        lastDiags <- listRev(@msgs)
+                      },
+                      None -> (),
+                    },
+                    None -> (),
+                  },
+                  None -> (),
+                }
+              },
+              _ -> (),
+            },
+            None -> (),
+          };
+          match jsonObjGet(v, "id") {
+            Some(idVal) -> match jsonAsInt(idVal) {
+              Some(k) if (k == id) -> v,
+              _ -> continue(step + 1),
+            },
+            None -> continue(step + 1),
+          }
+        },
+      },
+    }
+  }
+}
+
+def lspNotify(sess: LspSession, method: String, paramsJson: String): Void / TestFail =
+  lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":" + jsonEscape(method) + ",\"params\":" + paramsJson + "}")
+
+def lspDidChange(sess: LspSession, uri: String, version: Int, text: String): Void / TestFail =
+  lspNotify(
+    sess,
+    "textDocument/didChange",
+    "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"version\":" + intToStr(version) + "},\"contentChanges\":[{\"text\":" + jsonEscape(text) + "}]}"
+  )
+
+def getRangeKey(obj: Value): Option LocKey = match jsonObjGet(obj, "range") {
+  None -> None,
+  Some(r) -> match (jsonObjGet(r, "start"), jsonObjGet(r, "end")) {
+    (Some(st), Some(en)) -> match (jsonObjGet(st, "line"), jsonObjGet(st, "character"), jsonObjGet(en, "character")) {
+      (Some(l), Some(sc), Some(ec)) -> match (jsonAsInt(l), jsonAsInt(sc), jsonAsInt(ec)) {
+        (Some(lv), Some(scv), Some(ecv)) -> Some(LocKey { line: lv, startCol: scv, endCol: ecv }),
+        _ -> None,
+      },
+      _ -> None,
+    },
+    _ -> None,
+  },
+}
+
+def hoverValue(resp: Value): String = match jsonObjGet(resp, "result") {
+  Some(res) -> match jsonObjGet(res, "contents") {
+    Some(c) -> match jsonObjGet(c, "value") {
+      Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" },
+      None -> "",
+    },
+    None -> "",
+  },
+  None -> "",
+}
+
+def defStartPos(resp: Value): Option Pos = match jsonObjGet(resp, "result") {
+  Some(res) -> match getRangeKey(res) {
+    Some(k) -> Some(Pos { line: k.line, col: k.startCol }),
+    None -> None,
+  },
+  None -> None,
+}
+
+def refLocKeys(resp: Value): List LocKey = match jsonObjGet(resp, "result") {
+  Some(res) -> match jsonAsArr(res) {
+    Some(arr) -> {
+      let out: Cell (List LocKey) = cell Nil;
+      for loc in arr {
+        match getRangeKey(loc) {
+          Some(k) -> out <- Cons(k, @out),
+          None -> (),
+        }
+      };
+      @out
+    },
+    None -> Nil,
+  },
+  None -> Nil,
+}
+
+def renameEdits(resp: Value, uri: String): List EditItem = match jsonObjGet(resp, "result") {
+  Some(res) -> match jsonObjGet(res, "changes") {
+    Some(ch) -> match jsonObjGet(ch, uri) {
+      Some(arrV) -> match jsonAsArr(arrV) {
+        Some(arr) -> {
+          let out: Cell (List EditItem) = cell Nil;
+          for e in arr {
+            match (getRangeKey(e), jsonObjGet(e, "newText")) {
+              (Some(k), Some(ntv)) -> match jsonAsStr(ntv) {
+                Some(nt) -> out <- Cons(EditItem { key: k, newText: nt }, @out),
+                None -> (),
+              },
+              _ -> (),
+            }
+          };
+          @out
+        },
+        None -> Nil,
+      },
+      None -> Nil,
+    },
+    None -> Nil,
+  },
+  None -> Nil,
+}
+
+def editKeysOf(edits: List EditItem): List LocKey = {
+  let out: Cell (List LocKey) = cell Nil;
+  for e in edits { out <- Cons(e.key, @out) };
+  @out
+}
+
+def lineOffsets(text: String): List Int = {
+  let n = strLen(text);
+  let offs: Cell (List Int) = cell [0];
+  for (i = 0) {
+    if (i < n) {
+      if (strByteAt(text, i) == 10) offs <- Cons(i + 1, @offs);
+      continue(i + 1)
+    }
+  };
+  listRev(@offs)
+}
+
+def nthInt(xs: List Int, idx: Int): Int / TestFail = match xs {
+  Nil -> failTest("line offset out of range: " + intToStr(idx)),
+  Cons(h, t) -> if (idx == 0) h else nthInt(t, idx - 1),
+}
+
+def applyEdits(text: String, edits: List EditItem): String / TestFail = {
+  let offs = lineOffsets(text);
+  let cur = cell text;
+  for e in sortEditsDesc(edits) {
+    let base = nthInt(offs, e.key.line);
+    let s = base + e.key.startCol;
+    let t = base + e.key.endCol;
+    let curTxt = @cur;
+    cur <- strSlice(curTxt, 0, s) + e.newText + strSlice(curTxt, t, strLen(curTxt))
+  };
+  @cur
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(h, t) -> if (h == target) true else strInList(t, target),
+}
+
+def asciiLowerStr(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def test_effects_pr4b_core(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("effects_pr4b", tmp -> {
+    let baseCache = pathJoin(tmp, "cache_base");
+    let _ = mkdirAll(baseCache);
+    let baseEnv = OverrideEnv([("SIDRA_CACHE_DIR", baseCache)]);
+
+    // 1a. `sidra doc std.eff` symbol contract
+    let docEff = runOkStdout("t01_doc_std_eff", sidra, ["doc", "std.eff"], None, baseEnv);
+    for sym in [
+      "pub effect State", "pub effect Ask", "pub effect Fail", "pub effect Emit",
+      "pub effect Fresh", "pub effect Yield", "pub effect Clock",
+      "runState", "collectVec", "collectList", "withFresh", "runFresh", "freshNextStep", "takeYield",
+    ] {
+      assertContains("t01_doc_std_eff_" + sym, docEff, sym)
+    };
+
+    // 1b. `Fresh` upper-bound exhaustion panics at Int64 max on native -O2
+    let freshCases: List (String, String) = [
+      (
+        "t01c_fresh_exhaust_direct",
+        "use std.eff.{Fresh, withFresh}\ndef main(): Void = {\n    let _ = withFresh(9223372036854775807, () -> Fresh.fresh());\n    ()\n}\n",
+      ),
+      (
+        "t01c_fresh_exhaust_second",
+        "use std.eff.{Fresh, runFresh}\ndef main(): Void = {\n    let _ = runFresh(9223372036854775806, () -> {\n        let _ = Fresh.fresh();\n        Fresh.fresh()\n    });\n    ()\n}\n",
+      ),
+    ];
+    for (name, code) in freshCases {
+      let src = pathJoin(tmp, name + ".sdr");
+      let bin = exePath(tmp, name + "_o2");
+      writeFileOrFail(src, code);
+      let _ = runOkStdout(
+        name + "_build",
+        sidra,
+        ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", src, "-o", bin],
+        None,
+        baseEnv
+      );
+      let r = runCmdMerged(bin, Nil, None, baseEnv);
+      assertTrue(name + "_native_o2_rc", r.rc != 0, "expected exhaustion panic, succeeded with: " + r.output);
+      assertContains(name + "_native_o2_msg", r.output, "std.eff.Fresh: counter exhausted at Int64 max")
+    };
+
+    // 2. Demand-driven effect gating: pure program importing `std.conc` emits ZERO effect IR
+    let pureConcSrc = "tests/cases/migrated/effects_pr4b_core/t02d_pure_conc_zero_eff_o2.sdr";
+    for (tgt, ext) in [("js", "mjs"), ("wasm-gc", "wasm")] {
+      let corePath = pathJoin(tmp, "t02d_" + tgt + ".core");
+      let outPath = pathJoin(tmp, "t02d_" + tgt + "." + ext);
+      let _ = runOkStdout(
+        "t02d_build_" + tgt,
+        sidra,
+        ["build", "--no-project", "--no-cache", "--target", tgt, "-O2", "--dump-core", corePath, pureConcSrc, "-o", outPath],
+        None,
+        baseEnv
+      );
+      let coreTxt = readFileOrFail(corePath);
+      assertNotContains("t02d_" + tgt + "_no_cps", coreTxt, "$EffCpsStep");
+      assertNotContains("t02d_" + tgt + "_no_res", coreTxt, "$EffRes");
+      assertNotContains("t02d_" + tgt + "_no_rec", coreTxt, "$EffRec$")
+    };
+
+    // 3. Interactive `sidra lsp` support for algebraic effects (all 13 checks)
+    let projDir = pathJoin(tmp, "lsp_eff_proj");
+    let _ = mkdirAll(projDir);
+    let srcPath = pathJoin(projDir, "main.sdr");
+    let validText =
+      "/// Counter state effect.\n"
+      + "pub effect Counter {\n"
+      + "    /// Get current value.\n"
+      + "    def get(): Int,\n"
+      + "    /// Set current value.\n"
+      + "    def put(v: Int): Void,\n"
+      + "}\n\n"
+      + "pub def bump(): Int / Counter = {\n"
+      + "    let x = Counter.get();\n"
+      + "    Counter.put(x + 1);\n"
+      + "    x\n"
+      + "}\n\n"
+      + "pub def runAll(): Int =\n"
+      + "    match bump() {\n"
+      + "        v -> v,\n"
+      + "        effect Counter.get(), k -> resumeWith(k, 41),\n"
+      + "        effect Counter.put(_), k -> resumeWith(k, ()),\n"
+      + "    }\n\n";
+    let srcText = validText + "pub def compProbe(): Int / Counter = Counter.\n";
+    let badEffText = validText + "\npub def badUnhandled(): Int = Counter.get()\n";
+    writeFileOrFail(srcPath, validText);
+    let uri = fileUriOf(srcPath);
+    let rootUri = fileUriOf(projDir);
+
+    let renameAndCheck = (label: String, txt: String, resp: Value, expLocs: List LocKey) -> {
+      let edits = renameEdits(resp, uri);
+      assertEqExact(label + "_rename", locListStr(expLocs), locListStr(editKeysOf(edits)));
+      let rPath = pathJoin(projDir, "renamed_" + label + ".sdr");
+      writeFileOrFail(rPath, applyEdits(txt, edits));
+      let chk = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", rPath], None, baseEnv);
+      assertEqInt(label + "_renamed_check_rc", 0, chk.rc)
+    };
+
+    withLspSession(sidra, projDir, sess -> {
+      let idCell = cell 0;
+      let lastDiags: Cell (List String) = cell Nil;
+      let _ = lspReq(
+        sess,
+        idCell,
+        lastDiags,
+        "initialize",
+        "{\"processId\":null,\"rootUri\":" + jsonEscape(rootUri) + ",\"capabilities\":{}}"
+      );
+      lspNotify(sess, "initialized", "{}");
+      lspNotify(
+        sess,
+        "textDocument/didOpen",
+        "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"languageId\":\"sidra\",\"version\":1,\"text\":" + jsonEscape(validText) + "}}"
+      );
+
+      // 1. documentSymbol: Counter has children [get, put]
+      let symResp = lspReq(sess, idCell, lastDiags, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "}}");
+      let counterChildren: Cell (List String) = cell Nil;
+      let foundCounter = cell false;
+      match jsonObjGet(symResp, "result") {
+        Some(rv) -> match jsonAsArr(rv) {
+          Some(syms) -> for s in syms {
+            match jsonObjGet(s, "name") {
+              Some(nv) -> match jsonAsStr(nv) {
+                Some("Counter") -> {
+                  foundCounter <- true;
+                  match jsonObjGet(s, "children") {
+                    Some(cv) -> match jsonAsArr(cv) {
+                      Some(cs) -> for c in cs {
+                        match jsonObjGet(c, "name") {
+                          Some(cnv) -> match jsonAsStr(cnv) {
+                            Some(cn) -> counterChildren <- Cons(cn, @counterChildren),
+                            None -> (),
+                          },
+                          None -> (),
+                        }
+                      },
+                      None -> (),
+                    },
+                    None -> (),
+                  }
+                },
+                _ -> (),
+              },
+              None -> (),
+            }
+          },
+          None -> (),
+        },
+        None -> (),
+      };
+      assertTrue("lsp_doc_sym_counter", @foundCounter, "Counter missing from documentSymbol");
+      assertTrue("lsp_doc_sym_get", strInList(@counterChildren, "get"), "Counter op child 'get' missing");
+      assertTrue("lsp_doc_sym_put", strInList(@counterChildren, "put"), "Counter op child 'put' missing");
+
+      // 2. hover on bump() call site shows Counter
+      let pBump = posOf(validText, "match bump()", 6);
+      let hBump = hoverValue(lspReq(sess, idCell, lastDiags, "textDocument/hover", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pBump) + "}"));
+      assertContains("lsp_hover_bump", hBump, "Counter");
+
+      // 3. hover on `k` inside `resumeWith(k, 41)` shows `Resume`
+      let pK = posOf(validText, "resumeWith(k, 41)", 11);
+      let hK = hoverValue(lspReq(sess, idCell, lastDiags, "textDocument/hover", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pK) + "}"));
+      assertContains("lsp_hover_k", hK, "Resume");
+
+      // 4. hover on `get` in `effect Counter.get(), k ->`
+      let pArmOp = posOf(validText, "effect Counter.get()", 16);
+      let hArmOp = hoverValue(lspReq(sess, idCell, lastDiags, "textDocument/hover", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pArmOp) + "}"));
+      assertContains("lsp_hover_arm_op", hArmOp, "def get");
+
+      // 5. definition on `Counter.get()` jumps to `def get(): Int`
+      let pDefCall = posOf(validText, "Counter.get()", 9);
+      let dCall = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pDefCall) + "}"));
+      let expGetLine = lineCountBefore(validText, "def get(): Int");
+      assertEqInt("lsp_def_call_line", expGetLine, match dCall { Some(p) -> p.line, None -> -1 });
+
+      // 6. references on `, k` finds >= 2 references
+      let rK = refLocKeys(lspReq(
+        sess,
+        idCell,
+        lastDiags,
+        "textDocument/references",
+        "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pK) + ",\"context\":{\"includeDeclaration\":true}}"
+      ));
+      let rKLen = cell 0;
+      for _ in rK { rKLen <- @rKLen + 1 };
+      assertTrue("lsp_refs_k", @rKLen >= 2, f"expected >=2 references for k, got {@rKLen}");
+
+      // 7. dot-completion after `Counter.` returns `get` and `put`
+      lspDidChange(sess, uri, 2, srcText);
+      let pComp = posOf(srcText, "Counter.\n", 8);
+      let compResp = lspReq(sess, idCell, lastDiags, "textDocument/completion", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pComp) + "}");
+      let compLabels: Cell (List String) = cell Nil;
+      match jsonObjGet(compResp, "result") {
+        Some(rv) -> match jsonObjGet(rv, "items") {
+          Some(iv) -> match jsonAsArr(iv) {
+            Some(items) -> for it in items {
+              match jsonObjGet(it, "label") {
+                Some(lv) -> match jsonAsStr(lv) {
+                  Some(lbl) -> compLabels <- Cons(lbl, @compLabels),
+                  None -> (),
+                },
+                None -> (),
+              }
+            },
+            None -> (),
+          },
+          None -> (),
+        },
+        None -> (),
+      };
+      assertTrue("lsp_comp_get", strInList(@compLabels, "get"), "missing 'get' in Counter. completion");
+      assertTrue("lsp_comp_put", strInList(@compLabels, "put"), "missing 'put' in Counter. completion");
+
+      // 8. publishDiagnostics reports unhandled effect diagnostic cleanly
+      lastDiags <- Nil;
+      lspDidChange(sess, uri, 3, badEffText);
+      let _ = lspReq(sess, idCell, lastDiags, "textDocument/documentSymbol", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "}}");
+      let sawEffDiag = cell false;
+      for msg in @lastDiags {
+        if (strContains(msg, "Counter") || strContains(asciiLowerStr(msg), "effect")) sawEffDiag <- true
+      };
+      assertTrue("lsp_diag_unhandled", @sawEffDiag, "expected unhandled effect diagnostic");
+
+      // 9. P1-2: bare `def get()` vs `Counter.get` in BOTH declaration orders
+      let barePart = "def get(): Int = 5\ndef pure(): Int = get()\n";
+      let ordTexts: List (Int, String) = [
+        (0, validText + "\n" + barePart),
+        (1, barePart + "\n" + validText),
+      ];
+      for (idx, txt) in ordTexts {
+        let lbl = "p1_2_ord" + intToStr(idx);
+        lspDidChange(sess, uri, 10 + idx, txt);
+        let pBare = posOf(txt, "= get()", 3);
+        let pEff = posOf(txt, "Counter.get()", 9);
+        let bareDefLine = lineCountBefore(txt, "def get(): Int = 5");
+        let effDefLine = lineCountBefore(txt, "def get(): Int,");
+        let rDef = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pBare) + "}"));
+        assertEqInt(lbl + "_bare_def", bareDefLine, match rDef { Some(p) -> p.line, None -> -1 });
+        let rHov = hoverValue(lspReq(sess, idCell, lastDiags, "textDocument/hover", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pBare) + "}"));
+        assertContains(lbl + "_bare_hov_sig", rHov, "get: () -> Int");
+        assertNotContains(lbl + "_bare_hov_not_eff", rHov, "Counter state effect.");
+        let expBare = [tokKey(txt, "def get(): Int = 5", 4, 3), tokKey(txt, "= get()", 2, 3)];
+        let rRefs = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pBare) + ",\"context\":{\"includeDeclaration\":true}}"));
+        assertEqExact(lbl + "_bare_refs", locListStr(expBare), locListStr(rRefs));
+        let rRen = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pBare) + ",\"newName\":\"plainGet\"}");
+        assertEqExact(lbl + "_bare_ren", locListStr(expBare), locListStr(editKeysOf(renameEdits(rRen, uri))));
+
+        let eDef = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pEff) + "}"));
+        assertEqInt(lbl + "_eff_def", effDefLine, match eDef { Some(p) -> p.line, None -> -1 });
+        let expEff = [tokKey(txt, "def get(): Int,", 4, 3), tokKey(txt, "Counter.get()", 8, 3), tokKey(txt, "effect Counter.get()", 15, 3)];
+        let eRefs = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pEff) + ",\"context\":{\"includeDeclaration\":true}}"));
+        assertEqExact(lbl + "_eff_refs", locListStr(expEff), locListStr(eRefs));
+        let eRen = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(pEff) + ",\"newName\":\"readValue\"}");
+        assertEqExact(lbl + "_eff_ren", locListStr(expEff), locListStr(editKeysOf(renameEdits(eRen, uri))))
+      };
+
+      // 10. P1-3: `effect A.read()` and `effect B.read()` in the same `match`, BOTH arm orders
+      let sameOpAb =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "    effect B.read() -> resume(2),\n"
+        + "}\n";
+      let sameOpBa =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect B.read() -> resume(2),\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "}\n";
+      for (idx, txt) in [(0, sameOpAb), (1, sameOpBa)] {
+        lspDidChange(sess, uri, 20 + idx, txt);
+        let expA = [
+          tokKey(txt, "effect A { def read(): Int }", 15, 4),
+          tokKey(txt, "A.read()", 2, 4),
+          tokKey(txt, "effect A.read()", 9, 4),
+        ];
+        let expB = [
+          tokKey(txt, "effect B { def read(): Int }", 15, 4),
+          tokKey(txt, "B.read()", 2, 4),
+          tokKey(txt, "effect B.read()", 9, 4),
+        ];
+        let probes: List (String, String, Int, Int, List LocKey) = [
+          ("arm_B", "effect B.read()", 10, 1, expB),
+          ("arm_A", "effect A.read()", 10, 0, expA),
+          ("call_B", "B.read()", 3, 1, expB),
+          ("call_A", "A.read()", 3, 0, expA),
+        ];
+        for (pLbl, needle, off, expLine, expLocs) in probes {
+          let lbl = "p1_3_ord" + intToStr(idx) + "_" + pLbl;
+          let p = posOf(txt, needle, off);
+          let dRes = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + "}"));
+          assertEqInt(lbl + "_def", expLine, match dRes { Some(q) -> q.line, None -> -1 });
+          let rfRes = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"context\":{\"includeDeclaration\":true}}"));
+          assertEqExact(lbl + "_refs", locListStr(expLocs), locListStr(rfRes));
+          let rnRes = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"newName\":\"readVal\"}");
+          assertEqExact(lbl + "_ren", locListStr(expLocs), locListStr(editKeysOf(renameEdits(rnRes, uri))))
+        }
+      };
+
+      // 11. P1-3 R2: continuation binder shares exact same name as effect op
+      let contSameTxt =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "    effect B.read(), read -> resumeWith(read, 2),\n"
+        + "}\n";
+      lspDidChange(sess, uri, 30, contSameTxt);
+      let expOpB = [
+        tokKey(contSameTxt, "effect B { def read(): Int }", 15, 4),
+        tokKey(contSameTxt, "B.read()", 2, 4),
+        tokKey(contSameTxt, "effect B.read(),", 9, 4),
+      ];
+      let expCont = [
+        tokKey(contSameTxt, ", read ->", 2, 4),
+        tokKey(contSameTxt, "resumeWith(read, 2)", 11, 4),
+      ];
+      let contDeclKey = tokKey(contSameTxt, ", read ->", 2, 4);
+      let r2Probes: List (String, String, Int, Int, Int, List LocKey, String) = [
+        ("call_B", "B.read()", 3, 1, -1, expOpB, "readVal"),
+        ("arm_B", "effect B.read(),", 10, 1, -1, expOpB, "readVal"),
+        ("cont_decl", ", read ->", 3, contDeclKey.line, contDeclKey.startCol, expCont, "kCont"),
+        ("cont_use", "resumeWith(read, 2)", 12, contDeclKey.line, contDeclKey.startCol, expCont, "kCont"),
+      ];
+      for (lbl, needle, off, expLine, expCol, expLocs, newNm) in r2Probes {
+        let p = posOf(contSameTxt, needle, off);
+        let dRes = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + "}"));
+        if (lbl != "cont_decl") {
+          assertEqInt(lbl + "_def_line", expLine, match dRes { Some(q) -> q.line, None -> -1 });
+          if (expCol >= 0) assertEqInt(lbl + "_def_col", expCol, match dRes { Some(q) -> q.col, None -> -1 })
+        };
+        let rfRes = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"context\":{\"includeDeclaration\":true}}"));
+        assertEqExact(lbl + "_refs", locListStr(expLocs), locListStr(rfRes));
+        let rnRes = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"newName\":" + jsonEscape(newNm) + "}");
+        renameAndCheck(lbl, contSameTxt, rnRes, expLocs)
+      };
+
+      // 12. P1-3 R3: comments containing parens/apostrophes/dots inside effect arm headers
+      let noteTxt =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "    effect /* fallback for read() */ B.read(), k -> resumeWith(k, 2),\n"
+        + "}\n";
+      lspDidChange(sess, uri, 31, noteTxt);
+      let expNoteB = [
+        tokKey(noteTxt, "effect B { def read(): Int }", 15, 4),
+        tokKey(noteTxt, "B.read()", 2, 4),
+        tokKey(noteTxt, "*/ B.read(),", 5, 4),
+      ];
+      for (lbl, needle, off) in [("note_call_B", "B.read()", 3), ("note_arm_B", "*/ B.read(),", 6)] {
+        let p = posOf(noteTxt, needle, off);
+        let rnRes = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"newName\":\"readVal\"}");
+        renameAndCheck(lbl, noteTxt, rnRes, expNoteB)
+      };
+
+      let cmtTxt =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "    effect B./* dot */read(/* don't block */) /* read */, read -> resumeWith(read, 2),\n"
+        + "}\n";
+      lspDidChange(sess, uri, 32, cmtTxt);
+      let expCmtB = [
+        tokKey(cmtTxt, "effect B { def read(): Int }", 15, 4),
+        tokKey(cmtTxt, "B.read()", 2, 4),
+        tokKey(cmtTxt, "/* dot */read(", 9, 4),
+      ];
+      let expCmtCont = [
+        tokKey(cmtTxt, ", read ->", 2, 4),
+        tokKey(cmtTxt, "resumeWith(read, 2)", 11, 4),
+      ];
+      let cmtProbes: List (String, String, Int, List LocKey, String) = [
+        ("cmt_call_B", "B.read()", 3, expCmtB, "readVal"),
+        ("cmt_arm_B", "/* dot */read(", 10, expCmtB, "readVal"),
+        ("cmt_cont_decl", ", read ->", 3, expCmtCont, "kCont"),
+        ("cmt_cont_use", "resumeWith(read, 2)", 12, expCmtCont, "kCont"),
+      ];
+      for (lbl, needle, off, expLocs, newNm) in cmtProbes {
+        let p = posOf(cmtTxt, needle, off);
+        let rfRes = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"context\":{\"includeDeclaration\":true}}"));
+        assertEqExact(lbl + "_refs", locListStr(expLocs), locListStr(rfRes));
+        let rnRes = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"newName\":" + jsonEscape(newNm) + "}");
+        renameAndCheck(lbl, cmtTxt, rnRes, expLocs)
+      };
+
+      // 13. Cursor boundary regression: offset 0 vs offset 1 on `B.read` with top-level `def read()`
+      let edgeTxt =
+        "effect A { def read(): Int }\n"
+        + "effect B { def read(): Int }\n"
+        + "def f(): Int / {A, B} = A.read() + B.read()\n"
+        + "def g(): Int = match f() {\n"
+        + "    effect A.read() -> resume(1),\n"
+        + "    effect B.read(), k -> resumeWith(k, 2),\n"
+        + "}\n"
+        + "def read(): Int = 9\n"
+        + "def callPlain(): Int = read()\n";
+      lspDidChange(sess, uri, 33, edgeTxt);
+      let expEdgeB = [
+        tokKey(edgeTxt, "effect B { def read(): Int }", 15, 4),
+        tokKey(edgeTxt, "B.read()", 2, 4),
+        tokKey(edgeTxt, "effect B.read(),", 9, 4),
+      ];
+      let expEdgePlain = [
+        tokKey(edgeTxt, "def read(): Int = 9", 4, 4),
+        tokKey(edgeTxt, "= read()", 2, 4),
+      ];
+      let edgeProbes: List (String, String, Int, Int, Option (List LocKey)) = [
+        ("arm_B_first_char_r", "effect B.read(),", 9, 1, Some(expEdgeB)),
+        ("arm_B_second_char_e", "effect B.read(),", 10, 1, Some(expEdgeB)),
+        ("arm_B_eff_first_char_B", "effect B.read(),", 7, 1, None),
+        ("plain_read_first_char_r", "= read()", 2, 7, Some(expEdgePlain)),
+      ];
+      for (lbl, needle, off, expLine, expLocsOpt) in edgeProbes {
+        let p = posOf(edgeTxt, needle, off);
+        let dRes = defStartPos(lspReq(sess, idCell, lastDiags, "textDocument/definition", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + "}"));
+        assertEqInt(lbl + "_def", expLine, match dRes { Some(q) -> q.line, None -> -1 });
+        match expLocsOpt {
+          Some(expLocs) -> {
+            let rfRes = refLocKeys(lspReq(sess, idCell, lastDiags, "textDocument/references", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"context\":{\"includeDeclaration\":true}}"));
+            assertEqExact(lbl + "_refs", locListStr(expLocs), locListStr(rfRes));
+            let rnRes = lspReq(sess, idCell, lastDiags, "textDocument/rename", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":" + posJson(p) + ",\"newName\":\"readVal\"}");
+            assertEqExact(lbl + "_ren", locListStr(expLocs), locListStr(editKeysOf(renameEdits(rnRes, uri))))
+          },
+          None -> (),
+        }
+      };
+
+      let _ = lspReq(sess, idCell, lastDiags, "shutdown", "null");
+      lspNotify(sess, "exit", "null")
+    })
+  })
+}

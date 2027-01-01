@@ -1,0 +1,492 @@
+// Migrated from tests/rsp_expander_ssot.sh (Wave 5E).
+// Regression tests for D-1: SSOT `@response.rsp` expander (`pkg.expandRspFlags`),
+// semantic-position linker-arg vs response-file distinction, OS-aware `isAbsFlagPath`,
+// cycle/budget guards, and build/script cache dependency invalidation.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr}
+use sys.env.{hostOs, getEnv}
+use sys.fs.{isDir, mkdirAll, writeFileBytes}
+use host_path.{absPath}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, resolveLockedPkgSrc, exePath,
+  withTempDir, writeFileOrFail, runCmd, runCmdMerged, runOkStdout, failTest,
+  assertEqCmdSubst, assertEqInt, assertTrue, assertContains, assertNotContains,
+}
+
+def pushS(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def writeBytesOrFail(path: String, bs: std.bytes.Bytes): Void / TestFail =
+  match writeFileBytes(path, bs) {
+    Ok(()) -> (),
+    Err(e) -> failTest("writeFileBytes failed for " + path + ": " + e),
+  }
+
+def makeUtf16LeBomBytes(asciiText: String): std.bytes.Bytes = {
+  let b = bytesNew();
+  bytesPushByte(b, 0xFF);
+  bytesPushByte(b, 0xFE);
+  let n = strLen(asciiText);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(asciiText, i));
+      bytesPushByte(b, 0);
+      continue(i + 1)
+    }
+  };
+  b
+}
+
+def makeUtf8BomBytes(text: String): std.bytes.Bytes = {
+  let b = bytesNew();
+  bytesPushByte(b, 0xEF);
+  bytesPushByte(b, 0xBB);
+  bytesPushByte(b, 0xBF);
+  pushS(b, text);
+  b
+}
+
+def cacheEnv(xdg: String, cache: String): EnvMode =
+  OverrideEnv([("XDG_CACHE_HOME", xdg), ("SIDRA_CACHE_DIR", cache), ("SIDRA_CACHE_STATS", "1")])
+
+def cacheEnvJobs(xdg: String, cache: String, jobs: String): EnvMode =
+  OverrideEnv([("XDG_CACHE_HOME", xdg), ("SIDRA_CACHE_DIR", cache), ("SIDRA_JOBS", jobs)])
+
+def test_rsp_expander_ssot(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let isWin = isWinHost();
+  withTempDir("rsp_ssot", tmp -> {
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+    let tomlSrc = resolveLockedPkgSrc("toml", "TOML");
+    let repoRoot = match getEnv("PWD") {
+      Some(p) if (strLen(p) > 0 && isDir(pathJoin(p, "src"))) -> p,
+      _ -> absPath("."),
+    };
+
+    // T1: Direct SSOT unit tests (`pkg.expandRspFlags`, `isAbsFlagPath*`, `resolvePkgTargetFlags`)
+    let t1Dir = pathJoin(tmp, "t1_unit");
+    let _ = mkdirAll(pathJoin(t1Dir, "rpath"));
+    let _ = mkdirAll(pathJoin(t1Dir, "sub"));
+    writeFileOrFail(pathJoin(t1Dir, "rpath/flags.rsp"), "-DRSP_A=1 \"-DMSG=hello world\"\n");
+    writeFileOrFail(pathJoin(t1Dir, "inner.rsp"), "-DINNER=3\n");
+    writeBytesOrFail(pathJoin(t1Dir, "sub/mid.rsp"), makeUtf8BomBytes("-DMID=2 @inner.rsp\n"));
+    writeFileOrFail(pathJoin(t1Dir, "outer.rsp"), "-DOUTER=1 @sub/mid.rsp\n");
+    writeBytesOrFail(pathJoin(t1Dir, "utf16.rsp"), makeUtf16LeBomBytes("-DU16=9\n"));
+    writeFileOrFail(pathJoin(t1Dir, "split_rpath.rsp"), "-rpath\n");
+    writeFileOrFail(pathJoin(t1Dir, "empty.rsp"), "   \n");
+    writeFileOrFail(pathJoin(t1Dir, "leaf.rsp"), "-DLEAF=7\n");
+    writeFileOrFail(pathJoin(t1Dir, "left.rsp"), "-DLEFT=1 @leaf.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "right.rsp"), "-DRIGHT=2 @leaf.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "diamond.rsp"), "@left.rsp @right.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "bomb12.rsp"), "-DBOMB=1\n");
+    for (lvl = 11) {
+      if (lvl >= 0) {
+        let nxt = intToStr(lvl + 1);
+        writeFileOrFail(pathJoin(t1Dir, "bomb" + intToStr(lvl) + ".rsp"), "@bomb" + nxt + ".rsp @bomb" + nxt + ".rsp\n");
+        continue(lvl - 1)
+      }
+    };
+    writeFileOrFail(pathJoin(t1Dir, "self.rsp"), "@self.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "cyc_a.rsp"), "-DA=1 @cyc_b.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "cyc_b.rsp"), "-DB=2 @cyc_a.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "alias_a.rsp"), "@./alias_a.rsp\n");
+    writeFileOrFail(pathJoin(t1Dir, "libdummy.dylib"), "dummy");
+    writeFileOrFail(pathJoin(t1Dir, "blob.bin"), "blob");
+    if (!isWin) {
+      writeFileOrFail(pathJoin(t1Dir, "a:local.rsp"), "-DCOLON_RSP=55\n")
+    };
+
+    let t1Sdr = pathJoin(tmp, "t1_rsp_unit.sdr");
+    writeFileOrFail(
+      t1Sdr,
+      "use std.option.{Option, Some, None}\n"
+      + "use std.control.len\n"
+      + "use std.str.strJoin\n"
+      + "use std.path.pathJoin\n"
+      + "use sys.env.{argAt, hostOs}\n"
+      + "use pkg.{ExpandedFlags, expandRspFlags, isAbsFlagPath, isAbsFlagPathForOs, resolvePkgTargetFlags}\n"
+      + "def checkFlags(res: Option ExpandedFlags, wantJoined: String, wantRspCount: Int): Bool =\n"
+      + "    match res {\n"
+      + "        None -> false,\n"
+      + "        Some(ef) -> strJoin(ef.efFlags, \"|\") == wantJoined && len(ef.efRspFiles) == wantRspCount,\n"
+      + "    }\n"
+      + "def isNoneOpt(res: Option ExpandedFlags): Bool = match res {\n"
+      + "    None -> true,\n"
+      + "    Some(_) -> false,\n"
+      + "}\n"
+      + "def main(): Void = {\n"
+      + "    let dir = argAt(1);\n"
+      + "    let isWin = hostOs() == \"windows\";\n"
+      + "    let okPosixAbs =\n"
+      + "        isAbsFlagPathForOs(false, \"/abs/flags.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(false, \"a:local.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(false, \"C:/flags.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(false, \"C:\\\\flags.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(false, \"\\\\root\\\\flags.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(false, \"rpath/flags.rsp\");\n"
+      + "    let okWinAbs =\n"
+      + "        isAbsFlagPathForOs(true, \"/abs/flags.rsp\")\n"
+      + "        && isAbsFlagPathForOs(true, \"\\\\root\\\\flags.rsp\")\n"
+      + "        && isAbsFlagPathForOs(true, \"\\\\\\\\server\\\\share\\\\flags.rsp\")\n"
+      + "        && isAbsFlagPathForOs(true, \"C:\\\\flags.rsp\")\n"
+      + "        && isAbsFlagPathForOs(true, \"C:/flags.rsp\")\n"
+      + "        && isAbsFlagPathForOs(true, \"a:local.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(true, \"1:local.rsp\")\n"
+      + "        && !isAbsFlagPathForOs(true, \"rpath/flags.rsp\");\n"
+      + "    let okHostAbs = isAbsFlagPath(\"a:local.rsp\") == isWin;\n"
+      + "    let okRpathRsp = checkFlags(\n"
+      + "        expandRspFlags(dir, [\"@rpath/flags.rsp\"]),\n"
+      + "        \"-DRSP_A=1|-DMSG=hello world\", 1);\n"
+      + "    let okLinkerPos = checkFlags(\n"
+      + "        expandRspFlags(dir, [\n"
+      + "            \"-rpath\", \"@loader_path\",\n"
+      + "            \"-install_name\", \"@rpath/libfoo.dylib\",\n"
+      + "            \"-dylib_install_name\", \"@executable_path/../Frameworks/libbar.dylib\",\n"
+      + "            \"-Wl,-rpath,@loader_path\",\n"
+      + "            \"-Wl,-install_name,@rpath/libfoo.dylib\",\n"
+      + "            \"-Xlinker\", \"-rpath\", \"-Xlinker\", \"@loader_path\",\n"
+      + "            \"-Xlinker\", \"-install_name\", \"-Xlinker\", \"@rpath/libfoo.dylib\",\n"
+      + "            \"@rpath/flags.rsp\"\n"
+      + "        ]),\n"
+      + "        \"-rpath|@loader_path|-install_name|@rpath/libfoo.dylib|-dylib_install_name|@executable_path/../Frameworks/libbar.dylib|-Wl,-rpath,@loader_path|-Wl,-install_name,@rpath/libfoo.dylib|-Xlinker|-rpath|-Xlinker|@loader_path|-Xlinker|-install_name|-Xlinker|@rpath/libfoo.dylib|-DRSP_A=1|-DMSG=hello world\",\n"
+      + "        1);\n"
+      + "    let okOptValWins = checkFlags(\n"
+      + "        expandRspFlags(dir, [\n"
+      + "            \"-rpath\", \"@rpath/flags.rsp\",\n"
+      + "            \"-install_name\", \"@rpath/flags.rsp\",\n"
+      + "            \"-I\", \"@rpath/flags.rsp\",\n"
+      + "            \"-Xlinker\", \"-rpath\", \"-Xlinker\", \"@rpath/flags.rsp\",\n"
+      + "            \"-alias\", \"old\", \"@rpath/flags.rsp\",\n"
+      + "            \"-sectcreate\", \"__TEXT\", \"__info\", \"@rpath/flags.rsp\"\n"
+      + "        ]),\n"
+      + "        \"-rpath|@rpath/flags.rsp|-install_name|@rpath/flags.rsp|-I|@rpath/flags.rsp|-Xlinker|-rpath|-Xlinker|@rpath/flags.rsp|-alias|old|@rpath/flags.rsp|-sectcreate|__TEXT|__info|@rpath/flags.rsp\",\n"
+      + "        0);\n"
+      + "    let okXLinkerRspFailClosed = isNoneOpt(expandRspFlags(dir, [\"-Xlinker\", \"@rpath/flags.rsp\"]));\n"
+      + "    let okSplitOpt = checkFlags(\n"
+      + "        expandRspFlags(dir, [\"@split_rpath.rsp\", \"@loader_path\"]),\n"
+      + "        \"-rpath|@loader_path\", 1);\n"
+      + "    let okNested = checkFlags(\n"
+      + "        expandRspFlags(dir, [\"@outer.rsp\", \"@utf16.rsp\", \"@empty.rsp\"]),\n"
+      + "        \"-DOUTER=1|-DMID=2|-DINNER=3|-DU16=9\", 5);\n"
+      + "    let okDiamond = checkFlags(\n"
+      + "        expandRspFlags(dir, [\"@diamond.rsp\"]),\n"
+      + "        \"-DLEFT=1|-DLEAF=7|-DRIGHT=2|-DLEAF=7\", 4);\n"
+      + "    let okBomb = isNoneOpt(expandRspFlags(dir, [\"@bomb0.rsp\"]));\n"
+      + "    let okCycles =\n"
+      + "        isNoneOpt(expandRspFlags(dir, [\"@self.rsp\"]))\n"
+      + "        && isNoneOpt(expandRspFlags(dir, [\"@cyc_a.rsp\"]))\n"
+      + "        && isNoneOpt(expandRspFlags(dir, [\"@alias_a.rsp\"]))\n"
+      + "        && isNoneOpt(expandRspFlags(dir, [\"@missing.rsp\"]))\n"
+      + "        && isNoneOpt(expandRspFlags(dir, [\"@rpath\"]));\n"
+      + "    let okColonPosix =\n"
+      + "        if (isWin) true\n"
+      + "        else checkFlags(expandRspFlags(dir, [\"@a:local.rsp\"]), \"-DCOLON_RSP=55\", 1);\n"
+      + "    let resolved = resolvePkgTargetFlags(dir, [\"-install_name\", \"libdummy.dylib\", \"-I\", \"sub\", \"@rpath/flags.rsp\"]);\n"
+      + "    let okResolveRel =\n"
+      + "        strJoin(resolved, \"|\") == (\"-install_name|libdummy.dylib|-I|\" + pathJoin(dir, \"sub\") + \"|-DRSP_A=1|-DMSG=hello world\");\n"
+      + "    let bin = pathJoin(dir, \"blob.bin\");\n"
+      + "    let resolvedPaths = resolvePkgTargetFlags(dir, [\n"
+      + "        \"-sectcreate\", \"__DATA\", \"__blob\", \"blob.bin\",\n"
+      + "        \"-Xlinker\", \"-sectcreate\", \"-Xlinker\", \"__DATA\", \"-Xlinker\", \"__blob2\", \"-Xlinker\", \"blob.bin\",\n"
+      + "        \"-force_load\", \"blob.bin\", \"-T\", \"blob.bin\", \"-Xlinker\", \"-exported_symbols_list\", \"-Xlinker\", \"blob.bin\",\n"
+      + "        \"-rpath\", \"@loader_path\", \"-install_name\", \"blob.bin\"\n"
+      + "    ]);\n"
+      + "    let okResolvePaths =\n"
+      + "        strJoin(resolvedPaths, \"|\") == (\n"
+      + "            \"-sectcreate|__DATA|__blob|\" + bin\n"
+      + "            + \"|-Xlinker|-sectcreate|-Xlinker|__DATA|-Xlinker|__blob2|-Xlinker|\" + bin\n"
+      + "            + \"|-force_load|\" + bin + \"|-T|\" + bin\n"
+      + "            + \"|-Xlinker|-exported_symbols_list|-Xlinker|\" + bin\n"
+      + "            + \"|-rpath|@loader_path|-install_name|blob.bin\"\n"
+      + "        );\n"
+      + "    let okWlRspFailClosed =\n"
+      + "        isNoneOpt(expandRspFlags(dir, [\"-Wl,@rpath/flags.rsp\"]))\n"
+      + "        && isNoneOpt(expandRspFlags(dir, [\"-Wl,-rpath,@loader_path,@rpath/flags.rsp\"]))\n"
+      + "        && checkFlags(expandRspFlags(dir, [\"-Wl,-rpath,@loader_path\", \"-Wl,-install_name,@rpath/flags.rsp\"]),\n"
+      + "            \"-Wl,-rpath,@loader_path|-Wl,-install_name,@rpath/flags.rsp\", 0);\n"
+      + "    let okXLinkerPendingCleared =\n"
+      + "        isNoneOpt(expandRspFlags(dir, [\"-Xlinker\", \"-rpath\", \"-DX=1\", \"-Xlinker\", \"@rpath/flags.rsp\"]));\n"
+      + "    let allOk =\n"
+      + "        okResolvePaths && okWlRspFailClosed && okXLinkerPendingCleared\n"
+      + "        && okPosixAbs && okWinAbs && okHostAbs && okRpathRsp && okLinkerPos\n"
+      + "        && okOptValWins && okXLinkerRspFailClosed && okSplitOpt && okNested\n"
+      + "        && okDiamond && okBomb && okCycles && okColonPosix && okResolveRel;\n"
+      + "    printLn(\n"
+      + "        (if (okPosixAbs) \"1\" else \"0\")\n"
+      + "        + (if (okWinAbs) \"1\" else \"0\")\n"
+      + "        + (if (okHostAbs) \"1\" else \"0\")\n"
+      + "        + (if (okRpathRsp) \"1\" else \"0\")\n"
+      + "        + (if (okLinkerPos) \"1\" else \"0\")\n"
+      + "        + (if (okOptValWins) \"1\" else \"0\")\n"
+      + "        + (if (okXLinkerRspFailClosed) \"1\" else \"0\")\n"
+      + "        + (if (okSplitOpt) \"1\" else \"0\")\n"
+      + "        + (if (okNested) \"1\" else \"0\")\n"
+      + "        + (if (okDiamond) \"1\" else \"0\")\n"
+      + "        + (if (okBomb) \"1\" else \"0\")\n"
+      + "        + (if (okCycles) \"1\" else \"0\")\n"
+      + "        + (if (okColonPosix) \"1\" else \"0\")\n"
+      + "        + (if (okResolveRel) \"1\" else \"0\")\n"
+      + "        + (if (okResolvePaths) \"1\" else \"0\")\n"
+      + "        + (if (okWlRspFailClosed) \"1\" else \"0\")\n"
+      + "        + (if (okXLinkerPendingCleared) \"1\" else \"0\")\n"
+      + "        + (if (allOk) \":OK\" else \":FAIL\")\n"
+      + "    )\n"
+      + "}\n"
+    );
+    let t1Bin = exePath(tmp, "t1_rsp_unit");
+    let t1Cache = pathJoin(tmp, "t1_cache");
+    let _ = mkdirAll(t1Cache);
+    let _ = runOkStdout(
+      "t1_build",
+      sidra,
+      [
+        "--dev", "--no-cache", "--src-root", pathJoin(repoRoot, "src"),
+        "--pkg", "parsec=" + parsecSrc,
+        "--pkg", "toml=" + tomlSrc,
+        "--dep", "toml:parsec=parsec",
+        "--runtime", rt,
+        "-o", t1Bin, t1Sdr,
+      ],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", t1Cache)])
+    );
+    assertEqCmdSubst("t1_unit_matrix", "11111111111111111:OK", runOkStdout("t1_run", t1Bin, [t1Dir], None, InheritEnv));
+
+    // T2: End-to-end `sidra build` & `sidra run` (script mode) cache invalidation
+    let t2Proj = pathJoin(tmp, "t2_rpath_proj");
+    let t2Cache = pathJoin(tmp, "t2_cache");
+    let t2Xdg = pathJoin(tmp, "t2_xdg");
+    let _ = mkdirAll(pathJoin(t2Proj, "src"));
+    let _ = mkdirAll(pathJoin(t2Proj, "rpath"));
+    let _ = mkdirAll(t2Cache);
+    let _ = mkdirAll(t2Xdg);
+    let t2LinkFlags = if (isWin) "[]"
+      else "[\"-Wl,-rpath,@loader_path\", \"-Xlinker\", \"-rpath\", \"-Xlinker\", \"@executable_path\"]";
+    writeFileOrFail(
+      pathJoin(t2Proj, "sidra.toml"),
+      "[package]\nname = \"t2_rpath_rsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n"
+      + "[target.native]\nc_sources = [\"helper.c\"]\nc_flags = [\"@rpath/flags.rsp\"]\nlink_flags = " + t2LinkFlags + "\n"
+    );
+    writeFileOrFail(pathJoin(t2Proj, "rpath/flags.rsp"), "-DRSP_VAL=11\n");
+    writeFileOrFail(pathJoin(t2Proj, "helper.c"), "#include <stdint.h>\nint64_t t2_rsp_val(void) { return (int64_t)RSP_VAL; }\n");
+    writeFileOrFail(pathJoin(t2Proj, "src/main.sdr"), "use std.str.intToStr\nextern \"t2_rsp_val\" def c_rsp_val(): Int\ndef main(): Void = printLn(\"VAL=\" + intToStr(c_rsp_val()))\n");
+    writeFileOrFail(pathJoin(t2Proj, "script.sdr"), "use std.str.intToStr\nextern \"t2_rsp_val\" def c_rsp_val(): Int\nprintLn(\"SCR=\" + intToStr(c_rsp_val()))\n");
+    let t2Exe = exePath(pathJoin(t2Proj, "build"), "t2_rpath_rsp");
+
+    let t2b1 = runCmd(sidra, ["build", "--dev", "--runtime", rt], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_b1_rc", 0, t2b1.rc);
+    assertEqCmdSubst("t2_build_cold_out", "VAL=11", runOkStdout("t2_b1_run", t2Exe, Nil, None, InheritEnv));
+    assertContains("t2_build_cold_native_miss", t2b1.stderr, "native_miss=1");
+
+    let t2b2 = runCmd(sidra, ["build", "--dev", "--runtime", rt], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_b2_rc", 0, t2b2.rc);
+    assertEqCmdSubst("t2_build_warm_out", "VAL=11", runOkStdout("t2_b2_run", t2Exe, Nil, None, InheritEnv));
+    if (isWin) {
+      assertContains("t2_build_warm_project_hit", t2b2.stderr, "project_hit=1")
+    } else {
+      assertNotContains("t2_build_ext_link_flags_fail_closed", t2b2.stderr, "project_hit=1");
+      assertContains("t2_build_warm_cgu_hit", t2b2.stderr, "cgu_hit=1");
+      assertContains("t2_build_warm_native_hit", t2b2.stderr, "native_hit=1")
+    };
+
+    writeFileOrFail(pathJoin(t2Proj, "rpath/flags.rsp"), "-DRSP_VAL=29\n");
+    let t2b3 = runCmd(sidra, ["build", "--dev", "--runtime", rt], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_b3_rc", 0, t2b3.rc);
+    assertEqCmdSubst("t2_build_edited_out", "VAL=29", runOkStdout("t2_b3_run", t2Exe, Nil, None, InheritEnv));
+    assertNotContains("t2_build_edited_must_miss_project", t2b3.stderr, "project_hit=1");
+    assertContains("t2_build_edited_must_miss_native", t2b3.stderr, "native_miss=1");
+
+    let t2b4 = runCmd(sidra, ["build", "--dev", "--runtime", rt], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_b4_rc", 0, t2b4.rc);
+    if (isWin) {
+      assertContains("t2_build_rewarm_project_hit", t2b4.stderr, "project_hit=1")
+    } else {
+      assertNotContains("t2_build_rewarm_ext_link_flags_fail_closed", t2b4.stderr, "project_hit=1");
+      assertContains("t2_build_rewarm_cgu_hit", t2b4.stderr, "cgu_hit=1");
+      assertContains("t2_build_rewarm_native_hit", t2b4.stderr, "native_hit=1")
+    };
+
+    // 2b. Script mode cache invalidation
+    writeFileOrFail(pathJoin(t2Proj, "rpath/flags.rsp"), "-DRSP_VAL=11\n");
+    let t2s1 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_s1_rc", 0, t2s1.rc);
+    assertContains("t2_script_cold_out", t2s1.stdout, "SCR=11");
+    assertContains("t2_script_cold_miss", t2s1.stderr, "script_hit=0");
+
+    let t2s2 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_s2_rc", 0, t2s2.rc);
+    assertContains("t2_script_warm_out", t2s2.stdout, "SCR=11");
+    assertContains("t2_script_warm_hit", t2s2.stderr, "script_hit=1");
+
+    writeFileOrFail(pathJoin(t2Proj, "rpath/flags.rsp"), "-DRSP_VAL=37\n");
+    let t2s3 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_s3_rc", 0, t2s3.rc);
+    assertContains("t2_script_edited_out", t2s3.stdout, "SCR=37");
+    assertContains("t2_script_edited_must_miss", t2s3.stderr, "script_hit=0");
+
+    let t2s4 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t2Proj), cacheEnv(t2Xdg, t2Cache));
+    assertEqInt("t2_s4_rc", 0, t2s4.rc);
+    assertContains("t2_script_rewarm_out", t2s4.stdout, "SCR=37");
+    assertContains("t2_script_rewarm_hit", t2s4.stderr, "script_hit=1");
+
+    // T3: POSIX `@a:local.rsp` from an unrelated working directory + cache invalidation
+    if (!isWin) {
+      let t3Proj = pathJoin(tmp, "t3_colon_proj");
+      let t3Other = pathJoin(tmp, "t3_other_cwd");
+      let t3Cache = pathJoin(tmp, "t3_cache");
+      let t3Xdg = pathJoin(tmp, "t3_xdg");
+      let _ = mkdirAll(pathJoin(t3Proj, "src"));
+      let _ = mkdirAll(t3Other);
+      let _ = mkdirAll(t3Cache);
+      let _ = mkdirAll(t3Xdg);
+      writeFileOrFail(
+        pathJoin(t3Proj, "sidra.toml"),
+        "[package]\nname = \"t3_colon_rsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n"
+        + "[target.native]\nc_sources = [\"helper.c\"]\nc_flags = [\"@a:local.rsp\"]\n"
+      );
+      writeFileOrFail(pathJoin(t3Proj, "a:local.rsp"), "-DCOLON_VAL=41\n");
+      writeFileOrFail(pathJoin(t3Proj, "helper.c"), "#include <stdint.h>\nint64_t t3_colon_val(void) { return (int64_t)COLON_VAL; }\n");
+      writeFileOrFail(pathJoin(t3Proj, "src/main.sdr"), "use std.str.intToStr\nextern \"t3_colon_val\" def c_colon_val(): Int\ndef main(): Void = printLn(\"COLON=\" + intToStr(c_colon_val()))\n");
+      writeFileOrFail(pathJoin(t3Proj, "script.sdr"), "use std.str.intToStr\nextern \"t3_colon_val\" def c_colon_val(): Int\nprintLn(\"CSCR=\" + intToStr(c_colon_val()))\n");
+
+      let t3Scr = pathJoin(t3Proj, "script.sdr");
+      let t3s1 = runCmd(sidra, ["run", "--runtime", rt, t3Scr], Some(t3Other), cacheEnv(t3Xdg, t3Cache));
+      assertEqInt("t3_s1_rc", 0, t3s1.rc);
+      assertContains("t3_colon_cold_out", t3s1.stdout, "CSCR=41");
+      assertContains("t3_colon_cold_miss", t3s1.stderr, "script_hit=0");
+
+      let t3s2 = runCmd(sidra, ["run", "--runtime", rt, t3Scr], Some(t3Other), cacheEnv(t3Xdg, t3Cache));
+      assertEqInt("t3_s2_rc", 0, t3s2.rc);
+      assertContains("t3_colon_warm_out", t3s2.stdout, "CSCR=41");
+      assertContains("t3_colon_warm_hit", t3s2.stderr, "script_hit=1");
+
+      writeFileOrFail(pathJoin(t3Proj, "a:local.rsp"), "-DCOLON_VAL=73\n");
+      let t3s3 = runCmd(sidra, ["run", "--runtime", rt, t3Scr], Some(t3Other), cacheEnv(t3Xdg, t3Cache));
+      assertEqInt("t3_s3_rc", 0, t3s3.rc);
+      assertContains("t3_colon_edited_out", t3s3.stdout, "CSCR=73");
+      assertContains("t3_colon_edited_must_miss", t3s3.stderr, "script_hit=0");
+
+      let t3b1 = runCmd(sidra, ["build", "--dev", "--runtime", rt], Some(t3Proj), cacheEnv(t3Xdg, t3Cache));
+      assertEqInt("t3_b1_rc", 0, t3b1.rc);
+      assertEqCmdSubst("t3_colon_build_out", "COLON=73", runOkStdout("t3_b1_run", exePath(pathJoin(t3Proj, "build"), "t3_colon_rsp"), Nil, None, InheritEnv))
+    };
+
+    // T4: Nested `@outer.rsp -> @inner.rsp` invalidation + cyclic `.rsp` fail-closed
+    let t4Proj = pathJoin(tmp, "t4_nested_proj");
+    let t4Cache = pathJoin(tmp, "t4_cache");
+    let t4Xdg = pathJoin(tmp, "t4_xdg");
+    let _ = mkdirAll(pathJoin(t4Proj, "src"));
+    let _ = mkdirAll(t4Cache);
+    let _ = mkdirAll(t4Xdg);
+    writeFileOrFail(
+      pathJoin(t4Proj, "sidra.toml"),
+      "[package]\nname = \"t4_nested_rsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n"
+      + "[target.native]\nc_sources = [\"helper.c\"]\nc_flags = [\"@outer.rsp\"]\n"
+    );
+    writeFileOrFail(pathJoin(t4Proj, "outer.rsp"), "@inner.rsp\n");
+    writeFileOrFail(pathJoin(t4Proj, "inner.rsp"), "-DNEST_VAL=101\n");
+    writeFileOrFail(pathJoin(t4Proj, "helper.c"), "#include <stdint.h>\nint64_t t4_nest_val(void) { return (int64_t)NEST_VAL; }\n");
+    writeFileOrFail(pathJoin(t4Proj, "src/main.sdr"), "use std.str.intToStr\nextern \"t4_nest_val\" def c_nest_val(): Int\ndef main(): Void = printLn(\"NEST=\" + intToStr(c_nest_val()))\n");
+    writeFileOrFail(pathJoin(t4Proj, "script.sdr"), "use std.str.intToStr\nextern \"t4_nest_val\" def c_nest_val(): Int\nprintLn(\"NSCR=\" + intToStr(c_nest_val()))\n");
+
+    let t4s1 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t4Proj), cacheEnv(t4Xdg, t4Cache));
+    assertEqInt("t4_s1_rc", 0, t4s1.rc);
+    assertContains("t4_nested_cold_out", t4s1.stdout, "NSCR=101");
+    assertContains("t4_nested_cold_miss", t4s1.stderr, "script_hit=0");
+
+    let t4s2 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t4Proj), cacheEnv(t4Xdg, t4Cache));
+    assertEqInt("t4_s2_rc", 0, t4s2.rc);
+    assertContains("t4_nested_warm_out", t4s2.stdout, "NSCR=101");
+    assertContains("t4_nested_warm_hit", t4s2.stderr, "script_hit=1");
+
+    writeFileOrFail(pathJoin(t4Proj, "inner.rsp"), "-DNEST_VAL=202\n");
+    let t4s3 = runCmd(sidra, ["run", "--runtime", rt, "script.sdr"], Some(t4Proj), cacheEnv(t4Xdg, t4Cache));
+    assertEqInt("t4_s3_rc", 0, t4s3.rc);
+    assertContains("t4_nested_edited_out", t4s3.stdout, "NSCR=202");
+    assertContains("t4_nested_edited_must_miss", t4s3.stderr, "script_hit=0");
+
+    let t4Cyc = pathJoin(tmp, "t4_cycle_proj");
+    let _ = mkdirAll(pathJoin(t4Cyc, "src"));
+    writeFileOrFail(
+      pathJoin(t4Cyc, "sidra.toml"),
+      "[package]\nname = \"t4_cycle_rsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n"
+      + "[target.native]\nc_sources = [\"helper.c\"]\nc_flags = [\"@cyc1.rsp\"]\n"
+    );
+    writeFileOrFail(pathJoin(t4Cyc, "cyc1.rsp"), "@cyc2.rsp\n");
+    writeFileOrFail(pathJoin(t4Cyc, "cyc2.rsp"), "@cyc1.rsp\n");
+    writeFileOrFail(pathJoin(t4Cyc, "helper.c"), "#include <stdint.h>\nint64_t t4_cyc_val(void) { return 1; }\n");
+    writeFileOrFail(pathJoin(t4Cyc, "src/main.sdr"), "extern \"t4_cyc_val\" def c_cyc_val(): Int\ndef main(): Void = { let _ = c_cyc_val(); () }\n");
+    let cycRes = runCmdMerged(sidra, ["build", "--dev", "--runtime", rt], Some(t4Cyc), OverrideEnv([("XDG_CACHE_HOME", t4Xdg), ("SIDRA_CACHE_DIR", t4Cache)]));
+    assertTrue("t4_cycle_must_fail", cycRes.rc != 0, "expected non-zero exit for cyclic @cyc1.rsp -> @cyc2.rsp: " + cycRes.output);
+
+    // T5: `link_flags` response file + `sidra test` harness + `SIDRA_JOBS=1` vs `4`
+    let t5Proj = pathJoin(tmp, "t5_harness_proj");
+    let t5Cache = pathJoin(tmp, "t5_cache");
+    let t5Xdg = pathJoin(tmp, "t5_xdg");
+    let _ = mkdirAll(pathJoin(t5Proj, "src"));
+    let _ = mkdirAll(pathJoin(t5Proj, "tests"));
+    let _ = mkdirAll(pathJoin(t5Proj, "rpath"));
+    let _ = mkdirAll(t5Cache);
+    let _ = mkdirAll(t5Xdg);
+    writeFileOrFail(pathJoin(t5Proj, "rpath/link.rsp"), if (isWin) "\n" else "-Wl,-rpath,@loader_path\n");
+    writeFileOrFail(
+      pathJoin(t5Proj, "sidra.toml"),
+      "[package]\nname = \"t5_harness_rsp\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n"
+      + "[target.native]\nc_sources = [\"helper.c\"]\nc_flags = [\"@rpath/c.rsp\"]\nlink_flags = [\"@rpath/link.rsp\"]\n"
+    );
+    writeFileOrFail(pathJoin(t5Proj, "rpath/c.rsp"), "-DHARNESS_VAL=88\n");
+    writeFileOrFail(pathJoin(t5Proj, "helper.c"), "#include <stdint.h>\nint64_t t5_harness_val(void) { return (int64_t)HARNESS_VAL; }\n");
+    writeFileOrFail(pathJoin(t5Proj, "src/main.sdr"), "use std.str.intToStr\nextern \"t5_harness_val\" def c_harness_val(): Int\ndef main(): Void = printLn(intToStr(c_harness_val()))\n");
+    writeFileOrFail(pathJoin(t5Proj, "tests/spec.sdr"), "extern \"t5_harness_val\" def c_harness_val(): Int\ndef main(): Void = if (c_harness_val() == 88) printLn(\"PASS_T5\") else panic(\"unexpected harness val\")\n");
+
+    let t5j1 = runCmdMerged(sidra, ["test", "--runtime", rt], Some(t5Proj), cacheEnvJobs(t5Xdg, t5Cache, "1"));
+    assertEqInt("t5_j1_rc", 0, t5j1.rc);
+    assertContains("t5_harness_jobs1", t5j1.output, "PASS_T5");
+    let t5j4 = runCmdMerged(sidra, ["test", "--runtime", rt], Some(t5Proj), cacheEnvJobs(t5Xdg, t5Cache, "4"));
+    assertEqInt("t5_j4_rc", 0, t5j4.rc);
+    assertContains("t5_harness_jobs4", t5j4.output, "PASS_T5");
+
+    // T6: Dependency package relative file operands in `link_flags`
+    if (!isWin) {
+      let t6Root = pathJoin(tmp, "t6_dep_relpath");
+      let t6Cache = pathJoin(tmp, "t6_cache");
+      let t6Xdg = pathJoin(tmp, "t6_xdg");
+      let _ = mkdirAll(pathJoin(t6Root, "dep/src"));
+      let _ = mkdirAll(pathJoin(t6Root, "app/src"));
+      let _ = mkdirAll(t6Cache);
+      let _ = mkdirAll(t6Xdg);
+      let t6DepLink = if (hostOs() == "macos") {
+        "[\"-sectcreate\", \"__DATA\", \"__blob\", \"blob.bin\", \"-Xlinker\", \"-sectcreate\", \"-Xlinker\", \"__DATA\", \"-Xlinker\", \"__blob2\", \"-Xlinker\", \"blob.bin\"]"
+      } else {
+        writeFileOrFail(pathJoin(t6Root, "dep/exports.map"), "{ global: *; };\n");
+        "[\"-Xlinker\", \"--version-script\", \"-Xlinker\", \"exports.map\"]"
+      };
+      writeFileOrFail(pathJoin(t6Root, "dep/blob.bin"), "blob-payload");
+      writeFileOrFail(
+        pathJoin(t6Root, "dep/sidra.toml"),
+        "[package]\nname = \"t6dep\"\nversion = \"0.1.0\"\n\n[target.native]\nc_sources = [\"helper.c\"]\nlink_flags = " + t6DepLink + "\n"
+      );
+      writeFileOrFail(pathJoin(t6Root, "dep/helper.c"), "#include <stdint.h>\nint64_t t6_dep_val(void) { return 7; }\n");
+      writeFileOrFail(pathJoin(t6Root, "dep/src/lib.sdr"), "extern \"t6_dep_val\" def c_dep_val(): Int\npub def depVal(): Int = c_dep_val()\n");
+      writeFileOrFail(
+        pathJoin(t6Root, "app/sidra.toml"),
+        "[package]\nname = \"t6app\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[deps]\nt6dep = { path = \"../dep\" }\n"
+      );
+      writeFileOrFail(pathJoin(t6Root, "app/src/main.sdr"), "use std.str.intToStr\nuse t6dep.lib.depVal\ndef main(): Void = printLn(\"V=\" + intToStr(depVal()))\n");
+      let t6Build = runOkStdout("t6_dep_relpath_build", sidra, ["build", "--dev", "--runtime", rt], Some(pathJoin(t6Root, "app")), OverrideEnv([("XDG_CACHE_HOME", t6Xdg), ("SIDRA_CACHE_DIR", t6Cache)]));
+      let _ = t6Build;
+      assertEqCmdSubst("t6_dep_relpath_run", "V=7", runOkStdout("t6_run", exePath(pathJoin(t6Root, "app/build"), "t6app"), Nil, None, InheritEnv))
+    }
+  })
+}

@@ -1,0 +1,505 @@
+// Migrated from tests/tailrec_joinrec_bce_borrow.sh (Wave 5E).
+// Wave J3: O2 tailrec -> joinrec (64 KiB + capture-avoiding), Core `factEnterJoin` P1-2/P1-3
+// soundness probe, closed-interval/negated-guard/order-independent BCE, zero-MT-RC ephemeral
+// `ImmBytes` borrow, 300-let chain, Fiber `parMap`, `SIDRA_JOBS=1` vs `4` IR/runtime parity,
+// and runtime bounds-check traps.
+
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strSplitChar}
+use sys.fs.{mkdirAll}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, withTempDir, writeFileOrFail, readFileOrFail,
+  runCmdMerged, runOkStdout, verifyLlvmIrOrFail, resolveLockedPkgSrc,
+  requireLlvmFn, fnBodyAfterHeader, extractIrCallTarget, findSubstr,
+  assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def pushStr(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def hasCallTargetContaining(fnBlock: String, needle: String): Bool = {
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(fnBodyAfterHeader(fnBlock)), '\n') {
+    if (!@found) {
+      match extractIrCallTarget(rawLine) {
+        Some(target) if (strContains(target, needle)) -> found <- true,
+        _ -> (),
+      }
+    }
+  };
+  @found
+}
+
+def test_tailrec_joinrec_bce_borrow(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("tailrec_joinrec_bce_borrow", tmp -> {
+    let baseCache = pathJoin(tmp, "cache_base");
+    let cacheJ1 = pathJoin(tmp, "cache_j1");
+    let cacheJ4 = pathJoin(tmp, "cache_j4");
+    let cacheDev = pathJoin(tmp, "cache_dev");
+    let _ = mkdirAll(baseCache);
+    let _ = mkdirAll(cacheJ1);
+    let _ = mkdirAll(cacheJ4);
+    let _ = mkdirAll(cacheDev);
+    let baseEnv = OverrideEnv([("SIDRA_CACHE_DIR", baseCache)]);
+    let envJ1 = OverrideEnv([("SIDRA_CACHE_DIR", cacheJ1), ("SIDRA_JOBS", "1")]);
+    let envJ4 = OverrideEnv([("SIDRA_CACHE_DIR", cacheJ4), ("SIDRA_JOBS", "4")]);
+    let envDev = OverrideEnv([("SIDRA_CACHE_DIR", cacheDev)]);
+
+    let src = pathJoin(tmp, "tr_bce_borrow.sdr");
+    writeFileOrFail(
+      src,
+      "use std.bytes.{\n"
+      + "    ImmBytes, bytesWithCap, bytesPushByte, bytesFromString, bytesFreeze,\n"
+      + "    immBytesLen, immBytesGet, immBytesSlice, immBytesToString, immBytesEmpty\n"
+      + "}\n"
+      + "use std.conc.{parMap, isInFiber, fiberSpawn, fiberAwait}\n"
+      + "use std.str.intToStr\n"
+      + "use std.bench.blackBox\n\n"
+      + "pub def countByteTailRec(b: ImmBytes, target: Int, pos: Int, n: Int, acc: Int): Int =\n"
+      + "    if (pos >= n) acc\n"
+      + "    else countByteTailRec(b, target, pos + 1, n, acc + (if (immBytesGet(b, pos) == target) 1 else 0))\n\n"
+      + "def fillPatternBuf(n: Int): ImmBytes = {\n"
+      + "    let buf = bytesWithCap(n);\n"
+      + "    for (k = 0) {\n"
+      + "        if (k < n) {\n"
+      + "            bytesPushByte(buf, if ((k & 3) == 2) 59 else 97 + (k & 3));\n"
+      + "            continue(k + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    bytesFreeze(buf)\n"
+      + "}\n\n"
+      + "def probeMaskOrderA(slots: MutArray Int, key: Int, slot: Int, steps: Int): Int = {\n"
+      + "    let base = slot << 2;\n"
+      + "    let cur = arrayGet(slots, base);\n"
+      + "    if (cur == key || cur == 0 || steps >= 8) {\n"
+      + "        arraySet(slots, base + 1, arrayGet(slots, base + 1) + 1);\n"
+      + "        arrayGet(slots, base + 1) + arrayGet(slots, base + 2) + arrayGet(slots, base + 3)\n"
+      + "    } else probeMaskOrderA(slots, key, (slot + 1) & 1023, steps + 1)\n"
+      + "}\n\n"
+      + "def probeMaskOrderB(slots: MutArray Int, key: Int, steps: Int, slot: Int): Int = {\n"
+      + "    let base = slot << 2;\n"
+      + "    let cur = arrayGet(slots, base);\n"
+      + "    if (cur == key || cur == 0 || steps >= 8) {\n"
+      + "        arraySet(slots, base + 1, arrayGet(slots, base + 1) + 1);\n"
+      + "        arrayGet(slots, base + 1) + arrayGet(slots, base + 2) + arrayGet(slots, base + 3)\n"
+      + "    } else probeMaskOrderB(slots, key, steps + 1, (slot + 1) & 1023)\n"
+      + "}\n\n"
+      + "pub def probeCallerA(key: Int, initSlot: Int): Int = {\n"
+      + "    let slots = arrayNew(4096, 0);\n"
+      + "    probeMaskOrderA(slots, key, initSlot & 1023, 0)\n"
+      + "}\n\n"
+      + "pub def probeCallerB(key: Int, initSlot: Int): Int = {\n"
+      + "    let slots = arrayNew(4096, 0);\n"
+      + "    probeMaskOrderB(slots, key, 0, initSlot & 1023)\n"
+      + "}\n\n"
+      + "def sumImmBytesNegGuard(b: ImmBytes, i: Int, acc: Int): Int =\n"
+      + "    if (i >= immBytesLen(b)) acc\n"
+      + "    else sumImmBytesNegGuard(b, i + 1, acc + immBytesGet(b, i))\n\n"
+      + "pub def sumImmBytesDriver(b: ImmBytes): Int =\n"
+      + "    sumImmBytesNegGuard(b, 0, 0)\n\n"
+      + "pub def sliceToStrEphemeral(chunk: ImmBytes, lo: Int, hi: Int): String =\n"
+      + "    immBytesToString(immBytesSlice(chunk, lo, hi))\n\n"
+      + "def sliceShadowedRoot(chunk: ImmBytes): String = {\n"
+      + "    let tmp = immBytesSlice(chunk, 1, 5);\n"
+      + "    let chunk = immBytesEmpty();\n"
+      + "    let _ = immBytesLen(chunk);\n"
+      + "    immBytesToString(tmp)\n"
+      + "}\n\n"
+      + "def makeDetachedSlice(): ImmBytes = {\n"
+      + "    let src = bytesFreeze(bytesFromString(\"hello_sidra_world\"));\n"
+      + "    immBytesSlice(src, 6, 11)\n"
+      + "}\n\n"
+      + "def buildDesc(n: Int): List Int =\n"
+      + "    if (n <= 0) Nil\n"
+      + "    else Cons(n, buildDesc(n - 1))\n\n"
+      + "def sumList(xs: List Int, acc: Int): Int = match xs {\n"
+      + "    Nil -> acc,\n"
+      + "    Cons(h, t) -> sumList(t, acc + h),\n"
+      + "}\n\n"
+      + "pub def probeMaskOvershoot(slots: MutArray Int, slot: Int): Int = {\n"
+      + "    let base = slot << 2;\n"
+      + "    let v = arrayGet(slots, base);\n"
+      + "    if (v != 0) v else probeMaskOvershoot(slots, (slot + 1) & 15)\n"
+      + "}\n\n"
+      + "def countWithTrLpName(a: MutArray Int, i: Int, n: Int): Int =\n"
+      + "    if (i >= n) i\n"
+      + "    else {\n"
+      + "        let __tr_lp_i_19300002 = arrayGet(a, i);\n"
+      + "        let __tr_lp_i_1 = __tr_lp_i_19300002;\n"
+      + "        countWithTrLpName(a, i + __tr_lp_i_1, n)\n"
+      + "    }\n\n"
+      + "def countWithPlainName(a: MutArray Int, i: Int, n: Int): Int =\n"
+      + "    if (i >= n) i\n"
+      + "    else {\n"
+      + "        let amount = arrayGet(a, i);\n"
+      + "        countWithPlainName(a, i + amount, n)\n"
+      + "    }\n\n"
+      + "def main(): Void = {\n"
+      + "    let b = blackBox(bytesFreeze(bytesFromString(\"ab;cd;ef;gh\")));\n"
+      + "    let big = blackBox(fillPatternBuf(65536));\n"
+      + "    let cSmall = countByteTailRec(b, 59, 0, immBytesLen(b), 0);\n"
+      + "    let cBig = countByteTailRec(big, 59, 0, immBytesLen(big), 0);\n"
+      + "    let pA = probeCallerA(blackBox(7), blackBox(12345));\n"
+      + "    let pB = probeCallerB(blackBox(7), blackBox(12345));\n"
+      + "    let s1 = sumImmBytesDriver(b);\n"
+      + "    let e1 = sliceToStrEphemeral(b, 3, 5);\n"
+      + "    let e2 = sliceShadowedRoot(b);\n"
+      + "    let d1 = immBytesToString(makeDetachedSlice());\n"
+      + "    let trmcSum = sumList(buildDesc(blackBox(20)), 0);\n"
+      + "    let pm0 = parMap([], (x: Int) -> x + 1);\n"
+      + "    let pm1 = parMap([41], (x: Int) -> x + 1);\n"
+      + "    let pm3 = parMap([1, 2, 3, 4], (x: Int) -> x * 10);\n"
+      + "    let pmFiber = fiberAwait(fiberSpawn(() -> parMap([10, 20, 30], (x: Int) -> x + 1)));\n"
+      + "    let pmCtx = match fiberAwait(fiberSpawn(() -> parMap([1, 2, 3], (_x: Int) -> isInFiber()))) {\n"
+      + "        Cons(true, Cons(false, Cons(false, Nil))) -> \"caller-worker-worker\",\n"
+      + "        _ -> \"unexpected\",\n"
+      + "    };\n"
+      + "    let pmSum = sumList(pm0, 0) + sumList(pm1, 0) + sumList(pm3, 0) + sumList(pmFiber, 0);\n"
+      + "    let capArr = arrayNew(8, blackBox(3));\n"
+      + "    let capA = countWithTrLpName(capArr, 0, 3);\n"
+      + "    let capB = countWithPlainName(capArr, 0, 3);\n"
+      + "    printLn(\n"
+      + "        intToStr(cSmall) + \",\" + intToStr(cBig) + \",\" + intToStr(pA) + \",\" + intToStr(pB) + \",\"\n"
+      + "        + intToStr(s1) + \",\" + e1 + \",\" + e2 + \",\" + d1 + \",\"\n"
+      + "        + intToStr(trmcSum) + \",\" + intToStr(pmSum) + \",\" + pmCtx + \",\"\n"
+      + "        + intToStr(capA) + \",\" + intToStr(capB)\n"
+      + "    )\n"
+      + "}\n"
+    );
+
+    // 1. Emit -O2 LLVM IR and verify tailrec lowering, joinrec BCE, order-independence, zero-MT-RC borrow
+    let ll = pathJoin(tmp, "tr_bce_borrow.ll");
+    let _ = runOkStdout("emit_o2_ir", sidra, ["--release", "--no-cache", "-e", src, "-o", ll], None, baseEnv);
+    verifyLlvmIrOrFail(ll);
+    let ir = readFileOrFail(ll);
+
+    // a) Pure tailrec with ImmBytes lowered to zero-self-call loop at -O2
+    let cntIr = requireLlvmFn(ir, "countByteTailRec");
+    assertContains("cnt_joinrec", cntIr, "joinrec.");
+    assertTrue("cnt_no_self_call", !hasCallTargetContaining(cntIr, "countByteTailRec"), cntIr);
+
+    // b) Post-tailrec inlining + closed-interval bitmask BCE + order independence
+    for nm in ["probeCallerA", "probeCallerB"] {
+      let body = requireLlvmFn(ir, nm);
+      let jp = findSubstr(body, "joinrec.");
+      assertTrue(nm + "_joinrec", jp >= 0, "expected inlined joinrec loop in " + nm);
+      let loopPart = strSlice(body, jp, strLen(body));
+      assertNotContains(nm + "_no_loop_bce", loopPart, "sdr_bounds_fail")
+    };
+
+    // c) Negated-guard ImmBytes joinrec BCE
+    let sumIr = requireLlvmFn(ir, "sumImmBytesDriver");
+    assertContains("sum_joinrec", sumIr, "joinrec.");
+    assertNotContains("sum_no_bce", sumIr, "sdr_bounds_fail");
+
+    // d) Ephemeral aggregate borrow: 0 atomic MT RC dup/drop & 0 heap foreignPtrAlloc(1)
+    let ephIr = requireLlvmFn(ir, "sliceToStrEphemeral");
+    assertNotContains("eph_no_dup_mt", ephIr, "rc_dup_mt");
+    assertNotContains("eph_no_drop_mt", ephIr, "rc_drop_mt");
+    assertNotContains("eph_no_fp_alloc1", ephIr, "rc_foreign_ptr_alloc(i64 1)");
+
+    // e) Negative BCE soundness: probeMaskOvershoot MUST retain bounds check
+    let negIr = requireLlvmFn(ir, "probeMaskOvershoot");
+    assertContains("neg_keeps_bounds_fail", negIr, "sdr_bounds_fail");
+
+    // 2. Cross-mode & concurrency consistency (SIDRA_JOBS=1 vs 4, release vs dev, warm cache)
+    let binJ1 = exePath(tmp, "tr_j1");
+    let binJ4Cold = exePath(tmp, "tr_j4_cold");
+    let binJ4Warm = exePath(tmp, "tr_j4_warm");
+    let binDev = exePath(tmp, "tr_dev");
+    let irJ1Path = pathJoin(tmp, "tr_ir_j1.ll");
+    let irJ4Path = pathJoin(tmp, "tr_ir_j4.ll");
+    let _ = runOkStdout("build_j1", sidra, ["--release", "--runtime", rt, src, "-o", binJ1], None, envJ1);
+    let _ = runOkStdout("build_j4_cold", sidra, ["--release", "--runtime", rt, src, "-o", binJ4Cold], None, envJ4);
+    let _ = runOkStdout("build_j4_warm", sidra, ["--release", "--runtime", rt, src, "-o", binJ4Warm], None, envJ4);
+    let _ = runOkStdout("build_dev", sidra, ["--dev", "--runtime", rt, src, "-o", binDev], None, envDev);
+    let _ = runOkStdout("emit_j1", sidra, ["--release", "-e", src, "-o", irJ1Path], None, envJ1);
+    let _ = runOkStdout("emit_j4", sidra, ["--release", "-e", src, "-o", irJ4Path], None, envJ4);
+    assertEqExact("tailrec_bce_jobs_ir", readFileOrFail(irJ1Path), readFileOrFail(irJ4Path));
+
+    let exp = "3,16384,1,1,981,cd,b;cd,sidra,210,205,caller-worker-worker,3,3";
+    for (lbl, b) in [
+      ("j1", binJ1),
+      ("j4_cold", binJ4Cold),
+      ("j4_warm", binJ4Warm),
+      ("dev", binDev),
+    ] {
+      assertEqCmdSubst("tailrec_bce_parity_" + lbl, exp, runOkStdout("run_" + lbl, b, Nil, None, baseEnv))
+    };
+
+    // 3. P1-2 & P1-3 Production Core-level `factEnterJoin` soundness probe
+    let probeSrc = pathJoin(tmp, "core_facts_join_probe.sdr");
+    let probeBin = exePath(tmp, "core_facts_join_probe");
+    writeFileOrFail(
+      probeSrc,
+      "use std.option.{Option, Some, None}\n"
+      + "use std.map.{Map, mapNew}\n"
+      + "use ast.{\n"
+      + "    emptySpan, ScmMono, Type, TyCon, TyComp, TyVoid,\n"
+      + "    Pattern, PatVar, VarDecl, LitInt, OpAdd, OpSub, OpLt, OpGe\n"
+      + "}\n"
+      + "use core.{\n"
+      + "    TaggedTerm, CoreArm, JoinSpec, FunDef, ExternDef,\n"
+      + "    TmLit, TmVar, TmBin, TmBlock, TmLet, TmIf, TmJoin, TmJump, TmMatch, TmApplyDir\n"
+      + "}\n"
+      + "use core.facts.env.{BceWritesList, addVarId, allocFactId}\n"
+      + "use core.facts.loops.{factEnterJoin}\n"
+      + "use core.facts.{factInitFnState, factBindLet, factApplyCondGuard, factQueryFactAfterEval, factIsSafeContainerIndex}\n\n"
+      + "def sp() = emptySpan()\n"
+      + "def intTy(): Type = TyCon(\"Int\")\n"
+      + "def boolTy(): Type = TyCon(\"Bool\")\n"
+      + "def arrTy(): Type = TyComp(TyCon(\"MutArray\"), intTy())\n"
+      + "def vd(nm: String, ty: Type): VarDecl = VarDecl { vname: nm, vscm: ScmMono(ty) }\n"
+      + "def tm(ty: Type, nd): TaggedTerm = TaggedTerm { tnode: nd, tscm: ScmMono(ty), tspan: sp() }\n"
+      + "def tVar(nm: String, ty: Type): TaggedTerm = tm(ty, TmVar(nm))\n"
+      + "def tInt(v: Int64): TaggedTerm = tm(intTy(), TmLit(LitInt(v)))\n"
+      + "def tBin(op, l: TaggedTerm, r: TaggedTerm, ty: Type): TaggedTerm = tm(ty, TmBin(op, l, r))\n"
+      + "def tJump(lbl: String, args: List TaggedTerm): TaggedTerm = tm(intTy(), TmJump(lbl, args))\n"
+      + "def tArrLen(arrNm: String): TaggedTerm = tm(intTy(), TmApplyDir(vd(\"arrayLen\", intTy()), [tVar(arrNm, arrTy())]))\n\n"
+      + "def makeState(body: TaggedTerm) = {\n"
+      + "    let fns: Map String FunDef = mapNew();\n"
+      + "    let exts: Map String ExternDef = mapNew();\n"
+      + "    factInitFnState(body, Nil, Nil, fns, exts, false, mapNew(), mapNew())\n"
+      + "}\n\n"
+      + "def runShadowCase(rhs: TaggedTerm, shadow: Bool, negated: Bool): String = {\n"
+      + "    let noWrites = BceWritesList(Nil);\n"
+      + "    let entry = tJump(\".lp\", [tInt(0)]);\n"
+      + "    let st = makeState(entry);\n"
+      + "    let arrId = allocFactId(st);\n"
+      + "    st.ffEnv <- addVarId(@st.ffEnv, \"arr\", arrId);\n"
+      + "    factBindLet(st, \"n\", intTy(), tArrLen(\"arr\"), noWrites);\n"
+      + "    let cond = if (negated) tBin(OpGe, tVar(\"i\", intTy()), tVar(\"n\", intTy()), boolTy())\n"
+      + "               else tBin(OpLt, tVar(\"i\", intTy()), tVar(\"n\", intTy()), boolTy());\n"
+      + "    let j = tJump(\".lp\", [tVar(\"x\", intTy())]);\n"
+      + "    let edge = if (shadow) tm(intTy(), TmMatch(tInt(-1), [\n"
+      + "        CoreArm { caPat: PatVar(\"x\", sp()), caGuard: None, caBody: j }\n"
+      + "    ])) else j;\n"
+      + "    let read = tm(intTy(), TmApplyDir(vd(\"arrayGet\", intTy()), [tVar(\"arr\", arrTy()), tVar(\"i\", intTy())]));\n"
+      + "    let loopArm = tm(intTy(), TmLet(vd(\"v\", intTy()), read, tm(intTy(), TmLet(vd(\"x\", intTy()), rhs, edge))));\n"
+      + "    let jsBody = if (negated) tm(intTy(), TmIf(cond, tVar(\"i\", intTy()), loopArm))\n"
+      + "                 else tm(intTy(), TmIf(cond, loopArm, tVar(\"i\", intTy())));\n"
+      + "    let js = JoinSpec { jsName: \".lp\", jsParams: [vd(\"i\", intTy())], jsBody: jsBody, jsIsRec: true, jsContract: None };\n"
+      + "    factEnterJoin(st, js, entry);\n"
+      + "    factApplyCondGuard(st, cond, !negated, noWrites);\n"
+      + "    if (factIsSafeContainerIndex(Some(st), tVar(\"arr\", arrTy()), tVar(\"i\", intTy()))) \"safe\" else \"checked\"\n"
+      + "}\n\n"
+      + "def runEntryCase(kind: Int): String = {\n"
+      + "    let noWrites = BceWritesList(Nil);\n"
+      + "    let cty = TyComp(TyCon(\"Cell\"), intTy());\n"
+      + "    let c = tVar(\"c\", cty);\n"
+      + "    let wr = tm(TyVoid, TmApplyDir(vd(\"cellSet\", TyVoid), [c, tInt(7)]));\n"
+      + "    let rd = tm(intTy(), TmApplyDir(vd(\"cellGet\", intTy()), [c]));\n"
+      + "    let j = (x: TaggedTerm) -> tJump(\".lp\", [x]);\n"
+      + "    let entry = if (kind == 0) tm(intTy(), TmBlock([wr, j(rd)]))\n"
+      + "        else if (kind == 1) tm(intTy(), TmLet(vd(\"x\", intTy()), tInt(7), j(tVar(\"x\", intTy()))))\n"
+      + "        else j(tInt(0));\n"
+      + "    let i = tVar(\"i\", intTy());\n"
+      + "    let cond = if (kind == 1) tBin(OpGe, i, tInt(0), boolTy()) else tBin(OpLt, i, tInt(7), boolTy());\n"
+      + "    let back = if (kind == 1) j(tBin(OpSub, i, tInt(1), intTy()))\n"
+      + "        else if (kind == 2) tm(intTy(), TmIf(tBin(OpLt, i, tInt(1), boolTy()), j(tInt(2)), j(tInt(7))))\n"
+      + "        else if (kind == 3) tm(intTy(), TmIf(tBin(OpLt, i, tInt(1), boolTy()), j(tInt(7)), j(tInt(2))))\n"
+      + "        else j(tInt(0));\n"
+      + "    let js = JoinSpec { jsName: \".lp\", jsParams: [vd(\"i\", intTy())], jsBody: tm(intTy(), TmIf(cond, back, i)), jsIsRec: true, jsContract: None };\n"
+      + "    let init = tm(cty, TmApplyDir(vd(\"cellNew\", cty), [tInt(0)]));\n"
+      + "    let whole = tm(intTy(), TmLet(vd(\"c\", cty), init, tm(intTy(), TmLet(vd(\"x\", intTy()), tInt(0), tm(intTy(), TmJoin(js, entry))))));\n"
+      + "    let st = makeState(whole);\n"
+      + "    factBindLet(st, \"c\", cty, init, noWrites);\n"
+      + "    factBindLet(st, \"x\", intTy(), tInt(0), noWrites);\n"
+      + "    factEnterJoin(st, js, entry);\n"
+      + "    match factQueryFactAfterEval(Some(st), i, intTy(), noWrites) {\n"
+      + "        Some(f) -> match f.rfMax {\n"
+      + "            Some(0) -> \"max=0\",\n"
+      + "            Some(7) -> \"max=7\",\n"
+      + "            Some(_) -> \"other\",\n"
+      + "            None -> \"unknown\",\n"
+      + "        },\n"
+      + "        None -> \"none\",\n"
+      + "    }\n"
+      + "}\n\n"
+      + "def runOrderedArgCase(kind: Int): String = {\n"
+      + "    let noWrites = BceWritesList(Nil);\n"
+      + "    let cty = TyComp(TyCon(\"Cell\"), intTy());\n"
+      + "    let c = tVar(\"c\", cty);\n"
+      + "    let wr = tm(TyVoid, TmApplyDir(vd(\"cellSet\", TyVoid), [c, tInt(7)]));\n"
+      + "    let rd = tm(intTy(), TmApplyDir(vd(\"cellGet\", intTy()), [c]));\n"
+      + "    let wr0 = tm(intTy(), TmBlock([wr, tInt(0)]));\n"
+      + "    let arg = tJump(\".lp\", [wr0, rd]);\n"
+      + "    let entry = if (kind == 0) arg\n"
+      + "        else if (kind == 1) tm(intTy(), TmLet(vd(\"z\", intTy()), tInt(0), arg))\n"
+      + "        else if (kind == 2) tm(intTy(), TmLet(vd(\"z\", intTy()), wr0, tJump(\".lp\", [tVar(\"z\", intTy()), rd])))\n"
+      + "        else if (kind == 3) tm(intTy(), TmIf(tBin(OpLt, rd, tInt(1), boolTy()), tJump(\".lp\", [tInt(0), tInt(7)]), tJump(\".lp\", [tInt(0), tInt(0)])))\n"
+      + "        else if (kind == 4) tJump(\".lp\", [rd, wr0])\n"
+      + "        else if (kind == 5) tm(intTy(), TmBlock([wr, tJump(\".lp\", [tInt(0), rd])]))\n"
+      + "        else if (kind == 6) tm(intTy(), TmLet(vd(\"v\", intTy()), rd, tm(intTy(), TmBlock([wr, tJump(\".lp\", [tInt(0), tVar(\"v\", intTy())])]))))\n"
+      + "        else if (kind == 7) tm(intTy(), TmLet(vd(\"x\", intTy()), tInt(4), tm(intTy(), TmLet(vd(\"x\", intTy()), tInt(7), tJump(\".lp\", [tInt(0), tVar(\"x\", intTy())])))))\n"
+      + "        else if (kind == 8) tm(intTy(), TmLet(vd(\"v\", intTy()), tm(intTy(), TmBlock([wr, rd])), tJump(\".lp\", [tInt(0), tVar(\"v\", intTy())])))\n"
+      + "        else tJump(\".lp\", [tInt(0), tm(intTy(), TmIf(tm(boolTy(), TmBlock([wr, tBin(OpLt, rd, tInt(8), boolTy())])), rd, rd))]);\n"
+      + "    let i = tVar(\"i\", intTy());\n"
+      + "    let js = JoinSpec {\n"
+      + "        jsName: \".lp\", jsParams: [vd(\"p\", intTy()), vd(\"i\", intTy())],\n"
+      + "        jsBody: tm(intTy(), TmIf(tBin(OpLt, i, tInt(0), boolTy()), tJump(\".lp\", [tInt(0), tInt(0)]), i)),\n"
+      + "        jsIsRec: true, jsContract: None,\n"
+      + "    };\n"
+      + "    let init = tm(cty, TmApplyDir(vd(\"cellNew\", cty), [tInt(0)]));\n"
+      + "    let whole = tm(intTy(), TmLet(vd(\"c\", cty), init, tm(intTy(), TmJoin(js, entry))));\n"
+      + "    let st = makeState(whole);\n"
+      + "    factBindLet(st, \"c\", cty, init, noWrites);\n"
+      + "    factEnterJoin(st, js, entry);\n"
+      + "    match factQueryFactAfterEval(Some(st), i, intTy(), noWrites) {\n"
+      + "        Some(f) -> match f.rfMax {\n"
+      + "            Some(0) -> \"max=0\",\n"
+      + "            Some(7) -> \"max=7\",\n"
+      + "            Some(_) -> \"other\",\n"
+      + "            None -> \"unknown\",\n"
+      + "        },\n"
+      + "        None -> \"none\",\n"
+      + "    }\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let plus = tBin(OpAdd, tVar(\"i\", intTy()), tInt(1), intTy());\n"
+      + "    let r =\n"
+      + "        runShadowCase(plus, true, false) + \"|\"\n"
+      + "        + runShadowCase(tInt(0), true, false) + \"|\"\n"
+      + "        + runShadowCase(plus, true, true) + \"|\"\n"
+      + "        + runShadowCase(tInt(0), true, true) + \"|\"\n"
+      + "        + runShadowCase(plus, false, false) + \"|\"\n"
+      + "        + runShadowCase(tInt(0), false, false) + \"|\"\n"
+      + "        + runShadowCase(plus, false, true) + \"|\"\n"
+      + "        + runShadowCase(tInt(0), false, true) + \"|\"\n"
+      + "        + runEntryCase(0) + \"|\"\n"
+      + "        + runEntryCase(1) + \"|\"\n"
+      + "        + runEntryCase(2) + \"|\"\n"
+      + "        + runEntryCase(3) + \"|\"\n"
+      + "        + runOrderedArgCase(0) + \"|\"\n"
+      + "        + runOrderedArgCase(1) + \"|\"\n"
+      + "        + runOrderedArgCase(2) + \"|\"\n"
+      + "        + runOrderedArgCase(3) + \"|\"\n"
+      + "        + runOrderedArgCase(4) + \"|\"\n"
+      + "        + runOrderedArgCase(5) + \"|\"\n"
+      + "        + runOrderedArgCase(6) + \"|\"\n"
+      + "        + runOrderedArgCase(7) + \"|\"\n"
+      + "        + runOrderedArgCase(8) + \"|\"\n"
+      + "        + runOrderedArgCase(9);\n"
+      + "    printLn(r)\n"
+      + "}\n"
+    );
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+    let _ = runOkStdout(
+      "core_facts_probe_build",
+      sidra,
+      ["--dev", "--no-project", "--src-root", "src", "--pkg", "parsec=" + parsecSrc, "--runtime", rt, "-o", probeBin, probeSrc],
+      None,
+      baseEnv
+    );
+    let coreExp = "checked|checked|checked|checked|safe|safe|safe|safe|unknown|max=7|max=7|max=7|unknown|unknown|unknown|unknown|unknown|unknown|max=0|max=7|unknown|unknown";
+    assertEqCmdSubst("core_facts_join_probe", coreExp, runOkStdout("core_facts_probe_run", probeBin, Nil, None, baseEnv));
+
+    // 4. P2 Long flat let-chain complexity & correctness regression (300 bindings over ImmBytes slices)
+    let chainSrc = pathJoin(tmp, "long_let_chain.sdr");
+    let chainBin = exePath(tmp, "long_let_chain");
+    let cb = bytesNew();
+    pushStr(cb, "use std.bytes.{ImmBytes, bytesFromString, bytesFreeze, immBytesSlice, immBytesToString}\n");
+    pushStr(cb, "use std.str.intToStr\n");
+    pushStr(cb, "def main(): Void = {\n");
+    pushStr(cb, "    let b = bytesFreeze(bytesFromString(\"abcdef\"));\n");
+    pushStr(cb, "    let acc0 = 0;\n");
+    for (i = 1) {
+      if (i <= 300) {
+        let si = intToStr(i);
+        let prev = intToStr(i - 1);
+        let lo = i % 3;
+        let hi = lo + 2;
+        pushStr(cb, "    let s" + si + " = immBytesSlice(b, " + intToStr(lo) + ", " + intToStr(hi) + ");\n");
+        pushStr(cb, "    let acc" + si + " = acc" + prev + " + strLen(immBytesToString(s" + si + "));\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(cb, "    printLn(intToStr(acc300))\n}\n");
+    writeFileOrFail(chainSrc, bytesToString(cb));
+    let _ = runOkStdout(
+      "long_let_chain_build",
+      sidra,
+      ["--release", "--no-cache", "--runtime", rt, chainSrc, "-o", chainBin],
+      None,
+      baseEnv
+    );
+    assertEqCmdSubst("long_let_chain", "600", runOkStdout("long_let_chain_run", chainBin, Nil, None, baseEnv));
+
+    // 5. Runtime negative soundness trap tests (MUST trap at runtime with "out of bounds")
+    let traps: List (String, String, String) = [
+      (
+        "mask_overshoot",
+        "out of bounds",
+        "def probeBad(slots: MutArray Int, slot: Int): Int = {\n"
+        + "    let base = slot << 2;\n"
+        + "    let v = arrayGet(slots, base);\n"
+        + "    if (v != 0) v else probeBad(slots, (slot + 1) & 15)\n"
+        + "}\n"
+        + "def main(): Void = {\n"
+        + "    let a = arrayNew(8, 0);\n"
+        + "    let _ = probeBad(a, 0);\n"
+        + "    ()\n"
+        + "}\n",
+      ),
+      (
+        "neg_slot_shl",
+        "out of bounds",
+        "def probeNeg(slots: MutArray Int, slot: Int): Int = {\n"
+        + "    let base = slot << 2;\n"
+        + "    let v = arrayGet(slots, base);\n"
+        + "    if (v != 0) v else probeNeg(slots, (slot + 1) & 3)\n"
+        + "}\n"
+        + "def main(): Void = {\n"
+        + "    let a = arrayNew(16, 0);\n"
+        + "    let _ = probeNeg(a, -1);\n"
+        + "    ()\n"
+        + "}\n",
+      ),
+      (
+        "shadow_imm_len",
+        "out of bounds",
+        "use std.bytes.{ImmBytes, bytesFromString, bytesFreeze, immBytesGet}\n"
+        + "def immBytesLen(_b: ImmBytes): Int = 100\n"
+        + "def sumShadow(b: ImmBytes, i: Int, acc: Int): Int =\n"
+        + "    if (i >= immBytesLen(b)) acc\n"
+        + "    else sumShadow(b, i + 1, acc + immBytesGet(b, i))\n"
+        + "def main(): Void = {\n"
+        + "    let b = bytesFreeze(bytesFromString(\"hi\"));\n"
+        + "    let _ = sumShadow(b, 0, 0);\n"
+        + "    ()\n"
+        + "}\n",
+      ),
+    ];
+    for (caseName, expMsg, code) in traps {
+      let tSrc = pathJoin(tmp, "trap_" + caseName + ".sdr");
+      let tBin = exePath(tmp, "trap_" + caseName);
+      writeFileOrFail(tSrc, code);
+      let _ = runOkStdout(
+        "trap_build_" + caseName,
+        sidra,
+        ["--release", "--no-cache", "--runtime", rt, tSrc, "-o", tBin],
+        None,
+        baseEnv
+      );
+      let tr = runCmdMerged(tBin, Nil, None, baseEnv);
+      assertTrue(
+        "tailrec_bce_trap_" + caseName + "_rc",
+        tr.rc != 0,
+        f"expected non-zero exit, got rc={tr.rc} out='{tr.output}'"
+      );
+      assertContains("tailrec_bce_trap_" + caseName + "_msg", tr.output, expMsg)
+    }
+  })
+}

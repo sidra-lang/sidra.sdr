@@ -1,0 +1,668 @@
+// Migrated from tests/wave3b_containers_perf.sh (Wave 5E).
+// Wave 3B: Zero-overhead container representation regressions:
+//   1. All-Cell `InlineCellAdt` flattening across `arrayNewZeroed` and `$cprop$` closure-capture preservation
+//   2. `std.bytes` fast/slow path split & 4-field `Bytes` flattening with zero RC traffic on hot path
+//   3. `bytesPushStr(buf, f"...")` / `bytesPushLine(buf, f"...")` direct-write fusion & semantic edge cases
+//   4. Local stack-confined `Vec` promotion via `Cell` intrinsic lifetime ranks & LLVM SROA
+//   5. Cold Z3 verification & negative mutation testing for all Wave 3B verified kernels
+
+use std.option.{Option, Some, None}
+use std.list.{listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{strContains, strSplitChar}
+use sys.fs.{isDir, readDir, mkdirAll, readFileBytes, writeFileBytes}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, skipVerify, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout, tryRunCmd,
+  runWgc, verifyLlvmIrOrFail, requireLlvmFn, fnHeaderLine, fnBodyAfterHeader,
+  extractIrCallTarget, countIrCallsExact, strReplaceAll, findSubstr,
+  assertEqExact, assertEqCmdSubst, assertEqInt, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def countIrCallsSubstr(fnBlock: String, needle: String): Int = {
+  let body = fnBodyAfterHeader(fnBlock);
+  let c = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
+    match extractIrCallTarget(rawLine) {
+      Some(target) if (strContains(target, needle)) -> c <- @c + 1,
+      _ -> (),
+    }
+  };
+  @c
+}
+
+def findFirstGepStackVecReg(fnBlock: String): Option String = {
+  let marker = "= getelementptr inbounds { i64, [2 x i64] }";
+  let markerAlt = "=getelementptr inbounds { i64, [2 x i64] }";
+  let found: Cell (Option String) = cell None;
+  for rawLine in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (match @found { None -> true, Some(_) -> false }) {
+      let line = std.str.strTrim(rawLine);
+      let eqPos = findSubstr(line, "=");
+      if (eqPos > 0 && strByteAt(line, 0) == 37) {
+        let rest = std.str.strTrim(strSlice(line, eqPos + 1, strLen(line)));
+        if (std.str.strStartsWith(rest, "getelementptr inbounds { i64, [2 x i64] }")) {
+          found <- Some(std.str.strTrim(strSlice(line, 0, eqPos)))
+        }
+      }
+    }
+  };
+  @found
+}
+
+def copyDirRecursive(srcDir: String, dstDir: String): Void / TestFail = {
+  let _ = mkdirAll(dstDir);
+  match readDir(srcDir) {
+    Err(e) -> failTest("readDir failed for " + srcDir + ": " + e),
+    Ok(entries) -> for name in entries {
+      let sp = pathJoin(srcDir, name);
+      let dp = pathJoin(dstDir, name);
+      if (isDir(sp)) copyDirRecursive(sp, dp)
+      else match readFileBytes(sp) {
+        Err(e) -> failTest("readFileBytes failed for " + sp + ": " + e),
+        Ok(bs) -> match writeFileBytes(dp, bs) {
+          Err(e) -> failTest("writeFileBytes failed for " + dp + ": " + e),
+          Ok(()) -> (),
+        },
+      }
+    },
+  }
+}
+
+def copyFileOrFail(srcPath: String, dstPath: String): Void / TestFail =
+  match readFileBytes(srcPath) {
+    Err(e) -> failTest("readFileBytes failed for " + srcPath + ": " + e),
+    Ok(bs) -> match writeFileBytes(dstPath, bs) {
+      Err(e) -> failTest("writeFileBytes failed for " + dstPath + ": " + e),
+      Ok(()) -> (),
+    },
+  }
+
+def replaceOnceOrFail(label: String, text: String, oldStr: String, newStr: String): String / TestFail = {
+  let pos = findSubstr(text, oldStr);
+  if (pos < 0) failTest("FAIL [" + label + "]: target snippet not found: " + oldStr);
+  let tailStart = pos + strLen(oldStr);
+  let tail = strSlice(text, tailStart, strLen(text));
+  if (findSubstr(tail, oldStr) >= 0) failTest("FAIL [" + label + "]: target snippet matched more than once: " + oldStr);
+  strSlice(text, 0, pos) + newStr + tail
+}
+
+def test_wave3b_containers_perf(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let isWin = isWinHost();
+  let nodeOpt = findTool("node");
+  let z3Opt = if (skipVerify()) None else findTool("z3");
+  withTempDir("wave3b_containers", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let _ = mkdirAll(cacheDir);
+    let envBase = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)]);
+    let envJ1 = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", "1")]);
+    let envJ4 = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", "4")]);
+
+    // 1. Core IR + Runtime Verification for All 4 Wave 3B Pillars
+    let w3bSdr = pathJoin(tmp, "w3b_ir.sdr");
+    writeFileOrFail(
+      w3bSdr,
+      "use std.bytes.{\n"
+      + "    Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesGet, bytesSet,\n"
+      + "    bytesPushByte, bytesPushChar, bytesPushStr, bytesPushLine, bytesPushInt,\n"
+      + "    bytesPushSlice, bytesCopy, bytesSlice, bytesToString, bytesFreeze, bytesWithPtr,\n"
+      + "    bytesFillFrom, immBytesToString\n"
+      + "}\n"
+      + "use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecAt, vecSet, vecPop, vecClear}\n"
+      + "use std.option.{Option, Some, None}\n"
+      + "use std.str.intToStr\n"
+      + "use sys.fs.{readFile}\n"
+      + "use sys.gc.{pin as gcPin, isValid as gcHandleIsValid, deref as gcDeref, unpin as gcUnpin}\n"
+      + "data Edge { to: Int, cost: Int }\n"
+      + "data Step { far: Int, at: Int }\n"
+      + "data MixedZeroRec { mzCell: Cell Int, mzTag: Int }\n"
+      + "def buildGraph(n: Int): Vec (Vec Edge) = {\n"
+      + "    let roads = vecWithCap(n);\n"
+      + "    for i in range(0, n) {\n"
+      + "        let edges = vecWithCap(4);\n"
+      + "        edges.vecPush(Edge { to: (i + 1) % n, cost: i * 5 + 1 });\n"
+      + "        roads.vecPush(edges)\n"
+      + "    };\n"
+      + "    roads\n"
+      + "}\n"
+      + "def popInt(stack: Vec Int): Int = match stack.vecPop() { Some(v) -> v, None -> 0 }\n"
+      + "def popStep(h: Vec Step): Step = match h.vecPop() { Some(s) -> s, None -> Step { far: -1, at: -1 } }\n"
+      + "pub def popStr(xs: Vec String): String = match xs.vecPop() { Some(s) -> s, None -> \"\" }\n"
+      + "def runLocalVec(n: Int): Int = {\n"
+      + "    let mem = arrayNewZeroed(8);\n"
+      + "    arraySet(mem, 0, n);\n"
+      + "    let stack: Vec Int = vecNew();\n"
+      + "    for (i = 0, acc = 0) {\n"
+      + "        if (i < n) {\n"
+      + "            stack.vecPush(i + arrayGet(mem, 0));\n"
+      + "            let v = popInt(stack);\n"
+      + "            continue(i + 1, acc + v)\n"
+      + "        } else acc\n"
+      + "    }\n"
+      + "}\n"
+      + "def runLocalStepVec(n: Int): Int = {\n"
+      + "    let q: Vec Step = vecWithCap(n + 2);\n"
+      + "    for i in range(0, n) { q.vecPush(Step { far: i * 2, at: i }) };\n"
+      + "    let sum = cell 0;\n"
+      + "    for _ in range(0, n) {\n"
+      + "        let s = popStep(q);\n"
+      + "        sum <- @sum + s.far + s.at\n"
+      + "    };\n"
+      + "    @sum\n"
+      + "}\n"
+      + "def fmtLimbsFused(xs: Vec Int): Bytes = {\n"
+      + "    let out = bytesWithCap(64);\n"
+      + "    out.bytesPushInt(xs.vecAt(0));\n"
+      + "    for i in range(1, xs.vecLen()) {\n"
+      + "        let limb = xs.vecAt(i);\n"
+      + "        out.bytesPushStr(f\"{limb:09}\")\n"
+      + "    };\n"
+      + "    out.bytesPushLine(f\":{xs.vecLen()}\");\n"
+      + "    out\n"
+      + "}\n"
+      + "pub def pushConcatFused(out: Bytes, tag: String, n: Int): Void =\n"
+      + "    bytesPushStr(out, \"p:\" + tag + \":\" + intToStr(n))\n"
+      + "def checkMixedZero(): Int = {\n"
+      + "    let arr: MutArray MixedZeroRec = arrayNewZeroed(3);\n"
+      + "    let z = arrayGet(arr, 0);\n"
+      + "    arraySet(arr, 1, MixedZeroRec { mzCell: cell 19, mzTag: 23 });\n"
+      + "    let e1 = arrayGet(arr, 1);\n"
+      + "    e1.mzCell <- @e1.mzCell + 1;\n"
+      + "    z.mzTag + @e1.mzCell + e1.mzTag\n"
+      + "}\n"
+      + "def checkBytesOps(): String = {\n"
+      + "    let b = bytesNew();\n"
+      + "    for i in range(0, 80) { b.bytesPushByte(65 + (i % 26)) };\n"
+      + "    let s1 = bytesToString(bytesSlice(b, 0, 5));\n"
+      + "    let b2 = bytesWithCap(8);\n"
+      + "    b2.bytesPushInt(0);\n"
+      + "    b2.bytesPushChar(',');\n"
+      + "    b2.bytesPushInt(-42);\n"
+      + "    b2.bytesPushChar(',');\n"
+      + "    b2.bytesPushInt(1 << 63);\n"
+      + "    let b3 = bytesZeroed(4);\n"
+      + "    bytesCopy(b3, 0, b, 0, 4);\n"
+      + "    let frozen = bytesWithPtr(b3, (_, n) -> {\n"
+      + "        let snap = bytesFreeze(b3);\n"
+      + "        intToStr(n) + \":\" + immBytesToString(snap)\n"
+      + "    });\n"
+      + "    s1 + \"|\" + bytesToString(b2) + \"|\" + frozen + \"|\" + intToStr(bytesLen(b))\n"
+      + "}\n"
+      + "def checkZeroedVecGcPin(): Int = {\n"
+      + "    let arr: MutArray (Vec Int) = arrayNewZeroed(2);\n"
+      + "    let z = arrayGet(arr, 0);\n"
+      + "    let h = gcPin(z);\n"
+      + "    let valid = if (gcHandleIsValid(h)) 1 else 0;\n"
+      + "    let _ = gcDeref(h);\n"
+      + "    gcUnpin(h);\n"
+      + "    let realV: Vec Int = vecNew();\n"
+      + "    realV.vecPush(31);\n"
+      + "    let h2 = gcPin(realV);\n"
+      + "    let v2 = if (gcHandleIsValid(h2)) gcDeref(h2).vecAt(0) else 0;\n"
+      + "    gcUnpin(h2);\n"
+      + "    valid * 100 + v2\n"
+      + "}\n"
+      + "def main(): Void = {\n"
+      + "    let _ = readFile(\"/nonexistent_wave3b_probe\");\n"
+      + "    let g = buildGraph(5);\n"
+      + "    let gSum = cell 0;\n"
+      + "    for i in range(0, g.vecLen()) {\n"
+      + "        let es = g.vecAt(i);\n"
+      + "        gSum <- @gSum + es.vecAt(0).cost\n"
+      + "    };\n"
+      + "    let vmRes = runLocalVec(12);\n"
+      + "    let stRes = runLocalStepVec(6);\n"
+      + "    let xs: Vec Int = vecNew();\n"
+      + "    xs.vecPush(7);\n"
+      + "    xs.vecPush(42);\n"
+      + "    xs.vecPush(999);\n"
+      + "    let limbsBuf = fmtLimbsFused(xs);\n"
+      + "    pushConcatFused(limbsBuf, \"ok\", 7);\n"
+      + "    let limbsStr = bytesToString(limbsBuf);\n"
+      + "    let vs: Vec String = vecNew();\n"
+      + "    vs.vecPush(\"alpha\");\n"
+      + "    vs.vecPush(\"beta\");\n"
+      + "    let pStr = popStr(vs);\n"
+      + "    vs.vecClear();\n"
+      + "    let mv = checkMixedZero();\n"
+      + "    let bo = checkBytesOps();\n"
+      + "    let gp = checkZeroedVecGcPin();\n"
+      + "    printLn(\n"
+      + "        intToStr(@gSum) + \"|\" + intToStr(vmRes) + \"|\" + intToStr(stRes)\n"
+      + "        + \"|\" + limbsStr + pStr + \":\" + intToStr(vs.vecLen())\n"
+      + "        + \"|\" + intToStr(mv) + \"|\" + bo + \"|\" + intToStr(gp)\n"
+      + "    )\n"
+      + "}\n"
+    );
+
+    let ll1 = pathJoin(tmp, "w3b_ir_j1.ll");
+    let ll4 = pathJoin(tmp, "w3b_ir_j4.ll");
+    let _ = runOkStdout("w3b_ir_j1", sidra, ["-O2", "--no-cache", "-e", "-o", ll1, w3bSdr], None, envJ1);
+    let _ = runOkStdout("w3b_ir_j4", sidra, ["-O2", "--no-cache", "-e", "-o", ll4, w3bSdr], None, envJ4);
+    verifyLlvmIrOrFail(ll1);
+    verifyLlvmIrOrFail(ll4);
+    let ir = readFileOrFail(ll1);
+    assertEqExact("w3b_jobs_1_vs_4_ir", ir, readFileOrFail(ll4));
+
+    // IR Check 1: InlineCellAdt flattening
+    for (fname, sz) in [
+      ("std.vec.vecPushFast_Edge", "16"),
+      ("std.vec.vecPushFast_Int", "16"),
+      ("std.vec.vecPush_Int", "16"),
+      ("std.bytes.bytesPushByte", "32"),
+      ("std.bytes.bytesPushStr", "32"),
+    ] {
+      let fnIr = requireLlvmFn(ir, fname);
+      assertContains("inline_cell_" + fname, fnHeaderLine(fnIr), "dereferenceable_or_null(" + sz + ")")
+    };
+
+    // IR Check 2: nocapture on %arg0
+    for fname in ["std.vec.vecPushFast_Int", "std.vec.vecPush_Int", "std.vec.vecPushFast_Edge", "popInt"] {
+      let fnIr = requireLlvmFn(ir, fname);
+      assertContains("nocapture_" + fname, fnHeaderLine(fnIr), "nocapture %arg0")
+    };
+
+    // IR Check 3: Bytes fast/slow path split
+    let pbIr = requireLlvmFn(ir, "std.bytes.bytesPushByte");
+    assertTrue("bytes_push_byte_slow", countIrCallsSubstr(pbIr, "std.bytes.bytesPushByteSlow") >= 1, pbIr);
+    assertEqInt("bytes_push_byte_no_grow_slow", 0, countIrCallsSubstr(pbIr, "growExtraSlow"));
+    assertEqInt("bytes_push_byte_no_rc_dup", 0, countIrCallsSubstr(pbIr, "__sdr_rc_dup_"));
+    assertEqInt("bytes_push_byte_no_rc_drop", 0, countIrCallsSubstr(pbIr, "__sdr_rc_drop_"));
+
+    // IR Check 4: fmtLimbsFused fuses with zero temp String/Bytes alloc
+    let fmtIr = requireLlvmFn(ir, "fmtLimbsFused");
+    assertTrue("fmt_limbs_radix_zero_pad", countIrCallsSubstr(fmtIr, "pushIntRadixZeroPad") >= 1, fmtIr);
+    assertEqInt("fmt_limbs_single_foreign_alloc", 1, countIrCallsSubstr(fmtIr, "rc_foreign_ptr_alloc"));
+    assertEqInt("fmt_limbs_no_rc_alloc", 0, countIrCallsExact(fmtIr, "rc_alloc"));
+
+    // IR Check 4b: pushConcatFused fuses without intermediate String alloc
+    let catIr = requireLlvmFn(ir, "pushConcatFused");
+    assertEqInt("push_concat_no_rc_alloc", 0, countIrCallsExact(catIr, "rc_alloc"));
+    assertEqInt("push_concat_no_str_concat", 0, countIrCallsExact(catIr, "sdr_str_concat"));
+    assertTrue("push_concat_reserve", countIrCallsSubstr(catIr, "growExtraSlow") >= 1 || countIrCallsSubstr(catIr, "ensureExtra") >= 1, catIr);
+
+    // IR Check 5: Local stack-confined Vec Int & Vec Step promote to stack without launder barrier
+    let runVmIr = requireLlvmFn(ir, "runLocalVec");
+    assertContains("run_local_vec_alloca", runVmIr, "alloca { i64, [2 x i64] }");
+    assertEqInt("run_local_vec_no_heap", 0, countIrCallsSubstr(runVmIr, "rc_alloc_small"));
+    let vecReg = match findFirstGepStackVecReg(runVmIr) {
+      Some(r) -> r,
+      None -> failTest("runLocalVec expected GEP into stack Vec:\n" + runVmIr),
+    };
+    assertNotContains("run_local_vec_no_launder", runVmIr, "launder.invariant.group.p0(ptr " + vecReg + ")");
+    let runStepIr = requireLlvmFn(ir, "runLocalStepVec");
+    assertEqInt("run_local_step_no_heap", 0, countIrCallsSubstr(runStepIr, "rc_alloc_small"));
+
+    // IR Check 6: popStr clears slot + RC drops; popInt preserves zeroing store
+    let popStrIr = requireLlvmFn(ir, "popStr");
+    assertTrue("pop_str_clears_null", strContains(popStrIr, "store ptr null") || strContains(popStrIr, "store atomic ptr null"), popStrIr);
+    assertTrue("pop_str_drops", countIrCallsSubstr(popStrIr, "__sdr_rc_drop_") >= 1, popStrIr);
+    let popIntIr = requireLlvmFn(ir, "popInt");
+    assertContains("pop_int_zero_store", popIntIr, "store i64 0");
+
+    // IR Check 7: MixedZeroRec remains unboxed
+    let mzIr = requireLlvmFn(ir, "checkMixedZero");
+    assertTrue("mixed_zero_unboxed", !strContains(mzIr, "dereferenceable_or_null") || strContains(mzIr, "{ ptr, i64 }"), mzIr);
+
+    let expectedW3b = "55|210|45|7000000042000000999:3\np:ok:7beta:0|43|ABCDE|0,-42,-9223372036854775808|4:ABCD|80|131";
+    let w3bO2 = exePath(tmp, "w3b_ir_o2");
+    let w3bDev = exePath(tmp, "w3b_ir_dev");
+    let _ = runOkStdout("w3b_ir_o2_bld", sidra, ["--runtime", rt, "-O2", "-o", w3bO2, w3bSdr], None, envBase);
+    assertEqCmdSubst("w3b_ir_o2", expectedW3b, runOkStdout("w3b_ir_o2_run", w3bO2, Nil, None, InheritEnv));
+    let _ = runOkStdout("w3b_ir_dev_bld", sidra, ["--runtime", rt, "--dev", "--no-cache", "-o", w3bDev, w3bSdr], None, envBase);
+    assertEqCmdSubst("w3b_ir_dev", expectedW3b, runOkStdout("w3b_ir_dev_run", w3bDev, Nil, None, InheritEnv));
+
+    // Optional ASan + UBSan check on non-Windows
+    if (!isWin) {
+      let cc = resolveCc();
+      let asanBin = exePath(tmp, "w3b_ir_asan");
+      let asanArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-fsanitize=address,undefined", "-x", "ir", ll1, "-x", "none", rt],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", asanBin]))
+        )
+      );
+      match tryRunCmd(cc, asanArgs, None, InheritEnv) {
+        Ok(res) if (res.rc == 0) -> {
+          let runAsan = runOkStdout("w3b_ir_asan_ubsan", asanBin, Nil, None, OverrideEnv([("ASAN_OPTIONS", "detect_leaks=0")]));
+          assertEqCmdSubst("w3b_ir_asan_ubsan_out", expectedW3b, runAsan)
+        },
+        _ -> (),
+      }
+    };
+
+    // 2. Semantic Edge Cases for `bytesPushStr(buf, f"...")` Fusion
+    let semSdr = pathJoin(tmp, "w3b_interp_sem.sdr");
+    writeFileOrFail(
+      semSdr,
+      "use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesClear, bytesReserve, bytesLen, bytesPushStr, bytesPushLine, bytesToString, bytesWithPtr, bytesFillFrom}\n"
+      + "use std.vec.{Vec, vecNew, vecPush, vecPop, vecIsSortedBy}\n"
+      + "use std.fmt.{Display, fmt}\n"
+      + "use std.show.{Show, show}\n"
+      + "use std.str.intToStr\n"
+      + "use sys.ffi.{byteAt}\n"
+      + "data LenProbe { LenProbe(Int) }\n"
+      + "instance Display LenProbe {\n"
+      + "    def fmt(x, b) = match x {\n"
+      + "        LenProbe(k) -> bytesPushStr(b, \"L=\" + intToStr(bytesLen(b)) + \":\" + intToStr(k)),\n"
+      + "    }\n"
+      + "}\n"
+      + "def gLogBuf: Bytes = bytesNew()\n"
+      + "data ShowProbe { ShowProbe(Int) }\n"
+      + "instance Show ShowProbe {\n"
+      + "    def show(x) = match x { ShowProbe(k) -> \"S=\" + intToStr(bytesLen(gLogBuf)) + \":\" + intToStr(k) }\n"
+      + "}\n"
+      + "def mutateAndReport(b: Bytes, tag: String): Int = { bytesPushStr(b, tag); bytesLen(b) }\n"
+      + "effect Abort { def stop(): Int }\n"
+      + "effect StepEff { def yieldVal(v: Int): Int }\n"
+      + "def main(): Void = {\n"
+      + "    let b1 = bytesNew();\n"
+      + "    bytesPushStr(b1, \"[\");\n"
+      + "    bytesPushStr(b1, f\"{mutateAndReport(b1, \"A\")}-{mutateAndReport(b1, \"B\")}-{bytesToString(b1)}\");\n"
+      + "    let b1Ref = bytesNew();\n"
+      + "    bytesPushStr(b1Ref, \"[\");\n"
+      + "    let s1Ref = f\"{mutateAndReport(b1Ref, \"A\")}-{mutateAndReport(b1Ref, \"B\")}-{bytesToString(b1Ref)}\";\n"
+      + "    bytesPushStr(b1Ref, s1Ref);\n"
+      + "    if (bytesToString(b1) != bytesToString(b1Ref)) panic(\"eval order mismatch\");\n"
+      + "    let b2 = bytesNew();\n"
+      + "    bytesPushStr(b2, \"HEAD:\");\n"
+      + "    bytesPushStr(b2, f\"{LenProbe(7)}!\");\n"
+      + "    if (bytesToString(b2) != \"HEAD:L=0:7!\") panic(\"custom Display len mismatch: \" + bytesToString(b2));\n"
+      + "    bytesPushStr(gLogBuf, \"P:\");\n"
+      + "    bytesPushStr(gLogBuf, f\"PRE-{ShowProbe(9):?}-POST\");\n"
+      + "    if (bytesToString(gLogBuf) != \"P:PRE-S=2:9-POST\") panic(\"custom Show order mismatch: \" + bytesToString(gLogBuf));\n"
+      + "    let shadowLog = bytesNew();\n"
+      + "    let shadowRes = {\n"
+      + "        let bytesPushStr = (b: Bytes, s: String) -> std.bytes.bytesPushStr(b, \"SHADOW(\" + s + \")\");\n"
+      + "        bytesPushStr(shadowLog, f\"v={12:04}\");\n"
+      + "        bytesToString(shadowLog)\n"
+      + "    };\n"
+      + "    if (shadowRes != \"SHADOW(v=0012)\") panic(\"shadowing mismatch: \" + shadowRes);\n"
+      + "    let b5 = bytesNew();\n"
+      + "    bytesPushStr(b5, f\"{42:>5}|{255:04X}|{\"hi\":^6}\");\n"
+      + "    let b5Ref = bytesNew();\n"
+      + "    let s5Ref = f\"{42:>5}|{255:04X}|{\"hi\":^6}\";\n"
+      + "    bytesPushStr(b5Ref, s5Ref);\n"
+      + "    if (bytesToString(b5) != bytesToString(b5Ref)) panic(\"fmt spec mismatch\");\n"
+      + "    let effAbort = bytesNew();\n"
+      + "    bytesPushStr(effAbort, \"INIT\");\n"
+      + "    let _ = match { bytesPushStr(effAbort, f\"-PRE-{Abort.stop()}-POST\"); 0 } { x -> x, effect Abort.stop() -> -1 };\n"
+      + "    if (bytesToString(effAbort) != \"INIT\") panic(\"L2 abort left partial write: \" + bytesToString(effAbort));\n"
+      + "    let effOut = bytesNew();\n"
+      + "    let _ = match { bytesPushStr(effOut, f\"({StepEff.yieldVal(1)},{StepEff.yieldVal(2)})\"); 0 } {\n"
+      + "        x -> x,\n"
+      + "        effect StepEff.yieldVal(v), k -> { bytesPushStr(effOut, \"H\" + intToStr(v)); let r = resumeWith(k, v * 10); bytesPushStr(effOut, \"T\" + intToStr(v)); r },\n"
+      + "    };\n"
+      + "    let effRef = bytesNew();\n"
+      + "    let _ = match { let s = f\"({StepEff.yieldVal(1)},{StepEff.yieldVal(2)})\"; bytesPushStr(effRef, s); 0 } {\n"
+      + "        x -> x,\n"
+      + "        effect StepEff.yieldVal(v), k -> { bytesPushStr(effRef, \"H\" + intToStr(v)); let r = resumeWith(k, v * 10); bytesPushStr(effRef, \"T\" + intToStr(v)); r },\n"
+      + "    };\n"
+      + "    if (bytesToString(effOut) != bytesToString(effRef)) panic(\"L3 one-shot mismatch\");\n"
+      + "    let bf1 = bytesZeroed(8);\n"
+      + "    let _ = bytesFillFrom(bf1, 8, (_, _) -> { bytesPushStr(bf1, f\"v={7}\"); 3 });\n"
+      + "    let bf1Ref = bytesZeroed(8);\n"
+      + "    let _ = bytesFillFrom(bf1Ref, 8, (_, _) -> { let s = f\"v={7}\"; bytesPushStr(bf1Ref, s); 3 });\n"
+      + "    if (bytesToString(bf1) != \"v=7\" || bytesToString(bf1) != bytesToString(bf1Ref)) panic(\"bytesFillFrom int7 mismatch\");\n"
+      + "    let bf2 = bytesZeroed(8);\n"
+      + "    let _ = bytesFillFrom(bf2, 8, (_, _) -> { bytesPushStr(bf2, f\"n={-42}\"); 5 });\n"
+      + "    if (bytesToString(bf2) != \"n=-42\") panic(\"bytesFillFrom neg42 mismatch\");\n"
+      + "    let bf3 = bytesZeroed(8);\n"
+      + "    let _ = bytesFillFrom(bf3, 8, (_, _) -> { bytesPushStr(bf3, f\"v={123456}\"); 8 });\n"
+      + "    if (bytesToString(bf3) != \"v=123456\") panic(\"bytesFillFrom exact8 mismatch\");\n"
+      + "    let bf4 = bytesZeroed(8);\n"
+      + "    let _ = bytesFillFrom(bf4, 8, (_, _) -> { bytesPushLine(bf4, f\"k={9}\"); 4 });\n"
+      + "    if (bytesToString(bf4) != \"k=9\\n\") panic(\"bytesFillFrom line4 mismatch\");\n"
+      + "    let bw = bytesZeroed(2);\n"
+      + "    let oldB0 = bytesWithPtr(bw, (p, _) -> { bytesClear(bw); bytesPushStr(bw, f\"A{42}\"); byteAt(p, 0) });\n"
+      + "    let bwRef = bytesZeroed(2);\n"
+      + "    let oldB0Ref = bytesWithPtr(bwRef, (p, _) -> { bytesClear(bwRef); let s = f\"A{42}\"; bytesPushStr(bwRef, s); byteAt(p, 0) });\n"
+      + "    if (oldB0 != 0 || oldB0 != oldB0Ref || bytesToString(bw) != \"A42\") panic(\"bytesWithPtr pre-reserve mismatch\");\n"
+      + "    let bwHex = bytesZeroed(2);\n"
+      + "    let oldHex0 = bytesWithPtr(bwHex, (p, _) -> { bytesClear(bwHex); bytesPushStr(bwHex, f\"{42:04x}\"); byteAt(p, 0) });\n"
+      + "    if (oldHex0 != 0 || bytesToString(bwHex) != \"002a\") panic(\"bytesWithPtr hex pre-reserve mismatch\");\n"
+      + "    let sv: Vec Int = vecNew();\n"
+      + "    sv.vecPush(1); sv.vecPush(2); sv.vecPush(3);\n"
+      + "    let popped = cell false;\n"
+      + "    let isSorted = vecIsSortedBy(sv, (a, b) -> { if (!@popped) { popped <- true; let _ = sv.vecPop(); () }; if (a < b) -1 else if (a == b) 0 else 1 });\n"
+      + "    if (isSorted) panic(\"vecIsSortedBy reentrant vecPop must return false\");\n"
+      + "    let zeroBytesArr: MutArray Bytes = arrayNewZeroed(1);\n"
+      + "    let zb = arrayGet(zeroBytesArr, 0);\n"
+      + "    let emptyA = bytesToString(bytesNew());\n"
+      + "    let emptyB = bytesToString(bytesNew());\n"
+      + "    bytesReserve(zb, 0);\n"
+      + "    bytesPushStr(zb, f\"{emptyA}{emptyB}\");\n"
+      + "    bytesPushStr(zb, emptyA + emptyB);\n"
+      + "    let emptyRef = f\"{emptyA}{emptyB}\";\n"
+      + "    bytesPushStr(zb, emptyRef);\n"
+      + "    let bn = bytesNew();\n"
+      + "    bytesPushStr(bn, f\"{emptyA}{\"ok\"}\");\n"
+      + "    let nonEmptyDyn = bytesToString(bn);\n"
+      + "    bytesPushStr(bn, emptyA + nonEmptyDyn);\n"
+      + "    bytesPushLine(bn, f\"{emptyA}{emptyB}\");\n"
+      + "    if (bytesToString(bn) != \"okok\\n\") panic(\"zero-len guarded non-empty mismatch\");\n"
+      + "    printLn(bytesToString(b1) + \"|\" + bytesToString(b2) + \"|\" + bytesToString(gLogBuf) + \"|\" + shadowRes + \"|\" + bytesToString(b5) + \"|\" + bytesToString(effAbort) + \"|\" + bytesToString(effOut) + \"|\" + bytesToString(bf1) + \",\" + bytesToString(bf2) + \",\" + bytesToString(bf3) + \"|\" + intToStr(oldB0) + \":\" + bytesToString(bwHex) + \":\" + (if (isSorted) \"T\" else \"F\") + \"|\" + intToStr(bytesLen(bn)))\n"
+      + "}\n"
+    );
+
+    let expectedSem = "[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456|0:002a:F|5";
+    let semO2 = exePath(tmp, "w3b_sem_o2");
+    let semDev = exePath(tmp, "w3b_sem_dev");
+    let _ = runOkStdout("w3b_sem_o2_bld", sidra, ["--runtime", rt, "-O2", "-o", semO2, semSdr], None, envBase);
+    assertEqCmdSubst("w3b_sem_o2", expectedSem, runOkStdout("w3b_sem_o2_run", semO2, Nil, None, InheritEnv));
+    let _ = runOkStdout("w3b_sem_dev_bld", sidra, ["--runtime", rt, "--dev", "--no-cache", "-o", semDev, semSdr], None, envBase);
+    assertEqCmdSubst("w3b_sem_dev", expectedSem, runOkStdout("w3b_sem_dev_run", semDev, Nil, None, InheritEnv));
+
+    match nodeOpt {
+      Some(nodeBin) -> {
+        let semJs = pathJoin(tmp, "w3b_sem.mjs");
+        let _ = runOkStdout("w3b_sem_js_bld", sidra, ["--target", "js", "-o", semJs, semSdr], None, envBase);
+        assertEqCmdSubst("w3b_sem_js", expectedSem, runOkStdout("w3b_sem_js_run", nodeBin, [semJs], None, InheritEnv));
+        let semWasm = pathJoin(tmp, "w3b_sem_wgc.wasm");
+        let semMjs = pathJoin(tmp, "w3b_sem_wgc.mjs");
+        let _ = runOkStdout("w3b_sem_wgc_bld", sidra, ["--target", "wasm-gc", "-o", semWasm, semSdr], None, envBase);
+        let wgcOut = runWgc(nodeBin, semWasm, semMjs);
+        assertEqInt("w3b_sem_wgc_rc", 0, wgcOut.rc);
+        assertEqCmdSubst("w3b_sem_wasmgc", expectedSem, wgcOut.stdout)
+      },
+      None -> (),
+    };
+
+    // 3. Cold Z3 Verification + Negative Mutant Refutation for All Wave 3B Kernels
+    match z3Opt {
+      None -> (),
+      Some(_) -> {
+        let positiveChecks = [
+          (["--fn", "boxedAdtDefaultDecision", "--fn", "gcPointerIsNonNull", "src/core/layout.sdr"], "layout"),
+          (["--fn", "inlineCellAdtEligible", "src/core/escape/inline_cell.sdr"], "inline_cell"),
+          (["--fn", "interpPartCanFuseDirectToBytes", "--fn", "interpBytesPushCanFuse", "--fn", "interpBytesPushPlan", "src/loader/stdlib_sdri_kernel.sdr"], "stdlib_sdri_kernel"),
+          (["--fn", "cellIntrinsicArgEscapeLevel", "src/core/escape.sdr"], "escape"),
+          (["--fn", "coCapturePropDataEligible", "src/core/hof.sdr"], "hof"),
+          (["--fn", "rcBytesPushStrFusionAllowed", "src/core/rc/kernel.sdr"], "rc_kernel"),
+          (
+            [
+              "--fn", "bytesNextCap", "--fn", "bytesAppendPlan", "--fn", "bytesCanAppendInPlace",
+              "--fn", "bytesCheckedAddLen", "--fn", "bytesPosDecimalDigits", "--fn", "bytesIntDecimalLen",
+              "--fn", "bytesPosBitWidth", "--fn", "bytesIntRadixLen", "std.bytes",
+            ],
+            "std_bytes",
+          ),
+        ];
+        for (vArgs, label) in positiveChecks {
+          let r = runCmd(sidra, listAppend(["verify", "--no-cache"], vArgs), None, envBase);
+          assertEqInt("verify_pos_rc_" + label, 0, r.rc);
+          assertContains("verify_pos_verified_" + label, r.stdout, "VERIFIED:");
+          assertContains("verify_pos_cached0_" + label, r.stdout, "cached=0")
+        };
+
+        let mutRoot = pathJoin(tmp, "mut_proj");
+        copyDirRecursive("src", pathJoin(mutRoot, "src"));
+        copyFileOrFail("sidra.toml", pathJoin(mutRoot, "sidra.toml"));
+        let srcMutants = [
+          (
+            "boxedAdtDefaultDecision_ignore_inline_cell",
+            "src/core/layout.sdr",
+            "= if (isInlineCell || (isNullableBoxed && nbNullTag == 0)) BdkZeroNull",
+            "= if (isNullableBoxed && nbNullTag == 0) BdkZeroNull",
+            ["--fn", "boxedAdtDefaultDecision"],
+          ),
+          (
+            "gcPointerIsNonNull_ignore_bdk_zero_null",
+            "src/core/layout.sdr",
+            "= isGcPtr && !isNullableBoxed && (!hasBoxedAdtDefault || boxedDefaultKind != BdkZeroNull)",
+            "= isGcPtr && !isNullableBoxed",
+            ["--fn", "gcPointerIsNonNull"],
+          ),
+          (
+            "inlineCellAdtEligible_allow_mixed_zero_init",
+            "src/core/escape/inline_cell.sdr",
+            "= !hardBlocked && flattenedFields > 0 && (!inArrayZeroInit || flattenedFields == totalFields)",
+            "= !hardBlocked && flattenedFields > 0",
+            ["--fn", "inlineCellAdtEligible"],
+          ),
+          (
+            "interpPartCanFuseDirectToBytes_allow_align",
+            "src/loader/stdlib_sdri_kernel.sdr",
+            "  = if (needsAlign || !isBuiltinPrimTy) false",
+            "  = if (!isBuiltinPrimTy) false",
+            ["--fn", "interpPartCanFuseDirectToBytes"],
+          ),
+          (
+            "interpBytesPushCanFuse_ignore_pre_reserve",
+            "src/loader/stdlib_sdri_kernel.sdr",
+            "  = isBuiltinPushFn && needsBuf && allPartsSafe && hasPreReserve",
+            "  = isBuiltinPushFn && needsBuf && allPartsSafe",
+            ["--fn", "interpBytesPushCanFuse"],
+          ),
+          (
+            "interpBytesPushPlan_ignore_zero_len_guard",
+            "src/loader/stdlib_sdri_kernel.sdr",
+            "  else if (guaranteedNonEmpty) IbppDirectPreReserved",
+            "  else if (true) IbppDirectPreReserved",
+            ["--fn", "interpBytesPushPlan"],
+          ),
+          (
+            "cellIntrinsicArgEscapeLevel_borrow_cell_set_val",
+            "src/core/escape.sdr",
+            "    CioCellSet -> if (argIdx == 0) Borrowed else Unrestricted,",
+            "    CioCellSet -> Borrowed,",
+            ["--fn", "cellIntrinsicArgEscapeLevel"],
+          ),
+          (
+            "coCapturePropDataEligible_allow_cell_field",
+            "src/core/hof.sdr",
+            "= !hasCellField && !blocksOpt && (fieldCount <= 4 || (isDirectEffRec && fieldCount <= 8))",
+            "= !blocksOpt && (fieldCount <= 4 || (isDirectEffRec && fieldCount <= 8))",
+            ["--fn", "coCapturePropDataEligible"],
+          ),
+          (
+            "rcBytesPushStrFusionAllowed_ignore_missing_reserve",
+            "src/core/rc/kernel.sdr",
+            "  = isBuiltinPushStr\n  && !pushHasOwnedParam\n  && (nonEmptyPartCount <= 1 || (hasReserveHelper && !reserveHasOwnedParam))",
+            "  = isBuiltinPushStr\n  && !pushHasOwnedParam\n  && (nonEmptyPartCount <= 1 || !reserveHasOwnedParam)",
+            ["--fn", "rcBytesPushStrFusionAllowed"],
+          ),
+        ];
+        for (name, rel, oldStr, newStr, fnArgs) in srcMutants {
+          let p = pathJoin(mutRoot, rel);
+          let orig = readFileOrFail(p);
+          writeFileOrFail(p, replaceOnceOrFail(name, orig, oldStr, newStr));
+          let r = runCmdMerged(sidra, listAppend(["verify", "--no-cache"], listAppend(fnArgs, [p])), Some(mutRoot), envBase);
+          writeFileOrFail(p, orig);
+          assertTrue("mut_rc_" + name, r.rc != 0, "mutant " + name + " was not refuted:\n" + r.output);
+          assertContains("mut_err_" + name, r.output, "error[verify]");
+          assertContains("mut_zero_unk_" + name, r.output, "0 unknown")
+        };
+
+        let bytesProd = replaceOnceOrFail(
+          "std_bytes_strip_send",
+          readFileOrFail("stdlib/std/bytes.sdr"),
+          "instance Send ImmBytes\n",
+          "// stripped for standalone verify\n"
+        );
+        let bytesMut = pathJoin(tmp, "bytes_prod_mut.sdr");
+        let bytesMutants = [
+          (
+            "bytesAppendPlan_grow_len_off_by_one",
+            "    (BaaGrow, bytesNextCap(safeCap, curLen, needed), curLen + needed)",
+            "    (BaaGrow, bytesNextCap(safeCap, curLen, needed), curLen + needed - 1)",
+            ["--fn", "bytesAppendPlan"],
+          ),
+          (
+            "bytesCanAppendInPlace_drop_max_cap",
+            "  = curLen >= 0 && needed >= 0 && curCap <= 4611686018427387903 && curLen <= curCap && needed <= curCap - curLen",
+            "  = curLen >= 0 && needed >= 0 && curLen <= curCap && needed <= curCap - curLen",
+            ["--fn", "bytesCanAppendInPlace"],
+          ),
+          (
+            "bytesCheckedAddLen_drop_overflow_clamp",
+            "  if (acc < 0 || delta < 0 || acc > maxCap || delta > maxCap - acc) maxCap + 1",
+            "  if (acc < 0 || delta < 0) maxCap + 1",
+            ["--fn", "bytesCheckedAddLen"],
+          ),
+          (
+            "bytesPosDecimalDigits_off_by_one",
+            "    if (mag < 100) { if (mag < 10) 1 else 2 }",
+            "    if (mag < 100) { if (mag < 11) 1 else 2 }",
+            ["--fn", "bytesPosDecimalDigits"],
+          ),
+          (
+            "bytesIntDecimalLen_drop_neg_sign",
+            "  else if (n < 0) 1 + bytesPosDecimalDigits(-n)",
+            "  else if (n < 0) bytesPosDecimalDigits(-n)",
+            ["--fn", "bytesIntDecimalLen"],
+          ),
+          (
+            "bytesPosBitWidth_wrong_shift",
+            "    let (v4, b4) = if (v3 >= 16) (v3 >>> 4, b3 + 4) else (v3, b3);",
+            "    let (v4, b4) = if (v3 >= 16) (v3 >>> 4, b3 + 3) else (v3, b3);",
+            ["--fn", "bytesPosBitWidth"],
+          ),
+          (
+            "bytesIntRadixLen_ignore_zero_pad",
+            "  if (zeroPadWidth > rawUsed) zeroPadWidth else rawUsed",
+            "  rawUsed",
+            ["--fn", "bytesIntRadixLen"],
+          ),
+          (
+            "bytesIntRadixLen_hex_carry_16",
+            "        else (bits + 3) / 4",
+            "        else bits / 4",
+            ["--fn", "bytesIntRadixLen"],
+          ),
+          (
+            "bytesIntRadixLen_oct_carry_8",
+            "        else if (r == 8) (bits + 2) / 3",
+            "        else if (r == 8) bits / 3",
+            ["--fn", "bytesIntRadixLen"],
+          ),
+          (
+            "bytesIntRadixLen_bin_carry_2",
+            "        if (r == 2) bits",
+            "        if (r == 2) bits - 1",
+            ["--fn", "bytesIntRadixLen"],
+          ),
+          (
+            "bytesIntRadixLen_drop_neg_sign",
+            "  let signLen = if (n < 0) 1 else 0;",
+            "  let signLen = 0;",
+            ["--fn", "bytesIntRadixLen"],
+          ),
+        ];
+        for (name, oldStr, newStr, fnArgs) in bytesMutants {
+          writeFileOrFail(bytesMut, replaceOnceOrFail(name, bytesProd, oldStr, newStr));
+          let r = runCmdMerged(sidra, listAppend(["verify", "--no-cache", "--no-project"], listAppend(fnArgs, [bytesMut])), Some(tmp), envBase);
+          assertTrue("bmut_rc_" + name, r.rc != 0, "std.bytes mutant " + name + " was not refuted:\n" + r.output);
+          assertContains("bmut_err_" + name, r.output, "error[verify]");
+          assertContains("bmut_zero_unk_" + name, r.output, "0 unknown")
+        }
+      },
+    }
+  })
+}
