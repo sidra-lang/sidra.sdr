@@ -3745,17 +3745,24 @@ def _submit_d1_tasks(
             ["--fn", "builtinParamEffectDecision"],
         ),
         (
+            "w3c1_allocOriginsDisjoint_allow_unknown_origin",
+            repo_root / "src" / "codegen" / "purity_kernel.sdr",
+            "    (AoUnknown, _) -> false,\n    (_, AoUnknown) -> false,",
+            "    (AoUnknown, _) -> true,\n    (_, AoUnknown) -> false,",
+            ["--fn", "allocOriginsDisjoint"],
+        ),
+        (
             "w3c1_allocOriginsDisjoint_ignore_swap_outer_alias",
             repo_root / "src" / "codegen" / "purity_kernel.sdr",
-            "  else if (k1 == 2 && k2 == 1) a2 != a1 && a2 != b1",
-            "  else if (k1 == 2 && k2 == 1) true",
+            "    (AoSwapSlot(_, _, a1, b1), AoFresh(a2)) -> a2 != a1 && a2 != b1,",
+            "    (AoSwapSlot(_, _, a1, b1), AoFresh(a2)) -> true,",
             ["--fn", "allocOriginsDisjoint"],
         ),
         (
             "w3c1_allocOriginsDisjoint_allow_same_swap_slot",
             repo_root / "src" / "codegen" / "purity_kernel.sdr",
-            "  else if (k1 == 2 && k2 == 2)\n      (g1 == g2 && ((s1 == 0 && s2 == 1) || (s1 == 1 && s2 == 0)))",
-            "  else if (k1 == 2 && k2 == 2)\n      (g1 == g2)",
+            "    (AoSwapSlot(g1, s1, a1, b1), AoSwapSlot(g2, s2, a2, b2)) ->\n        (g1 == g2 && ((s1 == 0 && s2 == 1) || (s1 == 1 && s2 == 0)))",
+            "    (AoSwapSlot(g1, s1, a1, b1), AoSwapSlot(g2, s2, a2, b2)) ->\n        (g1 == g2)",
             ["--fn", "allocOriginsDisjoint"],
         ),
         (
