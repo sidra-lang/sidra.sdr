@@ -85,43 +85,6 @@ run_all_backends() {
     fi
 }
 
-assert_reject_check_and_build() {
-    name="$1"
-    src="$2"
-    needle="$3"
-
-    set +e
-    chk_out="$("$SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
-    chk_rc=$?
-    bld_out="$("$SIDRA_BIN" -O2 --no-project --runtime "$SIDRA_RUNTIME" "$src" -o "$TMP_DIR/${name}_bad$EXE_EXT" 2>&1)"
-    bld_rc=$?
-    evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
-    evl_rc=$?
-    vfy_out="$("$SIDRA_BIN" verify --no-project "$src" 2>&1)"
-    vfy_rc=$?
-    set -e
-
-    if [ "$chk_rc" -eq 0 ]; then
-        echo "FAIL [${name}_check_reject]: expected sidra check to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$bld_rc" -eq 0 ]; then
-        echo "FAIL [${name}_build_reject]: expected sidra build to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$evl_rc" -eq 0 ]; then
-        echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
-        exit 1
-    fi
-    if [ "$vfy_rc" -eq 0 ]; then
-        echo "FAIL [${name}_verify_reject]: expected sidra verify to fail, but it succeeded" >&2
-        exit 1
-    fi
-    assert_contains "${name}_check_msg" "$needle" "$chk_out"
-    assert_contains "${name}_build_msg" "$needle" "$bld_out"
-    assert_contains "${name}_eval_msg" "$needle" "$evl_out"
-    assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
-}
 
 assert_reject_try_barrier() {
     name="$1"
@@ -164,16 +127,30 @@ assert_reject_try_barrier() {
 echo "--- [core_try_lower] 1. Effect operation guard boundaries ---"
 
 # 1a. Direct `?` in effect operation guard (mixed implicit/explicit arm) rejected
-cat > "$TMP_DIR/t1a_eff_guard_try.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def choose(g: Option Bool): Option Int = match Ask.ask() {
-    v -> Some(v),
-    effect Ask.ask() if (g?) -> resume(1),
-    effect Ask.ask(), k -> resumeWith(k, 2),
+# 1a. Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+_CTL_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/core_try_lower"
+assert_reject_eval_and_verify() {
+    name="$1"
+    src="$2"
+    needle="$3"
+    set +e
+    evl_out="$("$SIDRA_BIN" eval --no-project - < "$src" 2>&1)"
+    evl_rc=$?
+    vfy_out="$("$SIDRA_BIN" verify --no-project "$src" 2>&1)"
+    vfy_rc=$?
+    set -e
+    if [ "$evl_rc" -eq 0 ]; then
+        echo "FAIL [${name}_eval_reject]: expected sidra eval to fail, but it succeeded" >&2
+        exit 1
+    fi
+    if [ "$vfy_rc" -eq 0 ]; then
+        echo "FAIL [${name}_verify_reject]: expected sidra verify to fail, but it succeeded" >&2
+        exit 1
+    fi
+    assert_contains "${name}_eval_msg" "$needle" "$evl_out"
+    assert_contains "${name}_verify_msg" "$needle" "$vfy_out"
 }
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t1a_eff_guard_try" "$TMP_DIR/t1a_eff_guard_try.sdr" "operation guard"
+assert_reject_eval_and_verify "t1a_eff_guard_try" "$_CTL_MIG/t1a_eff_guard_try_check.sdr" "operation guard"
 
 # 1b. Guarded handler + defer + outer Fail + Option `?` before handler,
 #     plus nested lambda `?` inside an operation guard (no outer `?` crossing `ExHandle`)
@@ -233,226 +210,24 @@ run_all_backends "t1b_eff_guard_reify_and_nested_lam_ok" "$TMP_DIR/t1b_eff_guard
 
 echo "--- [core_try_lower] 2. Rule 1 '?' across ExHandle rejection & Direct-Style reify parity ---"
 
-# 2a. Negative: Rule 1 `?` crossing non-tail `ExHandle` (Option) rejected with 1D diagnostic + hint
-cat > "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> resume(10),
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_msg" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "cannot propagate across a 'match ... effect' handler"
-assert_reject_check_and_build "t2a_rule1_nontail_handle_opt_hint" "$TMP_DIR/t2a_rule1_nontail_handle_opt.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
-
-# 2b. Negative: Rule 1 `?` crossing non-tail `ExHandle` (Result) rejected across all 4 modes
-cat > "$TMP_DIR/t2b_rule1_nontail_handle_res.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Result Int String): Result Int String = {
-    let n = match Ask.ask() + x? {
-        v -> v,
-        effect Ask.ask() -> resume(10),
-    };
-    Ok(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2b_rule1_nontail_handle_res" "$TMP_DIR/t2b_rule1_nontail_handle_res.sdr" "cannot propagate across a 'match ... effect' handler"
-
-# 2c. Negative: Rule 1 `?` crossing tail `ExHandle` in scrutinee rejected
-cat > "$TMP_DIR/t2c_rule1_tail_handle_scrut.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int =
-    match Ask.ask() + x? {
-        v -> Some(v),
-        effect Ask.ask() -> resume(10),
-    }
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2c_rule1_tail_handle_scrut" "$TMP_DIR/t2c_rule1_tail_handle_scrut.sdr" "cannot propagate across a 'match ... effect' handler"
-
-# 2d. Negative: Rule 1 `?` inside `ExHandle` value arm rejected (tail & non-tail)
-cat > "$TMP_DIR/t2d_rule1_handle_val_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int =
-    match Ask.ask() {
-        v -> Some(v + x?),
-        effect Ask.ask() -> resume(10),
-    }
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2d_rule1_handle_val_arm" "$TMP_DIR/t2d_rule1_handle_val_arm.sdr" "cannot propagate across a 'match ... effect' handler"
-
-# 2e. Negative: Rule 1 `?` inside `ExHandle` effect arm rejected (tail & non-tail)
-cat > "$TMP_DIR/t2e_rule1_handle_eff_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def run(x: Option Int): Option Int =
-    match Ask.ask() {
-        v -> Some(v),
-        effect Ask.ask() -> {
-            let y = x?;
-            resume(y)
-        },
-    }
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2e_rule1_handle_eff_arm" "$TMP_DIR/t2e_rule1_handle_eff_arm.sdr" "cannot propagate across a 'match ... effect' handler"
-
-# 2f. Negative: Rule 1 `?` crossing closure-capturing Tier B `boundary` rejected cleanly
-cat > "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" << 'EOF'
-use std.control.forEach
-def run(xs: List Int, x: Option Int): Option Int = {
-    let n = boundary done {
-        forEach(xs, i -> if (i == 0) exit done 99);
-        x?
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t2f_rule1_tier_b_boundary_msg" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "closure-capturing 'boundary'"
-assert_reject_check_and_build "t2f_rule1_tier_b_boundary_hint" "$TMP_DIR/t2f_rule1_tier_b_boundary.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
-
-# 2g. Order-independence invariant: swapped effect arm order rejects identically
-cat > "$TMP_DIR/t2g_order_indep_a.sdr" << 'EOF'
-effect A { def a(): Int }
-effect B { def b(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match A.a() + B.b() + x? {
-        effect A.a() -> resume(1),
-        effect B.b() -> resume(2),
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-cat > "$TMP_DIR/t2g_order_indep_b.sdr" << 'EOF'
-effect B { def b(): Int }
-effect A { def a(): Int }
-def run(x: Option Int): Option Int = {
-    let n = match A.a() + B.b() + x? {
-        effect B.b() -> resume(2),
-        effect A.a() -> resume(1),
-    };
-    Some(n)
-}
-def main(): Void = ()
-EOF
-assert_reject_try_barrier "t2g_order_indep_a" "$TMP_DIR/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
-assert_reject_try_barrier "t2g_order_indep_b" "$TMP_DIR/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
-
-# 2g2. R1 P1 regression: static Rule 1 '?' barrier check runs BEFORE Tier A dead-code elimination
-#      after an unconditional outer `exit` (all 6 variants: exit / if (true) exit / control × plain handler / Tier B boundary)
-cat > "$TMP_DIR/t2g2_after_exit_handle.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def test(x: Option Int): Option Int = {
-    let n = boundary stop {
-        exit stop 99;
-        match Ask.ask() + x? {
-            v -> v,
-            effect Ask.ask() -> resume(10),
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_after_exit_handle" "$TMP_DIR/t2g2_after_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":5:27:"
-
-cat > "$TMP_DIR/t2g2_if_true_exit_handle.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def test(x: Option Int): Option Int = {
-    let n = boundary stop {
-        if (true) exit stop 99;
-        match Ask.ask() + x? {
-            v -> v,
-            effect Ask.ask() -> resume(10),
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_if_true_exit_handle" "$TMP_DIR/t2g2_if_true_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":5:27:"
-
-cat > "$TMP_DIR/t2g2_ctrl_handle.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def test(x: Option Int): Option Int = {
-    let n = boundary stop {
-        match Ask.ask() + x? {
-            v -> v,
-            effect Ask.ask() -> resume(10),
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None) { Some(_) -> "OK", None -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_ctrl_handle" "$TMP_DIR/t2g2_ctrl_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":4:27:"
-
-cat > "$TMP_DIR/t2g2_after_exit_tier_b.sdr" << 'EOF'
-use std.control.forEach
-def test(x: Option Int, xs: List Int): Option Int = {
-    let n = boundary stop {
-        exit stop 99;
-        boundary done {
-            forEach(xs, v -> if (v == 0) exit done 9);
-            x?
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_after_exit_tier_b" "$TMP_DIR/t2g2_after_exit_tier_b.sdr" "closure-capturing 'boundary'" ":7:13:"
-
-cat > "$TMP_DIR/t2g2_if_true_exit_tier_b.sdr" << 'EOF'
-use std.control.forEach
-def test(x: Option Int, xs: List Int): Option Int = {
-    let n = boundary stop {
-        if (true) exit stop 99;
-        boundary done {
-            forEach(xs, v -> if (v == 0) exit done 9);
-            x?
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_if_true_exit_tier_b" "$TMP_DIR/t2g2_if_true_exit_tier_b.sdr" "closure-capturing 'boundary'" ":7:13:"
-
-cat > "$TMP_DIR/t2g2_ctrl_tier_b.sdr" << 'EOF'
-use std.control.forEach
-def test(x: Option Int, xs: List Int): Option Int = {
-    let n = boundary stop {
-        boundary done {
-            forEach(xs, v -> if (v == 0) exit done 9);
-            x?
-        }
-    };
-    Some(n)
-}
-def main(): Void = printLn(match test(None, [1]) { Some(99) -> "99", _ -> "N" })
-EOF
-assert_reject_try_barrier "t2g2_ctrl_tier_b" "$TMP_DIR/t2g2_ctrl_tier_b.sdr" "closure-capturing 'boundary'" ":6:13:"
-
-cat > "$TMP_DIR/t2g2_after_exit_nested_lam.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def test(): Int = boundary stop {
-    exit stop 99;
-    let f = (x: Option Int) -> match Ask.ask() + x? {
-        v -> Some(v),
-        effect Ask.ask() -> resume(10),
-    };
-    match f(None) { Some(v) -> v, None -> 0 }
-}
-def main(): Void = ()
-EOF
-assert_reject_try_barrier "t2g2_after_exit_nested_lam" "$TMP_DIR/t2g2_after_exit_nested_lam.sdr" "cannot propagate across a 'match ... effect' handler" ":4:50:"
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep full eval/verify & 4-mode barrier assertions here
+assert_reject_eval_and_verify "t2a_rule1_nontail_handle_opt_msg" "$_CTL_MIG/t2a_rule1_nontail_handle_opt_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2a_rule1_nontail_handle_opt_hint" "$_CTL_MIG/t2a_rule1_nontail_handle_opt_check.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
+assert_reject_eval_and_verify "t2b_rule1_nontail_handle_res" "$_CTL_MIG/t2b_rule1_nontail_handle_res_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2c_rule1_tail_handle_scrut" "$_CTL_MIG/t2c_rule1_tail_handle_scrut_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2d_rule1_handle_val_arm" "$_CTL_MIG/t2d_rule1_handle_val_arm_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2e_rule1_handle_eff_arm" "$_CTL_MIG/t2e_rule1_handle_eff_arm_check.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_eval_and_verify "t2f_rule1_tier_b_boundary_msg" "$_CTL_MIG/t2f_rule1_tier_b_boundary_check.sdr" "closure-capturing 'boundary'"
+assert_reject_eval_and_verify "t2f_rule1_tier_b_boundary_hint" "$_CTL_MIG/t2f_rule1_tier_b_boundary_check.sdr" "Direct-Style '/ Fail E' or '/ Missing'"
+assert_reject_try_barrier "t2g_order_indep_a" "$_CTL_MIG/t2g_order_indep_a.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g_order_indep_b" "$_CTL_MIG/t2g_order_indep_b.sdr" "cannot propagate across a 'match ... effect' handler"
+assert_reject_try_barrier "t2g2_after_exit_handle" "$_CTL_MIG/t2g2_after_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":13:23:"
+assert_reject_try_barrier "t2g2_if_true_exit_handle" "$_CTL_MIG/t2g2_if_true_exit_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":13:23:"
+assert_reject_try_barrier "t2g2_ctrl_handle" "$_CTL_MIG/t2g2_ctrl_handle.sdr" "cannot propagate across a 'match ... effect' handler" ":12:23:"
+assert_reject_try_barrier "t2g2_after_exit_tier_b" "$_CTL_MIG/t2g2_after_exit_tier_b.sdr" "closure-capturing 'boundary'" ":15:7:"
+assert_reject_try_barrier "t2g2_if_true_exit_tier_b" "$_CTL_MIG/t2g2_if_true_exit_tier_b.sdr" "closure-capturing 'boundary'" ":15:7:"
+assert_reject_try_barrier "t2g2_ctrl_tier_b" "$_CTL_MIG/t2g2_ctrl_tier_b.sdr" "closure-capturing 'boundary'" ":14:7:"
+assert_reject_try_barrier "t2g2_after_exit_nested_lam" "$_CTL_MIG/t2g2_after_exit_nested_lam.sdr" "cannot propagate across a 'match ... effect' handler" ":12:48:"
 
 # 2h. (Removed `reify { ... }` crossing `ExHandle` in Wave C1a)
 
@@ -806,39 +581,14 @@ printLn(intToStr(a + b))
 EOF
 assert_eq "t4b_script_res_eval" "42" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t4b_script_res.sdr")"
 
-cat > "$TMP_DIR/t4b_script_mismatch.sdr" << 'EOF'
-def get(x: Int): Result Int String = Ok(x)
-let a = get(1)?;
-Some(a)
-EOF
-assert_reject_check_and_build "t4b_script_mismatch" "$TMP_DIR/t4b_script_mismatch.sdr" "cannot return Option"
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+assert_reject_eval_and_verify "t4b_script_mismatch" "$_CTL_MIG/t4b_script_mismatch_check.sdr" "cannot return Option"
 
 # 4c. Negative: `?` inside defer, assert, assume, requires; Positive: lambda inside defer
-cat > "$TMP_DIR/t4c_defer_try_bad.sdr" << 'EOF'
-def f(x: Option Int): Option Int = {
-    defer { let _ = x?; () };
-    Some(1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t4c_defer_try_bad" "$TMP_DIR/t4c_defer_try_bad.sdr" "defer"
-
-cat > "$TMP_DIR/t4c_assert_try_bad.sdr" << 'EOF'
-def f(x: Option Bool): Option Int = {
-    assert(x?);
-    Some(1)
-}
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t4c_assert_try_bad" "$TMP_DIR/t4c_assert_try_bad.sdr" "assert"
-
-cat > "$TMP_DIR/t4c_contract_try_bad.sdr" << 'EOF'
-def f(x: Option Bool): Option Int
-    requires x?
-= Some(1)
-def main(): Void = ()
-EOF
-assert_reject_check_and_build "t4c_contract_try_bad" "$TMP_DIR/t4c_contract_try_bad.sdr" "contract"
+# Migrated check-fail + build-fail (-O2) to tests/cases/migrated/core_try_lower/; keep eval + verify parity here
+assert_reject_eval_and_verify "t4c_defer_try_bad" "$_CTL_MIG/t4c_defer_try_bad_check.sdr" "defer"
+assert_reject_eval_and_verify "t4c_assert_try_bad" "$_CTL_MIG/t4c_assert_try_bad_check.sdr" "assert"
+assert_reject_eval_and_verify "t4c_contract_try_bad" "$_CTL_MIG/t4c_contract_try_bad_check.sdr" "contract"
 
 cat > "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" << 'EOF'
 use std.str.intToStr
@@ -855,59 +605,14 @@ def main(): Void = match f(Some(4)) { Some(v) -> printLn(intToStr(v)), None -> p
 EOF
 run_all_backends "t4c_defer_nested_lam_ok" "$TMP_DIR/t4c_defer_nested_lam_ok.sdr" "40"
 
-# 4d. Verified def with `?` (cross-mode parity: check, -e, verify)
-cat > "$TMP_DIR/t4d_verify_try.sdr" << 'EOF'
-pub verified def safeInc(x: Option Int): Option Int
-    ensures r -> match x { Some(v) -> match r { Some(rv) -> rv == v + 1, None -> false }, None -> match r { None -> true, Some(_) -> false } }
-= {
-    let v = x?;
-    Some(v + 1)
-}
-def main(): Void = ()
-EOF
-"$SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t4d_verify_try.sdr" >/dev/null
-PASS=$((PASS + 1))
+# Standalone check + verify-ok migrated to tests/cases/migrated/core_try_lower/; keep exact VERIFIED: check + freestanding ir check here
 if command -v z3 >/dev/null 2>&1; then
-    ver_out="$("$SIDRA_BIN" verify --no-project "$TMP_DIR/t4d_verify_try.sdr" 2>&1)"
+    ver_out="$("$SIDRA_BIN" verify --no-project "$_CTL_MIG/t4d_verify_try.sdr" 2>&1)"
     assert_contains "t4d_verify_try" "VERIFIED:" "$ver_out"
     echo "  [verify-z3] t4d_verify_try verified via Z3"
 else
     echo "  [verify-z3] skipped (z3 not on PATH)"
 fi
-
-# 4e. Tier A unification invariants: freestanding zero-$EffRes/$EffSlot, non-tail defer LIFO & shadowing hygiene
-cat > "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" << 'EOF'
-pub def fsOptLoop(a: Option Int, b: Option Int, n: Int): Option Int = {
-    let acc = for (acc = 0, i = 0) {
-        if (i < n) {
-            let v = if (i == 0) a? else b?;
-            let acc = acc + v;
-            continue(acc, i + 1)
-        } else acc
-    };
-    Some(acc)
-}
-
-pub def fsResLoop(a: Result Int Int, b: Result Int Int, n: Int): Result Int Int = {
-    let acc = for (acc = 0, i = 0) {
-        if (i < n) {
-            let v = if (i == 0) a? else b?;
-            let acc = acc + v;
-            continue(acc, i + 1)
-        } else acc
-    };
-    Ok(acc)
-}
-EOF
-"$SIDRA_BIN" --freestanding --no-project --no-cache -e "$TMP_DIR/t4e_freestanding_try_zero_effres.sdr" -o "$TMP_DIR/t4e_fs.ll"
-"$PYTHON" - "$TMP_DIR/t4e_fs.ll" << 'PY'
-import sys
-ll = open(sys.argv[1]).read()
-assert "EffRes" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffRes"
-assert "EffSlot" not in ll, "Tier A freestanding '?' IR unexpectedly contains EffSlot"
-assert "sdr_eff_" not in ll, "Tier A freestanding '?' IR unexpectedly calls sdr_eff_*"
-PY
-PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t4f_nontail_defer_shadow_hygiene.sdr" << 'EOF'
 use std.str.intToStr

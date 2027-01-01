@@ -72,68 +72,6 @@ run_compiled_modes() {
     fi
 }
 
-expect_build_err_all_targets() {
-    name="$1"
-    src="$2"
-    pattern="$3"
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" eval --no-project --no-cache - < "$src" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_eval]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$src" -o "$TMP_DIR/${name}_o2$EXE_EXT" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_native]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-
-    if command -v node >/dev/null 2>&1; then
-        set +e
-        out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --target js -O2 "$src" -o "$TMP_DIR/${name}_js.mjs" 2>&1)"
-        rc=$?
-        set -e
-        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-            echo "FAIL [${name}_js]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-            exit 1
-        fi
-
-        set +e
-        out="$("$ABS_SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 "$src" -o "$TMP_DIR/${name}_wgc.wasm" 2>&1)"
-        rc=$?
-        set -e
-        if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-            echo "FAIL [${name}_wgc]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-            exit 1
-        fi
-    fi
-    echo "PASS [${name}_rejected_all_targets]"
-    PASS=$((PASS + 1))
-}
-
-expect_check_err() {
-    name="$1"
-    src="$2"
-    pattern="$3"
-
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$src" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ] || ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [${name}_check]: expected error matching '$pattern', got rc=$rc out=$out" >&2
-        exit 1
-    fi
-    echo "PASS [${name}_check_rejected]"
-    PASS=$((PASS + 1))
-}
 
 # 1. All 4 effect tiers (L1 State/Ask, L2 Fail/?, L3-Fiber Yield, L3-CPS Choice) inside listMap, foldl, forEach, map, Foldable, Option, Result, Map
 cat > "$TMP_DIR/t01_four_tiers_hofs.sdr" << 'EOF'
@@ -918,33 +856,7 @@ done
 echo "PASS [t14a_dep_warnings]"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t14b_user_shadow_no_warn.sdr" << 'EOF'
-concept Functor f { def fmap(fa: f a, g: a -> b): f b }
-data MyBox a { MyBox(a) }
-instance Functor MyBox { def fmap(b, g) = match b { MyBox(x) -> MyBox(g(x)) } }
-def unwrapOr(x: Int, y: Int): Int = x + y
-def tryForEach(x: Int): Int = x * 2
-def main(): Void = {
-    let _ = unwrapOr(1, tryForEach(2));
-    let _ = fmap(MyBox(1), x -> x + 1);
-    ()
-}
-EOF
-shadow_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14b_user_shadow_no_warn.sdr" 2>&1)"
-if printf '%s\n' "$shadow_out" | grep -q "warning\[deprecated\]\|error\["; then
-    echo "FAIL [t14b_user_shadow_no_warn]: unexpected diagnostic for user shadow:\n$shadow_out" >&2
-    exit 1
-fi
-echo "PASS [t14b_user_shadow_no_warn]"
-PASS=$((PASS + 1))
-
-for retired_sym in Functor Applicative Monad fmap pure ap tryFoldl tryForEach tryMap "(>>=)" "(<\$>)" "(<*>)" "(>>)"; do
-    cat > "$TMP_DIR/t14_retired.sdr" << EOF
-use std.control.{$retired_sym}
-def main(): Void = ()
-EOF
-    expect_check_err "t14_retired_${retired_sym}" "$TMP_DIR/t14_retired.sdr" "not found in module 'std\.control'"
-done
+# Migrated 14 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14b_user_shadow_no_warn, 13 t14_retired_* cases)
 
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14c_removed_unwrap_res_or)
 

@@ -761,15 +761,7 @@ PASS=$((PASS + 1))
 # 7. Target Boundary Diagnostics (`--freestanding`, `verify`; wasm-gc & js covered in PR 4)
 # ============================================================================
 
-cat > "$TMP_DIR/t07_target_l3.sdr" << 'EOF'
-effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 42 } {
-    effect Yield.yield(_), k -> resumeWith(k, ()),
-}
-EOF
-
-expect_cmd_err "t07c_freestanding_rejects_l3" "freestanding mode does not support runtime intrinsic '__eff" \
-    "$ABS_SIDRA_BIN" build --no-project --no-cache --freestanding -e "$TMP_DIR/t07_target_l3.sdr" -o "$TMP_DIR/t07_fs.ll"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr3/ (t07c_freestanding_rejects_l3)
 
 cat > "$TMP_DIR/t07d_verify_l3.sdr" << 'EOF'
 effect Yield { def yield(x: Int): Void }

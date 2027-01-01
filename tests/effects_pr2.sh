@@ -413,20 +413,7 @@ EXPECTED_T02="FT|guard_boom/g1;|mid/a;|aD!|co:ff|fc:e1|w:ff|na:neg_in_arm|done50
 run_all_5_modes "t02_edge_l2" "$TMP_DIR/t02_edge_l2.sdr" "$EXPECTED_T02"
 
 # Deep tail-rec abortive test (50,000 frames on Native -O2 verifies tail-call-to-loop preservation)
-cat > "$TMP_DIR/t02g_deep_tailrec.sdr" << 'EOF'
-use std.str.intToStr
-effect Fail e { def fail(err: e): Never }
-def countdown(n: Int): Int / Fail String =
-    if (n <= 0) Fail.fail("done50000")
-    else countdown(n - 1)
-def main(): Void = {
-    let r = match countdown(50000) { v -> "ok:" + intToStr(v), effect Fail.fail(m) -> m };
-    printLn(r)
-}
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t02g_deep_tailrec.sdr" -o "$TMP_DIR/t02g_deep_tailrec$EXE_EXT"
-out="$("$TMP_DIR/t02g_deep_tailrec$EXE_EXT")"
-assert_eq "t02g_deep_tailrec_o2" "done50000" "$out"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr2/ (t02g_deep_tailrec)
 
 # ============================================================================
 # 3. Pure Layer 1 Fast Path: Zero `$EffRes` / `$EffSlot` Pollution in LLVM IR
@@ -448,37 +435,17 @@ def runPureL1(): Int = {
 def main(): Void = printLn(intToStr(runPureL1()))
 EOF
 
+# IR EffRes/EffSlot/$eff$ absence migrated to tests/cases/migrated/effects_pr2/t03_pure_l1_zero_effres.sdr; keep verify_ir.sh here
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e "$TMP_DIR/t03_pure_l1_ir.sdr" -o "$TMP_DIR/t03_pure_l1.ll"
 CC="$CC" HOST_CC_TARGET="$HOST_CC_TARGET" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/t03_pure_l1.ll"
-if grep -Eq 'EffRes|EffSlot|\$eff\$' "$TMP_DIR/t03_pure_l1.ll"; then
-    echo "FAIL [t03_pure_l1_zero_effres]: found EffRes/EffSlot in pure L1 LLVM IR!" >&2
-    grep -En 'EffRes|EffSlot|\$eff\$' "$TMP_DIR/t03_pure_l1.ll" | head -n 10 >&2
-    exit 1
-fi
-echo "PASS [t03_pure_l1_zero_effres]"
+echo "PASS [t03_pure_l1_verify_ir]"
 PASS=$((PASS + 1))
 
 # ============================================================================
 # 4. Fail-Closed Diagnostics (Never+resume, Never+,k, Layer 3, Escaping Loop Ctrl, P2 Nest)
 # ============================================================================
 
-cat > "$TMP_DIR/t04a_never_resume.sdr" << 'EOF'
-effect Fail e { def fail(err: e): Never }
-def main(): Int = match Fail.fail("x") {
-    v -> v,
-    effect Fail.fail(_) -> resume(0),
-}
-EOF
-expect_err_cmd "t04a_never_resume" "check" "$TMP_DIR/t04a_never_resume.sdr" "error\[effect\].*Never.*resume"
-
-cat > "$TMP_DIR/t04b_never_k.sdr" << 'EOF'
-effect Fail e { def fail(err: e): Never }
-def main(): Int = match Fail.fail("x") {
-    v -> v,
-    effect Fail.fail(_), k -> resumeWith(k, 0),
-}
-EOF
-expect_err_cmd "t04b_never_k" "check" "$TMP_DIR/t04b_never_k.sdr" "error\[effect\].*Never.*, k"
+# Migrated 2 case(s) to tests/cases/migrated/effects_pr2/ (t04a_never_resume, t04b_never_k)
 
 cat > "$TMP_DIR/t04c_l3_nontail.sdr" << 'EOF'
 use std.str.intToStr
@@ -504,29 +471,7 @@ def main(): Void = printLn(intToStr(match { Yield.yield(1); 7 } { effect Yield.y
 EOF
 run_native_only "t04f_l3_explicit_k_native" "$TMP_DIR/t04f_l3_explicit_k.sdr" "7"
 
-cat > "$TMP_DIR/t04g_escape_break.sdr" << 'EOF'
-effect Fail { def fail(): Never }
-def main(): Void = {
-    let i = cell 0;
-    for _ in [0, 1, 2] {
-        let _ = match ({ if (@i == 1) break; Fail.fail() }) {
-            v -> v,
-            effect Fail.fail() -> 0,
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_err_cmd "t04g_escape_break" "build" "$TMP_DIR/t04g_escape_break.sdr" "error\[unsupported\].*effect handler"
-
-cat > "$TMP_DIR/t04h_p2_nest_name.sdr" << 'EOF'
-effect Fail { def fail(): Never }
-data Nest a { Leaf(a), Step(Nest (List a)) }
-def src(): Nest (() -> Int / {}) = Leaf(() -> 1)
-def dst(n: Nest (() -> Int / Fail)): Int = match n { Leaf(f) -> match f() { v -> v, effect Fail.fail() -> 0 }, Step(_) -> 0 }
-def main(): Int = dst(src())
-EOF
-expect_err_cmd "t04h_p2_nonreg_outer_name" "build" "$TMP_DIR/t04h_p2_nest_name.sdr" "error\[monomorphize\].*'Nest'"
+# Migrated 2 case(s) to tests/cases/migrated/effects_pr2/ (t04g_escape_break, t04h_p2_nest_name)
 
 # ============================================================================
 # 5. Compiler Invariant 1: Order Independence (Decls, Rows, Arms)
@@ -585,27 +530,7 @@ PASS=$((PASS + 1))
 # 6. Compiler Invariant 2: 20-Layer Diamond DAG (Linear Convergence)
 # ============================================================================
 
-cat > "$TMP_DIR/t06_dag.sdr" << 'EOF'
-use std.str.intToStr
-effect Fail { def fail(n: Int): Never }
-def d0(x: Int): Int / Fail = if (x < 0) Fail.fail(x) else x + 1
-EOF
-i=1
-while [ "$i" -le 20 ]; do
-    prev=$((i - 1))
-    printf 'def d%d(x: Int): Int / Fail = if (x == %d) d%d(x) else d%d(x) + 0\n' "$i" "$i" "$prev" "$prev" >> "$TMP_DIR/t06_dag.sdr"
-    i=$((i + 1))
-done
-cat >> "$TMP_DIR/t06_dag.sdr" << 'EOF'
-def main(): Void = {
-    let a = match d20(5) { v -> v, effect Fail.fail(n) -> n };
-    let b = match d20(-7) { v -> v, effect Fail.fail(n) -> n };
-    printLn(intToStr(a) + ":" + intToStr(b))
-}
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t06_dag.sdr" -o "$TMP_DIR/t06_dag$EXE_EXT"
-out="$("$TMP_DIR/t06_dag$EXE_EXT")"
-assert_eq "t06_diamond_dag_20" "6:-7" "$out"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr2/ (t06_diamond_dag_20)
 
 # ============================================================================
 # 7. Compiler Invariants 3 & 4: Cross-Module Shadowing (Fail + Never),
@@ -736,18 +661,7 @@ EOF
 run_all_5_modes "t09_resume_shadow" "$TMP_DIR/t09_resume_shadow.sdr" "10|10|6"
 
 # P1-1b: Parameter `resume: Int` shadowing implicit continuation must fail `check` cleanly
-cat > "$TMP_DIR/t09_resume_shadow_err.sdr" << 'EOF'
-effect Ask { def ask(x: Int): Int }
-def main(): Void = {
-    let r = match (Ask.ask(5) + 100) {
-        v -> v,
-        effect Ask.ask(resume) -> resume(9),
-    };
-    let _ = r;
-    ()
-}
-EOF
-expect_err_cmd "t09_resume_shadow_type_err" "check" "$TMP_DIR/t09_resume_shadow_err.sdr" "error\[type\]"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr2/ (t09_resume_shadow_err)
 
 # P1-2: Root-module user-defined `data Never`, single-ctor `data Never(Int)`, `type Never`, `effect Never`
 cat > "$TMP_DIR/t10_root_never_adt.sdr" << 'EOF'

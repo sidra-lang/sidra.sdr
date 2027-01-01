@@ -30,25 +30,6 @@ expect_check_ok() {
     PASS=$((PASS + 1))
 }
 
-expect_check_err() {
-    name="$1"
-    file="$2"
-    pattern="$3"
-    set +e
-    out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$file" 2>&1)"
-    rc=$?
-    set -e
-    if [ "$rc" -eq 0 ]; then
-        echo "FAIL [$name]: expected sidra check error matching '$pattern', but succeeded" >&2
-        exit 1
-    fi
-    if ! printf '%s\n' "$out" | grep -Eq "$pattern"; then
-        echo "FAIL [$name]: error did not match '$pattern': $out" >&2
-        exit 1
-    fi
-    echo "PASS [$name]"
-    PASS=$((PASS + 1))
-}
 
 run_4backends() {
     name="$1"
@@ -545,31 +526,7 @@ done
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05d_auto_eff_only)
 
 # 5b. Auto instance matching must not leak stripped effect rows into ordinary concept premises
-cat > "$TMP_DIR/t05e_auto_erases_ordinary.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-concept Witness a { def witness(x: a): Int, }
-instance Witness (() -> Int) { def witness(f: () -> Int): Int = f() }
-auto concept Mark a {}
-instance (Witness a) => Mark ((a, Int -> Int))
-def (Mark a) => requireMark(x: a): Int = 1
-pub def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
-    requireMark((f, g))
-def main(): Void = ()
-EOF
-expect_check_err "t05e_auto_erases_ordinary" "$TMP_DIR/t05e_auto_erases_ordinary.sdr" "(No instance of|Ambiguous constraint) 'Witness' for \(\(\) -> Int / ReadEnv\)"
-
-cat > "$TMP_DIR/t05f_auto_erases_ordinary_ctrl.sdr" << 'EOF'
-effect ReadEnv { def read(): Int, }
-concept Witness a { def witness(x: a): Int, }
-instance Witness (() -> Int) { def witness(f: () -> Int): Int = f() }
-auto concept Mark a {}
-instance (Witness a) => Mark ((a, Int -> Int / ReadEnv))
-def (Mark a) => requireMark(x: a): Int = 1
-pub def accept(f: () -> Int / ReadEnv, g: Int -> Int / ReadEnv): Int / ReadEnv =
-    requireMark((f, g))
-def main(): Void = ()
-EOF
-expect_check_err "t05f_auto_erases_ordinary_ctrl" "$TMP_DIR/t05f_auto_erases_ordinary_ctrl.sdr" "(No instance of|Ambiguous constraint) 'Witness' for \(\(\) -> Int / ReadEnv\)"
+# Migrated 2 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05e_auto_erases_ordinary, t05f_auto_erases_ordinary_ctrl)
 
 # 5c. Auto instance matching binds premise effect-row variables from unstripped target arrow
 # Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t05g_auto_partial_subst)
@@ -580,73 +537,22 @@ expect_check_err "t05f_auto_erases_ordinary_ctrl" "$TMP_DIR/t05f_auto_erases_ord
 # 6. Round 2 Review Regressions (Unified SSOT Wildcard vs Variable Effect Rows)
 # ============================================================================
 
-expect_cross_mode_ok() {
-    cm_name="$1"
-    cm_file="$2"
-    expect_check_ok "${cm_name}_check" "$cm_file"
-    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$cm_file" -o "$TMP_DIR/${cm_name}.ll"
-    echo "PASS [${cm_name}_build_e]"
+
+# Migrated 4 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06a_eff_param_pair_pos_first, t06b_eff_param_pair_neg_first, t06d_eff_param_pair_only_neg_pass, t06i_var_pair_disjoint_ok x check,verify)
+# Keep build -e and unconditional verify checks here (compiletest skips verify when SIDRA_SKIP_VERIFY=1)
+_IEFE_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/infer_eff_fundep_ergonomics"
+for _cm_pair in \
+    t06a_eff_param_pair_pos_first \
+    t06b_eff_param_pair_neg_first \
+    t06d_eff_param_pair_only_neg_pass \
+    t06i_var_pair_disjoint_ok; do
+    "$ABS_SIDRA_BIN" build --no-project --no-cache -e "$_IEFE_MIG/${_cm_pair}_check.sdr" -o "$TMP_DIR/${_cm_pair}.ll"
+    echo "PASS [${_cm_pair}_build_e]"
     PASS=$((PASS + 1))
-    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$cm_file" >/dev/null
-    echo "PASS [${cm_name}_verify]"
+    "$ABS_SIDRA_BIN" verify --no-project --no-cache "$_IEFE_MIG/${_cm_pair}_check.sdr" >/dev/null
+    echo "PASS [${_cm_pair}_verify]"
     PASS=$((PASS + 1))
-}
-
-# 6a/6b. Disjoint variable-bearing effect-row instances succeed in both declaration orders across check, build -e, and verify
-cat > "$TMP_DIR/t06a_eff_param_pair_pos_first.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark ((a, () -> Int / Uses a))
-instance !Mark ((a, () -> Int / Uses (List a)))
-def (Mark a) => requireMark(x: a): Int = 1
-def okPos(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
-def main(): Void = ()
-EOF
-expect_cross_mode_ok "t06a_eff_param_pair_pos_first" "$TMP_DIR/t06a_eff_param_pair_pos_first.sdr"
-
-cat > "$TMP_DIR/t06b_eff_param_pair_neg_first.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance !Mark ((a, () -> Int / Uses (List a)))
-instance Mark ((a, () -> Int / Uses a))
-def (Mark a) => requireMark(x: a): Int = 1
-def okPos(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
-def main(): Void = ()
-EOF
-expect_cross_mode_ok "t06b_eff_param_pair_neg_first" "$TMP_DIR/t06b_eff_param_pair_neg_first.sdr"
-
-# 6c. Exact exclusion of the negative variable-bearing instance (and acceptance of non-matching one)
-# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06c_eff_param_pair_excl_neg)
-
-cat > "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance !Mark ((a, () -> Int / Uses (List a)))
-def (Mark a) => requireMark(x: a): Int = 1
-def ok(f: () -> Int / Uses Int): Int / Uses Int = requireMark((1, f))
-def main(): Void = ()
-EOF
-expect_cross_mode_ok "t06d_eff_param_pair_only_neg_pass" "$TMP_DIR/t06d_eff_param_pair_only_neg_pass.sdr"
-
-# 6e/6f. Ground arrow effect row vs variable-bearing effect row MUST conflict in both orders
-# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06e_ground_vs_var_ground_first)
-
-# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06f_ground_vs_var_var_first)
-
-# 6g. Each ground arrow gets a fresh independent wildcard (tuple ground pair conflicts with `(Uses a, Uses (List a))`)
-# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06g_ground_pair_vs_var_pair_conflict)
-
-# 6h. Unifiable variable-bearing effect-row instances still conflict; disjoint paired variable rows stay accepted
-# Migrated 1 case(s) to tests/cases/migrated/infer_eff_fundep_ergonomics/ (t06h_var_vs_var_unifiable_conflict)
-
-cat > "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr" << 'EOF'
-effect Uses a { def useValue(x: a): Int, }
-auto concept Mark a {}
-instance Mark ((() -> Int / Uses a, () -> Int / Uses a))
-instance !Mark ((() -> Int / Uses b, () -> Int / Uses (List b)))
-def main(): Void = ()
-EOF
-expect_cross_mode_ok "t06i_var_pair_disjoint_ok" "$TMP_DIR/t06i_var_pair_disjoint_ok.sdr"
+done
 
 # 6j. Ordinary (non-auto) concepts still distinguish pure vs effectful arrows strictly
 cat > "$TMP_DIR/t06j_ordinary_concept_eff_distinct.sdr" << 'EOF'
