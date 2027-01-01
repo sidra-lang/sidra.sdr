@@ -1,0 +1,464 @@
+// Migrated from tests/field_helper_dedup_norm.sh (Wave 5D, non-platform).
+// Physical-offset fieldHelper sharing, offset/type/CFnPtr-vs-String TBAA isolation,
+// lenLoop cascade dedup, order independence, balanced-paren attr meet, and mixed-array C ABI.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, strJoin, parseInt}
+use std.list.{listRev, listAppend}
+use sys.proc.{InheritEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  hostCcTargetFlags, withTempDir, writeFileOrFail, readFileOrFail, runOkStdout,
+  findSubstr, strReplaceAll, assertEqInt, assertEqExact, assertEqCmdSubst,
+  assertContains, assertNotContains, assertTrue,
+}
+
+data DefineHdr {
+  retPrefix: String,
+  sym: String,
+  params: List String,
+  fnAttrs: String,
+}
+
+def splitTopLevelCommas(s: String): List String = {
+  let n = strLen(s);
+  let outRev: Cell (List String) = cell Nil;
+  let depth = cell 0;
+  let start = cell 0;
+  for (i = 0) {
+    if (i <= n) {
+      if (i == n) {
+        outRev <- Cons(strTrim(strSlice(s, @start, n)), @outRev)
+      } else {
+        let ch = strByteAt(s, i);
+        if (ch == 40 || ch == 123 || ch == 91 || ch == 60) depth <- @depth + 1
+        else if (ch == 41 || ch == 125 || ch == 93 || ch == 62) depth <- @depth - 1
+        else if (ch == 44 && @depth == 0) {
+          outRev <- Cons(strTrim(strSlice(s, @start, i)), @outRev);
+          start <- i + 1
+        }
+      };
+      continue(i + 1)
+    }
+  };
+  listRev(@outRev)
+}
+
+def splitDefineHeader(hdr: String): DefineHdr / TestFail = {
+  let atPos = findSubstr(hdr, "@");
+  if (atPos < 0) failTest("cannot locate @symbol in define header: " + hdr);
+  let n = strLen(hdr);
+  let symEnd = if (atPos + 1 < n && strByteAt(hdr, atPos + 1) == 34) {
+    let closeQ = for (j = atPos + 2) {
+      if (j >= n) -1 else if (strByteAt(hdr, j) == 34) j else continue(j + 1)
+    };
+    if (closeQ < 0) failTest("unclosed quoted symbol in: " + hdr) else closeQ + 1
+  } else {
+    for (j = atPos + 1) {
+      if (j >= n) j
+      else {
+        let b = strByteAt(hdr, j);
+        if (b == 32 || b == 9 || b == 40) j else continue(j + 1)
+      }
+    }
+  };
+  let openIdx = for (j = symEnd) {
+    if (j >= n) -1 else if (strByteAt(hdr, j) == 40) j else continue(j + 1)
+  };
+  if (openIdx < 0) failTest("missing '(' in define header: " + hdr);
+  let depth = cell 0;
+  let closeIdx = for (j = openIdx) {
+    if (j >= n) -1
+    else {
+      let b = strByteAt(hdr, j);
+      if (b == 40) { depth <- @depth + 1; continue(j + 1) }
+      else if (b == 41) {
+        depth <- @depth - 1;
+        if (@depth == 0) j else continue(j + 1)
+      } else continue(j + 1)
+    }
+  };
+  if (closeIdx <= openIdx) failTest("unbalanced parens in define header: " + hdr);
+  let paramsStr = strTrim(strSlice(hdr, openIdx + 1, closeIdx));
+  let params = if (strLen(paramsStr) == 0) Nil else splitTopLevelCommas(paramsStr);
+  DefineHdr {
+    retPrefix: strTrim(strSlice(hdr, 0, atPos)),
+    sym: "@" + strSlice(hdr, atPos + 1, symEnd),
+    params: params,
+    fnAttrs: strTrim(strSlice(hdr, closeIdx + 1, n)),
+  }
+}
+
+def extractFirstI64Const(line: String): String = {
+  let pos = findSubstr(line, "i64 ");
+  if (pos < 0) line
+  else {
+    let start = pos + 4;
+    let n = strLen(line);
+    let endIdx = for (i = start) {
+      if (i < n && strByteAt(line, i) >= 48 && strByteAt(line, i) <= 57) continue(i + 1) else i
+    };
+    if (endIdx > start) strSlice(line, start, endIdx) else line
+  }
+}
+
+def normPtrOperand(line: String): String = {
+  let n = strLen(line);
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      let rest = strSlice(line, i, n);
+      let isSpaced = strStartsWith(rest, ", ptr %");
+      let isCompact = strStartsWith(rest, ",ptr %");
+      if (isSpaced || isCompact) {
+        let rep = if (isSpaced) ", ptr %P" else ",ptr %P";
+        for (j = 0) {
+          if (j < strLen(rep)) { bytesPushByte(b, strByteAt(rep, j)); continue(j + 1) }
+        };
+        let skip = if (isSpaced) i + 7 else i + 6;
+        let endSym = for (j = skip) {
+          if (j >= n) j
+          else {
+            let c = strByteAt(line, j);
+            if ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) continue(j + 1) else j
+          }
+        };
+        continue(endSym)
+      } else {
+        bytesPushByte(b, strByteAt(line, i));
+        continue(i + 1)
+      }
+    }
+  };
+  bytesToString(b)
+}
+
+def stripLhsAssign(line: String): String = {
+  let t = strTrim(line);
+  if (strStartsWith(t, "%")) {
+    let eq = findSubstr(t, "=");
+    if (eq >= 0) strTrim(strSlice(t, eq + 1, strLen(t))) else t
+  } else t
+}
+
+def extractTbaaTag(instr: String): Option String = {
+  let pos = findSubstr(instr, "!tbaa");
+  if (pos < 0) None
+  else {
+    let n = strLen(instr);
+    let bang = for (i = pos + 5) {
+      if (i >= n) -1 else if (strByteAt(instr, i) == 33) i else continue(i + 1)
+    };
+    if (bang < 0) None
+    else {
+      let endIdx = for (i = bang + 1) {
+        if (i < n && strByteAt(instr, i) >= 48 && strByteAt(instr, i) <= 57) continue(i + 1) else i
+      };
+      if (endIdx > bang + 1) Some(strSlice(instr, bang, endIdx)) else None
+    }
+  }
+}
+
+def strInList(xs: List String, s: String): Bool = match xs {
+  Nil -> false,
+  Cons(h, t) -> if (h == s) true else strInList(t, s),
+}
+
+def listLenA(xs: List a): Int = match xs { Nil -> 0, Cons(_, t) -> 1 + listLenA(t) }
+
+def checkHelperDedupIr(irPath: String, label: String): (DefineHdr, DefineHdr) / TestFail = {
+  let blocks = extractLlvmFnBlocks(readFileOrFail(irPath));
+  let hlpKeys: Cell (List String) = cell Nil;
+  let loadOffsets: Cell (List String) = cell Nil;
+  let lenLoops: Cell (List String) = cell Nil;
+  let idPairs: Cell (List String) = cell Nil;
+  for (sym, body) in blocks {
+    let lines = strSplitChar(stripCrBytes(body), '\n');
+    let hdr = match lines { Cons(h, _) -> strTrim(h), Nil -> "" };
+    if (strEndsWith(hdr, "#0 {") || strStartsWith(sym, ".f")) {
+      let geps: Cell (List String) = cell Nil;
+      let loads: Cell (List String) = cell Nil;
+      let stores: Cell (List String) = cell Nil;
+      for raw in lines {
+        let l = strTrim(raw);
+        if (strContains(l, "getelementptr inbounds i8,")) geps <- Cons(l, @geps);
+        if (strContains(l, "= load ") || strContains(l, "=load ")) loads <- Cons(l, @loads);
+        if (strStartsWith(l, "store ")) stores <- Cons(l, @stores)
+      };
+      if (listLenA(@loads) == 1 && listLenA(@stores) == 0 && listLenA(@geps) <= 1) {
+        let off = match @geps { Nil -> "0", Cons(g, _) -> extractFirstI64Const(g) };
+        let l0 = match @loads { Cons(x, _) -> x, Nil -> "" };
+        let key = "load|" + off + "|" + stripLhsAssign(normPtrOperand(l0));
+        assertTrue(label + "_dup_load", !strInList(@hlpKeys, key), "duplicate physical load helper @" + sym + ": " + key);
+        hlpKeys <- Cons(key, @hlpKeys);
+        loadOffsets <- Cons(off, @loadOffsets)
+      } else if (listLenA(@stores) == 1 && listLenA(@loads) == 0 && listLenA(@geps) <= 1) {
+        let off = match @geps { Nil -> "0", Cons(g, _) -> extractFirstI64Const(g) };
+        let s0 = match @stores { Cons(x, _) -> x, Nil -> "" };
+        let key = "store|" + off + "|" + normPtrOperand(s0);
+        assertTrue(label + "_dup_store", !strInList(@hlpKeys, key), "duplicate physical store helper @" + sym + ": " + key);
+        hlpKeys <- Cons(key, @hlpKeys)
+      }
+    };
+    if (strContains(sym, "std.control.listLenLoop") && !strContains(sym, "$gs$region$")) {
+      lenLoops <- Cons(hdr, @lenLoops)
+    };
+    if (strContains(sym, "identityPair")) {
+      idPairs <- Cons(hdr, @idPairs)
+    }
+  };
+  assertTrue(label + "_off8", strInList(@loadOffsets, "8"), "expected offset-8 load helper");
+  assertTrue(label + "_off16", strInList(@loadOffsets, "16"), "expected offset-16 load helper");
+  assertEqInt(label + "_lenloop_cnt", 1, listLenA(@lenLoops));
+  assertEqInt(label + "_idpair_cnt", 1, listLenA(@idPairs));
+  let ipHdr = splitDefineHeader(match @idPairs { Cons(h, _) -> h, Nil -> "" });
+  assertEqInt(label + "_idpair_params", 3, listLenA(ipHdr.params));
+  match ipHdr.params {
+    Cons(p0, Cons(p1, _)) -> {
+      assertNotContains(label + "_p0_readonly", p0, "readonly");
+      assertContains(label + "_p0_deref", p0, "dereferenceable_or_null(8)");
+      assertNotContains(label + "_p0_nonnull", p0, "nonnull");
+      assertNotContains(label + "_p1_readonly", p1, "readonly");
+      assertContains(label + "_p1_deref", p1, "dereferenceable_or_null(8)");
+      assertNotContains(label + "_p1_nonnull", p1, "nonnull")
+    },
+    _ -> failTest("unexpected identityPair params"),
+  };
+  let llHdr = splitDefineHeader(match @lenLoops { Cons(h, _) -> h, Nil -> "" });
+  (ipHdr, llHdr)
+}
+
+def test_field_helper_dedup_norm(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("field_helper_dedup", tmp -> {
+    // 1. Physical offset sharing & cascade dedup
+    let f1 = pathJoin(tmp, "helpers_and_dedup.sdr");
+    let ll1 = pathJoin(tmp, "helpers_and_dedup.ll");
+    let b1 = exePath(tmp, "helpers_and_dedup");
+    writeFileOrFail(
+      f1,
+      "use std.control.len\nuse std.str.intToStr\n\n"
+      + "data SmallPair { SmallPair(Int32, Int32) }\ndata BigPair { BigPair(Int, Int) }\n"
+      + "data TagI { TagI0, TagI1(Int, Int32) }\ndata TagS { TagS0, TagS1(String, Int32) }\n"
+      + "data WideNode { WNil, WCons(Int, Int, WideNode) }\n"
+      + "data BoxA { BA0, BA1(Int, BoxA) }\ndata BoxB { BB0, BB1(Int, String, BoxB) }\n"
+      + "def sumSmall(p: SmallPair): Int = match p { SmallPair(a, b) -> i32ToInt(a) + i32ToInt(b) }\n"
+      + "def sumBig(p: BigPair): Int = match p { BigPair(a, b) -> a + b }\n"
+      + "def tagISnd(x: TagI): Int = match x { TagI0 -> 0, TagI1(_, b) -> i32ToInt(b) }\n"
+      + "def tagSSnd(x: TagS): Int = match x { TagS0 -> 0, TagS1(_, b) -> i32ToInt(b) }\n"
+      + "def wideLen(xs: WideNode, acc: Int): Int = match xs { WNil -> acc, WCons(_, _, rest) -> wideLen(rest, acc + 1) }\n"
+      + "def identityPair(x, y, n: Int) = if (n <= 0) (x, y) else identityPair(x, y, n - 1)\n"
+      + "def main(): Int = {\n"
+      + "    let li: List Int = Cons(1, Cons(2, Cons(3, Nil)));\n"
+      + "    let ls: List String = Cons(\"a\", Cons(\"bb\", Cons(\"ccc\", Cons(\"d\", Nil))));\n"
+      + "    let la: List BoxA = Cons(BA1(1, BA0), Cons(BA0, Nil));\n"
+      + "    let lb: List BoxB = Cons(BB1(1, \"x\", BB0), Nil);\n"
+      + "    let wn: WideNode = WCons(1, 2, WCons(3, 4, WCons(5, 6, WNil)));\n"
+      + "    let (sa, sb) = identityPair(\"hi\", \"there\", len(li));\n"
+      + "    let c1: Cell Int = cell 10;\n    let c2: Cell Int = cell 20;\n"
+      + "    let (ca, cb) = identityPair(c1, c2, len(ls));\n"
+      + "    let sp = sumSmall(SmallPair(3i32, 4i32));\n    let bp = sumBig(BigPair(5, 6));\n"
+      + "    let ti = tagISnd(TagI1(100, 7i32));\n    let ts = tagSSnd(TagS1(\"ok\", 8i32));\n"
+      + "    let ba2 = match BA1(1, BA0) { BA0 -> 0, BA1(x, _) -> x + 1 };\n"
+      + "    let bb2 = match BB1(1, \"n\", BB0) { BB0 -> 0, BB1(x, s, _) -> x + 2 + strLen(s) };\n"
+      + "    let total = len(li) + len(ls) + len(la) + len(lb) + wideLen(wn, 0) + strLen(sa) + strLen(sb) + @ca + @cb + sp + bp + ti + ts + ba2 + bb2;\n"
+      + "    printLn(intToStr(total));\n    0\n}\n"
+    );
+    let _ = runOkStdout("f1_ll", sidra, ["-e", "-o", ll1, f1], None, InheritEnv);
+    let _ = runOkStdout("f1_b", sidra, ["--runtime", rt, "-O2", "-o", b1, f1], None, InheritEnv);
+    assertEqCmdSubst("f1_out", "89", runOkStdout("f1_r", b1, Nil, None, InheritEnv));
+
+    // 2. Swapped declaration & call order
+    let f2 = pathJoin(tmp, "order_swapped.sdr");
+    let ll2 = pathJoin(tmp, "order_swapped.ll");
+    let b2 = exePath(tmp, "order_swapped");
+    writeFileOrFail(
+      f2,
+      "use std.control.len\nuse std.str.intToStr\n\n"
+      + "data BoxB { BB0, BB1(Int, String, BoxB) }\ndata BoxA { BA0, BA1(Int, BoxA) }\n"
+      + "data WideNode { WNil, WCons(Int, Int, WideNode) }\ndata TagS { TagS0, TagS1(String, Int32) }\n"
+      + "data TagI { TagI0, TagI1(Int, Int32) }\ndata BigPair { BigPair(Int, Int) }\ndata SmallPair { SmallPair(Int32, Int32) }\n"
+      + "def identityPair(x, y, n: Int) = if (n <= 0) (x, y) else identityPair(x, y, n - 1)\n"
+      + "def tagSSnd(x: TagS): Int = match x { TagS0 -> 0, TagS1(_, b) -> i32ToInt(b) }\n"
+      + "def tagISnd(x: TagI): Int = match x { TagI0 -> 0, TagI1(_, b) -> i32ToInt(b) }\n"
+      + "def sumBig(p: BigPair): Int = match p { BigPair(a, b) -> a + b }\n"
+      + "def sumSmall(p: SmallPair): Int = match p { SmallPair(a, b) -> i32ToInt(a) + i32ToInt(b) }\n"
+      + "def wideLen(xs: WideNode, acc: Int): Int = match xs { WNil -> acc, WCons(_, _, rest) -> wideLen(rest, acc + 1) }\n"
+      + "def main(): Int = {\n"
+      + "    let lb: List BoxB = Cons(BB1(1, \"x\", BB0), Nil);\n"
+      + "    let la: List BoxA = Cons(BA1(1, BA0), Cons(BA0, Nil));\n"
+      + "    let ls: List String = Cons(\"a\", Cons(\"bb\", Cons(\"ccc\", Cons(\"d\", Nil))));\n"
+      + "    let li: List Int = Cons(1, Cons(2, Cons(3, Nil)));\n"
+      + "    let c1: Cell Int = cell 10;\n    let c2: Cell Int = cell 20;\n"
+      + "    let (ca, cb) = identityPair(c1, c2, len(ls));\n"
+      + "    let (sa, sb) = identityPair(\"hi\", \"there\", len(li));\n"
+      + "    let wn: WideNode = WCons(1, 2, WCons(3, 4, WCons(5, 6, WNil)));\n"
+      + "    let ts = tagSSnd(TagS1(\"ok\", 8i32));\n    let ti = tagISnd(TagI1(100, 7i32));\n"
+      + "    let bp = sumBig(BigPair(5, 6));\n    let sp = sumSmall(SmallPair(3i32, 4i32));\n"
+      + "    let ba2 = match BA1(1, BA0) { BA0 -> 0, BA1(x, _) -> x + 1 };\n"
+      + "    let bb2 = match BB1(1, \"n\", BB0) { BB0 -> 0, BB1(x, s, _) -> x + 2 + strLen(s) };\n"
+      + "    let total = len(li) + len(ls) + len(la) + len(lb) + wideLen(wn, 0) + strLen(sa) + strLen(sb) + @ca + @cb + sp + bp + ti + ts + ba2 + bb2;\n"
+      + "    printLn(intToStr(total));\n    0\n}\n"
+    );
+    let _ = runOkStdout("f2_ll", sidra, ["-e", "-o", ll2, f2], None, InheritEnv);
+    let _ = runOkStdout("f2_b", sidra, ["--runtime", rt, "-O2", "-o", b2, f2], None, InheritEnv);
+    assertEqCmdSubst("f2_out", "89", runOkStdout("f2_r", b2, Nil, None, InheritEnv));
+
+    let (ip1, lh1) = checkHelperDedupIr(ll1, "normal");
+    let (ip2, lh2) = checkHelperDedupIr(ll2, "swapped");
+    assertEqExact("lenloop_ret_ord", lh1.retPrefix, lh2.retPrefix);
+    assertEqExact("lenloop_params_ord", strJoin(lh1.params, "|"), strJoin(lh2.params, "|"));
+    assertEqExact("lenloop_attrs_ord", lh1.fnAttrs, lh2.fnAttrs);
+    assertEqExact("idpair_ret_ord", ip1.retPrefix, ip2.retPrefix);
+    assertEqExact("idpair_params_ord", strJoin(ip1.params, "|"), strJoin(ip2.params, "|"));
+    assertEqExact("idpair_attrs_ord", ip1.fnAttrs, ip2.fnAttrs);
+
+    // 3. Conservative header attribute intersection soundness
+    let f3 = pathJoin(tmp, "attr_meet.sdr");
+    let ll3 = pathJoin(tmp, "attr_meet.ll");
+    let b3 = exePath(tmp, "attr_meet");
+    writeFileOrFail(
+      f3,
+      "use std.str.intToStr\nuse std.bytes.{bytesNew, bytesLen}\n"
+      + "data SmallBox { SB0, SB1(Int, SmallBox) }\ndata LargeBox { LB0, LB1(Int, Int, Int, Int, LargeBox) }\n"
+      + "def passThrough(x, n: Int) = if (n <= 0) x else passThrough(x, n - 1)\n"
+      + "def main(): Int = {\n"
+      + "    let s = passThrough(\"hello\", 2);\n    let c: Cell Int = cell 42;\n    let c2 = passThrough(c, 3);\n"
+      + "    let b = bytesNew();\n    let b2 = passThrough(b, 6);\n"
+      + "    let sb = passThrough(SB1(1, SB0), 4);\n    let lb = passThrough(LB1(2, 3, 4, 5, LB0), 5);\n"
+      + "    let v1 = match sb { SB0 -> 0, SB1(x, _) -> x };\n"
+      + "    let v2 = match lb { LB0 -> 0, LB1(a, b, d, e, _) -> a + b + d + e };\n"
+      + "    printLn(intToStr(strLen(s) + @c2 + bytesLen(b2) + v1 + v2));\n    0\n}\n"
+    );
+    let _ = runOkStdout("f3_ll", sidra, ["-e", "-o", ll3, f3], None, InheritEnv);
+    let _ = runOkStdout("f3_b", sidra, ["--runtime", rt, "-O2", "-o", b3, f3], None, InheritEnv);
+    assertEqCmdSubst("attr_meet_out", "62", runOkStdout("f3_r", b3, Nil, None, InheritEnv));
+
+    let ptsFast: Cell (List String) = cell Nil;
+    let ptsCls: Cell (List String) = cell Nil;
+    for (sym, body) in extractLlvmFnBlocks(readFileOrFail(ll3)) {
+      if (strContains(sym, "passThrough")) {
+        let hdr = match strSplitChar(stripCrBytes(body), '\n') { Cons(h, _) -> strTrim(h), Nil -> "" };
+        if (strContains(hdr, "fastcc")) ptsFast <- Cons(hdr, @ptsFast) else ptsCls <- Cons(hdr, @ptsCls)
+      }
+    };
+    assertEqInt("pts_fast_cnt", 1, listLenA(@ptsFast));
+    assertEqInt("pts_cls_cnt", 1, listLenA(@ptsCls));
+    let ptHdr = splitDefineHeader(match @ptsFast { Cons(h, _) -> h, Nil -> "" });
+    assertEqInt("pt_params_cnt", 2, listLenA(ptHdr.params));
+    assertContains("pt_ret_deref", ptHdr.retPrefix, "dereferenceable_or_null(8)");
+    assertNotContains("pt_ret_nonnull", ptHdr.retPrefix, "nonnull");
+    assertNotContains("pt_ret_deref_any", ptHdr.retPrefix, "dereferenceable(");
+    let p0 = match ptHdr.params { Cons(x, _) -> x, Nil -> "" };
+    assertNotContains("pt_p0_readonly", p0, "readonly");
+    assertNotContains("pt_p0_nonnull", p0, "nonnull");
+    assertNotContains("pt_p0_deref_any", p0, "dereferenceable(");
+    assertContains("pt_p0_deref", p0, "dereferenceable_or_null(8)");
+
+    // 4. Freestanding mixed-array C ABI regression
+    let f4 = pathJoin(tmp, "mixed_abi.sdr");
+    let c4 = pathJoin(tmp, "mixed_abi.c");
+    let ll4 = pathJoin(tmp, "mixed_abi.ll");
+    writeFileOrFail(
+      f4,
+      "extern data Mixed32First { tag: Int32, xs: CArray N2 Int32, ys: CArray N2 Int }\n"
+      + "extern data Mixed64First { tag: Int32, ys: CArray N2 Int, xs: CArray N2 Int32 }\n"
+      + "pub extern \"read_mixed32\" def readMixed32(p: Cell Mixed32First): Int = i32ToInt(@__rtArrayElem(p.xs, 0))\n"
+      + "pub extern \"read_mixed64\" def readMixed64(p: Cell Mixed64First): Int = @__rtArrayElem(p.ys, 0)\n"
+    );
+    writeFileOrFail(
+      c4,
+      "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n"
+      + "struct Mixed32First { int32_t tag; int32_t xs[2]; int64_t ys[2]; };\n"
+      + "struct Mixed64First { int32_t tag; int64_t ys[2]; int32_t xs[2]; };\n"
+      + "extern int64_t read_mixed32(struct Mixed32First *p);\nextern int64_t read_mixed64(struct Mixed64First *p);\n"
+      + "int main(void) {\n"
+      + "    struct Mixed32First m32 = { 7, { 11, 22 }, { 33, 44 } };\n"
+      + "    struct Mixed64First m64 = { 9, { 55, 66 }, { 77, 88 } };\n"
+      + "    if (offsetof(struct Mixed32First, xs) != 4 || offsetof(struct Mixed64First, ys) != 8) return 2;\n"
+      + "    int64_t r32 = read_mixed32(&m32);\n    int64_t r64 = read_mixed64(&m64);\n"
+      + "    printf(\"%lld|%lld\\n\", (long long)r32, (long long)r64);\n"
+      + "    return (r32 == 11 && r64 == 55) ? 0 : 1;\n}\n"
+    );
+    let _ = runOkStdout("f4_ll", sidra, ["--freestanding", "--no-project", "-e", "-o", ll4, f4], None, InheritEnv);
+    let r32Blocks: Cell (List String) = cell Nil;
+    for (sym, body) in extractLlvmFnBlocks(readFileOrFail(ll4)) {
+      if (strContains(sym, "readMixed32")) r32Blocks <- Cons(body, @r32Blocks)
+    };
+    assertEqInt("r32_cnt", 1, listLenA(@r32Blocks));
+    let r32Body = match @r32Blocks { Cons(x, _) -> x, Nil -> "" };
+    assertNotContains("r32_no_byte_gep", r32Body, "getelementptr inbounds i8, ptr");
+    assertTrue("r32_typed_gep", strContains(r32Body, "i32 0, i32 1") || strContains(r32Body, "i32 0,i32 1"), "expected typed field-1 GEP:\n" + r32Body);
+    for opt in ["-O0", "-O2"] {
+      let ex = exePath(tmp, "mixed_abi_" + strReplaceAll(opt, "-", ""));
+      let _ = runOkStdout("f4_cc_" + opt, cc, listAppend(hostCcTargetFlags(), [opt, "-Wno-override-module", "-x", "ir", ll4, "-x", "c", c4, "-o", ex]), None, InheritEnv);
+      assertEqCmdSubst("mixed_abi_" + opt, "11|55", runOkStdout("f4_run_" + opt, ex, Nil, None, InheritEnv))
+    };
+
+    // 5. Same-offset (8) same-LLVM-type (`ptr`) TBAA / invariant.group isolation
+    let f5 = pathJoin(tmp, "tbaa_iso.sdr");
+    let c5 = pathJoin(tmp, "tbaa_iso.c");
+    let o5 = pathJoin(tmp, "tbaa_iso_c.o");
+    let ll5 = pathJoin(tmp, "tbaa_iso.ll");
+    let b5 = exePath(tmp, "tbaa_iso");
+    writeFileOrFail(
+      f5,
+      "use sys.ffi.fnPtrTyped\nuse std.str.intToStr\n"
+      + "extern ptr def cfn_invoke(fn: CFnPtr (Int -> Int), x: Int): Int\n"
+      + "def plus1(x: Int): Int = x + 1\n"
+      + "data FNode { FDone, FStep(Int, CFnPtr (Int -> Int), FNode) }\n"
+      + "data GNode { GEnd, GNext(Int, String, GNode) }\n"
+      + "def fsum(t: FNode, n: Int): Int = match t { FDone -> n, FStep(a, cb, r) -> fsum(r, n + cfn_invoke(cb, a)) }\n"
+      + "def gsum(t: GNode, n: Int): Int = match t { GEnd -> n, GNext(a, s, r) -> gsum(r, n + strLen(s) + a) }\n"
+      + "def main(): Int = {\n    let cb = fnPtrTyped(plus1);\n"
+      + "    printLn(intToStr(fsum(FStep(5, cb, FDone), 0) + gsum(GNext(2, \"abcd\", GEnd), 0)));\n    0\n}\n"
+    );
+    writeFileOrFail(c5, "#include <stdint.h>\nint64_t cfn_invoke(int64_t (*cb)(int64_t), int64_t x) { return cb(x); }\n");
+    let _ = runOkStdout("f5_ll", sidra, ["-e", "-o", ll5, f5], None, InheritEnv);
+    let _ = runOkStdout("f5_c", cc, listAppend(hostCcTargetFlags(), ["-c", "-O2", c5, "-o", o5]), None, InheritEnv);
+    let _ = runOkStdout("f5_b", sidra, ["--runtime", rt, "-O2", o5, "-o", b5, f5], None, InheritEnv);
+    assertEqCmdSubst("tbaa_iso_out", "12", runOkStdout("f5_r", b5, Nil, None, InheritEnv));
+
+    let loadTags: Cell (List String) = cell Nil;
+    let storeTags: Cell (List String) = cell Nil;
+    let loadAllInv = cell true;
+    let storeAllInv = cell true;
+    for (sym, body) in extractLlvmFnBlocks(readFileOrFail(ll5)) {
+      let lines = strSplitChar(stripCrBytes(body), '\n');
+      let hdr = match lines { Cons(h, _) -> strTrim(h), Nil -> "" };
+      if (strEndsWith(hdr, "#0 {") || strStartsWith(sym, ".f")) {
+        let hasOff8 = cell false;
+        for raw in lines {
+          let l = strTrim(raw);
+          if (strContains(l, "i64 8") && strContains(l, "getelementptr inbounds i8,")) hasOff8 <- true
+        };
+        if (@hasOff8) {
+          for raw in lines {
+            let l = strTrim(raw);
+            if (strContains(l, "= load ptr,") || strContains(l, "=load ptr,")) {
+              match extractTbaaTag(l) {
+                Some(t) -> if (!strInList(@loadTags, t)) loadTags <- Cons(t, @loadTags),
+                None -> failTest("tbaa_iso: missing !tbaa on load helper: " + l),
+              };
+              if (!strContains(l, "!invariant.group")) loadAllInv <- false
+            } else if (strStartsWith(l, "store ptr ") || strStartsWith(l, "store ptr%")) {
+              match extractTbaaTag(l) {
+                Some(t) -> if (!strInList(@storeTags, t)) storeTags <- Cons(t, @storeTags),
+                None -> failTest("tbaa_iso: missing !tbaa on store helper: " + l),
+              };
+              if (!strContains(l, "!invariant.group")) storeAllInv <- false
+            }
+          }
+        }
+      }
+    };
+    assertTrue("tbaa_iso_loads", listLenA(@loadTags) >= 2 && @loadAllInv, "expected >=2 distinct TBAA + !invariant.group off-8 ptr load helpers");
+    assertTrue("tbaa_iso_stores", listLenA(@storeTags) >= 2 && @storeAllInv, "expected >=2 distinct TBAA + !invariant.group off-8 ptr store helpers")
+  })
+}

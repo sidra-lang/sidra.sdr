@@ -1,0 +1,247 @@
+// Migrated from tests/infer_bigo_delayed.sh (Wave 5D, non-platform).
+// O(1) `substHasNamedLeak`, linear `delayedUnann` backfill, rollback named-owner rebuild,
+// SIDRA_JOBS=1/4/8 determinism, and linear scaling on sequential independent HOF defs.
+
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strJoin}
+use std.list.{listRev}
+use sys.time.{monotonicNanos}
+use sys.proc.{OverrideEnv}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsArr, jsonAsStr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, withTempDir, writeFileOrFail, readFileOrFail,
+  runCmd, runOkStdout, countSubstr, assertEqInt, assertEqExact, assertContains, assertTrue,
+}
+
+def pushStr(buf: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(buf, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def checkIrJobsParity(sidra: String, tmp: String, tag: String, srcPath: String): Void / TestFail = {
+  let ir1 = pathJoin(tmp, tag + "_1.ll");
+  let ir4 = pathJoin(tmp, tag + "_4.ll");
+  let _ = runOkStdout(tag + "_b1", sidra, ["build", "-e", "--no-cache", "-o", ir1, srcPath], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+  let _ = runOkStdout(tag + "_b4", sidra, ["build", "-e", "--no-cache", "-o", ir4, srcPath], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+  let t1 = readFileOrFail(ir1);
+  let t4 = readFileOrFail(ir4);
+  if (t1 != t4) failTest(tag + " IR mismatch between JOBS=1 and JOBS=4")
+}
+
+def writeOnlyHof(path: String, count: Int): Void / TestFail = {
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < count) {
+      pushStr(b, "def use" + intToStr(i) + "(f: () -> Int): Int = f()\n");
+      continue(i + 1)
+    }
+  };
+  pushStr(b, "def main(): Int = 0\n");
+  writeFileOrFail(path, bytesToString(b))
+}
+
+def checkRollbackCase(sidra: String, tmp: String, label: String, srcPath: String, line1: Int, line2: Int): Void / TestFail = {
+  let l1 = ":" + intToStr(line1) + ":";
+  let l2 = ":" + intToStr(line2) + ":";
+  let modes: List (String, List String) = [
+    ("check_json", ["check", "--json", "--no-cache", srcPath]),
+    ("build_e", ["build", "-e", "--no-cache", "-o", pathJoin(tmp, label + ".ll"), srcPath]),
+    ("verify", ["verify", srcPath]),
+  ];
+  for (mode, args) in modes {
+    let refRc = cell -1;
+    let refOut = cell "";
+    let refErr = cell "";
+    let hasRef = cell false;
+    for jobs in ["1", "4", "8"] {
+      let r = runCmd(sidra, args, None, OverrideEnv([("SIDRA_JOBS", jobs)]));
+      if (r.rc == 0) failTest(f"{label} {mode} J={jobs}: expected failure, got rc=0");
+      if (mode == "check_json") {
+        let j = match parseJson(r.stdout) {
+          Ok(v) -> v,
+          Err(e) -> failTest(f"{label} {mode} J={jobs}: invalid JSON: {e}\n{r.stdout}"),
+        };
+        let okVal = match jsonObjGet(j, "ok") { Some(v) -> match jsonAsBool(v) { Some(b) -> b, None -> true }, None -> true };
+        assertTrue(label + "_ok_false", !okVal, f"{label} {mode} J={jobs}: expected ok=false");
+        let errs = match jsonObjGet(j, "errors") { Some(v) -> match jsonAsArr(v) { Some(xs) -> xs, None -> Nil }, None -> Nil };
+        match errs {
+          Cons(e1, Cons(e2, Nil)) -> {
+            let s1 = match jsonAsStr(e1) { Some(s) -> s, None -> "" };
+            let s2 = match jsonAsStr(e2) { Some(s) -> s, None -> "" };
+            assertContains(label + "_err1_line", s1, l1);
+            assertContains(label + "_err2_line", s2, l2)
+          },
+          _ -> failTest(f"{label} {mode} J={jobs}: expected exactly 2 errors, got:\n{r.stdout}"),
+        }
+      } else {
+        assertEqInt(label + "_" + mode + "_err_count", 2, countSubstr(r.stderr, "error["));
+        assertContains(label + "_" + mode + "_l1", r.stderr, l1);
+        assertContains(label + "_" + mode + "_l2", r.stderr, l2)
+      };
+      if (!@hasRef) {
+        refRc <- r.rc;
+        refOut <- r.stdout;
+        refErr <- r.stderr;
+        hasRef <- true
+      } else {
+        assertEqInt(label + "_" + mode + "_rc_j" + jobs, @refRc, r.rc);
+        assertEqExact(label + "_" + mode + "_out_j" + jobs, @refOut, r.stdout);
+        assertEqExact(label + "_" + mode + "_err_j" + jobs, @refErr, r.stderr)
+      }
+    }
+  }
+}
+
+def test_infer_bigo_delayed(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("infer_bigo_delayed", tmp -> {
+    // 1. Unannotated forward chain (256 defs)
+    let srcFwd = pathJoin(tmp, "fwd_unann.sdr");
+    let bf = bytesNew();
+    for (i = 0) {
+      if (i < 255) {
+        pushStr(bf, "def f" + intToStr(i) + "(x) = f" + intToStr(i + 1) + "(x)\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(bf, "def f255(x) = x\ndef main(): Int = f0(42)\n");
+    writeFileOrFail(srcFwd, bytesToString(bf));
+    let _ = runOkStdout("fwd_check", sidra, ["check", "--no-cache", srcFwd], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    checkIrJobsParity(sidra, tmp, "fwd", srcFwd);
+
+    // 2. Polymorphic forward chain with named var `x: a` (256 defs)
+    let srcPoly = pathJoin(tmp, "fwd_poly.sdr");
+    let bp = bytesNew();
+    for (i = 0) {
+      if (i < 255) {
+        pushStr(bp, "def id" + intToStr(i) + "(x: a): a = id" + intToStr(i + 1) + "(x)\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(bp, "def id255(x: a): a = x\ndef main(): Int = id0(42)\n");
+    writeFileOrFail(srcPoly, bytesToString(bp));
+    let _ = runOkStdout("poly_check", sidra, ["check", "--no-cache", srcPoly], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    checkIrJobsParity(sidra, tmp, "poly", srcPoly);
+
+    // 3. Mutually recursive unannotated cycle (forward & reversed)
+    let cycDefsRev: Cell (List String) = cell Nil;
+    let cycDefsFwd: Cell (List String) = cell Nil;
+    for (i = 0) {
+      if (i < 64) {
+        let ln = "def c" + intToStr(i) + "(x) = c" + intToStr((i + 1) % 64) + "(x)";
+        cycDefsRev <- Cons(ln, @cycDefsRev);
+        continue(i + 1)
+      }
+    };
+    cycDefsFwd <- listRev(@cycDefsRev);
+    let srcCycA = pathJoin(tmp, "cyc_a.sdr");
+    let srcCycB = pathJoin(tmp, "cyc_b.sdr");
+    writeFileOrFail(srcCycA, strJoin(@cycDefsFwd, "\n") + "\ndef main(): Int = 0\n");
+    writeFileOrFail(srcCycB, strJoin(@cycDefsRev, "\n") + "\ndef main(): Int = 0\n");
+    let _ = runOkStdout("cyc_a_chk", sidra, ["check", "--no-cache", srcCycA], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    checkIrJobsParity(sidra, tmp, "cyc_a", srcCycA);
+    let _ = runOkStdout("cyc_b_chk", sidra, ["check", "--no-cache", srcCycB], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    checkIrJobsParity(sidra, tmp, "cyc_b", srcCycB);
+
+    // 4. Constrained forward chain (64 defs)
+    let srcCon = pathJoin(tmp, "fwd_con.sdr");
+    let bc = bytesNew();
+    for (i = 0) {
+      if (i < 63) {
+        pushStr(bc, "def g" + intToStr(i) + "(x) = g" + intToStr(i + 1) + "(x + 1)\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(bc, "def g63(x) = x\ndef main(): Int = g0(0)\n");
+    writeFileOrFail(srcCon, bytesToString(bc));
+    let _ = runOkStdout("con_check", sidra, ["check", "--no-cache", srcCon], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    checkIrJobsParity(sidra, tmp, "con", srcCon);
+
+    // 5. Rollback safety when a def in a delayed chain fails to typecheck
+    let srcErr = pathJoin(tmp, "fwd_err.sdr");
+    writeFileOrFail(srcErr, "def a(x) = b(x)\ndef b(x) = c(x)\ndef c(x) = x + \"bad\"\ndef main(): Int = a(1)\n");
+    let pe1 = runCmd(sidra, ["check", "--no-cache", srcErr], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let pe4 = runCmd(sidra, ["check", "--no-cache", srcErr], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+    assertTrue("fwd_err_j1_fail", pe1.rc != 0, "expected failure for fwd_err J=1");
+    assertTrue("fwd_err_j4_fail", pe4.rc != 0, "expected failure for fwd_err J=4");
+    assertContains("fwd_err_diag", pe1.stderr, "error[");
+    assertEqExact("fwd_err_parity", pe1.stderr, pe4.stderr);
+
+    // 6. Rigid named-var isolation & leak-free generalization
+    let srcRig = pathJoin(tmp, "rig_iso.sdr");
+    let br = bytesNew();
+    pushStr(br, "def helper(x: a): a = x\n");
+    for (i = 0) {
+      if (i < 64) {
+        pushStr(br, "def r" + intToStr(i) + "(x: a): a = { let y: a = x; helper(y) }\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(br, "def main(): Int = r0(7)\n");
+    writeFileOrFail(srcRig, bytesToString(br));
+    checkIrJobsParity(sidra, tmp, "rig", srcRig);
+
+    // 7. Nested local-closure flush before rollback must rebuild named owner index
+    let rbBody = "def pin: Int -> Void = x -> { let _tmp: a = later; () }\n"
+      + "def bad(): Int = { let t: a = true; let f = x -> x; false }\n"
+      + "def getter() = later\n"
+      + "def observe(): Bool = getter()\n"
+      + "def later = 42\n"
+      + "def main(): Void = ()\n";
+    let srcRb = pathJoin(tmp, "rollback.sdr");
+    writeFileOrFail(srcRb, rbBody);
+    let srcRbPad = pathJoin(tmp, "rollback_pad.sdr");
+    let bpad = bytesNew();
+    for (i = 0) {
+      if (i < 68) {
+        pushStr(bpad, "def pad" + intToStr(i) + "(x: Int): Int = x + " + intToStr(i) + "\n");
+        continue(i + 1)
+      }
+    };
+    pushStr(bpad, rbBody);
+    writeFileOrFail(srcRbPad, bytesToString(bpad));
+    checkRollbackCase(sidra, tmp, "rollback", srcRb, 2, 5);
+    checkRollbackCase(sidra, tmp, "rollback_pad", srcRbPad, 70, 73);
+
+    // 8. Sequential independent HOF defs must stay linear (prune inactive utBoundNamedUsers)
+    let srcH1024 = pathJoin(tmp, "onlyhof_1024.sdr");
+    let srcH4096 = pathJoin(tmp, "onlyhof_4096.sdr");
+    writeOnlyHof(srcH1024, 1024);
+    writeOnlyHof(srcH4096, 4096);
+    checkIrJobsParity(sidra, tmp, "hof", srcH1024);
+
+    // Warm up then take min over 5 interleaved pairs (resilient to parallel scheduling jitter).
+    let _ = runOkStdout("hof_warm_1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("hof_warm_4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let min1024 = cell 9223372036854775807;
+    let min4096 = cell 9223372036854775807;
+    for (iter = 0) {
+      if (iter < 5) {
+        let t0 = monotonicNanos();
+        let _ = runOkStdout("hof_t1024", sidra, ["check", "--no-cache", srcH1024], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+        let d1024 = monotonicNanos() - t0;
+        if (d1024 < @min1024) min1024 <- d1024;
+        let t1 = monotonicNanos();
+        let _ = runOkStdout("hof_t4096", sidra, ["check", "--no-cache", srcH4096], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+        let d4096 = monotonicNanos() - t1;
+        if (d4096 < @min4096) min4096 <- d4096;
+        continue(iter + 1)
+      }
+    };
+    let denom = if (@min1024 > 1000000) @min1024 else 1000000;
+    // ratio < 5.5 expressed as exact integer multiply: min4096 * 10 < denom * 55
+    assertTrue(
+      "onlyhof_linear_scaling",
+      @min4096 * 10 < denom * 55,
+      f"onlyhof scaling looks superlinear: T(1024)={@min1024 / 1000000}ms, T(4096)={@min4096 / 1000000}ms"
+    )
+  })
+}

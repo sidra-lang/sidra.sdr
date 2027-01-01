@@ -1,0 +1,462 @@
+// Migrated from tests/fstring_interp.sh (Wave 5D, non-platform).
+// Interpolated strings (`f"..."` / `f"""..."""`), Display single-buffer protocol,
+// compile-time format specs, 4-backend parity, LF/CRLF, zero-alloc IR, Z3 verify std.fmt,
+// 30 negative diagnostics, invariants, `sidra fmt` idempotency, and interactive `sidra lsp`.
+
+use std.option.{Option, Some, None}
+use std.list
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strJoin, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsInt, jsonAsStr, jsonAsArr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, findTool,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runCmdStdin, runOkStdout,
+  runWgc, withLspSession, lspSend, lspWaitResp, fileUriOf,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def pushS(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) }
+  }
+}
+
+def jsonStrEsc(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) { bytesPushByte(b, 92); bytesPushByte(b, 34) }
+      else if (c == 92) { bytesPushByte(b, 92); bytesPushByte(b, 92) }
+      else if (c == 10) { bytesPushByte(b, 92); bytesPushByte(b, 110) }
+      else if (c == 13) { bytesPushByte(b, 92); bytesPushByte(b, 114) }
+      else if (c == 9) { bytesPushByte(b, 92); bytesPushByte(b, 116) }
+      else bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  "\"" + bytesToString(b) + "\""
+}
+
+def findLineCol(src: String, needle: String): (Int, Int) / TestFail = {
+  let idx = suites.harness.findSubstr(src, needle);
+  if (idx < 0) failTest("could not find '" + needle + "' in source");
+  let line = cell 0;
+  let lastNl = cell -1;
+  for (i = 0) {
+    if (i < idx) {
+      if (strByteAt(src, i) == 10) { line <- @line + 1; lastNl <- i };
+      continue(i + 1)
+    }
+  };
+  (@line, idx - (@lastNl + 1))
+}
+
+def extractBytesWithCapArgs(ir: String): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  for raw in std.str.strSplitChar(compiletest.ir_blocks.stripCrBytes(ir), '\n') {
+    let l = strTrim(raw);
+    if (strContains(l, "call ") && strContains(l, "bytesWithCap")) {
+      let p = suites.harness.findSubstr(l, "bytesWithCap");
+      let rest = strSlice(l, p, strLen(l));
+      let op = suites.harness.findSubstr(rest, "(i64 ");
+      if (op >= 0) {
+        let aStart = op + 5;
+        let rn = strLen(rest);
+        let aEnd = for (i = aStart) {
+          if (i < rn) {
+            let b = strByteAt(rest, i);
+            if (b == 41 || b == 44 || b == 32 || b == 9) i else continue(i + 1)
+          } else i
+        };
+        outRev <- Cons(strSlice(rest, aStart, aEnd), @outRev)
+      }
+    }
+  };
+  std.list.listRev(@outRev)
+}
+
+def listLenA(xs: List a): Int = match xs { Nil -> 0, Cons(_, t) -> 1 + listLenA(t) }
+
+def test_fstring_interp(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("fstring_interp", tmp -> {
+    // 1. Comprehensive semantic & multi-backend parity suite
+    let mainSdr = pathJoin(tmp, "fstring_all.sdr");
+    let mainSrc = "use std.bytes.{Bytes, bytesLen, bytesPushStr, bytesPushInt}\n"
+      + "data Point { x: Int, y: Int }\n"
+      + "instance Display Point {\n    def fmt(p, buf) = {\n        bytesPushStr(buf, \"(\");\n        bytesPushInt(buf, p.x);\n        bytesPushStr(buf, \", \");\n        bytesPushInt(buf, p.y);\n        bytesPushStr(buf, \")\")\n    }\n}\n"
+      + "data ObsBox { c: Cell Int, calls: Cell Int }\n"
+      + "instance Display ObsBox {\n    def fmt(b, buf) = {\n        b.calls <- @b.calls + 1;\n        bytesPushStr(buf, \"B#\");\n        bytesPushInt(buf, @b.c)\n    }\n}\n"
+      + "data Position(Int)\n"
+      + "instance Display Position { def fmt(_, buf) = bytesPushInt(buf, bytesLen(buf)) }\n"
+      + "effect Log { def emit(msg: String): String }\n"
+      + "effect Pick { def value(): Int }\n"
+      + "effect Inner { def get(): Int }\n"
+      + "def unknownPos(): String / Inner = f\"abc{Inner.get()}:{Position(0)}:{Inner.get()}\"\n"
+      + "def fmtPair(a, b) = f\"({a}, {b})\"\n"
+      + "def fmtDebug(v) = f\"{v:?}\"\n"
+      + "def fmtHex4(n) = f\"{n:04x}\"\n"
+      + "def fmtFixed2(x) = f\"{x:.2}\"\n"
+      + "def fmtZPad6(x) = f\"{x:06}\"\n"
+      + "def pad5(x) = f\"[{x:5}]\"\n"
+      + "def (<+>)(x: Int, fn: Int -> Int): Int = fn(x)\n"
+      + "def maybeNum(okFlag: Bool): Result Int String = if (okFlag) Ok(42) else Err(\"boom\")\n"
+      + "def tryInterp(okFlag: Bool): Result String String = Ok(f\"got={maybeNum(okFlag)?:04}, raw={maybeNum(okFlag)?}\")\n"
+      + "def (::)(h: a, t: List a): List a = Cons(h, t)\n"
+      + "def f(x: Int): Int = x * 2\n"
+      + "def main(): Void = {\n"
+      + "    let plain = \"plain {not_interp}\";\n"
+      + "    let sEmpty = f\"\";\n"
+      + "    let sTriEmpty = f\"\"\"\"\"\";\n"
+      + "    let sStatic = f\"hello {{world}}\";\n"
+      + "    let sBraces = f\"{{{{}}}}\";\n"
+      + "    let sEsc = f\"a\\tb\\nc\\\"d\\\\e\";\n"
+      + "    let sMulti = f\"\"\"line1 \"q\" \"\"qq\"\"\nline2 {1 + 2}\nend \"tail\"\"\"\" ;\n"
+      + "    let sId = \"identity\";\n"
+      + "    let sDirect = f\"{sId}\";\n"
+      + "    let fVal = f(21);\n"
+      + "    printLn(f\"1:{plain}|{sEmpty}|{sTriEmpty}|{sStatic}|{sBraces}|{sDirect}|{fVal}\");\n"
+      + "    printLn(f\"1b:{sEsc}\");\n"
+      + "    printLn(f\"1c:{sMulti}\");\n"
+      + "    let i64v: Int = -1234567890123; let i32v: Int32 = -42i32; let f64v: Float = 2.5; let f32v: Float32 = 1.25f32;\n"
+      + "    let bv: Bool = true; let bv2: Bool = false; let cv: Char = 'Z';\n"
+      + "    printLn(f\"2:{sId}|{i64v}|{i32v}|{f64v}|{f32v}|{bv}|{bv2}|{cv}\");\n"
+      + "    let p = Point { x: 3, y: 4 };\n"
+      + "    let nested = f\"outer {f\"inner {7:03}\"} { \"a}b\" } {'}'} { /* } */ 10 + 5 }\";\n"
+      + "    let recMatch = match f\"{Point { x: 9, y: 8 }}\" { \"(9, 8)\" -> \"matched\", other -> \"bad:\" + other };\n"
+      + "    let blk = f\"{ { let a = 3; a * 7 } }:{ { let b = 5; b + 4 }:04}\";\n"
+      + "    let consDbg = f\"{1 :: [2, 3]:?}\";\n"
+      + "    let lamRet = f\"{1 <+> (y: Int): Int / {} -> y + 1}|{1 <+> (y: Int): Int / {} -> y + 1:04}|{1 <+> (y: Int): /* return type */ Int / {} -> (y + 1):04}|{(sId):->10}|{(\"x\"):\">4}|{(\"x\"):'>4}|{(\"x\"):(>4}|{(\"x\"):/>4}|{(\"x\"): >4}\";\n"
+      + "    let lamTri = f\"\"\"{1 <+> (y: Int):\n        // return type\n        Int / {} -> (y + 1):04}\"\"\";\n"
+      + "    let lamMl = f\"{1 <+> (y: Int):\n        Int / {} -> y + 1}\";\n"
+      + "    printLn(f\"3:{p}|{nested}|{recMatch}|{blk}|{consDbg}|{lamRet}|{lamTri}|{lamMl}\");\n"
+      + "    let counter = cell 0;\n"
+      + "    let tick = () -> { let v = @counter + 1; counter <- v; v };\n"
+      + "    let order = f\"{tick()}-{tick()}-{tick()}\";\n"
+      + "    let effRes = match { f\"eff={Log.emit(\"hi\")}:{Log.emit(\"ok\")}\" } { v -> v, effect Log.emit(m) -> resume(\"[\" + m + \"]\") };\n"
+      + "    let msSingle = match { f\"prefix {Pick.value()} suffix\" } { v -> v, effect Pick.value(), k -> resumeWith(k, 1) };\n"
+      + "    let msPair = match { f\"{Pick.value()}-{Pick.value()}\" } { v -> v, effect Pick.value(), k -> resumeWith(k, 1) };\n"
+      + "    let b1 = ObsBox { c: cell 10, calls: cell 0 }; let b2 = ObsBox { c: cell 20, calls: cell 0 };\n"
+      + "    let msObs = match { f\"L:{b1} M:{Pick.value()} R:{b2}\" } { v -> v, effect Pick.value(), k -> { b1.c <- 99; b2.c <- 21; resumeWith(k, 1) } };\n"
+      + "    let msNested = match (match f\"{Inner.get()}-{Inner.get()}\" { effect Inner.get() -> resume(Pick.value()) }) { v -> v, effect Pick.value(), k -> resumeWith(k, 1) };\n"
+      + "    let escRef: Cell (() -> String / Pick) = cell (() -> \"\");\n"
+      + "    let _ = match { let _ = Pick.value(); let make = () -> f\"{Pick.value()}-{Pick.value()}\"; escRef <- make; 0 } { v -> v, effect Pick.value() -> resume(0) };\n"
+      + "    let msEsc = match (@escRef)() { v -> v, effect Pick.value(), k -> resumeWith(k, 1) };\n"
+      + "    let c1 = cell 10; let c2 = cell 20;\n"
+      + "    let msValCap = match { f\"L:{@c1} M:{Pick.value()} R:{@c2}\" } { v -> v, effect Pick.value(), k -> { c1 <- 99; c2 <- 21; resumeWith(k, 1) } };\n"
+      + "    let posInline = match f\"abc{Inner.get()}:{Position(0)}:{Inner.get()}\" { effect Inner.get() -> resume(1) };\n"
+      + "    let posUnknown = match unknownPos() { effect Inner.get() -> resume(1) };\n"
+      + "    let posMulti = match f\"abc{Pick.value()}:{Position(0)}:{Pick.value()}\" { v -> v, effect Pick.value(), k -> resumeWith(k, 1) };\n"
+      + "    let tr1 = match tryInterp(true) { Ok(s) -> s, Err(e) -> \"ERR:\" + e };\n"
+      + "    let tr2 = match tryInterp(false) { Ok(s) -> s, Err(e) -> \"ERR:\" + e };\n"
+      + "    printLn(f\"4a:{order}|{effRes}|{tr1}|{tr2}\");\n"
+      + "    printLn(f\"4b:{msSingle}||{msPair}||{msObs}||{@b1.calls}:{@b2.calls}||{msValCap}\");\n"
+      + "    printLn(f\"4c:{msNested}||{msEsc}||{posInline}=={posUnknown}||{posMulti}\");\n"
+      + "    let locLam = x -> f\"{x:.2}\";\n"
+      + "    let n12: Int = 12; let n12i32: Int32 = 12i32; let f15: Float = 1.5;\n"
+      + "    printLn(f\"5a:{fmtPair(p, 99)}|{fmtPair(\"k\", true)}|{fmtDebug(Some(7))}|{fmtHex4(255)}|{fmtHex4(15i32)}|{fmtFixed2(3.14159)}|{fmtFixed2(2.5f32)}|{fmtZPad6(42)}|{fmtZPad6(3.5)}|{locLam(1.236)}\");\n"
+      + "    printLn(f\"5b:{pad5(n12)}==[{n12:5}]|{pad5(n12i32)}==[{n12i32:5}]|{pad5(f15)}==[{f15:5}]|{pad5(\"hi\")}==[{\"hi\":5}]\");\n"
+      + "    let optSome: Option Int = Some(10); let optNone: Option Int = None;\n"
+      + "    let resOk: Result String Int = Ok(\"yes\"); let resErr: Result String Int = Err(5);\n"
+      + "    let xs: List Int = [1, 2, 3]; let pair = (1, false);\n"
+      + "    printLn(f\"6:{optSome:?}|{optNone:?}|{resOk:?}|{resErr:?}|{xs:?}|{pair:?}\");\n"
+      + "    let negZero = -0.0; let infV = 1.0 / 0.0; let negInfV = -1.0 / 0.0; let nanV = 0.0 / 0.0;\n"
+      + "    printLn(f\"7a:{3.14159:.2}|{9.999:.2}|{3.14159:.0}|{0.5:.0}|{1.5:.0}|{2.5:.0}|{3.5:.0}|{0.009:.2}|{0.99:.0}|{1.5e-5:.6}\");\n"
+      + "    printLn(f\"7b:{1.015:.2}|{2.675:.2}|{0.1:.20}|{1000000000000000100.0:.2}|{-0.001:.2}\");\n"
+      + "    printLn(f\"7c:{negZero:.2}|{1.0e20:.2}|{3.14159f32:.2}|{infV:.2}|{negInfV:.2}|{nanV:.2}|{infV:06.2}\");\n"
+      + "    let minI64 = 1 << 63;\n"
+      + "    printLn(f\"8a:{0:x}|{255:x}|{255:X}|{-255:x}|{-255:X}|{42i32:x}|{5:b}|{-5:b}|{64:o}|{-64:o}|{123:d}\");\n"
+      + "    printLn(f\"8b:{minI64:x}|{minI64:o}|{minI64:d}\");\n"
+      + "    let hi = \"hi\"; let utf = \"你好\";\n"
+      + "    printLn(f\"9a:{42:04}|{-42:04}|{255:04x}|{-255:05X}|{5:08b}|{3.14:06.2}|{-3.14:07.2}\");\n"
+      + "    printLn(f\"9b:[{hi:>6}]|[{hi:<6}]|[{hi:^6}]|[{hi:^5}]|[{\"hello\":>3}]|[{hi:5}]|[{42:5}]\");\n"
+      + "    printLn(f\"9c:[{hi:0>5}]|[{hi:_<5}]|[{hi:*^6}]|[{3.14159:>8.2}]|[{255:>6x}]|[{Some(1):>10?}]|[{utf:>4}]\")\n}\n"
+      + "def trailingUnusedLam = (x: Int) -> x\n";
+    writeFileOrFail(mainSdr, mainSrc);
+    let _ = runOkStdout("fstr_chk", sidra, ["check", "--no-project", mainSdr], None, InheritEnv);
+
+    let expectedOut = strJoin([
+      "1:plain {not_interp}|||hello {world}|{{}}|identity|42",
+      "1b:a\tb",
+      "c\"d\\e",
+      "1c:line1 \"q\" \"\"qq\"\"",
+      "line2 3",
+      "end \"tail\"",
+      "2:identity|-1234567890123|-42|2.5|1.25|true|false|Z",
+      "3:(3, 4)|outer inner 007 a}b } 15|matched|21:0009|[1, 2, 3]|2|0002|0002|--identity|\"\"\"x|'''x|(((x|///x|   x|0002|2",
+      "4a:1-2-3|eff=[hi]:[ok]|got=0042, raw=42|ERR:boom",
+      "4b:prefix 1 suffix||1-1||L:B#99 M:1 R:B#21||1:1||L:10 M:1 R:21",
+      "4c:1-1||1-1||abc1:5:1==abc1:5:1||abc1:5:1",
+      "5a:((3, 4), 99)|(k, true)|Some(7)|00ff|000f|3.14|2.50|000042|0003.5|1.24",
+      "5b:[   12]==[   12]|[   12]==[   12]|[  1.5]==[  1.5]|[hi   ]==[hi   ]",
+      "6:Some(10)|None|Ok(\"yes\")|Err(5)|[1, 2, 3]|(1, false)",
+      "7a:3.14|10.00|3|0|2|2|4|0.01|1|0.000015",
+      "7b:1.01|2.67|0.10000000000000000555|1000000000000000128.00|-0.00",
+      "7c:-0.00|100000000000000000000.00|3.14|inf|-inf|NaN|   inf",
+      "8a:0|ff|FF|-ff|-FF|2a|101|-101|100|-100|123",
+      "8b:-8000000000000000|-1000000000000000000000|-9223372036854775808",
+      "9a:0042|-042|00ff|-00FF|00000101|003.14|-003.14",
+      "9b:[    hi]|[hi    ]|[  hi  ]|[ hi  ]|[hello]|[hi   ]|[   42]",
+      "9c:[000hi]|[hi___]|[**hi**]|[    3.14]|[    ff]|[   Some(1)]|[  你好]",
+    ], "\n") + "\n";
+
+    let natBin = exePath(tmp, "fstring_all");
+    let _ = runOkStdout("fstr_nat_b", sidra, ["--no-project", "--runtime", rt, "-o", natBin, mainSdr], None, InheritEnv);
+    assertEqExact("fstr_native_out", expectedOut, suites.harness.stripCr(runOkStdout("fstr_nat_r", natBin, Nil, None, InheritEnv)));
+    let ev = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, InheritEnv, mainSrc);
+    assertEqInt("fstr_eval_rc", 0, ev.rc);
+    assertEqExact("fstr_eval_out", expectedOut, suites.harness.stripCr(ev.stdout));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jsOut = pathJoin(tmp, "fstring_all.mjs");
+        let _ = runOkStdout("fstr_js_b", sidra, ["--no-project", "--target", "js", "-o", jsOut, mainSdr], None, InheritEnv);
+        assertEqExact("fstr_js_out", expectedOut, suites.harness.stripCr(runOkStdout("fstr_js_r", nodeBin, [jsOut], None, InheritEnv)));
+        let wOut = pathJoin(tmp, "fstring_all_wgc.wasm");
+        let wMjs = pathJoin(tmp, "fstring_all_wgc.mjs");
+        let _ = runOkStdout("fstr_wgc_b", sidra, ["--no-project", "--target", "wasm-gc", "-o", wOut, mainSdr], None, InheritEnv);
+        let rw = runWgc(nodeBin, wOut, wMjs);
+        assertEqInt("fstr_wgc_rc", 0, rw.rc);
+        assertEqExact("fstr_wgc_out", expectedOut, suites.harness.stripCr(rw.stdout))
+      },
+      None -> (),
+    };
+
+    // 2. Explicit LF vs CRLF & verbatim indentation
+    let lfSdr = pathJoin(tmp, "line_lf.sdr");
+    let crlfSdr = pathJoin(tmp, "line_crlf.sdr");
+    writeFileOrFail(lfSdr, "def main(): Void = {\n    let s = f\"\"\"a\nb\"\"\";\n    let lead = f\"\"\"\n  hi\n\"\"\";\n    printLn(f\"{strLen(s)}|{strByteAt(s, 1)}|{strByteAt(s, 2)}|{strLen(lead)}|{strByteAt(lead, 0)}|{strByteAt(lead, 1)}\")\n}\n");
+    writeFileOrFail(crlfSdr, "def main(): Void = {\r\n    let s = f\"\"\"a\r\nb\"\"\";\r\n    printLn(f\"{strLen(s)}|{strByteAt(s, 1)}|{strByteAt(s, 2)}\")\r\n}\r\n");
+    assertEqCmdSubst("fstr_lf", "3|10|98|6|10|32", runOkStdout("fstr_lf_r", sidra, ["run", "--no-project", "--runtime", rt, lfSdr], None, InheritEnv));
+    assertEqCmdSubst("fstr_crlf", "4|13|10", runOkStdout("fstr_crlf_r", sidra, ["run", "--no-project", "--runtime", rt, crlfSdr], None, InheritEnv));
+
+    // 3. Zero-alloc & single-buffer IR checks
+    let irSdr = pathJoin(tmp, "fstring_zero_alloc.sdr");
+    let irLl = pathJoin(tmp, "fstring_zero_alloc.ll");
+    writeFileOrFail(irSdr, "pub def staticOnly(): String = f\"hello {{world}}\"\npub def singleStr(s: String): String = f\"{s}\"\ndef main(): Void = { printLn(staticOnly()); printLn(singleStr(\"ok\")) }\n");
+    let _ = runOkStdout("fstr_za_ll", sidra, ["--no-project", "-e", "-o", irLl, irSdr], None, InheritEnv);
+    assertNotContains("fstr_zero_alloc", readFileOrFail(irLl), "bytesWithCap");
+
+    let l1Sdr = pathJoin(tmp, "fstring_l1_cap32.sdr");
+    let l1Ll = pathJoin(tmp, "fstring_l1_cap32.ll");
+    let b32 = bytesNew();
+    for (i = 0) { if (i < 32) { pushS(b32, "{E.get():1024}"); continue(i + 1) } };
+    writeFileOrFail(l1Sdr, "effect E { def get(): Int }\npub def buildL1(): String = match f\"" + bytesToString(b32) + "\" { effect E.get() -> resume(1) }\ndef main(): Void = if (strLen(buildL1()) == 32768) printLn(\"32768\") else printLn(\"bad\")\n");
+    let _ = runOkStdout("fstr_l1_ll", sidra, ["--no-project", "-O0", "-e", "-o", l1Ll, l1Sdr], None, InheritEnv);
+    assertEqExact("fstr_l1_caps", "32768", strJoin(extractBytesWithCapArgs(readFileOrFail(l1Ll)), ","));
+    assertEqCmdSubst("fstr_l1_run", "32768", runOkStdout("fstr_l1_r", sidra, ["run", "--no-project", "--runtime", rt, l1Sdr], None, InheritEnv));
+
+    let msSdr = pathJoin(tmp, "fstring_ms_cap8.sdr");
+    let msLl = pathJoin(tmp, "fstring_ms_cap8.ll");
+    let b8 = bytesNew();
+    for (i = 0) { if (i < 8) { pushS(b8, "{E.get():1024}"); continue(i + 1) } };
+    writeFileOrFail(msSdr, "effect E { def get(): Int }\npub def buildUnknown(): String / E = f\"" + bytesToString(b8) + "\"\ndef main(): Void = { let s = match buildUnknown() { effect E.get() -> resume(1) }; if (strLen(s) == 8192) printLn(\"8192\") else printLn(\"bad\") }\n");
+    let _ = runOkStdout("fstr_ms_ll", sidra, ["--no-project", "-O0", "-e", "-o", msLl, msSdr], None, InheritEnv);
+    assertEqExact("fstr_ms_caps", "8192", strJoin(extractBytesWithCapArgs(readFileOrFail(msLl)), ","));
+    assertEqCmdSubst("fstr_ms_run", "8192", runOkStdout("fstr_ms_r", sidra, ["run", "--no-project", "--runtime", rt, msSdr], None, InheritEnv));
+
+    // 4. SMT verification of `std.fmt`
+    match findTool("z3") {
+      Some(z3Bin) -> {
+        let vOut = runOkStdout("fstr_verify_fmt", sidra, ["verify", "--all", "--no-cache", "--json", "--solver", z3Bin, "std.fmt"], None, InheritEnv);
+        match parseJson(vOut) {
+          Ok(v) -> {
+            let okB = match jsonObjGet(v, "ok") { Some(x) -> match jsonAsBool(x) { Some(b) -> b, None -> false }, None -> false };
+            let failed = match jsonObjGet(v, "failed") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> -1 }, None -> -1 };
+            let unk = match jsonObjGet(v, "unknown") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> -1 }, None -> -1 };
+            assertTrue("fstr_verify_fmt_ok", okB && failed == 0 && unk == 0, vOut)
+          },
+          Err(e) -> failTest("invalid JSON from verify std.fmt: " + e),
+        }
+      },
+      None -> (),
+    };
+
+    // 5. All 30 compile-time error diagnostics
+    let negCases: List (String, String, String) = [
+      ("unterminated_fstr", "def s: String = f\"hello", "unterminated interpolated string"),
+      ("unterminated_triple", "def s: String = f\"\"\"hello", "unterminated interpolated string"),
+      ("unclosed_brace_eof", "def main(): Void = { let s = f\"hello {1 + 2", "unclosed '{'"),
+      ("unclosed_brace_quote", "def main(): Void = { let s = f\"hello {1 + 2\"; printLn(s) }", "unclosed '{'"),
+      ("isolated_rbrace", "def main(): Void = { let s = f\"hello } world\"; printLn(s) }", "unmatched '}'"),
+      ("backslash_brace", "def main(): Void = { let s = f\"hello \\{x\\}\"; printLn(s) }", "use '{{' or '}}'"),
+      ("empty_interp", "def main(): Void = { let s = f\"a{}b\"; printLn(s) }", "empty interpolation"),
+      ("empty_interp_spec", "def main(): Void = { let s = f\"a{:04}b\"; printLn(s) }", "empty interpolation"),
+      ("empty_spec", "def main(): Void = { let x = 1; let s = f\"{x:}\"; printLn(s) }", "empty format specifier"),
+      ("unknown_spec", "def main(): Void = { let x = 1; let s = f\"{x:zzz}\"; printLn(s) }", "invalid format specifier"),
+      ("quote_fill_bad_with_trailing_lam", "def main(): Void = printLn(f\"{(\"x\"):\"bad}\")\ndef unused = (x: Int) -> x", "invalid format specifier"),
+      ("block_comment_bad_spec_with_trailing_lam", "def main(): Void = printLn(f\"{(\"x\"):/*bad}\")\ndef unused = (x: Int) -> x", "invalid format specifier"),
+      ("ident_bad_spec_with_trailing_lam", "def main(): Void = printLn(f\"{(1):zzz}\")\ndef unused = (x: Int) -> x", "invalid format specifier"),
+      ("bad_prec_empty", "def main(): Void = { let x = 1.5; let s = f\"{x:.}\"; printLn(s) }", "expected decimal precision"),
+      ("bad_prec_alpha", "def main(): Void = { let x = 1.5; let s = f\"{x:.abc}\"; printLn(s) }", "expected decimal precision"),
+      ("bad_prec_range", "def main(): Void = { let x = 1.5; let s = f\"{x:.150}\"; printLn(s) }", "between 0 and 100"),
+      ("align_no_width", "def main(): Void = { let s = f\"{\"hi\":>}\"; printLn(s) }", "requires a positive width"),
+      ("align_plus_zeropad", "def main(): Void = { let n = 5; let s = f\"{n:>04}\"; printLn(s) }", "cannot combine alignment with leading '0'"),
+      ("prec_plus_hex", "def main(): Void = { let x = 1.5; let s = f\"{x:.2x}\"; printLn(s) }", "cannot combine float precision"),
+      ("zeropad_plus_debug", "def main(): Void = { let x = 5; let s = f\"{x:04?}\"; printLn(s) }", "cannot combine zero-padding"),
+      ("type_err_int_prec", "def main(): Void = { let n: Int = 42; let s = f\"{n:.2}\"; printLn(s) }", "requires Float or Float32"),
+      ("type_err_intlit_prec", "def main(): Void = { let s = f\"{42:.2}\"; printLn(s) }", "FmtFloat"),
+      ("type_err_str_prec", "def main(): Void = { let s = f\"{\"hi\":.2}\"; printLn(s) }", "requires Float or Float32"),
+      ("type_err_str_hex", "def main(): Void = { let s = f\"{\"hi\":x}\"; printLn(s) }", "requires Int or Int32"),
+      ("type_err_float_hex", "def main(): Void = { let x: Float = 3.14; let s = f\"{x:x}\"; printLn(s) }", "requires Int or Int32"),
+      ("type_err_str_zeropad", "def main(): Void = { let s = f\"{\"hi\":04}\"; printLn(s) }", "zero-padding format specifier requires a numeric type"),
+      ("neg_instance_display", "data Secret(Int)\ninstance !Display Secret\ndef main(): Void = { let s = f\"{Secret(1)}\"; printLn(s) }", "Display"),
+      ("missing_display", "data OpaqueBox(Int)\ndef main(): Void = { let s = f\"{OpaqueBox(1)}\"; printLn(s) }", "Display"),
+      ("poly_call_err_hex", "def polyHex(x: a): String = f\"{x:x}\"\ndef main(): Void = { let _ = polyHex(\"hi\"); () }", "FmtInt"),
+      ("contract_purity_interp", "def foo(x: Int): Int\n    requires f\"{x}\" == \"1\"\n= x\ndef main(): Void = ()", "Purity error"),
+    ];
+    for (name, srcCode, needle) in negCases {
+      let nf = pathJoin(tmp, "neg_" + name + ".sdr");
+      writeFileOrFail(nf, srcCode + "\n");
+      let rn = runCmdMerged(sidra, ["check", "--no-project", nf], None, InheritEnv);
+      assertTrue("neg_rc_" + name, rn.rc != 0, name + ": expected compile error");
+      assertContains("neg_msg_" + name, rn.output, needle);
+      assertNotContains("neg_no_byte_" + name, rn.output, "at byte ")
+    };
+
+    // 6. Compiler invariants (standalone fmt, explicit constraints, shadowing, order/jobs, .sdri)
+    let loneFmt = pathJoin(tmp, "lone_fmt.sdr");
+    writeFileOrFail(loneFmt, "use std.bytes.{bytesNew, bytesToString}\ndef main(): Void = { let b = bytesNew(); fmt(42, b); printLn(bytesToString(b)) }\n");
+    assertEqCmdSubst("fstr_lone_fmt", "42", runOkStdout("lone_fmt_r", sidra, ["run", "--no-project", "--runtime", rt, loneFmt], None, InheritEnv));
+
+    let expl = pathJoin(tmp, "explicit_fmt_constraints.sdr");
+    writeFileOrFail(expl, "use std.fmt.{FmtInt, FmtFloat, FmtZeroPad}\ndef (FmtInt a) => myHex(n: a): String = f\"{n:04x}\"\ndef (FmtFloat a) => myFixed(x: a): String = f\"{x:.2}\"\ndef (FmtZeroPad a) => myPad(x: a): String = f\"{x:06}\"\ndef main(): Void = printLn(f\"{myHex(15i32)}|{myFixed(3.14159)}|{myPad(42)}\")\n");
+    assertEqCmdSubst("fstr_explicit_constraints", "000f|3.14|000042", runOkStdout("expl_r", sidra, ["run", "--no-project", "--runtime", rt, expl], None, InheritEnv));
+
+    let shad = pathJoin(tmp, "shadow_display.sdr");
+    writeFileOrFail(shad, "data Display(Int)\ndef fmt(x: Int): Int = x + 1\ndef main(): Void = { let d = Display(fmt(41)); match d { Display(n) -> printLn(f\"val={n}\") } }\n");
+    assertEqCmdSubst("fstr_shadow_display", "val=42", runOkStdout("shad_r", sidra, ["run", "--no-project", "--runtime", rt, shad], None, InheritEnv));
+
+    let ordA = pathJoin(tmp, "ord_a.sdr");
+    let ordB = pathJoin(tmp, "ord_b.sdr");
+    writeFileOrFail(ordA, "use std.bytes.{bytesPushStr, bytesPushInt}\ndata A(Int)\ndata B(Int)\ninstance Display A { def fmt(v, b) = match v { A(n) -> { bytesPushStr(b, \"A:\"); bytesPushInt(b, n) } } }\ninstance Display B { def fmt(v, b) = match v { B(n) -> { bytesPushStr(b, \"B:\"); bytesPushInt(b, n) } } }\ndef main(): Void = printLn(f\"{A(1)}-{B(2)}\")\n");
+    writeFileOrFail(ordB, "use std.bytes.{bytesPushStr, bytesPushInt}\ndata A(Int)\ndata B(Int)\ninstance Display B { def fmt(v, b) = match v { B(n) -> { bytesPushStr(b, \"B:\"); bytesPushInt(b, n) } } }\ninstance Display A { def fmt(v, b) = match v { A(n) -> { bytesPushStr(b, \"A:\"); bytesPushInt(b, n) } } }\ndef main(): Void = printLn(f\"{A(1)}-{B(2)}\")\n");
+    assertEqCmdSubst("fstr_ord_a", "A:1-B:2", runOkStdout("oa_r", sidra, ["run", "--no-project", "--runtime", rt, ordA], None, OverrideEnv([("SIDRA_JOBS", "1")])));
+    assertEqCmdSubst("fstr_ord_b", "A:1-B:2", runOkStdout("ob_r", sidra, ["run", "--no-project", "--runtime", rt, ordB], None, OverrideEnv([("SIDRA_JOBS", "4")])));
+
+    let inc = pathJoin(tmp, "inc_proj");
+    let _ = mkdirAll(pathJoin(inc, "src"));
+    writeFileOrFail(pathJoin(inc, "sidra.toml"), "name = \"inc_proj\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(inc, "src/types.sdr"), "use std.bytes.{bytesPushStr, bytesPushInt}\npub data Tag(Int)\ninstance Display Tag { def fmt(t, buf) = match t { Tag(n) -> { bytesPushStr(buf, \"v1#\"); bytesPushInt(buf, n) } } }\n");
+    writeFileOrFail(pathJoin(inc, "src/main.sdr"), "use types.Tag\ndef main(): Void = printLn(f\"tag={Tag(7)}\")\n");
+    assertEqCmdSubst("fstr_inc_v1", "tag=v1#7", runOkStdout("inc_1", sidra, ["run", "--runtime", rt], Some(inc), InheritEnv));
+    assertEqCmdSubst("fstr_inc_v1_warm", "tag=v1#7", runOkStdout("inc_2", sidra, ["run", "--runtime", rt], Some(inc), InheritEnv));
+    writeFileOrFail(pathJoin(inc, "src/types.sdr"), "use std.bytes.{bytesPushStr, bytesPushInt}\npub data Tag(Int)\ninstance Display Tag { def fmt(t, buf) = match t { Tag(n) -> { bytesPushStr(buf, \"v2#\"); bytesPushInt(buf, n) } } }\n");
+    assertEqCmdSubst("fstr_inc_v2", "tag=v2#7", runOkStdout("inc_3", sidra, ["run", "--runtime", rt], Some(inc), InheritEnv));
+
+    // 7. `sidra fmt` idempotency
+    let fmtSdr = pathJoin(tmp, "fmt_test.sdr");
+    writeFileOrFail(
+      fmtSdr,
+      "def (<+>)(x: Int, fn: Int -> Int): Int = fn(x)\n\n"
+      + "def demo(a: Int, b: Int, s: String): String = {\n"
+      + "    let x = f\"val={a+b*2:04}, neg={-a}, blk={ { let t=1; t+2 } }, lam={1<+>(y: Int): /* ret */ Int / {}->y+1}, qfill={(\"x\"):\">4}, sfill={(\"x\"):/>4}, nested={f\"in {a+1:>4}\"}\";\n"
+      + "    let m = f\"\"\"hello \"world\"\nnext {a+b}\"\"\";\n    x + m + f\"{s:>10}\"\n}\n\ndef trailingLam = (z: Int) -> z\n"
+    );
+    let fm1 = runOkStdout("fstr_fmt1", sidra, ["fmt", "--stdout", fmtSdr], None, InheritEnv);
+    assertContains("fmt_norm_line", fm1, "f\"val={a + b * 2:04}, neg={-a}, blk={ { let t = 1; t + 2 } }, lam={1 <+> (y: Int): /* ret */ Int / {} -> y + 1}, qfill={(\"x\"):\">4}, sfill={(\"x\"):/>4}, nested={f\"in {a + 1:>4}\"}\"");
+    assertContains("fmt_norm_multi", fm1, "f\"\"\"hello \"world\"\nnext {a + b}\"\"\"");
+    assertContains("fmt_norm_width", fm1, "f\"{s:>10}\"");
+    writeFileOrFail(fmtSdr, fm1);
+    let fm2 = runOkStdout("fstr_fmt2", sidra, ["fmt", "--stdout", fmtSdr], None, InheritEnv);
+    assertEqExact("fstr_fmt_idempotent", fm1, fm2);
+
+    // 8. Interactive `sidra lsp`: hover, goto-def, references, rename, inlay hints
+    let lspDir = pathJoin(tmp, "lsp_proj");
+    let _ = mkdirAll(lspDir);
+    let lspFile = pathJoin(lspDir, "main.sdr");
+    let lspSrc = "def helper(val: Int): Int = val + 1\n\ndef main(): Void = {\n    let count = 41;\n    let hello = 99;\n    let msg = f\"hello {helper(count):04} and {count}\";\n    printLn(msg)\n}\n";
+    writeFileOrFail(lspFile, lspSrc);
+    let lspUri = fileUriOf(lspFile);
+    let rootUri = fileUriOf(lspDir);
+    let (lCnt, cCnt) = findLineCol(lspSrc, "count):04");
+    let (lLit, cLit) = findLineCol(lspSrc, "\"hello {");
+    let (lHlp, cHlp) = findLineCol(lspSrc, "helper(count)");
+    let (lDecl, cDecl) = findLineCol(lspSrc, "count = 41");
+
+    withLspSession(sidra, lspDir, sess -> {
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":" + jsonStrEsc(rootUri) + ",\"capabilities\":{}}}");
+      let _ = lspWaitResp(sess, 1);
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + ",\"languageId\":\"sidra\",\"version\":1,\"text\":" + jsonStrEsc(lspSrc) + "}}}");
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"__sync__\"}}");
+      let _ = lspWaitResp(sess, 2);
+
+      // 8a. Hover on `{count}` -> Int
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"position\":{\"line\":" + intToStr(lCnt) + ",\"character\":" + intToStr(cCnt + 1) + "}}}");
+      assertContains("lsp_hov_cnt", lspWaitResp(sess, 3), "Int");
+
+      // 8b. Hover on static `hello` -> String (NOT local hello: Int)
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"position\":{\"line\":" + intToStr(lLit) + ",\"character\":" + intToStr(cLit + 2) + "}}}");
+      let rLit = lspWaitResp(sess, 4);
+      assertContains("lsp_hov_lit_str", rLit, "String");
+      assertNotContains("lsp_hov_lit_not_var", rLit, "hello:");
+
+      // 8c. Go-to-def on `helper` -> line 0
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"position\":{\"line\":" + intToStr(lHlp) + ",\"character\":" + intToStr(cHlp + 1) + "}}}");
+      let rDef = lspWaitResp(sess, 5);
+      let defLine = match parseJson(rDef) {
+        Ok(v) -> match jsonObjGet(v, "result") {
+          Some(res) -> {
+            let loc = match jsonAsArr(res) { Some(Cons(h, _)) -> h, _ -> res };
+            match jsonObjGet(loc, "range") {
+              Some(rg) -> match jsonObjGet(rg, "start") {
+                Some(st) -> match jsonObjGet(st, "line") { Some(l) -> match jsonAsInt(l) { Some(k) -> k, None -> -1 }, None -> -1 },
+                None -> -1,
+              },
+              None -> -1,
+            }
+          },
+          None -> -1,
+        },
+        Err(_) -> -1,
+      };
+      assertEqInt("lsp_def_helper_line", 0, defLine);
+
+      // 8d. References on `count` -> 3
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"position\":{\"line\":" + intToStr(lDecl) + ",\"character\":" + intToStr(cDecl + 1) + "},\"context\":{\"includeDeclaration\":true}}}");
+      let rRefs = lspWaitResp(sess, 6);
+      let refCnt = match parseJson(rRefs) {
+        Ok(v) -> match jsonObjGet(v, "result") { Some(res) -> match jsonAsArr(res) { Some(xs) -> listLenA(xs), None -> -1 }, None -> -1 },
+        Err(_) -> -1,
+      };
+      assertEqInt("lsp_refs_count", 3, refCnt);
+
+      // 8e. Rename `count` -> `total` -> 3 edits
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"position\":{\"line\":" + intToStr(lCnt) + ",\"character\":" + intToStr(cCnt + 1) + "},\"newName\":\"total\"}}");
+      let rRen = lspWaitResp(sess, 7);
+      let renCnt = match parseJson(rRen) {
+        Ok(v) -> match jsonObjGet(v, "result") {
+          Some(res) -> match jsonObjGet(res, "changes") {
+            Some(ch) -> match jsonObjGet(ch, lspUri) { Some(arr) -> match jsonAsArr(arr) { Some(xs) -> listLenA(xs), None -> -1 }, None -> -1 },
+            None -> -1,
+          },
+          None -> -1,
+        },
+        Err(_) -> -1,
+      };
+      assertEqInt("lsp_rename_count", 3, renCnt);
+
+      // 8f. Inlay hints >= 1
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/inlayHint\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(lspUri) + "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":8,\"character\":0}}}}");
+      let rHints = lspWaitResp(sess, 8);
+      let hintCnt = match parseJson(rHints) {
+        Ok(v) -> match jsonObjGet(v, "result") { Some(res) -> match jsonAsArr(res) { Some(xs) -> listLenA(xs), None -> -1 }, None -> -1 },
+        Err(_) -> -1,
+      };
+      assertTrue("lsp_inlay_hints", hintCnt >= 1, "expected >= 1 inlay hint, got: " + rHints);
+
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\",\"params\":{}}");
+      let _ = lspWaitResp(sess, 9);
+      lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")
+    })
+  })
+}

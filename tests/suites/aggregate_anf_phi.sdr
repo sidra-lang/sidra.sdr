@@ -1,0 +1,323 @@
+// Migrated from tests/aggregate_anf_phi.sh (Wave 5D, non-platform).
+// Closed aggregate ANF, equal-value LLVM joins, single-use Prod/Field/Ctor flattening,
+// duplicate param fallback, direct Core-level transaction rollback, and e2e orphan $icls$ check.
+
+use std.option.{Some, None}
+use host_path
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strSplitChar, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, findTool, hasTool, resolveLockedPkgSrc,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdMerged, runOkStdout, runWgc,
+  verifyLlvmIrOrFail, linkLlvmIr, strReplaceAll,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def pushS(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) }
+  }
+}
+
+def hasRedundantVoidPhi(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let l = strTrim(raw);
+      let idxSp = suites.harness.findSubstr(l, "= phi i8");
+      let idxCp = suites.harness.findSubstr(l, "=phi i8");
+      let idx = if (idxSp >= 0) idxSp else idxCp;
+      let skip = if (idxSp >= 0) 8 else 7;
+      if (idx >= 0) {
+        let rest = strSlice(l, idx + skip, strLen(l));
+        let nonZero = cell false;
+        let parts = strSplitChar(rest, '[');
+        let cnt = cell 0;
+        for p in parts {
+          let t = strTrim(p);
+          if (strLen(t) > 0 && strContains(t, ",")) {
+            cnt <- @cnt + 1;
+            if (!std.str.strStartsWith(t, "0,")) nonZero <- true
+          }
+        };
+        if (@cnt >= 2 && !@nonZero) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def hasDistinctResultMerge(ir: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(ir), '\n') {
+    if (!@found) {
+      let l = strTrim(raw);
+      let isPhi = strContains(l, "= phi i64") || strContains(l, "=phi i64");
+      if (isPhi && strContains(l, "[11,") && strContains(l, "[22,")) {
+        found <- true
+      }
+    }
+  };
+  @found
+}
+
+def test_aggregate_anf_phi(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let repoRoot = host_path.absPath(".");
+  withTempDir("anf_phi", tmp -> {
+    let proj = pathJoin(tmp, "p");
+    let srcDir = pathJoin(proj, "src");
+    let cacheDir = pathJoin(tmp, "cache");
+    let _ = mkdirAll(srcDir);
+    let _ = mkdirAll(cacheDir);
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "name = \"anf_phi\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    let tb = bytesNew();
+    pushS(tb, "pub def table(): List (Int, Int) = [\n");
+    for (i = 0) {
+      if (i < 384) {
+        if (i > 0) pushS(tb, ",\n");
+        pushS(tb, "(" + intToStr(i) + ", " + intToStr(3 * i) + ")");
+        continue(i + 1)
+      }
+    };
+    pushS(tb, "\n]\n");
+    writeFileOrFail(pathJoin(srcDir, "table.sdr"), bytesToString(tb));
+    let mainCode = "use table.table\nuse std.str.intToStr\nuse std.control.foldl\n\n"
+      + "data Choice { A, B, C }\ndef trace: Cell Int = cell 0\n"
+      + "def tick(n: Int): Void = trace <- @trace * 10 + n\n"
+      + "def visit(x: Choice, flag: Bool): Int = {\n"
+      + "    match x {\n        A -> if (flag) { tick(1); () } else { tick(2); () },\n"
+      + "        B -> { tick(3); () },\n        C -> { tick(4); () },\n    };\n"
+      + "    if (flag) { tick(5); 11 } else { tick(6); 22 }\n}\n\n"
+      + "verified def fixed(x: Int): Int\n    ensures r -> r == 7\n= if (x > 0) 7 else 7\n\n"
+      + "def main(): Void = {\n"
+      + "    let sum = foldl(table(), 0, (z, p) -> { let (a, b) = p; (z * 7 + a + b) % 100003 });\n"
+      + "    let anf = (visit(A, true), (visit(B, false), visit(C, true)));\n"
+      + "    let (a, (b, c)) = anf;\n    let pair = { let anf = anf; (anf, anf) };\n"
+      + "    let (left, right) = pair;\n    let (d, _) = left;\n    let (_, (e, _)) = right;\n"
+      + "    printLn(intToStr(sum) + \":\" + intToStr(@trace) + \":\" + intToStr(a+b+c+d+e+fixed(a)))\n}\n";
+    writeFileOrFail(pathJoin(srcDir, "main.sdr"), mainCode);
+    let expZ = for (i = 0, z = 0) {
+      if (i < 384) continue(i + 1, (7 * z + 4 * i) % 100003) else z
+    };
+    let expected = intToStr(expZ) + ":153645:84";
+
+    let cEnv = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)]);
+    let _ = runOkStdout("anf_chk", sidra, ["check"], Some(proj), cEnv);
+    let j1Ll = pathJoin(proj, "j1.ll");
+    let j4Ll = pathJoin(proj, "j4.ll");
+    let _ = runOkStdout("anf_j1", sidra, ["build", "-O2", "--no-cache", "-e", "-o", "j1.ll"], Some(proj), OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("anf_j4", sidra, ["build", "-O2", "--no-cache", "-e", "-o", "j4.ll"], Some(proj), OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", "4")]));
+    let j1Ir = readFileOrFail(j1Ll);
+    assertEqExact("anf_j1_vs_j4", j1Ir, readFileOrFail(j4Ll));
+    verifyLlvmIrOrFail(j1Ll);
+    let runExe = exePath(tmp, "run");
+    linkLlvmIr(["-O0"], j1Ll, runExe);
+    assertEqCmdSubst("anf_phi_optimized", expected, runOkStdout("anf_run", runExe, Nil, None, InheritEnv));
+    assertTrue("anf_no_void_phi", !hasRedundantVoidPhi(j1Ir), "redundant Void phi found");
+    assertTrue("anf_distinct_merge", hasDistinctResultMerge(j1Ir), "missing distinct result merge phi i64 [11,] [22,]");
+
+    // Body-only edit hits .sdri, then reversed tag order
+    writeFileOrFail(pathJoin(srcDir, "main.sdr"), strReplaceAll(mainCode, "fixed(a)", "fixed(b)"));
+    let chkLog = runCmdMerged(sidra, ["check"], Some(proj), OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("anf_sdri_rc", 0, chkLog.rc);
+    assertContains("anf_sdri_hit", chkLog.output, "check=sdri_hit");
+    writeFileOrFail(
+      pathJoin(srcDir, "main.sdr"),
+      strReplaceAll(strReplaceAll(mainCode, "fixed(a)", "fixed(b)"), "data Choice { A, B, C }", "data Choice { C, B, A }")
+    );
+    let refExe = exePath(tmp, "ref");
+    let _ = runOkStdout("anf_ref_b", sidra, ["build", "--runtime", rt, "-O0", "-o", refExe], Some(proj), cEnv);
+    assertEqCmdSubst("anf_phi_reordered", expected, runOkStdout("anf_ref_r", refExe, Nil, None, InheritEnv));
+    if (hasTool("z3")) {
+      let vo = runOkStdout("anf_verify", sidra, ["verify", "--fn", "fixed", "--json"], Some(proj), cEnv);
+      assertContains("anf_verify_proved", vo, "\"proved\":1")
+    };
+
+    // Single-use Prod/Field/Ctor flattening
+    let pfSrc = pathJoin(repoRoot, "tests/prod_flatten.sdr");
+    let _ = runOkStdout("pf_chk", sidra, ["check", "--no-project", pfSrc], None, InheritEnv);
+    let pfJ1 = pathJoin(tmp, "pf_j1.ll");
+    let pfJ4 = pathJoin(tmp, "pf_j4.ll");
+    let _ = runOkStdout("pf_j1", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", pfSrc, "-o", pfJ1], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("pf_j4", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", pfSrc, "-o", pfJ4], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+    let pfIr = readFileOrFail(pfJ1);
+    assertEqExact("pf_j1_vs_j4", pfIr, readFileOrFail(pfJ4));
+    verifyLlvmIrOrFail(pfJ1);
+    let cProd = cell 0;
+    let cField = cell 0;
+    let cCtor = cell 0;
+    for (sym, _) in extractLlvmFnBlocks(pfIr) {
+      if (strContains(sym, "Codec__A__A__Q16")) cProd <- @cProd + 1;
+      if (strContains(sym, "Codec__A__A__Q17")) cField <- @cField + 1;
+      if (strContains(sym, "BranchC__A__A__Q16")) cCtor <- @cCtor + 1
+    };
+    assertTrue("pf_prod_max1", @cProd <= 1, "too many surviving Prod wrappers: " + intToStr(@cProd));
+    assertEqInt("pf_field_0", 0, @cField);
+    assertEqInt("pf_ctor_0", 0, @cCtor);
+
+    let pfO2 = exePath(tmp, "pf_o2");
+    let pfO0 = exePath(tmp, "pf_o0");
+    linkLlvmIr(["-O2"], pfJ1, pfO2);
+    let _ = runOkStdout("pf_o0_b", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, pfSrc, "-o", pfO0], None, InheritEnv);
+    let pfExp = runOkStdout("pf_o0_r", pfO0, Nil, None, InheritEnv);
+    assertEqCmdSubst("prod_flatten_o2_vs_o0", pfExp, runOkStdout("pf_o2_r", pfO2, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let pfJs = pathJoin(tmp, "pf.mjs");
+        let _ = runOkStdout("pf_js_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--target", "js", pfSrc, "-o", pfJs], None, InheritEnv);
+        assertEqCmdSubst("prod_flatten_js", pfExp, runOkStdout("pf_js_r", nodeBin, [pfJs], None, InheritEnv));
+        let pfWasm = pathJoin(tmp, "pf_wgc.wasm");
+        let pfMjs = pathJoin(tmp, "pf_wgc.mjs");
+        let _ = runOkStdout("pf_wgc_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--target", "wasm-gc", pfSrc, "-o", pfWasm], None, InheritEnv);
+        let rw = runWgc(nodeBin, pfWasm, pfMjs);
+        assertEqInt("pf_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("prod_flatten_wasmgc", pfExp, rw.stdout)
+      },
+      None -> (),
+    };
+    if (hasTool("z3")) {
+      let vo = runOkStdout("pf_verify", sidra, ["verify", "--fn", "safeAdd", "--json", pfSrc], None, InheritEnv);
+      assertContains("pf_verify_proved", vo, "\"proved\":1")
+    };
+
+    // Duplicate parameter name fallback
+    let dupSrc = pathJoin(tmp, "pf_dup_param.sdr");
+    writeFileOrFail(
+      dupSrc,
+      "use std.generic.{Prod, Field}\nuse std.str.intToStr\ndef log: Cell Int = cell 0\n"
+      + "def step(k: Int): Int = { log <- @log * 10 + k; k }\n"
+      + "def dupWrap(p: Prod Int Int, p: Prod Int Int): Int = {\n"
+      + "    let acc = for (acc = 0, i = 0) { if (i < 3) { let acc = acc + 1; continue(acc, i + 1) } else acc };\n"
+      + "    let _ = step(4);\n    match p { Prod(a, b) -> a * 100 + b * 10 + acc }\n}\n"
+      + "def main(): Void = { let r = dupWrap(Prod(step(1), step(2)), Prod(step(3), step(5))); printLn(intToStr(r) + \":\" + intToStr(@log)) }\n"
+    );
+    let dupO0 = exePath(tmp, "pf_dup_o0");
+    let dupO2 = exePath(tmp, "pf_dup_o2");
+    let dupLl = pathJoin(tmp, "pf_dup_o2.ll");
+    let _ = runOkStdout("dup_o0_b", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, dupSrc, "-o", dupO0], None, InheritEnv);
+    let _ = runOkStdout("dup_o2_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", dupSrc, "-o", dupLl], None, InheritEnv);
+    verifyLlvmIrOrFail(dupLl);
+    let _ = suites.harness.requireLlvmFnExact(readFileOrFail(dupLl), "__sdr_fn_dupWrap");
+    linkLlvmIr(["-O2"], dupLl, dupO2);
+    assertEqCmdSubst("prod_flatten_dup_native", runOkStdout("dup_o0_r", dupO0, Nil, None, InheritEnv), runOkStdout("dup_o2_r", dupO2, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let j0 = pathJoin(tmp, "pf_dup_o0.mjs");
+        let j2 = pathJoin(tmp, "pf_dup_o2.mjs");
+        let _ = runOkStdout("dup_j0_b", sidra, ["build", "--no-project", "--no-cache", "-O0", "--target", "js", dupSrc, "-o", j0], None, InheritEnv);
+        let _ = runOkStdout("dup_j2_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--target", "js", dupSrc, "-o", j2], None, InheritEnv);
+        assertEqCmdSubst("prod_flatten_dup_js", runOkStdout("dup_j0_r", nodeBin, [j0], None, InheritEnv), runOkStdout("dup_j2_r", nodeBin, [j2], None, InheritEnv))
+      },
+      None -> (),
+    };
+
+    // Direct Core-level transaction consistency test
+    let rbCoreSrc = pathJoin(tmp, "pf_rollback_core.sdr");
+    writeFileOrFail(
+      rbCoreSrc,
+      "use std.control.{forEach, all, len}\nuse std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapKeys}\n"
+      + "use std.option.{Option, Some, None}\nuse std.str.{intToStr, strContains}\nuse std.vec.{vecLen, vecGet}\n"
+      + "use ast.{emptySpan, Type, TyVoid, TyCon, TyArr, TyTuple, Scheme, ScmMono, VarDecl, LitInt, LitBool, LitUnit, BinOp, OpAdd, Pattern, PatVar, PatWild, PatTuple, PatCtor, eachChild, listContainsStr}\n"
+      + "use infer.VariantInfo\n"
+      + "use core.ir.{FunDef, TaggedTerm, Term, CoreArm, ClosureSpec, JoinSpec, TmLit, TmVar, TmBin, TmLet, TmJoin, TmJump, TmTuple, TmMakeData, TmMatch, TmMakeCls, TmApplyDir}\n"
+      + "use core.hof.optimizeCoreCombinators\n\n"
+      + "def sp = emptySpan()\ndef intTy = TyCon(\"Int\")\ndef boolTy = TyCon(\"Bool\")\ndef wrapTy = TyCon(\"Wrap\")\ndef prodTy = TyCon(\"std.generic.Prod\")\ndef clsFnTy = TyArr(TyVoid, TyVoid, [intTy], intTy)\n"
+      + "def mkTm(ty: Type, nd: Term): TaggedTerm = TaggedTerm { tspan: sp, tscm: ScmMono(ty), tnode: nd }\n"
+      + "def countDirCalls(tm: TaggedTerm, target: String, acc: Cell Int): Void = { match tm.tnode { TmApplyDir(vd, _) if (vd.vname == target) -> acc <- @acc + 1, _ -> () }; eachChild(tm, c -> countDirCalls(c, target, acc)) }\n"
+      + "def collectClsEntries(tm: TaggedTerm, out: Cell (List String)): Void = { match tm.tnode { TmMakeCls(_, cls, _) -> out <- Cons(cls.clsEntry, @out), _ -> () }; eachChild(tm, c -> collectClsEntries(c, out)) }\n"
+      + "def buildCtorMap(): Map String (String, VariantInfo) = {\n"
+      + "    let cm: Map String (String, VariantInfo) = mapNew();\n"
+      + "    mapInsert(cm, \"Wrap\", (\"Wrap\", VariantInfo { vname: \"Wrap\", tag: 0, fieldNames: None, fieldTypes: [intTy], ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy], wrapTy)) }));\n"
+      + "    mapInsert(cm, \"std.generic.Prod\", (\"std.generic.Prod\", VariantInfo { vname: \"std.generic.Prod\", tag: 0, fieldNames: None, fieldTypes: [intTy, intTy], ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy, intTy], prodTy)) }));\n"
+      + "    cm\n}\n"
+      + "def mkRecAndSink(fns: Map String FunDef, skip: Map String Bool): Void = {\n"
+      + "    let recBScm = ScmMono(TyArr(TyVoid, TyVoid, [intTy], intTy));\n"
+      + "    mapInsert(fns, \"recB\", FunDef { fnName: \"recB\", fnSpan: sp, fnScm: recBScm, fnParams: [VarDecl { vname: \"z\", vscm: ScmMono(intTy) }], fnFvs: Nil, fnBody: mkTm(intTy, TmVar(\"z\")) }); mapInsert(skip, \"recB\", true);\n"
+      + "    let sinkScm = ScmMono(TyArr(TyVoid, TyVoid, [clsFnTy], intTy));\n"
+      + "    mapInsert(fns, \"sink\", FunDef { fnName: \"sink\", fnSpan: sp, fnScm: sinkScm, fnParams: [VarDecl { vname: \"f\", vscm: ScmMono(clsFnTy) }], fnFvs: Nil, fnBody: mkTm(intTy, TmLit(LitInt(0))) }); mapInsert(skip, \"sink\", true);\n"
+      + "    mapInsert(fns, \"cls_body\", FunDef { fnName: \"cls_body\", fnSpan: sp, fnScm: ScmMono(clsFnTy), fnParams: [VarDecl { vname: \"n\", vscm: ScmMono(intTy) }], fnFvs: [VarDecl { vname: \"x\", vscm: ScmMono(intTy) }], fnBody: mkTm(intTy, TmApplyDir(VarDecl { vname: \"recB\", vscm: recBScm }, [mkTm(intTy, TmBin(OpAdd, mkTm(intTy, TmVar(\"x\")), mkTm(intTy, TmVar(\"n\"))))])) }); mapInsert(skip, \"cls_body\", true)\n}\n"
+      + "def mkPeelClosureMatch(): TaggedTerm = {\n"
+      + "    let sinkScm = ScmMono(TyArr(TyVoid, TyVoid, [clsFnTy], intTy));\n"
+      + "    let tupTy = TyTuple([wrapTy, intTy]);\n"
+      + "    let scrut = mkTm(tupTy, TmTuple([mkTm(wrapTy, TmVar(\"w\")), mkTm(intTy, TmLit(LitInt(0)))]));\n"
+      + "    let armBody = mkTm(intTy, TmMakeCls(VarDecl { vname: \"k\", vscm: ScmMono(clsFnTy) }, ClosureSpec { clsEntry: \"cls_body\", clsFvs: [\"x\"], clsLocalAlloc: false }, mkTm(intTy, TmApplyDir(VarDecl { vname: \"sink\", vscm: sinkScm }, [mkTm(clsFnTy, TmVar(\"k\"))]))));\n"
+      + "    mkTm(intTy, TmMatch(scrut, [CoreArm { caPat: PatTuple([PatCtor(\"Wrap\", [PatVar(\"x\", sp)]), PatWild]), caGuard: None, caBody: armBody }]))\n}\n"
+      + "def testZeroInlineRollback(): String = {\n"
+      + "    let fns: Map String FunDef = mapNew(); let skip: Map String Bool = mapNew(); mkRecAndSink(fns, skip);\n"
+      + "    let dupScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy, prodTy], intTy));\n"
+      + "    let dupBody = mkTm(intTy, TmLet(VarDecl { vname: \"_loop\", vscm: ScmMono(TyVoid) }, mkTm(TyVoid, TmJoin(JoinSpec { jsName: \"lp\", jsParams: Nil, jsBody: mkTm(TyVoid, TmLit(LitUnit)), jsIsRec: true, jsContract: None }, mkTm(TyVoid, TmJump(\"lp\", Nil)))), mkTm(intTy, TmLit(LitInt(0)))));\n"
+      + "    mapInsert(fns, \"dupWrap\", FunDef { fnName: \"dupWrap\", fnSpan: sp, fnScm: dupScm, fnParams: [VarDecl { vname: \"p\", vscm: ScmMono(prodTy) }, VarDecl { vname: \"p\", vscm: ScmMono(prodTy) }], fnFvs: Nil, fnBody: dupBody });\n"
+      + "    let callerScm = ScmMono(TyArr(TyVoid, TyVoid, [wrapTy, prodTy], intTy));\n"
+      + "    let callerBody = mkTm(intTy, TmLet(VarDecl { vname: \"_d\", vscm: ScmMono(intTy) }, mkTm(intTy, TmApplyDir(VarDecl { vname: \"dupWrap\", vscm: dupScm }, [mkTm(prodTy, TmVar(\"p\")), mkTm(prodTy, TmVar(\"p\"))])), mkPeelClosureMatch()));\n"
+      + "    mapInsert(fns, \"caller\", FunDef { fnName: \"caller\", fnSpan: sp, fnScm: callerScm, fnParams: [VarDecl { vname: \"w\", vscm: ScmMono(wrapTy) }, VarDecl { vname: \"p\", vscm: ScmMono(prodTy) }], fnFvs: Nil, fnBody: callerBody });\n"
+      + "    let inNames = [\"recB\", \"sink\", \"cls_body\", \"dupWrap\", \"caller\"];\n"
+      + "    let nextId = cell 100;\n"
+      + "    let (outNames, _) = optimizeCoreCombinators(fns, inNames, Nil, mapNew(), buildCtorMap(), Nil, skip, nextId);\n"
+      + "    let noIclsOut = all(outNames, nm -> !strContains(nm, \"$icls$\"));\n"
+      + "    let keys = mapKeys(fns); let keyCnt = vecLen(keys); let recBCalls = cell 0;\n"
+      + "    for (i = 0) { if (i < keyCnt) { forEach(vecGet(keys, i), k -> forEach(mapGet(fns, k), (fd: FunDef) -> countDirCalls(fd.fnBody, \"recB\", recBCalls))); continue(i + 1) } };\n"
+      + "    assert(len(outNames) == len(inNames)); assert(noIclsOut); assert(keyCnt == len(inNames)); assert(@nextId == 100); assert(@recBCalls == 1);\n"
+      + "    intToStr(len(outNames)) + \":\" + intToStr(keyCnt) + \":\" + intToStr(@nextId) + \":\" + intToStr(@recBCalls)\n}\n"
+      + "def mkInstProdFn(name: String): FunDef = {\n"
+      + "    let instScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy], intTy));\n"
+      + "    let body = mkTm(intTy, TmMatch(mkTm(prodTy, TmVar(\"q\")), [CoreArm { caPat: PatCtor(\"std.generic.Prod\", [PatVar(\"a\", sp), PatWild]), caGuard: None, caBody: mkTm(intTy, TmLet(VarDecl { vname: \"_w\", vscm: ScmMono(TyVoid) }, mkTm(TyVoid, TmJoin(JoinSpec { jsName: \"lp\", jsParams: Nil, jsBody: mkTm(TyVoid, TmLit(LitUnit)), jsIsRec: true, jsContract: None }, mkTm(TyVoid, TmJump(\"lp\", Nil)))), mkTm(intTy, TmVar(\"a\")))) }]));\n"
+      + "    FunDef { fnName: name, fnSpan: sp, fnScm: instScm, fnParams: [VarDecl { vname: \"q\", vscm: ScmMono(prodTy) }], fnFvs: Nil, fnBody: body }\n}\n"
+      + "def mkCommitCaller(name: String, instName: String, kLit: Int): FunDef = {\n"
+      + "    let instScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy], intTy));\n"
+      + "    let callerScm = ScmMono(TyArr(TyVoid, TyVoid, [wrapTy, intTy], intTy));\n"
+      + "    let prodArg = mkTm(prodTy, TmMakeData(\"std.generic.Prod\", 0, [mkTm(intTy, TmVar(\"x0\")), mkTm(intTy, TmLit(LitInt(kLit)))], [intTy, intTy], [intTy, intTy]));\n"
+      + "    let body = mkTm(intTy, TmLet(VarDecl { vname: \"_u\", vscm: ScmMono(intTy) }, mkTm(intTy, TmApplyDir(VarDecl { vname: instName, vscm: instScm }, [prodArg])), mkPeelClosureMatch()));\n"
+      + "    FunDef { fnName: name, fnSpan: sp, fnScm: callerScm, fnParams: [VarDecl { vname: \"w\", vscm: ScmMono(wrapTy) }, VarDecl { vname: \"x0\", vscm: ScmMono(intTy) }], fnFvs: Nil, fnBody: body }\n}\n"
+      + "def testCommitDistinctIcls(): String = {\n"
+      + "    let fns: Map String FunDef = mapNew(); let skip: Map String Bool = mapNew(); mkRecAndSink(fns, skip);\n"
+      + "    mapInsert(fns, \"__inst_u1\", mkInstProdFn(\"__inst_u1\")); mapInsert(fns, \"__inst_u2\", mkInstProdFn(\"__inst_u2\"));\n"
+      + "    mapInsert(fns, \"callerA\", mkCommitCaller(\"callerA\", \"__inst_u1\", 1)); mapInsert(fns, \"callerB\", mkCommitCaller(\"callerB\", \"__inst_u2\", 2));\n"
+      + "    let inNames = [\"recB\", \"sink\", \"cls_body\", \"__inst_u1\", \"__inst_u2\", \"callerA\", \"callerB\"];\n"
+      + "    let nextId = cell 100;\n"
+      + "    let (outNames, _) = optimizeCoreCombinators(fns, inNames, Nil, mapNew(), buildCtorMap(), Nil, skip, nextId);\n"
+      + "    let entriesA: Cell (List String) = cell Nil; let entriesB: Cell (List String) = cell Nil;\n"
+      + "    forEach(mapGet(fns, \"callerA\"), (fd: FunDef) -> collectClsEntries(fd.fnBody, entriesA));\n"
+      + "    forEach(mapGet(fns, \"callerB\"), (fd: FunDef) -> collectClsEntries(fd.fnBody, entriesB));\n"
+      + "    let eA = match @entriesA { Cons(e, Nil) -> e, _ -> \"\" }; let eB = match @entriesB { Cons(e, Nil) -> e, _ -> \"\" };\n"
+      + "    assert(strContains(eA, \"$icls$\")); assert(strContains(eB, \"$icls$\")); assert(eA != eB);\n"
+      + "    assert(mapContains(fns, eA) && mapContains(fns, eB)); assert(listContainsStr(outNames, eA) && listContainsStr(outNames, eB)); assert(@nextId > 100);\n"
+      + "    \"distinct_icls_ok\"\n}\n"
+      + "def main(): Void = printLn(testZeroInlineRollback() + \"|\" + testCommitDistinctIcls())\n"
+    );
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+    let rbCoreExe = exePath(tmp, "pf_rollback_core");
+    let _ = runOkStdout("rb_core_b", sidra, ["build", "--dev", "--no-project", "--no-cache", "--src-root", pathJoin(repoRoot, "src"), "--pkg", "parsec=" + parsecSrc, "--runtime", rt, rbCoreSrc, "-o", rbCoreExe], None, InheritEnv);
+    assertEqCmdSubst("prod_flatten_rollback_core", "5:5:100:1|distinct_icls_ok", runOkStdout("rb_core_r", rbCoreExe, Nil, None, InheritEnv));
+
+    // E2E surface Sidra rollback check (no orphan $icls$ outside std.bytes.)
+    let rbE2e = pathJoin(tmp, "pf_rollback_e2e.sdr");
+    let rbCoreDump = pathJoin(tmp, "pf_rb_o2.core");
+    writeFileOrFail(
+      rbE2e,
+      "use std.generic.Prod\nuse std.str.intToStr\ndata Wrap { Wrap(Int) }\n"
+      + "def recA(n: Int): Int = if (n <= 0) 1 else recB(n - 1) + 2\n"
+      + "def recB(n: Int): Int = if (n <= 0) 3 else recA(n - 1) + 4\n"
+      + "def dupWrap(p: Prod Int Int, p: Prod Int Int): Int = { let i = for (i = 0) { if (i < 2) continue(i + 1) else i }; match p { Prod(a, b) -> a + b + i } }\n"
+      + "def applyK(f: Int -> Int, v: Int): Int = { let i = for (i = 0) { if (i < 2) continue(i + 1) else i }; f(v) + i }\n"
+      + "def caller(w: Wrap, p: Prod Int Int): Int = { let d = dupWrap(p, p); let k = match (w, 0) { (Wrap(x), _) -> (n: Int) -> recB(x + n) }; d + applyK(k, 3) }\n"
+      + "def main(): Void = printLn(intToStr(caller(Wrap(2), Prod(4, 5))))\n"
+    );
+    let rbO0 = exePath(tmp, "pf_rb_o0");
+    let rbO2 = exePath(tmp, "pf_rb_o2");
+    let _ = runOkStdout("rb_o0_b", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, rbE2e, "-o", rbO0], None, InheritEnv);
+    let _ = runOkStdout("rb_o2_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "--dump-core", rbCoreDump, "--runtime", rt, rbE2e, "-o", rbO2], None, InheritEnv);
+    assertEqCmdSubst("prod_flatten_rollback_e2e", runOkStdout("rb_o0_r", rbO0, Nil, None, InheritEnv), runOkStdout("rb_o2_r", rbO2, Nil, None, InheritEnv));
+    for line in strSplitChar(stripCrBytes(readFileOrFail(rbCoreDump)), '\n') {
+      if (!strContains(line, "std.bytes.")) {
+        assertNotContains("pf_rollback_e2e_no_icls", line, "$icls$")
+      }
+    }
+  })
+}

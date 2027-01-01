@@ -1,0 +1,361 @@
+// Migrated from tests/ufcs_dot_postfix.sh (Wave 5D, non-platform).
+// Multi-module opaque struct UFCS, hot/cold global field ambiguity cache consistency,
+// and LSP hover/definition/references/rename (+ field/UFCS shadowing conflict guards).
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes
+use std.control
+use std.list
+use std.list.{listRev, listAppend}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strSplitChar, strJoin}
+use std.list.{listRev}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use std.codec.Value
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsInt, jsonAsArr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath,
+  withTempDir, writeFileOrFail, runCmd, runOkStdout,
+  lspRunBatch, lspFindResponseById, fileUriOf,
+  assertEqInt, assertEqExact, assertEqCmdSubst, assertContains, assertTrue,
+}
+
+def lineColToOff(code: String, line: Int, col: Int): Int = {
+  let n = strLen(code);
+  let curLine = cell 0;
+  for (i = 0) {
+    if (@curLine == line) {
+      i + col
+    } else if (i >= n) n
+    else {
+      if (strByteAt(code, i) == 10) curLine <- @curLine + 1;
+      continue(i + 1)
+    }
+  }
+}
+
+def sortIntsAsc(xs: List Int): List Int = match xs {
+  Nil -> Nil,
+  Cons(x, rest) -> insertIntAsc(x, sortIntsAsc(rest)),
+}
+
+def insertIntAsc(x: Int, sorted: List Int): List Int = match sorted {
+  Nil -> [x],
+  Cons(h, t) -> if (x <= h) Cons(x, sorted) else Cons(h, insertIntAsc(x, t)),
+}
+
+data TextEdit {
+  startOff: Int,
+  endOff: Int,
+  newText: String,
+}
+
+def insertEditDesc(e: TextEdit, sorted: List TextEdit): List TextEdit = match sorted {
+  Nil -> [e],
+  Cons(h, t) -> if (e.startOff >= h.startOff) Cons(e, sorted) else Cons(h, insertEditDesc(e, t)),
+}
+
+def sortEditsDesc(xs: List TextEdit): List TextEdit = match xs {
+  Nil -> Nil,
+  Cons(e, rest) -> insertEditDesc(e, sortEditsDesc(rest)),
+}
+
+def parseEdit(code: String, v: Value): TextEdit / TestFail = {
+  let rng = match jsonObjGet(v, "range") { Some(r) -> r, None -> failTest("edit missing range") };
+  let st = match jsonObjGet(rng, "start") { Some(s) -> s, None -> failTest("range missing start") };
+  let en = match jsonObjGet(rng, "end") { Some(e) -> e, None -> failTest("range missing end") };
+  let sl = match jsonObjGet(st, "line") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> failTest("bad start.line") }, None -> failTest("missing start.line") };
+  let sc = match jsonObjGet(st, "character") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> failTest("bad start.character") }, None -> failTest("missing start.character") };
+  let el = match jsonObjGet(en, "line") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> failTest("bad end.line") }, None -> failTest("missing end.line") };
+  let ec = match jsonObjGet(en, "character") { Some(x) -> match jsonAsInt(x) { Some(k) -> k, None -> failTest("bad end.character") }, None -> failTest("missing end.character") };
+  let nt = match jsonObjGet(v, "newText") { Some(x) -> match jsonAsStr(x) { Some(s) -> s, None -> failTest("bad newText") }, None -> failTest("missing newText") };
+  TextEdit { startOff: lineColToOff(code, sl, sc), endOff: lineColToOff(code, el, ec), newText: nt }
+}
+
+def applyEdits(code: String, edits: List TextEdit): String = {
+  let cur = cell code;
+  for ed in sortEditsDesc(edits) {
+    let s = @cur;
+    cur <- strSlice(s, 0, ed.startOff) + ed.newText + strSlice(s, ed.endOff, strLen(s))
+  };
+  @cur
+}
+
+def jsonStrEsc(s: String): String = {
+  let b = std.bytes.bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) { std.bytes.bytesPushByte(b, 92); std.bytes.bytesPushByte(b, 34) }
+      else if (c == 92) { std.bytes.bytesPushByte(b, 92); std.bytes.bytesPushByte(b, 92) }
+      else if (c == 10) { std.bytes.bytesPushByte(b, 92); std.bytes.bytesPushByte(b, 110) }
+      else if (c == 13) { std.bytes.bytesPushByte(b, 92); std.bytes.bytesPushByte(b, 114) }
+      else if (c == 9) { std.bytes.bytesPushByte(b, 92); std.bytes.bytesPushByte(b, 116) }
+      else std.bytes.bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  "\"" + std.bytes.bytesToString(b) + "\""
+}
+
+def parseJsonOrFail(label: String, body: String): Value / TestFail =
+  match parseJson(body) {
+    Ok(v) -> v,
+    Err(e) -> failTest(f"FAIL [{label}]: invalid JSON: {e}\n{body}"),
+  }
+
+def reqById(label: String, frames: List String, id: Int): Value / TestFail =
+  match lspFindResponseById(frames, id) {
+    Some(b) -> parseJsonOrFail(label, b),
+    None -> failTest(f"FAIL [{label}]: missing LSP response id={id}"),
+  }
+
+def getErrorMsg(resp: Value): String = match jsonObjGet(resp, "error") {
+  Some(errObj) -> match jsonObjGet(errObj, "message") {
+    Some(m) -> match jsonAsStr(m) { Some(s) -> s, None -> "" },
+    None -> "",
+  },
+  None -> "",
+}
+
+def getRenameEdits(code: String, resp: Value, uri: String): List TextEdit / TestFail = {
+  let changesOpt = match jsonObjGet(resp, "result") {
+    Some(r) -> jsonObjGet(r, "changes"),
+    None -> None,
+  };
+  let arr = match changesOpt {
+    Some(ch) -> match jsonObjGet(ch, uri) {
+      Some(a) -> match jsonAsArr(a) { Some(xs) -> xs, None -> Nil },
+      None -> Nil,
+    },
+    None -> Nil,
+  };
+  let outRev: Cell (List TextEdit) = cell Nil;
+  for item in arr {
+    outRev <- Cons(parseEdit(code, item), @outRev)
+  };
+  listRev(@outRev)
+}
+
+def lspInitMsgs(rootUri: String, uri: String, code: String): List String = [
+  "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":" + jsonStrEsc(rootUri) + ",\"capabilities\":{}}}",
+  "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+  "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri) + ",\"languageId\":\"sidra\",\"version\":1,\"text\":" + jsonStrEsc(code) + "}}}",
+]
+
+def lspEndMsgs(exitId: Int): List String = [
+  "{\"jsonrpc\":\"2.0\",\"id\":" + intToStr(exitId) + ",\"method\":\"shutdown\",\"params\":null}",
+  "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}",
+]
+
+def listLenInt(xs: List a): Int = match xs {
+  Nil -> 0,
+  Cons(_, t) -> 1 + listLenInt(t),
+}
+
+def test_ufcs_dot_postfix(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("ufcs_dot", tmp -> {
+    // 8. Multi-module: module priority, import aliases, and opaque struct public UFCS
+    let pkg = pathJoin(tmp, "pkg");
+    let pkgSrc = pathJoin(pkg, "src");
+    let _ = mkdirAll(pkgSrc);
+    writeFileOrFail(pathJoin(pkg, "sidra.toml"), "[package]\nname = \"ufcs_pkg\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(
+      pathJoin(pkgSrc, "units.sdr"),
+      "pub opaque data Boxed { tag: Int }\n"
+      + "pub def mkBox(n: Int): Boxed = Boxed { tag: n }\n"
+      + "pub def tag(b: Boxed): Int = b.tag + 100\n"
+      + "pub def ms(n: Int): Int = n * 1000\n"
+    );
+    writeFileOrFail(
+      pathJoin(pkgSrc, "main.sdr"),
+      "use units\nuse units.{mkBox, tag, ms as toMs}\n"
+      + "def main(): Void = {\n"
+      + "    let b = mkBox(7);\n"
+      + "    let a = units.ms(2) + 3.toMs() + b.tag();\n"
+      + "    printLn(a.toStr())\n}\n"
+    );
+    let pkgBin = exePath(tmp, "pkg_bin");
+    let _ = runOkStdout("t08_build", sidra, ["build", "--no-cache", "--runtime", rt, "-o", pkgBin], Some(pkg), InheritEnv);
+    assertEqCmdSubst("t08_multimod_opaque", "5107", runOkStdout("t08_run", pkgBin, Nil, None, InheritEnv));
+
+    // 9. Global field ambiguity query hot/cold cache consistency
+    let ambProj = pathJoin(tmp, "amb_cache_proj");
+    let ambCache = pathJoin(tmp, "amb_cache_dir");
+    let _ = mkdirAll(pathJoin(ambProj, "src"));
+    let _ = mkdirAll(ambCache);
+    writeFileOrFail(pathJoin(ambProj, "sidra.toml"), "[package]\nname = \"amb_cache_proj\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(
+      pathJoin(ambProj, "src/mid.sdr"),
+      "def size(n: Int): Int = n + 1\npub def wrap(n: Int): Int = { let f = x -> x.size(); f(n) }\n"
+    );
+    writeFileOrFail(
+      pathJoin(ambProj, "src/main.sdr"),
+      "use mid.wrap\nuse leaf.foo\ndef main(): Void = printLn(wrap(foo(7)).toStr())\n"
+    );
+    let leafOk = "pub data Box { field: Int }\npub def foo(n: Int): Int = n\n";
+    let leafAmb = "pub data Box { size: Int -> Int }\npub def foo(n: Int): Int = n\n";
+    let ambEnv = OverrideEnv([("SIDRA_CACHE_DIR", ambCache)]);
+
+    writeFileOrFail(pathJoin(ambProj, "src/leaf.sdr"), leafOk);
+    let _ = runOkStdout("t09_warm_chk", sidra, ["check"], Some(ambProj), ambEnv);
+    let _ = runOkStdout("t09_warm_js", sidra, ["build", "--target", "js", "-o", pathJoin(ambProj, "o1.mjs")], Some(ambProj), ambEnv);
+
+    writeFileOrFail(pathJoin(ambProj, "src/leaf.sdr"), leafAmb);
+    let r2 = runCmd(sidra, ["check"], Some(ambProj), ambEnv);
+    assertTrue("t09_hot_chk_fail", r2.rc != 0, "expected ambiguity error on hot check");
+    assertContains("t09_hot_chk_msg", r2.stdout + r2.stderr, "ambiguous dot access '.size'");
+    let r2b = runCmd(sidra, ["build", "--target", "js", "-o", pathJoin(ambProj, "o2.mjs")], Some(ambProj), ambEnv);
+    assertTrue("t09_hot_js_fail", r2b.rc != 0, "expected ambiguity error on hot js build");
+    assertContains("t09_hot_js_msg", r2b.stdout + r2b.stderr, "ambiguous dot access '.size'");
+
+    writeFileOrFail(pathJoin(ambProj, "src/leaf.sdr"), leafOk);
+    let _ = runOkStdout("t09_rec_chk", sidra, ["check"], Some(ambProj), ambEnv);
+    let _ = runOkStdout("t09_rec_js", sidra, ["build", "--target", "js", "-o", pathJoin(ambProj, "o3.mjs")], Some(ambProj), ambEnv);
+
+    // 11. LSP hover, definition, references, rename, and rename conflict guards
+    let rootUri = fileUriOf(tmp);
+
+    // 11a. Hover, def, refs & valid rename `tick` -> `scaled`
+    let src1 = pathJoin(tmp, "t11_lsp_ok.sdr");
+    let code1 = "/// Tick\ndef tick(x: Int): Int = x + 1\ndata A { tick: Int }\ndef main(): Void = {\n"
+      + "    let a = A { tick: 99 };\n    let y = 500.tick();\n    let z = y.tick();\n"
+      + "    let w = a.tick;\n    printLn((w + z).toStr())\n}\n";
+    writeFileOrFail(src1, code1);
+    let uri1 = fileUriOf(src1);
+    let msgs1 = std.list.listAppend(
+      lspInitMsgs(rootUri, uri1, code1),
+      std.list.listAppend([
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri1) + "},\"position\":{\"line\":5,\"character\":17}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri1) + "},\"position\":{\"line\":6,\"character\":15}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri1) + "},\"position\":{\"line\":6,\"character\":15},\"context\":{\"includeDeclaration\":true}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri1) + "},\"position\":{\"line\":6,\"character\":15},\"newName\":\"scaled\"}}",
+      ], lspEndMsgs(5))
+    );
+    let f1 = lspRunBatch(sidra, None, msgs1);
+    let hovVal = match jsonObjGet(reqById("t11a_hov", f1, 2), "result") {
+      Some(r) -> match jsonObjGet(r, "contents") {
+        Some(c) -> match jsonObjGet(c, "value") { Some(v) -> match jsonAsStr(v) { Some(s) -> s, None -> "" }, None -> "" },
+        None -> "",
+      },
+      None -> "",
+    };
+    assertContains("t11a_hov_doc", hovVal, "Tick");
+    assertContains("t11a_hov_sig", hovVal, "tick:");
+
+    let defLine = match jsonObjGet(reqById("t11a_def", f1, 3), "result") {
+      Some(r) -> match jsonObjGet(r, "range") {
+        Some(rg) -> match jsonObjGet(rg, "start") {
+          Some(st) -> match jsonObjGet(st, "line") { Some(l) -> match jsonAsInt(l) { Some(k) -> k, None -> -1 }, None -> -1 },
+          None -> -1,
+        },
+        None -> -1,
+      },
+      None -> -1,
+    };
+    assertEqInt("t11a_def_line", 1, defLine);
+
+    let refsArr = match jsonObjGet(reqById("t11a_refs", f1, 6), "result") {
+      Some(r) -> match jsonAsArr(r) { Some(xs) -> xs, None -> Nil },
+      None -> Nil,
+    };
+    let refLinesRev: Cell (List Int) = cell Nil;
+    for rItem in refsArr {
+      let ln = match jsonObjGet(rItem, "range") {
+        Some(rg) -> match jsonObjGet(rg, "start") {
+          Some(st) -> match jsonObjGet(st, "line") { Some(l) -> match jsonAsInt(l) { Some(k) -> k, None -> -1 }, None -> -1 },
+          None -> -1,
+        },
+        None -> -1,
+      };
+      refLinesRev <- Cons(ln, @refLinesRev)
+    };
+    let refLines = sortIntsAsc(@refLinesRev);
+    let refStr = strJoin(std.control.map(refLines, intToStr), ",");
+    assertEqExact("t11a_ref_lines", "1,5,6", refStr);
+
+    let edits1 = getRenameEdits(code1, reqById("t11a_ren", f1, 4), uri1);
+    assertEqInt("t11a_rename_count", 3, listLenInt(edits1));
+    let edited1 = applyEdits(code1, edits1);
+    assertContains("t11a_ed_def", edited1, "def scaled(");
+    assertContains("t11a_ed_500", edited1, "500.scaled();");
+    assertContains("t11a_ed_y", edited1, "y.scaled();");
+    assertContains("t11a_ed_field", edited1, "a.tick;");
+    let ren1 = pathJoin(tmp, "t11_lsp_ok_renamed.sdr");
+    writeFileOrFail(ren1, edited1);
+    assertEqExact("t11a_orig_out", "601\n", runOkStdout("t11a_run_orig", sidra, ["run", "-e", "--no-project", "--no-cache", src1], None, InheritEnv));
+    assertEqExact("t11a_ren_out", "601\n", runOkStdout("t11a_run_ren", sidra, ["run", "-e", "--no-project", "--no-cache", ren1], None, InheritEnv));
+
+    // 11b. Renaming UFCS fn `tick` -> `scaled` when receiver `A` has field `scaled` MUST fail
+    let src2 = pathJoin(tmp, "t11_lsp_conflict_fn.sdr");
+    let code2 = "data A { scaled: () -> Int }\ndef tick(x: A): Int = 100\ndef main(): Void = {\n    let a = A { scaled: () -> 99 };\n    let z = a.tick();\n    printLn(z.toStr())\n}\n";
+    writeFileOrFail(src2, code2);
+    let uri2 = fileUriOf(src2);
+    let f2 = lspRunBatch(sidra, None, std.list.listAppend(
+      lspInitMsgs(rootUri, uri2, code2),
+      std.list.listAppend([
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri2) + "},\"position\":{\"line\":4,\"character\":15},\"newName\":\"scaled\"}}",
+      ], lspEndMsgs(3))
+    ));
+    assertContains("t11b_conflict_fn", getErrorMsg(reqById("t11b", f2, 2)), "shadowed by field '.scaled'");
+
+    // 11c. Renaming record field `A.field` -> `tick` when `a.tick()` calls UFCS `tick` MUST fail
+    let src3 = pathJoin(tmp, "t11_lsp_conflict_field.sdr");
+    let code3 = "data A { field: Int }\ndef tick(x: A): Int = x.field + 1\ndef main(): Void = {\n    let a = A { field: 99 };\n    let z = a.tick();\n    printLn(z.toStr())\n}\n";
+    writeFileOrFail(src3, code3);
+    let uri3 = fileUriOf(src3);
+    let f3 = lspRunBatch(sidra, None, std.list.listAppend(
+      lspInitMsgs(rootUri, uri3, code3),
+      std.list.listAppend([
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri3) + "},\"position\":{\"line\":0,\"character\":10},\"newName\":\"tick\"}}",
+      ], lspEndMsgs(3))
+    ));
+    assertContains("t11c_conflict_field", getErrorMsg(reqById("t11c", f3, 2)), "shadow UFCS call '.tick(...)'");
+
+    // 11d. Unannotated receiver `read(x) = x.tick()` rejects BOTH `tick -> scaled` and `B.scaled -> tick`
+    let src4 = pathJoin(tmp, "t11_lsp_unann_conflict.sdr");
+    let code4 = "data A { value: Int }\ndata B { scaled: Int }\ndef tick(x: A): Int = x.value\ndef read(x): Int = x.tick()\ndef main(): Void = printLn(toStr(read(A { value: 5 })))\n";
+    writeFileOrFail(src4, code4);
+    let uri4 = fileUriOf(src4);
+    let f4a = lspRunBatch(sidra, None, std.list.listAppend(
+      lspInitMsgs(rootUri, uri4, code4),
+      std.list.listAppend([
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri4) + "},\"position\":{\"line\":2,\"character\":5},\"newName\":\"scaled\"}}",
+      ], lspEndMsgs(3))
+    ));
+    assertContains("t11d_fn_field", getErrorMsg(reqById("t11d_a", f4a, 2)), "ambiguous dot call '.scaled(...)'");
+
+    let f4b = lspRunBatch(sidra, None, std.list.listAppend(
+      lspInitMsgs(rootUri, uri4, code4),
+      std.list.listAppend([
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri4) + "},\"position\":{\"line\":1,\"character\":10},\"newName\":\"tick\"}}",
+      ], lspEndMsgs(3))
+    ));
+    assertContains("t11d_field_fn", getErrorMsg(reqById("t11d_b", f4b, 2)), "ambiguous dot call '.tick(...)'");
+
+    // 11e. Positive control: annotated receiver `read(x: A)` allows both renames
+    let src5 = pathJoin(tmp, "t11_lsp_ann_ok.sdr");
+    let code5 = "data A { value: Int }\ndata B { scaled: Int }\ndef tick(x: A): Int = x.value\ndef read(x: A): Int = x.tick()\ndef main(): Void = printLn(toStr(read(A { value: 5 })))\n";
+    writeFileOrFail(src5, code5);
+    let uri5 = fileUriOf(src5);
+    let cases5: List (Int, Int, Int, String) = [(0, 2, 5, "scaled"), (1, 1, 10, "tick")];
+    for (idxC, ln, ch, newNm) in cases5 {
+      let f5 = lspRunBatch(sidra, None, std.list.listAppend(
+        lspInitMsgs(rootUri, uri5, code5),
+        std.list.listAppend([
+          "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/rename\",\"params\":{\"textDocument\":{\"uri\":" + jsonStrEsc(uri5) + "},\"position\":{\"line\":" + intToStr(ln) + ",\"character\":" + intToStr(ch) + "},\"newName\":" + jsonStrEsc(newNm) + "}}",
+        ], lspEndMsgs(3))
+      ));
+      let ed5 = getRenameEdits(code5, reqById("t11e_" + intToStr(idxC), f5, 2), uri5);
+      assertTrue("t11e_edits_" + intToStr(idxC), listLenInt(ed5) >= 1, "expected rename edits");
+      let outP = pathJoin(tmp, "t11_lsp_ann_ok_" + intToStr(idxC) + ".sdr");
+      writeFileOrFail(outP, applyEdits(code5, ed5));
+      assertEqExact("t11e_run_" + intToStr(idxC), "5\n", runOkStdout("t11e_run_" + intToStr(idxC), sidra, ["run", "-e", "--no-project", "--no-cache", outP], None, InheritEnv))
+    }
+  })
+}

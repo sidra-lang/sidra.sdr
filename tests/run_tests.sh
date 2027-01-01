@@ -28737,7 +28737,7 @@ fi
 grep -q 'invariant violated' "$T100_DIR/r4_measureproof_chk.out"
 
 # 1011. P7.1 Frontend Hotspots Regression Suite
-PARSEC_PKG_SRC="$PARSEC_PKG_SRC" SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" sh tests/p7_1_frontend_hotspots.sh
+PARSEC_PKG_SRC="$PARSEC_PKG_SRC" CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/p7_1_frontend_hotspots.sdr
 PASS=$((PASS + 1))
 
 # 102. P7.3 Incremental `.sdri` Red-Light Fast-Path, `concSink` Unlock, and Reverse-Dependency BFS Cascade
@@ -29932,7 +29932,7 @@ SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON=
 PASS=$((PASS + 1))
 
 # 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/p7_9_bce_devirt.sdr
 PASS=$((PASS + 1))
 
 # Split shared prefixes in both orders, then read the original roots.
@@ -32366,7 +32366,7 @@ echo "PASS [perf_invariants]: progUsesFibers, user-fn guard isolation, SROA matc
 PASS=$((PASS + 1))
 
 # 131j. Pass 7 forward-capability recheck precision & soundness (polymorphic concept callers vs forward placeholders)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/fwdcap_poly_recheck.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/fwdcap_poly_recheck.sdr
 PASS=$((PASS + 1))
 
 # 131k. Pre-baked builtin stdlib `.sdri`, lazy body hydration, and `std.pipe` extraction
@@ -32390,11 +32390,11 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 133. Algebraic Effects PR 1a (frontend syntax, effect inference, Wave-0, .sdri v10, fmt/doc)
-SIDRA_BIN="$SIDRA_BIN" sh tests/effects_pr1a.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/effects_pr1a.sdr
 PASS=$((PASS + 1))
 
 # 1330. Dot-syntax UFCS calls (lexer, priority, higher-order receivers, fmt, LSP, verify, incremental cache)
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/ufcs_dot_postfix.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/ufcs_dot_postfix.sdr
 PASS=$((PASS + 1))
 
 # 1331. Formatter 2-space + same-line `{`, `sidra init` Starter Kit, & LSP `textDocument/formatting`
@@ -32402,11 +32402,11 @@ SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/
 PASS=$((PASS + 1))
 
 # 134. Algebraic Effects PR 1b (Layer 1 Evidence Passing across 4 targets, mangleType, 5 invariants)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr1b.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/effects_pr1b.sdr
 PASS=$((PASS + 1))
 
 # 135. Algebraic Effects PR 2 (Layer 2 Abortive / Never + defer LIFO across 4 targets, 5 invariants)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr2.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/effects_pr2.sdr
 PASS=$((PASS + 1))
 
 # 136. Algebraic Effects x C FFI (`cFnPtrTyped` / `sys.ffi.fnPtrTyped` / `extern` pure boundary)
@@ -32426,7 +32426,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 138. Core monomorphization SSOT concrete constraint & negative auto-concept soundness
-SIDRA_BIN="$SIDRA_BIN" sh tests/mono_neg_auto_constraint.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/mono_neg_auto_constraint.sdr
 PASS=$((PASS + 1))
 
 # 139. Three-tier sharded build cache governance (2-hex sharding, compiler generations, Idle TTL + lazy touch, Tier-3 backstop, legacy flat GC & concurrency)
@@ -32454,7 +32454,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 142. Algebraic Effects PR 4a (Selective CPS Layer 3 across WasmGC/JS/Interp/Native + 5 invariants)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/effects_pr4a.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/effects_pr4a.sdr
 PASS=$((PASS + 1))
 
 # 143. D-1: SSOT `@response.rsp` expander, semantic-position linker args vs `@rpath/flags.rsp`, OS-aware `isAbsFlagPath` (`@a:local.rsp`), cycle/DAG guards & cache invalidation
@@ -32466,19 +32466,19 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 145. Closed aggregate ANF, mixed expressions and equal-value LLVM joins
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/aggregate_anf_phi.sh
+PARSEC_PKG_SRC="$PARSEC_PKG_SRC" CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/aggregate_anf_phi.sdr
 PASS=$((PASS + 1))
 
 # 148. Wave C: ML/Haskell prelude polymorphic verbs, Iterable/Cursor `for` protocol & `std.convert.From`
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/stdlib_ml_verbs_for_protocol.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/stdlib_ml_verbs_for_protocol.sdr
 PASS=$((PASS + 1))
 
 # 149. ML/Haskell frontend syntax cleanup (trailing data deriving, phantom/HKT, 7 retired syntaxes, unified fn sigs, Void, @, block tail)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/ml_syntax_cleanup.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/ml_syntax_cleanup.sdr
 PASS=$((PASS + 1))
 
 # 150. S0-2 / W0-C: First-class typed `ExTry` inference, Tier-A boundary `?` lowering & `ExHandle` barrier diagnostics
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/core_try_lower.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/core_try_lower.sdr
 PASS=$((PASS + 1))
 
 # 152. Single-source-of-truth `core.layout` engine & freestanding layout validation invariants
@@ -32496,7 +32496,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 156. PR C: Lexical Zero-Overhead L2 Boundary (`boundary`/`exit`), Refutable `let ... else`, Lazy `??` & `core.layout` Dogfood
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/lexical_boundary_let_else.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" SIDRA_STAGE2_LL="${SIDRA_STAGE2_LL:-}" SIDRA_REJECT_STALE_STAGE2_LL="${SIDRA_REJECT_STALE_STAGE2_LL:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/lexical_boundary_let_else.sdr
 PASS=$((PASS + 1))
 
 # 157. Monad reflection (`Reflect`/`Reify`/`reify { ... }`) removed in Wave C1a
@@ -32538,17 +32538,17 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 162. Wave 1-B: Pass 6 parallel mode-ADT global resolution, fwdCap waves & JOBS=1/4 determinism
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_par_perf.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/infer_par_perf.sdr
 PASS=$((PASS + 1))
 
 # 163. Declarative builtin registry: eval fallback & query/suffix parity (migrated to tests/cases/migrated/builtins_registry_parity/ + tests/suites/builtins_registry_parity.sdr)
 
 # 164. Physical-offset fieldHelper canonicalization & conservative dedup header attribute meet
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/field_helper_dedup_norm.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/field_helper_dedup_norm.sdr
 PASS=$((PASS + 1))
 
 # 165. O(1) substHasNamedLeak & linear delayedUnann backfill (TyFresh redirect & named-var watchers)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_bigo_delayed.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/infer_bigo_delayed.sdr
 PASS=$((PASS + 1))
 
 # 168. Inline large-array card-table write barrier, fresh/const WB elision, parTabulate slot WB & TRMC fcLoopDepth
@@ -32572,15 +32572,15 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 174. Wave E1: L2 abortive effect zero-cost lowering, direct-payload slots & static specialization
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_e1_l2_zero_cost.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/wave_e1_l2_zero_cost.sdr
 PASS=$((PASS + 1))
 
 # 175. Interpolated strings (`f"..."`/`f"""..."""`), `std.fmt.Display` single-buffer protocol, compile-time format specs, 4-backend parity, `fmt` & `lsp`
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/fstring_interp.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/fstring_interp.sdr
 PASS=$((PASS + 1))
 
 # 176. Effect inference for concept-constrained lambdas, effect-poly HOF forwarding & FunDep capability-var propagation
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_eff_fundep_ergonomics.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/infer_eff_fundep_ergonomics.sdr
 PASS=$((PASS + 1))
 
 # 177. Wave 1: FFI auto-pin & out-params (`Bytes`, `Cell T`, `ForeignPtr`), stack `alloca`, GC stress & multi-target checks

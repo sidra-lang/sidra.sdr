@@ -11,19 +11,22 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesPushByte, bytesPushSlice, bytesSliceToString, bytesToString}
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesLen, bytesGet, bytesPushByte, bytesPushSlice, bytesSliceToString, bytesToString, bytesEqStrAt}
 use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt, strJoin}
 use std.list.{listRev, listAppend}
-use std.path.{pathJoin, isWinHost}
+use std.path.{pathJoin, pathDirname, pathBasename, isWinHost}
 use sys.env.{getEnv, hostOs, hostArch}
 use sys.time.{monotonicNanos}
-use sys.fs.{fileExists, isDir, readDir, mkdirAll, writeFile, readFile, removeFile, removeDirAll}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, writeFile, readFile, readFileBytes, removeFile, removeDirAll, fileMtimeMs}
 use sys.proc.{
   Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, ExitStatus, Exited, Signaled,
-  Pipe, run as procRun, pipeReadBytes,
+  Pipe, Child, SigTerm, SigKill,
+  run as procRun, spawn as procSpawn, childStdin, childStdout, childWait, childWaitTimeout,
+  childSignal, pipeWrite, pipeReadBytes, pipeReadAll, pipeClose,
 }
 use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
 use compiletest.kernel.{stripTrailingLf}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsInt}
 use host_path.{absPath}
 
 extern "sdr_sys_is_executable" def c_raw_is_executable(path: String): Int32
@@ -419,6 +422,338 @@ pub def runOkStdout(
   let r = runCmd(prog, args, cwdOpt, envMode);
   if (r.rc != 0) failTest(f"FAIL [{label}]: expected exit 0 from {prog}, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}");
   r.stdout
+}
+
+/// Spawn command with piped `stdin`, write `stdinText`, close `stdin`, read `stdout`/`stderr`, and wait.
+pub def tryRunCmdStdin(
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode,
+  stdinText: String
+): Result CmdOut String = {
+  let cmd = Command {
+    program: prog,
+    args: args,
+    cwd: cwdOpt,
+    env: envMode,
+    stdin: Piped,
+    stdout: Piped,
+    stderr: Piped,
+    ownGroup: false,
+  };
+  match procSpawn(cmd) {
+    Err(e) -> Err(e),
+    Ok(child) -> {
+      let writeErr: Cell (Option String) = cell None;
+      match childStdin(child) {
+        Some(pin) -> {
+          match pipeWrite(pin, stdinText) {
+            Ok(()) -> (),
+            Err(e) -> writeErr <- Some(e),
+          };
+          pipeClose(pin)
+        },
+        None -> writeErr <- Some("child missing stdin pipe"),
+      };
+      let outStr = match childStdout(child) {
+        Some(pout) -> {
+          let s = match pipeReadAll(pout) { Ok(v) -> v, Err(_) -> "" };
+          pipeClose(pout);
+          s
+        },
+        None -> "",
+      };
+      let errStr = match sys.proc.childStderr(child) {
+        Some(perr) -> {
+          let s = match pipeReadAll(perr) { Ok(v) -> v, Err(_) -> "" };
+          pipeClose(perr);
+          s
+        },
+        None -> "",
+      };
+      let stRes = childWait(child);
+      match @writeErr {
+        Some(e) -> Err(e),
+        None -> match stRes {
+          Err(e) -> Err(e),
+          Ok(st) -> Ok(CmdOut { rc: exitCodeOf(st), stdout: outStr, stderr: errStr }),
+        },
+      }
+    },
+  }
+}
+
+pub def runCmdStdin(
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode,
+  stdinText: String
+): CmdOut / TestFail = match tryRunCmdStdin(prog, args, cwdOpt, envMode, stdinText) {
+  Ok(res) -> res,
+  Err(e) -> failTest("failed to run stdin " + prog + ": " + e),
+}
+
+/// Run a compiled WasmGC module via the absolute `nodeBin` path using a temporary `.mjs` launcher
+/// that matches `tests/lib_test.sh:run_wgc`. Always removes the temporary launcher before returning.
+pub def runWgc(nodeBin: String, wasmPath: String, mjsPath: String): CmdOut / TestFail = {
+  let dir = pathDirname(mjsPath);
+  let wBase = pathBasename(wasmPath);
+  let mBase = pathBasename(mjsPath);
+  let seq = @gTmpSeq + 1;
+  gTmpSeq <- seq;
+  let runner = pathJoin(dir, "run_wgc_" + intToStr(monotonicNanos()) + "_" + intToStr(seq) + ".mjs");
+  writeFileOrFail(
+    runner,
+    "import { readFileSync } from \"node:fs\";\n"
+    + "import { instantiate } from \"./" + mBase + "\";\n"
+    + "const wasmBytes = readFileSync(new URL(\"./" + wBase + "\", import.meta.url));\n"
+    + "await instantiate(wasmBytes);\n"
+  );
+  let res: Result CmdOut String = match runCmd(nodeBin, [runner], None, InheritEnv) {
+    v -> Ok(v),
+    effect TestFail.fail(msg) -> Err(msg),
+  };
+  let _ = removeFile(runner);
+  match res {
+    Ok(out) -> out,
+    Err(msg) -> failTest(msg),
+  }
+}
+
+pub def strReplaceAll(s: String, needle: String, repl: String): String = {
+  let nn = strLen(needle);
+  let sn = strLen(s);
+  if (nn == 0 || sn < nn) s
+  else {
+    let b = bytesNew();
+    for (i = 0) {
+      if (i < sn) {
+        if (i + nn <= sn && strSlice(s, i, i + nn) == needle) {
+          let rn = strLen(repl);
+          for (j = 0) {
+            if (j < rn) {
+              bytesPushByte(b, strByteAt(repl, j));
+              continue(j + 1)
+            }
+          };
+          continue(i + nn)
+        } else {
+          bytesPushByte(b, strByteAt(s, i));
+          continue(i + 1)
+        }
+      }
+    };
+    bytesToString(b)
+  }
+}
+
+/// Drop `source_filename` and `; ModuleID` header lines from LLVM IR before structural comparison.
+pub def stripIrModuleHeaders(irText: String): String = {
+  let kept: Cell (List String) = cell Nil;
+  for rawLine in strSplitChar(stripCrBytes(irText), '\n') {
+    if (!strStartsWith(rawLine, "source_filename") && !strStartsWith(rawLine, "; ModuleID")) {
+      kept <- Cons(rawLine, @kept)
+    }
+  };
+  strJoin(listRev(@kept), "\n")
+}
+
+pub def fileIsNewerOrSame(target: String, refPath: String): Bool =
+  match (fileMtimeMs(target), fileMtimeMs(refPath)) {
+    (Ok(tMs), Ok(rMs)) -> tMs >= rMs,
+    _ -> false,
+  }
+
+pub def fileUriOf(path: String): String = {
+  let ap = strReplaceAll(absPath(path), "\\", "/");
+  if (isWinHost()) "file:///" + ap else "file://" + ap
+}
+
+pub def bytesContainsStr(hay: Bytes, needle: String): Bool = {
+  let hn = bytesLen(hay);
+  let nn = strLen(needle);
+  if (nn == 0) true
+  else if (hn < nn) false
+  else {
+    let first = strByteAt(needle, 0);
+    for (i = 0) {
+      if (i + nn > hn) false
+      else if (bytesGet(hay, i) == first && bytesEqStrAt(hay, i, needle)) true
+      else continue(i + 1)
+    }
+  }
+}
+
+/// Recursively scan all files under `dir` for raw byte sequence `needle`.
+pub def dirContainsBytes(dir: String, needle: String): Bool = match readDir(dir) {
+  Err(_) -> false,
+  Ok(entries) -> {
+    let found = cell false;
+    for name in entries {
+      if (!@found) {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          if (dirContainsBytes(p, needle)) found <- true
+        } else match readFileBytes(p) {
+          Ok(bs) -> if (bytesContainsStr(bs, needle)) found <- true,
+          Err(_) -> (),
+        }
+      }
+    };
+    @found
+  },
+}
+
+/// Split concatenated `Content-Length:` framed JSON-RPC responses into raw JSON bodies.
+pub def lspParseFrames(raw: String): List String = {
+  let n = strLen(raw);
+  let frames: Cell (List String) = cell Nil;
+  for (i = 0) {
+    if (i < n) {
+      let rest = strSlice(raw, i, n);
+      let sep = findSubstr(rest, "\r\n\r\n");
+      if (sep < 0) {
+        continue(n)
+      } else {
+        let hdr = strSlice(rest, 0, sep);
+        let contentLen: Cell Int = cell -1;
+        for rawLine in strSplitChar(hdr, '\n') {
+          let line = strTrim(rawLine);
+          let lo = asciiLower(line);
+          if (strStartsWith(lo, "content-length:")) {
+            match parseInt(strTrim(strSlice(line, 15, strLen(line)))) {
+              Ok(k) if (k >= 0) -> contentLen <- k,
+              _ -> (),
+            }
+          }
+        };
+        let cl = @contentLen;
+        let bodyStart = i + sep + 4;
+        if (cl < 0 || bodyStart + cl > n) {
+          continue(n)
+        } else {
+          frames <- Cons(strSlice(raw, bodyStart, bodyStart + cl), @frames);
+          continue(bodyStart + cl)
+        }
+      }
+    }
+  };
+  listRev(@frames)
+}
+
+/// Return the JSON body whose top-level integer `"id"` equals `wantId`.
+pub def lspFindResponseById(frames: List String, wantId: Int): Option String = match frames {
+  Nil -> None,
+  Cons(body, rest) -> match parseJson(body) {
+    Ok(v) -> match jsonObjGet(v, "id") {
+      Some(idVal) -> match jsonAsInt(idVal) {
+        Some(k) if (k == wantId) -> Some(body),
+        _ -> lspFindResponseById(rest, wantId),
+      },
+      None -> lspFindResponseById(rest, wantId),
+    },
+    Err(_) -> lspFindResponseById(rest, wantId),
+  },
+}
+
+/// Run `sidra lsp` once with a batch of JSON-RPC request strings and return parsed response bodies.
+pub def lspRunBatch(sidra: String, cwdOpt: Option String, payloads: List String): List String / TestFail = {
+  let buf = bytesNew();
+  for p in payloads {
+    let framed = lspEncodeFrame(p);
+    let fn = strLen(framed);
+    for (i = 0) {
+      if (i < fn) {
+        bytesPushByte(buf, strByteAt(framed, i));
+        continue(i + 1)
+      }
+    }
+  };
+  let r = runCmdStdin(sidra, ["lsp"], cwdOpt, InheritEnv, bytesToString(buf));
+  lspParseFrames(r.stdout)
+}
+
+pub data LspSession {
+  child: Child,
+  pin: Pipe,
+  pout: Pipe,
+}
+
+pub def lspSend(s: LspSession, jsonBody: String): Void / TestFail =
+  match pipeWrite(s.pin, lspEncodeFrame(jsonBody)) {
+    Ok(()) -> (),
+    Err(e) -> failTest("lspSend failed: " + e),
+  }
+
+pub def lspWaitResp(s: LspSession, wantId: Int): String / TestFail = {
+  for (step = 0) {
+    if (step > 500) failTest("lspWaitResp: exceeded 500 frames waiting for id " + intToStr(wantId));
+    match lspReadFrame(s.pout) {
+      Err(e) -> failTest("lspWaitResp failed reading frame: " + e),
+      Ok(body) -> match parseJson(body) {
+        Ok(v) -> match jsonObjGet(v, "id") {
+          Some(idVal) -> match jsonAsInt(idVal) {
+            Some(k) if (k == wantId) -> body,
+            _ -> continue(step + 1),
+          },
+          None -> continue(step + 1),
+        },
+        Err(_) -> continue(step + 1),
+      },
+    }
+  }
+}
+
+/// Spawn an interactive `sidra lsp` session and always terminate/reap it on exit or `TestFail`.
+pub def withLspSession(sidra: String, cwd: String, body: LspSession -> a / TestFail): a / TestFail = {
+  let cmd = Command {
+    program: sidra,
+    args: ["lsp"],
+    cwd: Some(cwd),
+    env: InheritEnv,
+    stdin: Piped,
+    stdout: Piped,
+    stderr: Null,
+    ownGroup: false,
+  };
+  match procSpawn(cmd) {
+    Err(e) -> failTest("withLspSession spawn failed: " + e),
+    Ok(child) -> match (childStdin(child), childStdout(child)) {
+      (Some(pin), Some(pout)) -> {
+        let sess = LspSession { child: child, pin: pin, pout: pout };
+        let res: Result a String = match body(sess) {
+          v -> Ok(v),
+          effect TestFail.fail(msg) -> Err(msg),
+        };
+        pipeClose(pin);
+        pipeClose(pout);
+        match childWaitTimeout(child, 2000) {
+          Ok(Some(_)) -> (),
+          _ -> {
+            let _ = childSignal(child, SigTerm);
+            match childWaitTimeout(child, 2000) {
+              Ok(Some(_)) -> (),
+              _ -> {
+                let _ = childSignal(child, SigKill);
+                let _ = childWait(child);
+              },
+            }
+          },
+        };
+        match res {
+          Ok(v) -> v,
+          Err(msg) -> failTest(msg),
+        }
+      },
+      _ -> {
+        let _ = childSignal(child, SigKill);
+        let _ = childWait(child);
+        failTest("withLspSession: missing stdin/stdout pipe")
+      },
+    },
+  }
 }
 
 def winHasCmdSep(s: String): Bool = {
@@ -1279,6 +1614,20 @@ def test_harness_smoke(): Void = {
     };
     assertEqInt("cache_stat_int", 3, match parseCacheStatInt("check=sdri_hit dirty_mods=3", "dirty_mods") { Some(v) -> v, None -> -1 });
     assertEqExact("lsp_frame", "Content-Length: 2\r\n\r\n{}", lspEncodeFrame("{}"));
+    assertEqExact("str_replace_all", "x_y_z", strReplaceAll("x/y/z", "/", "_"));
+    assertEqExact("strip_ir_hdr", "define void @a() {}", stripIrModuleHeaders("; ModuleID = 'x'\nsource_filename = \"x\"\ndefine void @a() {}"));
+    let parsedFrames = lspParseFrames(lspEncodeFrame("{\"id\":1,\"ok\":true}") + lspEncodeFrame("{\"method\":\"notify\"}"));
+    assertEqInt("lsp_parse_frames", 2, match parsedFrames { Cons(_, Cons(_, Nil)) -> 2, _ -> 0 });
+    assertTrue("lsp_find_id", match lspFindResponseById(parsedFrames, 1) { Some(b) -> strContains(b, "\"ok\":true"), None -> false }, "missing id 1");
+    let markerPath = pathJoin(dir, "bytes_marker.bin");
+    writeFileOrFail(markerPath, "abc#sdri-v12xyz");
+    assertTrue("dir_contains_bytes_hit", dirContainsBytes(dir, "#sdri-v12"), "missed #sdri-v12");
+    assertTrue("dir_contains_bytes_miss", !dirContainsBytes(dir, "#no-such-tag"), "false positive");
+    if (!isWinHost()) {
+      let si = runCmdStdin("/bin/sh", ["-c", "cat"], None, InheritEnv, "hello\nstdin");
+      assertEqInt("stdin_rc", 0, si.rc);
+      assertEqExact("stdin_echo", "hello\nstdin", si.stdout)
+    };
     match winBuildCmdCallArgs("C:\\Program Files (x86)\\my tool.exe", ["-o", "C:\\tmp\\a b\\x.ll", "a & b"]) {
       Ok(xs) -> assertEqExact("win_cmd_call_args", "/d|/c|call|C:\\Program Files (x86)\\my tool.exe|-o|C:\\tmp\\a b\\x.ll|a & b|2>&1", strJoin(xs, "|")),
       Err(e) -> failTest("winBuildCmdCallArgs rejected valid space/paren args: " + e),
