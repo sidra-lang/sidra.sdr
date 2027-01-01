@@ -38,11 +38,11 @@ use host_ffi.{hostGetPid, hostRealpath, hostLstatKind, hostFileIdentity, hostWri
 use host_path.{userHomeDir, sidraHomeDir, absPath, toForwardSep, toForwardSepAlways}
 use diag.{hexNibbleVal, hexDigitUpperByte, diagLintKnown, diagParseLintLevel, diagValidLintsStr, diagApplyManifestLints, diagLintFingerprint, diagReset, diagRegisterFile}
 use ast.{
-    ModuleItem, ModDef, Def, ItForm, ExAbs, AttrExport, AttrCtor,
+    FileModule,
     sortUniqueStrings, listContainsStr, addUniqueStr, strListsExactEqual
 }
 use parser.parseFileModuleInFile
-use loader.{PkgSpec, discoverFileTestFnInfoChecked}
+use loader.{PkgSpec, discoverFileTestFnInfoChecked, inspectEntryTransitiveUnityHazards}
 use pkg.init_kernel.{
     FsEntryKind, FekMissing, FekFile, FekDir, FekSymlink, FekOther, FekError,
     RequiredPathState, RpsCreated, RpsExistingFile, RpsBlocked,
@@ -67,7 +67,8 @@ use pkg.test_runner_kernel.{
     classifyTestFileEntry, classifyTestExecOutcome, stepTimeoutCleanup,
     classifyTestTargetResolution, selectStandaloneSrcRootKind, formatDurationSplit,
     selectTestArtifactStrategy, checkPlanSourceDrift, verifyCompileReceipt, validateCaseIndexBinding,
-    classifyTestFileForUnity, decideTestUnityBatch, decideUnityCompileFallback, isValidUnityDispatchBinding
+    classifyTestFileForUnity, decideTestUnityBatch, decideUnityCompileFallback,
+    stepUnityDispatchPartition, computeUnityDispatchIndex, isUnityPartitionComplete, isUnityDispatchSliceValid
 }
 
 pub def currentPid(): Int = hostGetPid()
@@ -184,8 +185,9 @@ pub def pkgLastRawLocalDepPaths(): List String = mvarRead(gPkgLastRawLocalPaths)
 pub data CompileCallbacks {
     cbCompileNativeExe: (String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String, Option String, Option String) -> Result Void String,
     cbCompileTestArtifact: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, () -> Result Void String, Option String, Option String) -> Result Void String,
-    cbCompileUnityTestArtifact: (List (String, List String), PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String) -> Result Void String,
+    cbCompileUnityTestArtifact: (List (String, List String), PkgSpec, List PkgSpec, TargetCfg, String, Option String, () -> Result Void String, Option String, Option String) -> Result Void String,
     cbSnapshotCachedTestBin: (String, List String, PkgSpec, List PkgSpec, TargetCfg, String, Option String, Option String, Option String) -> Result Bool String,
+    cbSnapshotCachedUnityTestBin: (List (String, List String), PkgSpec, List PkgSpec, TargetCfg, String, String, Option String, Option String) -> Result Bool String,
     cbCompileNativeExeSource: (String, String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String) -> Result Void String,
     cbCheckSource: (String, String, PkgSpec, List PkgSpec) -> Result Void String,
     cbCompileTargetObj: (String, String, PkgSpec, List PkgSpec, TargetCfg, Option String, Option String) -> Result Void String,
@@ -4668,33 +4670,24 @@ def compileOneTestFilePlanSubproc(
     }
 }
 
-def inspectTestFileUnityFlags(path: String): (Bool, Bool) =
-    match readFile(path) {
-        Err(_) -> (true, true),
-        Ok(src) -> match parseFileModuleInFile(src, Nil, 0) {
-            Err(_) -> (true, true),
-            Ok(fm) -> {
-                let hasExportOrCtor = cell false;
-                let hasTopGlobal = cell false;
-                forEach(fm.items, (it: ModuleItem) -> match it {
-                    ModDef(_, d) -> {
-                        if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
-                            hasExportOrCtor <- true
-                        };
-                        match d.item {
-                            ItForm(f) -> match f.node {
-                                ExAbs(_, _, _, _) -> (),
-                                _ -> hasTopGlobal <- true,
-                            },
-                            _ -> (),
-                        }
-                    },
-                    _ -> (),
-                });
-                (@hasExportOrCtor, @hasTopGlobal)
-            },
-        },
-    }
+def stableUnityTestCacheBinPath(
+    buildDir: String,
+    grp: List TestFilePlan,
+    graphHash: String,
+    buildConfigSig: String
+): String = {
+    let b = bytesNew();
+    pushTaggedStr(b, "unity-v1");
+    pushTaggedStr(b, graphHash);
+    pushTaggedStr(b, buildConfigSig);
+    pushTaggedStr(b, intToStr(len(grp)));
+    forEach(grp, (p: TestFilePlan) -> {
+        pushTaggedStr(b, p.tfpReal);
+        pushTaggedList(b, p.tfpTestFns)
+    });
+    let h = strSlice(sha256Hex(bytesToString(b)), 0, 16);
+    pathJoin(buildDir, "unity_" + h + pkgExeExt())
+}
 
 def unityGroupKeyForRootSpec(spec: PkgSpec): String =
     spec.pkgId + "|" + strJoin(spec.srcRoots, ",")
@@ -4788,6 +4781,7 @@ def compileAllTestFilePlans(
     strategy: TestArtifactStrategy,
     hasProject: Bool,
     projDir: String,
+    buildDir: String,
     runDir: String,
     graphHash: String,
     buildConfigSig: String,
@@ -4800,7 +4794,7 @@ def compileAllTestFilePlans(
     cacheDirOpt: Option String,
     workers: Int,
     cbs: CompileCallbacks
-): Result (Map String (String, Int, Int)) String = {
+): Result (Map String (String, Int, Int, Int)) String = {
     let staleRev: Cell (List TestFilePlan) = cell Nil;
     for p in plans {
         let verifiedPlanId = verifyPlanSourceAndGraphFresh(p, graphHash, buildConfigSig)?;
@@ -4825,15 +4819,21 @@ def compileAllTestFilePlans(
     };
     let stalePlans = listRev(@staleRev);
     let unityDisabled = match getEnv("SIDRA_TEST_NO_UNITY") { Some("1") -> true, _ -> false };
-    let unityBindings: Map String (String, Int, Int) = mapNew();
+    let unityBindings: Map String (String, Int, Int, Int) = mapNew();
     let fallbackStaleRev: Cell (List TestFilePlan) = cell Nil;
     let groupsByKey: Map String (Cell (List TestFilePlan)) = mapNew();
     let groupKeysRev: Cell (List String) = cell Nil;
+    let parsedHazardMemo: Map String (Option FileModule) = mapNew();
 
     forEach(stalePlans, (p: TestFilePlan) -> {
         let (hasExpOrCtor, hasTopGlob) =
             if (cli.tcoNoRun || p.tfpEntryMode != TfeIntraFileFns || len(p.tfpTestFns) == 0) (false, false)
-            else inspectTestFileUnityFlags(p.tfpOrig);
+            else {
+                let (hExp, hGlob, _) = inspectEntryTransitiveUnityHazards(
+                    p.tfpOrig, p.tfpRootSpec, allExtSpecs, Nil, parsedHazardMemo
+                );
+                (hExp, hGlob)
+            };
         match classifyTestFileForUnity(p.tfpEntryMode, len(p.tfpTestFns), cli.tcoNoRun, hasExpOrCtor, hasTopGlob) {
             UfeEligible -> {
                 let gk = unityGroupKeyForRootSpec(p.tfpRootSpec);
@@ -4871,17 +4871,41 @@ def compileAllTestFilePlans(
                         let gi = @uGroupIdx;
                         uGroupIdx <- gi + 1;
                         let unityBin = pathJoin(runDir, "unity_tests_" + intToStr(gi) + pkgExeExt());
+                        let unityCacheBin = stableUnityTestCacheBinPath(buildDir, grp, graphHash, buildConfigSig);
                         let grpRootSpec = match grp {
                             Cons(firstP, _) -> firstP.tfpRootSpec,
                             Nil -> PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil },
                         };
                         let units = map(grp, (p: TestFilePlan) -> (p.tfpOrig, p.tfpTestFns));
-                        let compOk = match cbs.cbCompileUnityTestArtifact(
-                            units, grpRootSpec, allExtSpecs, testTc, unityBin, rtOverrideOpt, cacheDirOpt
-                        ) {
-                            Ok(()) -> true,
-                            Err(_) -> false,
+                        let cacheHit = match strategy {
+                            TasDirectRunExclusive -> false,
+                            TasPublishCacheOnly -> false,
+                            TasSnapshotOrBuildExclusive -> cbs.cbSnapshotCachedUnityTestBin(
+                                units, grpRootSpec, allExtSpecs, testTc, unityCacheBin, unityBin, rtOverrideOpt, cacheDirOpt
+                            )?,
                         };
+                        let compOk =
+                            if (cacheHit) true
+                            else {
+                                let publishOpt = match strategy {
+                                    TasDirectRunExclusive -> None,
+                                    TasPublishCacheOnly -> Some(unityCacheBin),
+                                    TasSnapshotOrBuildExclusive -> Some(unityCacheBin),
+                                };
+                                let verifyGroupBeforePublish = () -> {
+                                    for p in grp {
+                                        let _ = verifyPlanSourceAndGraphFresh(p, graphHash, buildConfigSig)?;
+                                        ()
+                                    };
+                                    Ok(())
+                                };
+                                match cbs.cbCompileUnityTestArtifact(
+                                    units, grpRootSpec, allExtSpecs, testTc, unityBin, publishOpt, verifyGroupBeforePublish, rtOverrideOpt, cacheDirOpt
+                                ) {
+                                    Ok(()) -> true,
+                                    Err(_) -> false,
+                                }
+                            };
                         match decideUnityCompileFallback(compOk) {
                             UcfFallbackPerFile -> {
                                 let _ = removeFile(unityBin);
@@ -4894,11 +4918,19 @@ def compileAllTestFilePlans(
                                 };
                                 let totalCases = foldl(grp, 0, (acc, p: TestFilePlan) -> acc + len(p.tfpTestFns));
                                 let offset = cell 0;
-                                forEach(grp, (p: TestFilePlan) -> {
-                                    let off = @offset;
-                                    offset <- off + len(p.tfpTestFns);
-                                    mapInsert(unityBindings, intToStr(p.tfpFileIdx), (unityBin, off, totalCases))
-                                })
+                                for p in grp {
+                                    let fnCnt = len(p.tfpTestFns);
+                                    let offNow = @offset;
+                                    if (fnCnt <= 0 || offNow < 0 || offNow > totalCases || fnCnt > totalCases - offNow) {
+                                        fail("internal error: invalid unity partition bounds for test: " + p.tfpOrig)?
+                                    };
+                                    let (baseOff, nextOff) = stepUnityDispatchPartition(offNow, fnCnt, totalCases);
+                                    offset <- nextOff;
+                                    mapInsert(unityBindings, intToStr(p.tfpFileIdx), (unityBin, baseOff, fnCnt, totalCases))
+                                };
+                                if (!isUnityPartitionComplete(@offset, totalCases)) {
+                                    fail("internal error: unity test partition did not conserve total case count")?
+                                }
                             },
                         }
                     },
@@ -5042,7 +5074,7 @@ pub def cmdTest(
                     let plans = listRev(@plansRev);
 
                     let unityBindings = compileAllTestFilePlans(
-                        plans, strategy, hasProject, projDir, runDir, graphHash, buildConfigSig, cli, origCwd, buildForwardFlags,
+                        plans, strategy, hasProject, projDir, buildDir, runDir, graphHash, buildConfigSig, cli, origCwd, buildForwardFlags,
                         allExtSpecs, testTc, rtOverrideOpt, cacheDirOpt, workers, cbs
                     )?;
 
@@ -5067,11 +5099,12 @@ pub def cmdTest(
                                 CicOutOfRange -> fail("internal error: case index out of range for test: " + c.trcLabel)?,
                             };
                             let (execBin, execCaseIdxOpt) = match mapGet(unityBindings, intToStr(c.trcFileIdx)) {
-                                Some((uBin, baseOffset, totalUnityCases)) -> {
-                                    let gIdx = baseOffset + caseIdxVal;
-                                    if (!isValidUnityDispatchBinding(gIdx, totalUnityCases, caseIdxVal, len(plan.tfpTestFns))) {
+                                Some((uBin, baseOffset, unitFnCount, totalUnityCases)) -> {
+                                    if (!isUnityDispatchSliceValid(baseOffset, unitFnCount, caseIdxVal, totalUnityCases)
+                                        || unitFnCount != len(plan.tfpTestFns)) {
                                         fail("internal error: invalid unity dispatch binding for test: " + c.trcLabel)?
                                     };
+                                    let gIdx = computeUnityDispatchIndex(baseOffset, unitFnCount, caseIdxVal, totalUnityCases);
                                     (uBin, Some(gIdx))
                                 },
                                 None -> (plan.tfpRunBin, caseIdxOpt),

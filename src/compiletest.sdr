@@ -35,10 +35,9 @@ use sys.time.{nowMs, monotonicMs, monotonicNanos}
 use std.codec.Value
 use par_pool.setParLongLivedSession
 use stdlib_sdri.loadPrebakedBuiltinMod
-use ast.{ModuleItem, ModDef, ItForm, ExAbs, AttrExport, AttrCtor}
-use parser.parseFileModuleInFile
+use ast.FileModule
 use diag.{LintLevel, LintAllow, LintWarn, LintDeny, diagLintKnown, diagWithThreadSlot}
-use loader.{PkgSpec, loadSingleSourceProgramIsolated, loadProjectProgramIsolated}
+use loader.{PkgSpec, loadSingleSourceProgramIsolated, loadProjectProgramIsolated, inspectEntryTransitiveUnityHazards}
 use infer.inferProgramForCheckWithPrebakedJobs
 use infer.unify.warmPreludeInferSnapshots
 use core.pipeline.lowerToCoreForCheck
@@ -2315,6 +2314,7 @@ data UnityRunFlags {
 data UnityRunBatch {
     urbBatchIdx: Int,
     urbFlags: UnityRunFlags,
+    urbEnv: List (String, String),
     urbTmpDir: String,
     urbBinPath: String,
     urbMembers: List (Int, TestSpec),
@@ -2326,7 +2326,8 @@ data ExecTaskItem {
 }
 
 def parseUnityRunFlags(flags: List String): Option UnityRunFlags = {
-    let opt = cell "0";
+    // Match `sidra build --no-project` default optimization level (`-O2`).
+    let opt = cell "2";
     let contracts = cell "erase";
     let noCache = cell false;
     let srcRoot = cell "";
@@ -2343,7 +2344,8 @@ def parseUnityRunFlags(flags: List String): Option UnityRunFlags = {
                     UrfNoCache -> { noCache <- true; cur <- rest },
                     UrfSrcRoot -> match rest {
                         Cons(sr, rest2) -> {
-                            if (strLen(@srcRoot) > 0 && @srcRoot != sr) ok <- false
+                            if ((strLen(@srcRoot) > 0 && @srcRoot != sr)
+                                || (strLen(sr) > 0 && fileExists(pathJoin(sr, "sidra.toml")))) ok <- false
                             else srcRoot <- sr;
                             cur <- rest2
                         },
@@ -2367,42 +2369,38 @@ def parseUnityRunFlags(flags: List String): Option UnityRunFlags = {
     }) else None
 }
 
-def inspectRunCaseForUnity(path: String): (Bool, Bool, Bool) =
-    match readFile(path) {
-        Err(_) -> (true, true, false),
-        Ok(src) -> match parseFileModuleInFile(src, Nil, 0) {
-            Err(_) -> (true, true, false),
-            Ok(fm) -> {
-                let hasExportOrCtor = cell false;
-                let hasTopGlobal = cell false;
-                let mainCount = cell 0;
-                let validMain = cell false;
-                forEach(fm.items, (it: ModuleItem) -> match it {
-                    ModDef(_, d) -> {
-                        if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
-                            hasExportOrCtor <- true
-                        };
-                        match d.item {
-                            ItForm(f) -> match f.node {
-                                ExAbs(ps, _, _, _) ->
-                                    if (d.ident == "main") {
-                                        mainCount <- @mainCount + 1;
-                                        validMain <- match ps { Nil -> true, _ -> false }
-                                    },
-                                _ -> hasTopGlobal <- true,
-                            },
-                            _ -> (),
-                        }
-                    },
-                    _ -> (),
-                });
-                (@hasExportOrCtor, @hasTopGlobal, @mainCount == 1 && @validMain)
-            },
-        },
-    }
+def inspectRunCaseForUnity(
+    path: String,
+    srcRoot: String,
+    parsedMemo: Map String (Option FileModule)
+): (Bool, Bool, Bool) = {
+    let rootDirs =
+        if (strLen(srcRoot) > 0) {
+            let ed = pathDirname(path);
+            if (ed != "" && ed != "." && ed != srcRoot) [ed, srcRoot] else [srcRoot]
+        } else Nil;
+    let rootPkg = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: rootDirs, deps: Nil };
+    inspectEntryTransitiveUnityHazards(path, rootPkg, Nil, Nil, parsedMemo)
+}
 
-def unityRunGroupKey(uf: UnityRunFlags): String =
-    uf.urfOpt + "|" + uf.urfContracts + "|" + (if (uf.urfNoCache) "1" else "0") + "|" + uf.urfSrcRoot
+def serializeEnvPairsForKey(env: List (String, String)): String = {
+    let b = bytesNew();
+    forEach(env, ((k, v)) -> {
+        bytesPushStr(b, intToStr(strLen(k)));
+        bytesPushByte(b, 58);
+        bytesPushStr(b, k);
+        bytesPushByte(b, 61);
+        bytesPushStr(b, intToStr(strLen(v)));
+        bytesPushByte(b, 58);
+        bytesPushStr(b, v);
+        bytesPushByte(b, 10)
+    });
+    bytesToString(b)
+}
+
+def unityRunGroupKey(uf: UnityRunFlags, env: List (String, String)): String =
+    uf.urfOpt + "|" + uf.urfContracts + "|" + (if (uf.urfNoCache) "1" else "0")
+    + "|" + uf.urfSrcRoot + "\nENV:\n" + serializeEnvPairsForKey(env)
 
 def compileUnityRunBatch(
     batch: UnityRunBatch,
@@ -2426,7 +2424,7 @@ def compileUnityRunBatch(
                 Err(_) -> false,
                 Ok(()) -> {
                     let compileTimeout = if (timeoutMs < 60000) 60000 else timeoutMs * 2;
-                    let (exec, _, _) = execWithTimeout(compiler, ["--internal-unity-run", mfPath], Nil, batch.urbTmpDir, compileTimeout);
+                    let (exec, _, _) = execWithTimeout(compiler, ["--internal-unity-run", mfPath], batch.urbEnv, batch.urbTmpDir, compileTimeout);
                     match exec {
                         ExExited(0) -> fileExists(batch.urbBinPath),
                         _ -> false,
@@ -2450,52 +2448,49 @@ def runUnityRunCase(
     keepTmp: Bool
 ): TestResult = {
     let t0 = monotonicMs();
-    if (!batchCompiledOk) {
-        match decideUnityRunCaseOutcome(false, false) {
-            UroAcceptPass -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
-            UroRetryStandalone -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
-        }
-    } else {
-        let tmpDir = pathJoin(tmpRoot, f"sidra_compiletest_u_{runNonce}_{origIdx}");
-        let unityPassResOpt = match mkdirAll(tmpDir) {
-            Err(_) -> None,
-            Ok(()) -> {
-                defer {
-                    if (!keepTmp) {
-                        let _ = removeDirAll(tmpDir);
-                        ()
-                    }
-                };
-                let runEnv = Cons(("SIDRA_UNITY_CASE", intToStr(localIdx)), spec.tsEnv);
-                let (rExec, rOut, rErr) = execWithTimeout(unityBin, Nil, runEnv, tmpDir, timeoutMs);
-                let normOut = stripOneTrailingNewline(rOut);
-                let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
-                let (stderrOk, forbidClean, _) = checkStderrConstraints(rErr, spec);
-                let verdict = evalModeVerdict(
-                    ModeRun, rExec, stdoutOk, stderrOk, forbidClean,
-                    false, "", "", false, false,
-                    false, false,
-                    false, false, false
-                );
-                if (isPassVerdict(verdict)) {
-                    Some(TestResult {
-                        trRelPath: spec.tsRelPath,
-                        trMode: spec.tsMode,
-                        trReason: FrNone,
-                        trDetail: "",
-                        trDurationMs: monotonicMs() - t0,
-                    })
-                } else None
-            },
+    let unityPassResOpt =
+        if (!batchCompiledOk) None
+        else {
+            let tmpDir = pathJoin(tmpRoot, f"sidra_compiletest_u_{runNonce}_{origIdx}");
+            match mkdirAll(tmpDir) {
+                Err(_) -> None,
+                Ok(()) -> {
+                    defer {
+                        if (!keepTmp) {
+                            let _ = removeDirAll(tmpDir);
+                            ()
+                        }
+                    };
+                    let runEnv = Cons(("SIDRA_UNITY_CASE", intToStr(localIdx)), spec.tsEnv);
+                    let (rExec, rOut, rErr) = execWithTimeout(unityBin, Nil, runEnv, tmpDir, timeoutMs);
+                    let normOut = stripOneTrailingNewline(rOut);
+                    let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
+                    let (stderrOk, forbidClean, _) = checkStderrConstraints(rErr, spec);
+                    let verdict = evalModeVerdict(
+                        ModeRun, rExec, stdoutOk, stderrOk, forbidClean,
+                        false, "", "", false, false,
+                        false, false,
+                        false, false, false
+                    );
+                    if (isPassVerdict(verdict)) {
+                        Some(TestResult {
+                            trRelPath: spec.tsRelPath,
+                            trMode: spec.tsMode,
+                            trReason: FrNone,
+                            trDetail: "",
+                            trDurationMs: monotonicMs() - t0,
+                        })
+                    } else None
+                },
+            }
         };
-        let passedInUnity = match unityPassResOpt { Some(_) -> true, None -> false };
-        match decideUnityRunCaseOutcome(true, passedInUnity) {
-            UroAcceptPass -> match unityPassResOpt {
-                Some(res) -> res,
-                None -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
-            },
-            UroRetryStandalone -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
-        }
+    let passedInUnity = match unityPassResOpt { Some(_) -> true, None -> false };
+    match decideUnityRunCaseOutcome(batchCompiledOk, passedInUnity) {
+        UroAcceptPass -> match unityPassResOpt {
+            Some(res) -> res,
+            None -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
+        },
+        UroRetryStandalone -> runSingleTestSubprocess(spec, compiler, runtime, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
     }
 }
 
@@ -2569,38 +2564,45 @@ def executeAllTests(
         let unityRunEnabled =
             inProcEnabled
             && match getEnv("SIDRA_COMPILETEST_NO_UNITY") { Some("1") -> false, _ -> true };
-        let runGroups: Map String (Cell (UnityRunFlags, List (Int, TestSpec))) = mapNew();
+        let runGroups: Map String (Cell (UnityRunFlags, List (String, String), List (Int, TestSpec))) = mapNew();
         let runGroupKeysRev: Cell (List String) = cell Nil;
         let heavyStandaloneRev: Cell (List ExecTaskItem) = cell Nil;
         let medStandaloneRev: Cell (List ExecTaskItem) = cell Nil;
         let lightCheckRev: Cell (List ExecTaskItem) = cell Nil;
+        let parsedHazardMemo: Map String (Option FileModule) = mapNew();
 
         let idxCell = cell 0;
         forEach(specs, (sp: TestSpec) -> {
             let origIdx = @idxCell;
             idxCell <- origIdx + 1;
+            let flagsOpt =
+                if (sp.tsMode == ModeRun) parseUnityRunFlags(sp.tsFlags)
+                else None;
+            let allFlagsSupported = match flagsOpt { Some(_) -> true, None -> false };
+            let (hasExpOrCtor, hasTopGlob, hasValidMain) = match flagsOpt {
+                Some(uf) if (unityRunEnabled && sp.tsMode == ModeRun) ->
+                    inspectRunCaseForUnity(sp.tsPath, uf.urfSrcRoot, parsedHazardMemo),
+                _ -> (false, false, false),
+            };
             let batched =
-                if (unityRunEnabled && sp.tsMode == ModeRun) {
-                    match parseUnityRunFlags(sp.tsFlags) {
-                        None -> false,
+                if (canBatchRunCaseInUnity(unityRunEnabled, sp.tsMode, allFlagsSupported, hasExpOrCtor, hasTopGlob, hasValidMain)) {
+                    match flagsOpt {
                         Some(uf) -> {
-                            let (hasExpOrCtor, hasTopGlob, hasValidMain) = inspectRunCaseForUnity(sp.tsPath);
-                            if (canBatchRunCaseInUnity(true, sp.tsMode, true, hasExpOrCtor, hasTopGlob, hasValidMain)) {
-                                let gk = unityRunGroupKey(uf);
-                                match mapGet(runGroups, gk) {
-                                    Some(c) -> {
-                                        let (flags0, members0) = @c;
-                                        c <- (flags0, Cons((origIdx, sp), members0))
-                                    },
-                                    None -> {
-                                        let c = cell (uf, [(origIdx, sp)]);
-                                        mapInsert(runGroups, gk, c);
-                                        runGroupKeysRev <- Cons(gk, @runGroupKeysRev)
-                                    },
-                                };
-                                true
-                            } else false
+                            let gk = unityRunGroupKey(uf, sp.tsEnv);
+                            match mapGet(runGroups, gk) {
+                                Some(c) -> {
+                                    let (flags0, env0, members0) = @c;
+                                    c <- (flags0, env0, Cons((origIdx, sp), members0))
+                                },
+                                None -> {
+                                    let c = cell (uf, sp.tsEnv, [(origIdx, sp)]);
+                                    mapInsert(runGroups, gk, c);
+                                    runGroupKeysRev <- Cons(gk, @runGroupKeysRev)
+                                },
+                            };
+                            true
                         },
+                        None -> false,
                     }
                 } else false;
             if (!batched) {
@@ -2620,7 +2622,7 @@ def executeAllTests(
         let nextBatchIdx = cell 0;
         forEach(listRev(@runGroupKeysRev), gk ->
             forEach(mapGet(runGroups, gk), c -> {
-                let (uf, revMembers) = @c;
+                let (uf, grpEnv, revMembers) = @c;
                 let members = listRev(revMembers);
                 if (len(members) < 2) {
                     forEach(members, ((origIdx, sp)) ->
@@ -2635,6 +2637,7 @@ def executeAllTests(
                         batchesRev <- Cons(UnityRunBatch {
                             urbBatchIdx: bi,
                             urbFlags: uf,
+                            urbEnv: grpEnv,
                             urbTmpDir: bDir,
                             urbBinPath: bBin,
                             urbMembers: chunk,

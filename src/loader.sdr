@@ -42,7 +42,7 @@ use ast.{
     VariantDef, MethodDecl, MethodImpl,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
     TypeInvariantClause,
-    Def, AttrExport, hasAttrOpaque, UseSpec, useSpecLocalName,
+    Def, AttrExport, AttrCtor, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule,
     listContainsStr, addUniqueStr, assocLookup,
@@ -53,6 +53,9 @@ use ast.walk.{CwOuter, mkScopeOpts, SaContinue, SaStop, boundMapFromList, anyFor
 use parser.{parseFileModuleInFile, parseFileModuleInFileMulti, parseFileModuleInFileMultiRaw, parseModuleSlicesInFileRaw, parseFileModuleWithItemSpans, formatRawParseFailure, RawParseFailure}
 use builtins.isFreestandingMode
 use infer.{preludePrimSpecs, runtimePrimSpecs}
+use pkg.test_runner_kernel.{
+    stepUnityDispatchPartition, computeUnityDispatchIndex, isUnityPartitionComplete
+}
 use diag.{DiagNote, diagRegisterFile, diagRegisterBuiltinStdlibFile, diagEmitLintSpanHint, diagEmitLintNoSpan, diagGetFile, formatSpanDiag, formatSpanDiagHint, formatSpanDiagNotes, diagSetErrors, diagFormatErrorList}
 use verify.batch_kernel.{canUseParsedModMemCache, isDiskDepBindingFresh}
 use stdlib_bundle.builtinModuleSource
@@ -4364,8 +4367,14 @@ pub def loadUnityDispatchProgramWithPkgs(
         (VisPrivate, UseMulti(["std", "option"], Nil, sp0)),
     ];
     let rootArmsRev: Cell (List MatchArm) = cell Nil;
+    let totalCases = foldl(units, 0, (acc, (_, fnsOpt)) ->
+        acc + match fnsOpt { Some(fns) -> len(fns), None -> 1 }
+    );
+    if (totalCases <= 0) {
+        Err("internal error: empty unity dispatch table")?
+    };
     let uIdx = cell 0;
-    let globalIdx = cell 0;
+    let curOffset = cell 0;
 
     // Reserve root module slot "" first so synthetic root sits at index 0 in `orderKeys`.
     let emptyRootFm = FileModule { modPath: Nil, items: Nil, qualifiedTypes: Nil };
@@ -4394,10 +4403,15 @@ pub def loadUnityDispatchProgramWithPkgs(
                     Some(fns) -> len(fns),
                     None -> 1,
                 };
+                let offNow = @curOffset;
+                if (localCount <= 0 || offNow < 0 || offNow > totalCases || localCount > totalCases - offNow) {
+                    Err("internal error: invalid unity partition for module '" + modKey + "'")?
+                };
+                let (baseOff, nextOff) = stepUnityDispatchPartition(offNow, localCount, totalCases);
+                curOffset <- nextOff;
                 for (li = 0) {
                     if (li < localCount) {
-                        let gIdx = @globalIdx;
-                        globalIdx <- gIdx + 1;
+                        let gIdx = computeUnityDispatchIndex(baseOff, localCount, li, totalCases);
                         let callForm = mkForm(sp0, ExApply(mkForm(sp0, ExVar(runCallee)), [mkForm(sp0, ExLit(LitInt(li)))]));
                         let pat = PatLit(LitInt(gIdx));
                         rootArmsRev <- Cons(MatchArm { pat: pat, guard: None, body: callForm }, @rootArmsRev);
@@ -4407,6 +4421,9 @@ pub def loadUnityDispatchProgramWithPkgs(
             },
             None -> Err("internal error: missing loaded unity module '" + modKey + "'")?,
         }
+    };
+    if (!isUnityPartitionComplete(@curOffset, totalCases)) {
+        Err("internal error: unity dispatch partition did not conserve total case count")?
     };
 
     let mkErrArm = (pat: Pattern, msg: String) -> MatchArm {
@@ -4450,6 +4467,130 @@ pub def loadUnityDispatchProgramWithPkgs(
         None -> (),
     };
     finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
+}
+
+/// Inspect `entryFile` AND its full transitive non-builtin module dependency closure
+/// (resolved using the exact same `PkgSpec`/`resolveDemandImportForPkgEx` graph as normal
+/// compilation, with zero mutation to global loader/diag state) for Unity compilation hazards:
+///   - `hasExportOrCtor`: any reachable non-builtin module defines `@export` or `@ctor` (`extern init`)
+///   - `hasTopLevelGlobal`: any reachable non-builtin module defines a top-level value initializer
+///     (non-function `ItForm`), which runs before `main()`
+///   - `hasValidZeroArgMain`: `entryFile` itself defines exactly one zero-arg `def main(...)`
+/// Uses `parsedMemo` (keyed by canonical path) to parse each shared module at most once.
+/// Fails closed `(true, true, false)` on any read or parse error.
+pub def inspectEntryTransitiveUnityHazards(
+    entryFile: String,
+    rootPkg: PkgSpec,
+    extPkgs: List PkgSpec,
+    libPaths: List String,
+    parsedMemo: Map String (Option FileModule)
+): (Bool, Bool, Bool) = {
+    let effRootPkg = match rootPkg.srcRoots {
+        Nil -> PkgSpec { ..rootPkg, srcRoots: computeRootSrcDirs(entryFile, "") },
+        _ -> rootPkg,
+    };
+    let pkgMap = buildPkgMap(effRootPkg, extPkgs);
+    let cache: Map String LoadedMod = mapNew();
+    let orderKeys: Vec String = vecNew();
+    let pstate = newLoaderProbeSession(false);
+    let parseCached = (fp: String, segs: List String) -> {
+        let memoKey = loaderCanonicalPath(fp) + "|" + strJoin(segs, ".");
+        match mapGet(parsedMemo, memoKey) {
+            Some(resOpt) -> resOpt,
+            None -> {
+                let resOpt = match readFile(fp) {
+                    Err(_) -> None,
+                    Ok(src) -> match parseFileModuleInFile(src, segs, 0) {
+                        Ok(fm) -> Some(fm),
+                        Err(_) -> None,
+                    },
+                };
+                mapInsert(parsedMemo, memoKey, resOpt);
+                resOpt
+            },
+        }
+    };
+    match parseCached(entryFile, Nil) {
+        None -> (true, true, false),
+        Some(entryFm) -> {
+            registerParsedModule(effRootPkg.pkgId, 0, "", Nil, entryFm, cache, orderKeys);
+            let failed = cell false;
+            for (scannedIdx = 0) {
+                if (!@failed && scannedIdx < vecLen(orderKeys)) {
+                    let k = vecGetOr(orderKeys, scannedIdx, "");
+                    match mapGet(cache, k) {
+                        Some(m) -> {
+                            let curPkg = match mapGet(pkgMap, m.pkgOwner) {
+                                Some(p) -> p,
+                                None -> effRootPkg,
+                            };
+                            let (cands, synthCands) = collectImportModPathsFromMod(m, emptyReplLoaderCtx());
+                            let visitCand = (segs: List String, allowCanonPkgId: Bool) -> if (!@failed) {
+                                match resolveDemandImportForPkgEx(pstate, curPkg, m.key, segs, pkgMap, cache, libPaths, allowCanonPkgId) {
+                                    Some(LoadBuiltin(_)) -> (),
+                                    Some(LoadPkgFile(tp, tk, fp)) ->
+                                        if (!mapContains(cache, tk)) {
+                                            let keySegs = if (tk == "") Nil else strSplitChar(tk, '.');
+                                            match parseCached(fp, keySegs) {
+                                                Some(fm) -> registerParsedModule(tp.pkgId, 0, tk, keySegs, fm, cache, orderKeys),
+                                                None -> failed <- true,
+                                            }
+                                        },
+                                    Some(LoadLegacyLib(lk, lsegs, lroot, lfp)) ->
+                                        if (!mapContains(cache, lk)) {
+                                            match parseCached(lfp, lsegs) {
+                                                Some(fm) -> registerParsedModule("", 0, lk, lsegs, fm, cache, orderKeys),
+                                                None -> failed <- true,
+                                            }
+                                        },
+                                    None -> (),
+                                }
+                            };
+                            forEach(cands, segs -> visitCand(segs, false));
+                            forEach(synthCands, segs -> visitCand(segs, true))
+                        },
+                        None -> (),
+                    };
+                    continue(scannedIdx + 1)
+                }
+            };
+            if (@failed) (true, true, false)
+            else {
+                let hasExportOrCtor = cell false;
+                let hasTopGlobal = cell false;
+                let mainCount = cell 0;
+                let validMain = cell false;
+                let nMods = vecLen(orderKeys);
+                for (i = 0) {
+                    if (i < nMods) {
+                        let k = vecGetOr(orderKeys, i, "");
+                        match mapGet(cache, k) {
+                            Some(m) ->
+                                forEach(m.defs, ((_, d)) -> {
+                                    if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
+                                        hasExportOrCtor <- true
+                                    };
+                                    match d.item {
+                                        ItForm(f) -> match f.node {
+                                            ExAbs(ps, _, _, _) ->
+                                                if (k == "" && d.ident == "main") {
+                                                    mainCount <- @mainCount + 1;
+                                                    validMain <- match ps { Nil -> true, _ -> false }
+                                                },
+                                            _ -> hasTopGlobal <- true,
+                                        },
+                                        _ -> (),
+                                    }
+                                }),
+                            None -> (),
+                        };
+                        continue(i + 1)
+                    }
+                };
+                (@hasExportOrCtor, @hasTopGlobal, @mainCount == 1 && @validMain)
+            }
+        },
+    }
 }
 
 /// Load a project from `entryFile` plus any additional discovered modules `(modKey, filePath)`
