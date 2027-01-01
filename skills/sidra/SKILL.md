@@ -7,7 +7,7 @@ description: Write, check, verify, test, format, and build Sidra (.sdr) projects
 
 Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-systems language with open Concepts/Instances, ADTs, exhaustive pattern matching, Perceus RC (`local` regions, zero STW pauses), `Send`-checked concurrency, direct-style algebraic effects (L1/L2/L3), `f"..."` string interpolation, and a decentralized Git/MVS package manager (`sidra.toml` + `sidra.lock`).
 
-It compiles via LLVM 20 (default) or the pure-Sidra native backend (`--backend=native`) to native binaries, Apple app bundles, WebAssembly GC (`wasm-gc`), and zero-dependency ES Module JavaScript (`js`).
+It compiles via LLVM 20 (default) to native binaries, Apple app bundles (`ios`/`ios-sim`/`macos-app`/`ios-app`/`ios-sim-app`), WebAssembly GC (`wasm-gc`), and zero-dependency ES Module JavaScript (`js`). For `--target native` only, `--backend=native` provides pure-Sidra native codegen (macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF).
 
 ## 1. Core Entrypoints (Run These First)
 
@@ -50,8 +50,8 @@ Sidra ships a built-in SMT contract & safety verifier (`sidra verify`, backed by
 Use Sidra's built-in test runners instead of wrapping ordinary tests in ad-hoc `.sh` scripts:
 
 - **`sidra test`** — unit, semantic, and stdlib regression tests written in `.sdr`:
-  - Auto-discovers `tests/spec.sdr`, `tests/main.sdr`, `tests/*.sdr`, or `tests = [...]` in `sidra.toml`, and supports direct `.sdr` file paths.
-  - Inside a test file without `def main()`, zero-argument `def test_*(): Void` functions are discovered and executed automatically.
+  - Auto-discovers `tests/spec.sdr` (taking precedence over sibling `tests/*.sdr` files unless listed in `tests = [...]` in `sidra.toml`), `tests/main.sdr`, else `tests/*.sdr`, and supports direct `.sdr` file paths.
+  - Inside a test file **without `def main()`**, zero-argument `def test_*(): Void` functions are discovered and executed automatically (if a file defines `def main()`, `sidra test` runs only `main()` and skips `test_*` auto-discovery).
   - Pre-warms shared `.sdrbuild`/CGU caches and runs isolated test processes in parallel (`-j N`, `--filter <pat[,pat...]>`, `--timeout <sec>`, `--list`, `--no-run`, `--watch`).
   - `sidra test --doc [--timeout <ms>]` runs fenced `///` doctests (`no_run`, `compile_fail`, `ignore`, `should_panic`, `// expect:`).
 - **`sidra compiletest`** — declarative compiler test runner for `tests/cases/**/*.sdr` (supports `check`, `check-fail`, `run`, `build-fail`, `ir`, `verify-*`, with in-process multi-threaded `.sdri` reuse for `check`/`check-fail`).
@@ -64,8 +64,8 @@ Use Sidra's built-in test runners instead of wrapping ordinary tests in ad-hoc `
 - `sidra eval [--native] '<code>' | '-' [args...]` — fast inline/stdin evaluation via the Core IR interpreter (auto-prints final non-`Void` expression; `--native` forces LLVM).
 - `sidra repl` — interactive stateful Core IR REPL (`:type`, `:info`, `:doc`, `:load`, `:reload`, `:env`, `:reset`, `:help`, `:quit`).
 - `sidra build [file.sdr] [options]`:
-  - **Backends**: `--backend=llvm` (default, `-O0`..`-O3`/`-Os`/`-Oz`, `-g`, ThinLTO, `--cpu=native|v3|v2|portable`) and `--backend=native` (pure-Sidra native codegen: macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF).
-  - **Targets**: `--target native` (default), `--target wasm-gc` (native Wasm GC + `.mjs` + `.d.ts`), `--target js` (ES Module `.mjs` + `.d.ts`), `--target ios|ios-sim|macos-app|ios-app|ios-sim-app`.
+  - **Native backends (`--target native` only)**: `--backend=llvm` (default, `-O0`..`-O3`/`-Os`/`-Oz`, `-g`, ThinLTO, `--cpu=native|v3|v2|portable`) and `--backend=native` (pure-Sidra native codegen: macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF; rejected with non-`native` targets).
+  - **Other targets (default LLVM/dedicated codegen)**: `--target ios|ios-sim|macos-app|ios-app|ios-sim-app` (LLVM-based Apple archives/bundles), `--target wasm-gc` (native Wasm GC + `.mjs` + `.d.ts`), and `--target js` (zero-dependency ES Module `.mjs` + `.d.ts`).
   - **Inspection**: `-e`/`--emit-llvm`, `--emit-bc`, `-c`, `--report-effects[=text|json]`, `--strip`, `--no-cache`.
 
 ## 5. Idiomatic Sidra Cheat Sheet
@@ -80,7 +80,7 @@ Use Sidra's built-in test runners instead of wrapping ordinary tests in ad-hoc `
   - Call directly: `Log.log("ready")` (effect rows follow `/`: `def f(): Int / Log`)
   - Handle inline: `match expr { v -> v, effect Log.log(msg) -> { printLn(msg); resume(()) } }` (L1 tail-resumptive handlers compile with zero handler allocation; explicit `, k` binds `Resume a r e` for `resumeWith(k, v)`).
 - **Dot-syntax UFCS**: `xs.map(f).filter(p).len()`, `"hi".printLn()`, `42.toStr()` (resolves functions and concept methods in lexical scope; always include `()`).
-- **String interpolation**: `f"count={n}"` uses `ToStr` (natural text; `String` unquoted). Reserve `std.show.show(x)` for debug output.
+- **String interpolation**: `f"count={n}"` requires `std.fmt.Display` (natural text; `String` unquoted). Use explicit `toStr(x)` for `ToStr`, and reserve `std.show.show(x)` for debug output.
 - **Pattern matching & ADTs**: Use `->` (not `=>`), exhaustively cover every variant, use trailing deriving (`data User { name: String } : Eq`), and do not add `Mk` prefixes to ADT constructors.
 - **Explicit imports**: Always declare `use mod.sub` or `use mod.sub.sym` (no `open`, no `mod.sdr` boilerplate).
 - **Nullable pointers**: `Ptr` is strictly non-null; represent nullable C pointers as `Option Ptr` (`None` = `NULL`).
