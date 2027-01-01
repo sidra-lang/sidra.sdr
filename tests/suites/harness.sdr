@@ -1,32 +1,36 @@
 /// Shared pure-Sidra integration test harness (`tests/suites/harness.sdr`).
 ///
 /// Provides cross-platform (macOS/Linux/Windows) helpers for migrated suites:
-///   - Isolated temporary directories with `defer removeDirAll` cleanup;
-///   - Split (`stdout`/`stderr`) and genuine kernel `2>&1` merged command execution;
-///   - Non-panicking tool discovery (`node`, `z3`, `lean`, `opt`, `llvm-as`, `clang`);
+///   - Isolated temporary directories cleaned via L2 `effect TestFail` (even on assertion failure);
+///   - Split (`stdout`/`stderr`) and genuine kernel `2>&1` merged command execution (preserving argv boundaries);
+///   - Non-panicking executable discovery (`node`, `z3`, `opt`, `llvm-as`, `clang`) and repo-local `sidra-check`;
 ///   - Fail-closed LLVM IR verification (`opt -passes=verify` -> `llvm-as` -> self-probed `clang`);
-///   - Function-scoped IR slicing via shared `compiletest.ir_blocks.extractLlvmFnBlocks`;
-///   - Exact/LF output comparisons that never swallow leading whitespace;
-///   - `--cache-stats` key lookup and LSP JSON-RPC `Content-Length` framing.
+///   - Exact function-scoped IR slicing via shared `compiletest.ir_blocks.extractLlvmFnBlocks`;
+///   - Exact `cmp_out` (LF-preserving) and command-output comparisons;
+///   - `--cache-stats` key lookup, `resolveLockedPkgSrc`, and LSP JSON-RPC `Content-Length` framing.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesPushByte, bytesPushSlice, bytesSliceToString, bytesToString}
-use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strIndexOfByte, strSplitChar, strTrim, parseInt, strJoin}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt, strJoin}
 use std.list.{listRev, listAppend}
-use std.control.{forEach, len}
 use std.path.{pathJoin, isWinHost}
 use sys.env.{getEnv, hostOs, hostArch}
 use sys.time.{monotonicNanos}
 use sys.fs.{fileExists, isDir, readDir, mkdirAll, writeFile, readFile, removeFile, removeDirAll}
 use sys.proc.{
   Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, ExitStatus, Exited, Signaled,
-  Pipe, run as procRun, spawn as procSpawn, childStdin, childStdout, childStderr, childWait,
-  pipeWrite, pipeReadAll, pipeReadBytes, pipeClose,
+  Pipe, run as procRun, pipeReadBytes,
 }
 use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
 use compiletest.kernel.{stripTrailingLf}
 use host_path.{absPath}
+
+extern "sdr_sys_is_executable" def c_raw_is_executable(path: String): Int32
+
+pub effect TestFail {
+  def fail(msg: String): Never,
+}
 
 pub data CmdOut {
   rc: Int,
@@ -50,8 +54,14 @@ data IrVerifier {
 def gTmpSeq: Cell Int = cell 0
 def gIrVerifier: Cell IrVerifier = cell IvUnprobed
 
+pub def failTest(msg: String): a / TestFail = TestFail.fail(msg)
+
 def absIfPath(p: String): String =
   if (strContains(p, "/") || strContains(p, "\\")) absPath(p) else p
+
+pub def isExecutableFile(path: String): Bool =
+  if (!fileExists(path) || isDir(path)) false
+  else i32ToInt(c_raw_is_executable(path)) != 0
 
 pub def resolveSidraBin(): String = absIfPath(match getEnv("SIDRA_BIN") {
   Some(p) if (strLen(p) > 0) -> p,
@@ -110,6 +120,11 @@ pub def skipVerify(): Bool = match getEnv("SIDRA_SKIP_VERIFY") {
   _ -> false,
 }
 
+pub def isPlatformSubset(): Bool = match getEnv("SIDRA_TEST_SUBSET") {
+  Some("platform") -> true,
+  _ -> false,
+}
+
 pub def splitWs(s: String): List String = {
   let n = strLen(s);
   let outRev: Cell (List String) = cell Nil;
@@ -156,41 +171,57 @@ pub def makeTempDir(tag: String): String = {
       if (attempt >= 32) panic("makeTempDir: exhausted unique attempts for " + tag)
       else continue(attempt + 1)
     } else match mkdirAll(dir) {
-      Ok(()) -> dir,
+      Ok(()) -> absPath(dir),
       Err(e) -> panic("mkdirAll failed for " + dir + ": " + e),
     }
   }
 }
 
-pub def withTempDir(tag: String, body: String -> a): a = {
+/// Run `body(dir)` inside an isolated temp directory, guaranteeing `removeDirAll(dir)`
+/// runs on both normal completion and `TestFail` assertion/command failures.
+pub def withTempDirResult(tag: String, body: String -> a / TestFail): Result a String = {
   let dir = makeTempDir(tag);
-  defer {
-    let _ = removeDirAll(dir);
-    ()
+  let res: Result a String = match body(dir) {
+    v -> Ok(v),
+    effect TestFail.fail(msg) -> Err(msg),
   };
-  body(dir)
+  match removeDirAll(dir) {
+    Ok(()) -> res,
+    Err(ce) -> match res {
+      Ok(_) -> Err("cleanup failed for " + dir + ": " + ce),
+      Err(msg) -> Err(msg + " (cleanup failed for " + dir + ": " + ce + ")"),
+    },
+  }
 }
 
-pub def writeFileOrFail(path: String, content: String): Void = match writeFile(path, content) {
-  Ok(()) -> (),
-  Err(e) -> panic("writeFile failed for " + path + ": " + e),
-}
+pub def withTempDir(tag: String, body: String -> a / TestFail): a =
+  match withTempDirResult(tag, body) {
+    Ok(v) -> v,
+    Err(msg) -> panic(msg),
+  }
 
-pub def readFileOrFail(path: String): String = match readFile(path) {
-  Ok(s) -> s,
-  Err(e) -> panic("readFile failed for " + path + ": " + e),
-}
+pub def writeFileOrFail(path: String, content: String): Void / TestFail =
+  match writeFile(path, content) {
+    Ok(()) -> (),
+    Err(e) -> failTest("writeFile failed for " + path + ": " + e),
+  }
+
+pub def readFileOrFail(path: String): String / TestFail =
+  match readFile(path) {
+    Ok(s) -> s,
+    Err(e) -> failTest("readFile failed for " + path + ": " + e),
+  }
 
 def candidatePathsForDir(dir: String, name: String): List String = {
   let base = pathJoin(dir, name);
-  if (isWinHost() && !strEndsWith(name, ".exe") && !strEndsWith(name, ".cmd") && !strEndsWith(name, ".bat"))
-    [base, base + ".exe", base + ".cmd", base + ".bat"]
+  if (isWinHost() && !strEndsWith(name, ".exe") && !strEndsWith(name, ".cmd") && !strEndsWith(name, ".bat") && !strEndsWith(name, ".com"))
+    [base, base + ".exe", base + ".cmd", base + ".bat", base + ".com"]
   else [base]
 }
 
-def firstExistingFile(paths: List String): Option String = match paths {
+def firstExecutableFile(paths: List String): Option String = match paths {
   Nil -> None,
-  Cons(p, rest) -> if (fileExists(p) && !isDir(p)) Some(p) else firstExistingFile(rest),
+  Cons(p, rest) -> if (isExecutableFile(p)) Some(p) else firstExecutableFile(rest),
 }
 
 def findInPathEnv(name: String): Option String = match getEnv("PATH") {
@@ -203,7 +234,7 @@ def findInPathEnv(name: String): Option String = match getEnv("PATH") {
       if (match @found { None -> true, Some(_) -> false }) {
         let trimmed = strTrim(d);
         if (strLen(trimmed) > 0) {
-          match firstExistingFile(candidatePathsForDir(trimmed, name)) {
+          match firstExecutableFile(candidatePathsForDir(trimmed, name)) {
             Some(p) -> found <- Some(p),
             None -> (),
           }
@@ -231,21 +262,27 @@ def knownToolFallbacks(name: String): List String = match name {
     "/usr/lib/llvm-20/bin/llvm-as",
     "C:/Program Files/LLVM/bin/llvm-as.exe",
   ],
-  "sidra-check" -> [
-    "formal/.lake/build/bin/sidra-check",
-    "formal/.lake/build/bin/sidra-check.exe",
-  ],
   _ -> Nil,
 }
 
-/// Non-panicking tool locator across `PATH` and standard LLVM/formal locations.
+/// Locate the repo-local Lean 4 `sidra-check` executable ONLY (never consults `PATH`).
+pub def findRepoSidraCheck(): Option String = {
+  let cands = if (isWinHost()) ["formal/.lake/build/bin/sidra-check.exe", "formal/.lake/build/bin/sidra-check"]
+    else ["formal/.lake/build/bin/sidra-check"];
+  match firstExecutableFile(cands) {
+    Some(p) -> Some(absPath(p)),
+    None -> None,
+  }
+}
+
+/// Non-panicking executable locator across `PATH` and standard LLVM install locations.
 pub def findTool(name: String): Option String = {
   let hasSlash = strContains(name, "/") || strContains(name, "\\");
   if (hasSlash) {
-    if (fileExists(name) && !isDir(name)) Some(absPath(name)) else None
+    if (isExecutableFile(name)) Some(absPath(name)) else None
   } else match findInPathEnv(name) {
-    Some(p) -> Some(p),
-    None -> match firstExistingFile(knownToolFallbacks(name)) {
+    Some(p) -> Some(absIfPath(p)),
+    None -> match firstExecutableFile(knownToolFallbacks(name)) {
       Some(p) -> Some(absIfPath(p)),
       None -> {
         let alts = match name {
@@ -257,7 +294,7 @@ pub def findTool(name: String): Option String = {
         for alt in alts {
           if (match @found { None -> true, Some(_) -> false }) {
             match findInPathEnv(alt) {
-              Some(p) -> found <- Some(p),
+              Some(p) -> found <- Some(absIfPath(p)),
               None -> (),
             }
           }
@@ -305,70 +342,79 @@ pub def runCmd(
   args: List String,
   cwdOpt: Option String,
   envMode: EnvMode
-): CmdOut = match tryRunCmd(prog, args, cwdOpt, envMode) {
+): CmdOut / TestFail = match tryRunCmd(prog, args, cwdOpt, envMode) {
   Ok(res) -> res,
-  Err(e) -> panic("failed to run " + prog + ": " + e),
+  Err(e) -> failTest("failed to run " + prog + ": " + e),
 }
 
-pub def runCmdStdin(
+/// Run command, assert `rc == 0`, and return captured `stdout`.
+pub def runOkStdout(
+  label: String,
   prog: String,
   args: List String,
   cwdOpt: Option String,
-  envMode: EnvMode,
-  payload: String
-): CmdOut = {
-  let cmd = Command {
-    program: prog,
-    args: args,
-    cwd: cwdOpt,
-    env: envMode,
-    stdin: Piped,
-    stdout: Piped,
-    stderr: Piped,
-    ownGroup: false,
-  };
-  match procSpawn(cmd) {
-    Err(e) -> panic("failed to spawn " + prog + ": " + e),
-    Ok(ch) -> {
-      match childStdin(ch) {
-        Some(pin) -> {
-          let _ = pipeWrite(pin, payload);
-          pipeClose(pin)
-        },
-        None -> (),
+  envMode: EnvMode
+): String / TestFail = {
+  let r = runCmd(prog, args, cwdOpt, envMode);
+  if (r.rc != 0) failTest(f"FAIL [{label}]: expected exit 0 from {prog}, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}");
+  r.stdout
+}
+
+def winHasCmdSep(s: String): Bool = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i >= n) false
+    else {
+      let b = strByteAt(s, i);
+      if (b == 32 || b == 9 || b == 10 || b == 11) true else continue(i + 1)
+    }
+  }
+}
+
+/// Validate that `arg` survives `sdr_wbuf_append_arg` + `cmd.exe /d /c call ... 2>&1` verbatim.
+/// Note: `sdr_os_proc.c` applies `CommandLineToArgvW` quoting to every argv element, so embedded `"`
+/// would become `\"` (which `cmd.exe` does not unescape), `%` would be expanded by `call`, `\r`/`\n`
+/// would split the command line, and unquoted cmd metacharacters without spaces would be interpreted.
+pub def winCheckCmdCallArg(arg: String): Result Void String = {
+  let n = strLen(arg);
+  let quoted = winHasCmdSep(arg);
+  for (i = 0) {
+    if (i >= n) Ok(())
+    else {
+      let b = strByteAt(arg, i);
+      if (b == 34 || b == 37 || b == 10 || b == 13) Err("unsupported character for cmd.exe fallback without sh: " + arg)
+      else if (!quoted && (b == 38 || b == 124 || b == 60 || b == 62 || b == 94 || b == 40 || b == 41))
+        Err("unquoted cmd.exe metacharacter without sh: " + arg)
+      else continue(i + 1)
+    }
+  }
+}
+
+/// Build argv for `cmd.exe /d /c call <prog> <args...> 2>&1` without double-quoting `prog`/`args`:
+/// `call` prevents `/c` from stripping outer quotes around quoted paths with spaces, while
+/// `2>&1` stays unquoted so `cmd.exe` merges stdout+stderr onto a single OS handle.
+pub def winBuildCmdCallArgs(prog: String, args: List String): Result (List String) String = {
+  match winCheckCmdCallArg(prog) {
+    Err(e) -> Err(e),
+    Ok(()) -> {
+      let errOpt: Cell (Option String) = cell None;
+      for a in args {
+        if (match @errOpt { None -> true, Some(_) -> false }) {
+          match winCheckCmdCallArg(a) {
+            Ok(()) -> (),
+            Err(e) -> errOpt <- Some(e),
+          }
+        }
       };
-      let outStr = match childStdout(ch) {
-        Some(pout) -> match pipeReadAll(pout) { Ok(s) -> s, Err(_) -> "" },
-        None -> "",
-      };
-      let errStr = match childStderr(ch) {
-        Some(perr) -> match pipeReadAll(perr) { Ok(s) -> s, Err(_) -> "" },
-        None -> "",
-      };
-      let rc = match childWait(ch) { Ok(st) -> exitCodeOf(st), Err(_) -> -1 };
-      CmdOut { rc: rc, stdout: outStr, stderr: errStr }
+      match @errOpt {
+        Some(e) -> Err(e),
+        None -> Ok(listAppend(["/d", "/c", "call", prog], listAppend(args, ["2>&1"]))),
+      }
     },
   }
 }
 
-def quoteCmdArg(s: String): String =
-  if (strContains(s, " ") || strContains(s, "\t") || strContains(s, "\"")) {
-    let b = bytesNew();
-    bytesPushByte(b, 34);
-    let n = strLen(s);
-    for (i = 0) {
-      if (i < n) {
-        let ch = strByteAt(s, i);
-        if (ch == 34) { bytesPushByte(b, 92); bytesPushByte(b, 34) }
-        else bytesPushByte(b, ch);
-        continue(i + 1)
-      }
-    };
-    bytesPushByte(b, 34);
-    bytesToString(b)
-  } else s
-
-/// Run command with true OS-level `2>&1` merged stdout+stderr stream order.
+/// Run command with true OS-level `2>&1` merged stdout+stderr stream order and intact argv boundaries.
 pub def tryRunCmdMerged(
   prog: String,
   args: List String,
@@ -384,12 +430,12 @@ pub def tryRunCmdMerged(
         Err(e) -> Err(e),
       }
     },
-    None -> {
-      let quoted = strJoin(Cons(quoteCmdArg(prog), args), " ");
-      match tryRunCmd("cmd.exe", ["/d", "/s", "/c", quoted + " 2>&1"], cwdOpt, envMode) {
+    None -> match winBuildCmdCallArgs(prog, args) {
+      Err(e) -> Err(e),
+      Ok(cmdArgs) -> match tryRunCmd("cmd.exe", cmdArgs, cwdOpt, envMode) {
         Ok(res) -> Ok(MergedOut { rc: res.rc, output: res.stdout + res.stderr }),
         Err(e) -> Err(e),
-      }
+      },
     },
   }
 }
@@ -399,16 +445,16 @@ pub def runCmdMerged(
   args: List String,
   cwdOpt: Option String,
   envMode: EnvMode
-): MergedOut = match tryRunCmdMerged(prog, args, cwdOpt, envMode) {
+): MergedOut / TestFail = match tryRunCmdMerged(prog, args, cwdOpt, envMode) {
   Ok(res) -> res,
-  Err(e) -> panic("failed to run merged " + prog + ": " + e),
+  Err(e) -> failTest("failed to run merged " + prog + ": " + e),
 }
 
 def probeIrVerifier(): IrVerifier = {
   let forceClang = match getEnv("SIDRA_VERIFY_IR_FORCE_CLANG") { Some("1") -> true, _ -> false };
   let optCand = if (forceClang) None
     else match getEnv("OPT_BIN") {
-      Some(p) if (strLen(p) > 0) -> if (fileExists(p)) Some(p) else findTool(p),
+      Some(p) if (strLen(p) > 0) -> if (isExecutableFile(p)) Some(absIfPath(p)) else findTool(p),
       _ -> findTool("opt"),
     };
   match optCand {
@@ -416,7 +462,7 @@ def probeIrVerifier(): IrVerifier = {
     None -> {
       let asCand = if (forceClang) None
         else match getEnv("LLVM_AS_BIN") {
-          Some(p) if (strLen(p) > 0) -> if (fileExists(p)) Some(p) else findTool(p),
+          Some(p) if (strLen(p) > 0) -> if (isExecutableFile(p)) Some(absIfPath(p)) else findTool(p),
           _ -> findTool("llvm-as"),
         };
       match asCand {
@@ -478,36 +524,42 @@ pub def verifyLlvmIr(llPath: String): Result Void String = {
       v -> v,
     };
     match ver {
-      IvOpt(optBin) -> {
-        let r = runCmd(optBin, ["-passes=verify", "-disable-output", llPath], None, InheritEnv);
-        if (r.rc == 0) Ok(()) else Err("opt verify failed on " + llPath + ":\n" + r.stdout + r.stderr)
+      IvOpt(optBin) -> match tryRunCmd(optBin, ["-passes=verify", "-disable-output", llPath], None, InheritEnv) {
+        Err(e) -> Err("opt spawn failed: " + e),
+        Ok(r) -> if (r.rc == 0) Ok(()) else Err("opt verify failed on " + llPath + ":\n" + r.stdout + r.stderr),
       },
       IvLlvmAs(asBin) -> {
         let nullOut = if (isWinHost()) "NUL" else "/dev/null";
-        let r = runCmd(asBin, ["-o", nullOut, llPath], None, InheritEnv);
-        if (r.rc == 0) Ok(()) else Err("llvm-as verify failed on " + llPath + ":\n" + r.stdout + r.stderr)
+        match tryRunCmd(asBin, ["-o", nullOut, llPath], None, InheritEnv) {
+          Err(e) -> Err("llvm-as spawn failed: " + e),
+          Ok(r) -> if (r.rc == 0) Ok(()) else Err("llvm-as verify failed on " + llPath + ":\n" + r.stdout + r.stderr),
+        }
       },
-      IvClang(cc, flags) -> withTempDir("verify_ir_obj", tmp -> {
+      IvClang(cc, flags) -> match withTempDirResult("verify_ir_obj", tmp -> {
         let obj = pathJoin(tmp, "out.o");
         let args = listAppend(
           hostCcTargetFlags(),
           listAppend(["-x", "ir", "-c", "-O0"], listAppend(flags, ["-Wno-override-module", "-o", obj, llPath]))
         );
         let r = runCmd(cc, args, None, InheritEnv);
-        if (r.rc == 0) Ok(()) else Err("clang IR verify failed on " + llPath + ":\n" + r.stdout + r.stderr)
-      }),
+        if (r.rc != 0) failTest("clang IR verify failed on " + llPath + ":\n" + r.stdout + r.stderr)
+      }) {
+        Ok(()) -> Ok(()),
+        Err(e) -> Err(e),
+      },
       IvUnavailable(msg) -> Err(msg),
       IvUnprobed -> Err("internal error: IR verifier was not probed"),
     }
   }
 }
 
-pub def verifyLlvmIrOrFail(llPath: String): Void = match verifyLlvmIr(llPath) {
-  Ok(()) -> (),
-  Err(e) -> panic("verifyLlvmIrOrFail: " + e),
-}
+pub def verifyLlvmIrOrFail(llPath: String): Void / TestFail =
+  match verifyLlvmIr(llPath) {
+    Ok(()) -> (),
+    Err(e) -> failTest("verifyLlvmIrOrFail: " + e),
+  }
 
-pub def linkLlvmIr(optFlags: List String, llPath: String, outExe: String): Void = {
+pub def linkLlvmIr(optFlags: List String, llPath: String, outExe: String): Void / TestFail = {
   let cc = resolveCc();
   let rt = resolveSidraRuntime();
   let args = listAppend(
@@ -521,7 +573,7 @@ pub def linkLlvmIr(optFlags: List String, llPath: String, outExe: String): Void 
     )
   );
   let r = runCmd(cc, args, None, InheritEnv);
-  if (r.rc != 0) panic("linkLlvmIr failed:\n" + r.stdout + r.stderr)
+  if (r.rc != 0) failTest("linkLlvmIr failed:\n" + r.stdout + r.stderr)
 }
 
 /// Find the first LLVM IR `define ... { ... }` block whose symbol matches `needle`.
@@ -548,9 +600,47 @@ pub def findLlvmFnExact(irText: String, exactSym: String): Option String = {
   @found
 }
 
-pub def requireLlvmFn(irText: String, needle: String): String = match findLlvmFn(irText, needle) {
-  Some(b) -> b,
-  None -> panic("LLVM IR missing function matching '" + needle + "'"),
+/// Match an LLVM IR function strictly by exact symbol or canonical `__sdr_fn_[$root.]` prefix.
+pub def findLlvmFnNamed(irText: String, exactName: String): Option String = {
+  let blocks = extractLlvmFnBlocks(irText);
+  let c1 = "__sdr_fn_" + exactName;
+  let c2 = "__sdr_fn_$root." + exactName;
+  let c3 = "$root." + exactName;
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in blocks {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (sym == exactName || sym == c1 || sym == c2 || sym == c3) found <- Some(body)
+    }
+  };
+  @found
+}
+
+pub def requireLlvmFn(irText: String, needle: String): String / TestFail =
+  match findLlvmFn(irText, needle) {
+    Some(b) -> b,
+    None -> failTest("LLVM IR missing function matching '" + needle + "'"),
+  }
+
+pub def requireLlvmFnExact(irText: String, exactSym: String): String / TestFail =
+  match findLlvmFnExact(irText, exactSym) {
+    Some(b) -> b,
+    None -> failTest("LLVM IR missing exact function '@" + exactSym + "'"),
+  }
+
+pub def requireLlvmFnNamed(irText: String, exactName: String): String / TestFail =
+  match findLlvmFnNamed(irText, exactName) {
+    Some(b) -> b,
+    None -> failTest("LLVM IR missing function named '" + exactName + "'"),
+  }
+
+pub def fnHeaderLine(fnBlock: String): String = {
+  let nl = findSubstr(fnBlock, "\n");
+  if (nl >= 0) strSlice(fnBlock, 0, nl) else fnBlock
+}
+
+pub def fnBodyAfterHeader(fnBlock: String): String = {
+  let nl = findSubstr(fnBlock, "\n");
+  if (nl >= 0) strSlice(fnBlock, nl + 1, strLen(fnBlock)) else ""
 }
 
 pub def countSubstr(hay: String, needle: String): Int = {
@@ -564,12 +654,13 @@ pub def countSubstr(hay: String, needle: String): Int = {
   }
 }
 
-/// Count LLVM IR `call` / `invoke` lines invoking exact symbol `@sym(` or `@"sym"(`.
-pub def countIrCallsExact(fnBody: String, sym: String): Int = {
+/// Count LLVM IR `call` / `invoke` lines (after header) invoking exact symbol `@sym(` or `@"sym"(`.
+pub def countIrCallsExact(fnBlock: String, sym: String): Int = {
+  let body = fnBodyAfterHeader(fnBlock);
   let plain = "@" + sym + "(";
   let quoted = "@\"" + sym + "\"(";
   let c = cell 0;
-  for rawLine in strSplitChar(stripCrBytes(fnBody), '\n') {
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
     let line = strTrim(rawLine);
     if (!strStartsWith(line, ";") && (strContains(line, "call ") || strContains(line, "invoke "))) {
       if (strContains(line, plain) || strContains(line, quoted)) c <- @c + 1
@@ -578,16 +669,40 @@ pub def countIrCallsExact(fnBody: String, sym: String): Int = {
   @c
 }
 
-/// Count LLVM IR `call` / `invoke` lines matching `calleeNeedle` (e.g. `"pureConfigDecode"`).
-pub def countIrCallsContaining(fnBody: String, calleeNeedle: String): Int = {
+/// Count LLVM IR `call` / `invoke` lines (after header) matching `calleeNeedle`.
+pub def countIrCallsContaining(fnBlock: String, calleeNeedle: String): Int = {
+  let body = fnBodyAfterHeader(fnBlock);
   let c = cell 0;
-  for rawLine in strSplitChar(stripCrBytes(fnBody), '\n') {
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
     let line = strTrim(rawLine);
     if (!strStartsWith(line, ";") && (strContains(line, "call ") || strContains(line, "invoke "))) {
       if (strContains(line, calleeNeedle)) c <- @c + 1
     }
   };
   @c
+}
+
+/// Return byte offset of the first `call`/`invoke` line after header containing `calleeNeedle` (`-1` if absent).
+pub def findIrCallPos(fnBlock: String, calleeNeedle: String): Int = {
+  let nl = findSubstr(fnBlock, "\n");
+  let startOff = if (nl >= 0) nl + 1 else strLen(fnBlock);
+  let n = strLen(fnBlock);
+  let lineStart = cell startOff;
+  let found = cell -1;
+  for (pos = startOff) {
+    if (pos <= n && @found < 0) {
+      if (pos == n || strByteAt(fnBlock, pos) == 10) {
+        let ls = @lineStart;
+        let line = strTrim(strSlice(fnBlock, ls, pos));
+        if (!strStartsWith(line, ";") && (strContains(line, "call ") || strContains(line, "invoke "))) {
+          if (strContains(line, calleeNeedle)) found <- ls
+        };
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  @found
 }
 
 /// Find the 0-based byte offset of `needle` inside `hay` (`-1` if absent).
@@ -605,29 +720,64 @@ pub def findSubstr(hay: String, needle: String): Int = {
 
 pub def stripCr(s: String): String = stripCrBytes(s)
 
-/// Normalize CRLF to LF and strip trailing LF bytes only (preserves leading spaces and internal blank lines).
-pub def stripTrailingEol(s: String): String = stripTrailingLf(stripCrBytes(s))
-
-pub def assertEqExact(label: String, expected: String, actual: String): Void =
-  if (expected != actual) panic(f"FAIL [{label}]: expected '{expected}', got '{actual}'")
-
-pub def assertEqLf(label: String, expected: String, actual: String): Void = {
-  let exp = stripTrailingEol(expected);
-  let act = stripTrailingEol(actual);
-  if (exp != act) panic(f"FAIL [{label}]: expected '{exp}', got '{act}'")
+/// Normalize only CRLF (`\r\n`) to LF (`\n`), preserving bare inline CR (`\r`) bytes verbatim.
+pub def stripCrLfOnly(s: String): String = {
+  let n = strLen(s);
+  let hasCrLf = for (i = 0) {
+    if (i + 1 < n) {
+      if (strByteAt(s, i) == 13 && strByteAt(s, i + 1) == 10) true else continue(i + 1)
+    } else false
+  };
+  if (!hasCrLf) s
+  else {
+    let b = bytesNew();
+    for (i = 0) {
+      if (i < n) {
+        let ch = strByteAt(s, i);
+        if (ch == 13 && i + 1 < n && strByteAt(s, i + 1) == 10) {
+          continue(i + 1)
+        } else {
+          bytesPushByte(b, ch);
+          continue(i + 1)
+        }
+      }
+    };
+    bytesToString(b)
+  }
 }
 
-pub def assertEqInt(label: String, expected: Int, actual: Int): Void =
-  if (expected != actual) panic(f"FAIL [{label}]: expected {expected}, got {actual}")
+/// Normalize CRLF to LF and strip trailing LF bytes only (preserves leading spaces and inline CR).
+pub def stripTrailingEol(s: String): String = stripTrailingLf(stripCrLfOnly(s))
 
-pub def assertTrue(label: String, cond: Bool, detail: String): Void =
-  if (!cond) panic(f"FAIL [{label}]: {detail}")
+pub def assertEqExact(label: String, expected: String, actual: String): Void / TestFail =
+  if (expected != actual) failTest(f"FAIL [{label}]: expected '{expected}', got '{actual}'")
 
-pub def assertContains(label: String, hay: String, needle: String): Void =
-  if (!strContains(hay, needle)) panic(f"FAIL [{label}]: missing '{needle}' in:\n{hay}")
+/// File-comparison helper matching `tr -d '\r' < actual | diff -u expected -`:
+/// preserves trailing LF strictly and only strips CR bytes from `actual`.
+pub def assertEqCmpOut(label: String, expected: String, actual: String): Void / TestFail = {
+  let act = stripCrBytes(actual);
+  if (expected != act) failTest(f"FAIL [{label}]: expected '{expected}', got '{act}'")
+}
 
-pub def assertNotContains(label: String, hay: String, needle: String): Void =
-  if (strContains(hay, needle)) panic(f"FAIL [{label}]: unexpected '{needle}' in:\n{hay}")
+/// Command-substitution comparison helper: normalizes CRLF to LF (preserving inline CR)
+/// and strips trailing LF bytes only (preserves leading spaces and internal blank lines).
+pub def assertEqLf(label: String, expected: String, actual: String): Void / TestFail = {
+  let exp = stripTrailingEol(expected);
+  let act = stripTrailingEol(actual);
+  if (exp != act) failTest(f"FAIL [{label}]: expected '{exp}', got '{act}'")
+}
+
+pub def assertEqInt(label: String, expected: Int, actual: Int): Void / TestFail =
+  if (expected != actual) failTest(f"FAIL [{label}]: expected {expected}, got {actual}")
+
+pub def assertTrue(label: String, cond: Bool, detail: String): Void / TestFail =
+  if (!cond) failTest(f"FAIL [{label}]: {detail}")
+
+pub def assertContains(label: String, hay: String, needle: String): Void / TestFail =
+  if (!strContains(hay, needle)) failTest(f"FAIL [{label}]: missing '{needle}' in:\n{hay}")
+
+pub def assertNotContains(label: String, hay: String, needle: String): Void / TestFail =
+  if (strContains(hay, needle)) failTest(f"FAIL [{label}]: unexpected '{needle}' in:\n{hay}")
 
 /// Parse `key=val` from `SIDRA_CACHE_STATS=1` / `--cache-stats` output.
 pub def parseCacheStatVal(output: String, key: String): Option String = {
@@ -652,16 +802,19 @@ pub def parseCacheStatInt(output: String, key: String): Option Int = match parse
 /// Resolve a locked package's `src` directory via `<PKG>_PKG_SRC` / `<PKG>_SRC` or `sidra.lock`.
 pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
   let byPkg = match getEnv(envPrefix + "_PKG_SRC") {
-    Some(d) if (strLen(d) > 0 && isDir(d)) -> Some(d),
+    Some(d) if (strLen(d) > 0 && isDir(d)) -> Some(absPath(d)),
     _ -> match getEnv(envPrefix + "_SRC") {
-      Some(d) if (strLen(d) > 0 && isDir(d)) -> Some(d),
+      Some(d) if (strLen(d) > 0 && isDir(d)) -> Some(absPath(d)),
       _ -> None,
     },
   };
   match byPkg {
     Some(d) -> d,
     None -> {
-      let lockText = readFileOrFail("sidra.lock");
+      let lockText = match readFile("sidra.lock") {
+        Ok(s) -> s,
+        Err(e) -> panic("resolveLockedPkgSrc: failed to read sidra.lock: " + e),
+      };
       let curName = cell "";
       let hash12 = cell "";
       for rawLine in strSplitChar(stripCrBytes(lockText), '\n') {
@@ -690,7 +843,7 @@ pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
           if (match @found { None -> true, Some(_) -> false }) {
             if (strStartsWith(name, prefix) && strContains(name, @hash12)) {
               let cand = pathJoin(pathJoin(cacheRoot, name), "src");
-              if (isDir(cand)) found <- Some(cand)
+              if (isDir(cand)) found <- Some(absPath(cand))
             }
           }
         },
@@ -786,11 +939,26 @@ def test_harness_smoke(): Void = {
     writeFileOrFail(p, "  lead\nline2\r\n");
     let got = readFileOrFail(p);
     assertEqLf("preserve_leading_ws", "  lead\nline2", got);
-    assertEqExact("exact_trailing", "  lead\nline2\n", stripCr(got));
+    assertEqCmpOut("cmp_out_keeps_lf", "  lead\nline2\n", got);
+    assertEqExact("inline_cr_preserved", "a\rb", stripTrailingEol("a\rb\r\n"));
     assertEqInt("count_substr", 3, countSubstr("ababa", "aba") + countSubstr("aabbab", "ab"));
     assertTrue("has_tool_non_panic", !hasTool("__sidra_definitely_missing_tool_xyz__"), "missing tool returned true");
+    if (!isWinHost()) {
+      let fakeBinDir = pathJoin(dir, "fakebin");
+      let _ = mkdirAll(fakeBinDir);
+      let fakeTool = pathJoin(fakeBinDir, "__sidra_nonexec_tool__");
+      writeFileOrFail(fakeTool, "#!/bin/sh\necho hi\n");
+      assertTrue("nonexec_rejected", !isExecutableFile(fakeTool), "non-executable file treated as executable")
+    };
     assertEqInt("cache_stat_int", 3, match parseCacheStatInt("check=sdri_hit dirty_mods=3", "dirty_mods") { Some(v) -> v, None -> -1 });
     assertEqExact("lsp_frame", "Content-Length: 2\r\n\r\n{}", lspEncodeFrame("{}"));
+    match winBuildCmdCallArgs("C:\\Program Files (x86)\\my tool.exe", ["-o", "C:\\tmp\\a b\\x.ll", "a & b"]) {
+      Ok(xs) -> assertEqExact("win_cmd_call_args", "/d|/c|call|C:\\Program Files (x86)\\my tool.exe|-o|C:\\tmp\\a b\\x.ll|a & b|2>&1", strJoin(xs, "|")),
+      Err(e) -> failTest("winBuildCmdCallArgs rejected valid space/paren args: " + e),
+    };
+    assertTrue("win_cmd_reject_quote", match winCheckCmdCallArg("a\"b") { Ok(()) -> false, Err(_) -> true }, "accepted embedded quote");
+    assertTrue("win_cmd_reject_pct", match winCheckCmdCallArg("%PATH%") { Ok(()) -> false, Err(_) -> true }, "accepted percent");
+    assertTrue("win_cmd_reject_unquoted_amp", match winCheckCmdCallArg("a&b") { Ok(()) -> false, Err(_) -> true }, "accepted unquoted &");
     if (!isWinHost()) {
       let m = runCmdMerged("/bin/sh", ["-c", "printf 'A\\n'; printf 'B\\n' >&2; printf 'C\\n'"], None, InheritEnv);
       assertEqInt("merged_rc", 0, m.rc);
@@ -803,8 +971,19 @@ def test_harness_smoke(): Void = {
     writeFileOrFail(badIrPath, "define i32 @bad_dom(i1 %flag) {\nentry:\n  br i1 %flag, label %a, label %b\na:\n  %v = add i32 1, 2\n  br label %b\nb:\n  ret i32 %v\n}\n");
     assertTrue("verify_rejects_bad_dom", match verifyLlvmIr(badIrPath) { Ok(()) -> false, Err(_) -> true }, "verifier accepted dominance violation");
     let ir = "define i64 @foo(i64 %x) {\n  ret i64 %x\n}\n";
-    assertContains("find_fn", requireLlvmFn(ir, "foo"), "ret i64 %x");
+    assertContains("find_fn", requireLlvmFnNamed(ir, "foo"), "ret i64 %x");
     assertTrue("abs_sidra_bin", !strStartsWith(resolveSidraBin(), "./"), "resolveSidraBin returned relative path: " + resolveSidraBin())
   });
-  assertTrue("temp_cleaned", !isDir(@saved), "withTempDir did not remove " + @saved)
+  if (isDir(@saved)) panic("withTempDir did not remove " + @saved);
+  let failedDir = cell "";
+  let failRes: Result Void String = withTempDirResult("fail_cleanup", d -> {
+    failedDir <- d;
+    writeFileOrFail(pathJoin(d, "marker.txt"), "x");
+    assertTrue("intentional_fail", false, "boom")
+  });
+  match failRes {
+    Ok(()) -> panic("expected intentional failure"),
+    Err(msg) -> if (!strContains(msg, "boom")) panic("unexpected failure msg: " + msg),
+  };
+  if (isDir(@failedDir)) panic("withTempDirResult leaked temp dir on TestFail: " + @failedDir)
 }
