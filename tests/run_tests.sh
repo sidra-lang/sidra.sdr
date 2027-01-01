@@ -36598,9 +36598,7 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_6_ctfe_rodata.sh
 PASS=$((PASS + 1))
 
-# 116. P8.4 Contract & Refinement Propagation Beyond Bounds
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_4_refinement_elide.sh
-PASS=$((PASS + 1))
+# 116. P8.4 Contract & Refinement Propagation Beyond Bounds (migrated to tests/cases/migrated/p8_4_refinement_elide/)
 
 # 117. Submodule Mk* style warning regression (cold, dirty sdri_hit, hit, --no-cache, external dep & hint short name)
 ABS_SIDRA_117="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
@@ -39280,9 +39278,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/effect_tier_transparency.sh
 PASS=$((PASS + 1))
 
-# 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/map_swar_nobounds.sh
-PASS=$((PASS + 1))
+# 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps (migrated to tests/cases/migrated/map_swar_nobounds/)
 
 # 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
@@ -39302,17 +39298,13 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_st_mt_spec_w1.sh
 PASS=$((PASS + 1))
 
-# 1614. Pure Perceus Static RC Elimination Track A
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/static_elim_track_a.sh
-PASS=$((PASS + 1))
+# 1614. Pure Perceus Static RC Elimination Track A (migrated to tests/suites/static_elim_track_a.sdr + tests/cases/migrated/static_elim_track_a/)
 
 # 1615. Pure Perceus Borrow Inference & FBIP Reuse Wave 3
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/rc_borrow_fbip_w3.sh
 PASS=$((PASS + 1))
 
-# 1616. Pure Perceus Implicit Local RC Elimination
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_implicit_local_elim.sh
-PASS=$((PASS + 1))
+# 1616. Pure Perceus Implicit Local RC Elimination (migrated to tests/suites/rc_implicit_local_elim.sdr + tests/cases/migrated/rc_implicit_local_elim/)
 
 # 1617. Wave 2a Parallel Backend Determinism
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave2a_par_backend_determinism.sh
@@ -39326,9 +39318,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_par_perf.sh
 PASS=$((PASS + 1))
 
-# 163. Declarative builtin registry: eval fallback & query/suffix parity
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/builtins_registry_parity.sh
-PASS=$((PASS + 1))
+# 163. Declarative builtin registry: eval fallback & query/suffix parity (migrated to tests/cases/migrated/builtins_registry_parity/ + tests/suites/builtins_registry_parity.sdr)
 
 # 164. Physical-offset fieldHelper canonicalization & conservative dedup header attribute meet
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/field_helper_dedup_norm.sh
@@ -39358,8 +39348,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/tagged_union_zst.sh
 PASS=$((PASS + 1))
 
-# 171. Wave J3: TmJoin optimizer alignment (facts/loops, pure_licm, hof), Vec/Bytes BCE & cold-branch safepoint elimination
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wave_j3_bce_licm.sh
+# 171. Wave J3: tailrec/joinrec BCE, borrow & safepoint alignment (wave_j3_bce_licm migrated to tests/cases/migrated/wave_j3_bce_licm/ + tests/suites/migrated_ir_parity.sdr; tailrec_joinrec_bce_borrow remains below)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/tailrec_joinrec_bce_borrow.sh
 PASS=$((PASS + 1))
 
@@ -39417,9 +39406,7 @@ PASS=$((PASS + 1))
 
 # 184. Wave 2b: Complete removal of legacy `ScopedPtr` / `NoScoped` / `RawPtr` / `withAlloca` / `scopedPtr*` (migrated to tests/suites/modes_wave2b.sdr + tests/cases/migrated/modes_wave2b_drop_scoped/)
 
-# 185. Spec-First Wave 2A: radix Int32 sign extension, div -1 purity, join param pre-shadowing & array alloc overflow guard
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/spec_first_wave2a_arith.sh
-PASS=$((PASS + 1))
+# 185. Spec-First Wave 2A: radix Int32 sign extension, div -1 purity, join param pre-shadowing & array alloc overflow guard (migrated to tests/cases/migrated/spec_first_wave2a_arith/ + tests/suites/spec_first_wave2a_join.sdr)
 
 # 186. Wave C1a + Review-to-Verify regressions: removed flags & syntax fail closed with exact diagnostics,
 #      script mode never splits `exhaustive match`/`reify { ... }`, cross-guard & same-arm implicit double `resume`
@@ -40043,9 +40030,9 @@ else
     echo "INFO [compiletest_full_skipped_in_platform_subset]"
 fi
 
-# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, stdout_file)
+# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, static_elim_track_a, rc_implicit_local_elim, wave_j3_bce_licm, stdout_file)
 if [ "${SIDRA_TEST_SUBSET:-}" = "platform" ]; then
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf; do
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm; do
         CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     done
     CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
@@ -40085,7 +40072,7 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 PASS=$((PASS + 1))
 
 # 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Wave 3C-2 std.bigint/std.regex + Taste Linter)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)

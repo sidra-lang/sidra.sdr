@@ -1,0 +1,208 @@
+/// Shared LLVM IR Function Block Extractor (`compiletest.ir_blocks`).
+///
+/// Single source of truth used by both `compiletest` (`@ir-fn-has`/`@ir-fn-not`)
+/// and pure-Sidra IR parity suites. Tracks LLVM `define` headers across return
+/// and parameter aggregate types (e.g. `define { i64, i64 } @pair(...)`) before
+/// feeding body brace counts into the verified `stepIrBlockScan` kernel.
+
+use std.str.{strStartsWith}
+use std.list.listRev
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use compiletest.kernel.{
+  IrBlockEvent, IbeNone, IbeStart, IbeEnd, IbeSingleLine,
+  stepIrBlockScan, extractSliceBoundsValid, isAsciiWsByte
+}
+
+def findByteInStr(s: String, target: Int): Int = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i >= n) -1
+    else if (strByteAt(s, i) == target) i
+    else continue(i + 1)
+  }
+}
+
+/// Remove CR bytes (`\r`) for line-anchored matching without mutating source files on disk.
+pub def stripCrBytes(s: String): String = {
+  let n = strLen(s);
+  let hasCr = for (i = 0) {
+    if (i < n) {
+      if (strByteAt(s, i) == 13) true else continue(i + 1)
+    } else false
+  };
+  if (!hasCr) s
+  else {
+    let b = bytesNew();
+    for (i = 0) {
+      if (i < n) {
+        let ch = strByteAt(s, i);
+        if (ch != 13) bytesPushByte(b, ch);
+        continue(i + 1)
+      }
+    };
+    bytesToString(b)
+  }
+}
+
+/// Extract the unquoted or double-quoted `@symbol` name from an LLVM `define ...` header line.
+pub def parseDefineFnSymbol(defineLine: String): Option String = {
+  let atIdx = findByteInStr(defineLine, 64);
+  let n = strLen(defineLine);
+  if (atIdx < 0 || atIdx + 1 >= n) None
+  else if (strByteAt(defineLine, atIdx + 1) == 34) {
+    let qStart = atIdx + 2;
+    let qEnd = for (i = qStart) {
+      if (i < n && strByteAt(defineLine, i) != 34) continue(i + 1) else i
+    };
+    if (qEnd > qStart && qEnd < n) Some(strSlice(defineLine, qStart, qEnd)) else None
+  } else {
+    let sStart = atIdx + 1;
+    let sEnd = for (i = sStart) {
+      if (i < n && strByteAt(defineLine, i) != 40 && !isAsciiWsByte(strByteAt(defineLine, i))) continue(i + 1)
+      else i
+    };
+    if (sEnd > sStart) Some(strSlice(defineLine, sStart, sEnd)) else None
+  }
+}
+
+/// Scan one LLVM IR line outside string literals and `;` comments.
+/// While `headerDone` is false, tracks `@sym` and parameter list `(...)` depth so aggregate
+/// return/parameter types (e.g. `define { i64, i64 } @pair({ i64, i64 } %a)`) are never
+/// counted as function body braces. Once the parameter list closes (`headerDone == true`),
+/// counts body `{` (`opens`) and `}` (`closes`).
+def scanIrLineForBlock(
+  line: String,
+  sawAt0: Bool,
+  sawParam0: Bool,
+  paramDepth0: Int,
+  headerDone0: Bool
+): (Bool, Bool, Int, Bool, Int, Int) = {
+  let n = strLen(line);
+  for (
+    i = 0,
+    inStr = false,
+    sawAt = sawAt0,
+    sawParam = sawParam0,
+    pDepth = paramDepth0,
+    hDone = headerDone0,
+    opens = 0,
+    closes = 0
+  ) {
+    if (i >= n) (sawAt, sawParam, pDepth, hDone, opens, closes)
+    else {
+      let b = strByteAt(line, i);
+      if (inStr) {
+        if (b == 92 && i + 1 < n) continue(i + 2, true, sawAt, sawParam, pDepth, hDone, opens, closes)
+        else if (b == 34) continue(i + 1, false, sawAt, sawParam, pDepth, hDone, opens, closes)
+        else continue(i + 1, true, sawAt, sawParam, pDepth, hDone, opens, closes)
+      } else if (b == 59) {
+        (sawAt, sawParam, pDepth, hDone, opens, closes)
+      } else if (b == 34) {
+        continue(i + 1, true, sawAt, sawParam, pDepth, hDone, opens, closes)
+      } else if (!hDone) {
+        if (!sawAt) {
+          if (b == 64) continue(i + 1, false, true, false, 0, false, opens, closes)
+          else continue(i + 1, false, false, false, 0, false, opens, closes)
+        } else if (!sawParam) {
+          if (b == 40) continue(i + 1, false, true, true, 1, false, opens, closes)
+          else continue(i + 1, false, true, false, 0, false, opens, closes)
+        } else {
+          if (b == 40) continue(i + 1, false, true, true, pDepth + 1, false, opens, closes)
+          else if (b == 41) {
+            let nextPd = pDepth - 1;
+            if (nextPd <= 0) continue(i + 1, false, true, true, 0, true, opens, closes)
+            else continue(i + 1, false, true, true, nextPd, false, opens, closes)
+          } else {
+            continue(i + 1, false, true, true, pDepth, false, opens, closes)
+          }
+        }
+      } else if (b == 123) {
+        continue(i + 1, false, sawAt, sawParam, pDepth, true, opens + 1, closes)
+      } else if (b == 125) {
+        continue(i + 1, false, sawAt, sawParam, pDepth, true, opens, closes + 1)
+      } else {
+        continue(i + 1, false, sawAt, sawParam, pDepth, true, opens, closes)
+      }
+    }
+  }
+}
+
+/// Extract balanced `define ... { ... }` LLVM IR function blocks `(symbolName, fullBlockText)`.
+/// Normalizes CR bytes in the matching view without altering emitted IR files.
+pub def extractLlvmFnBlocks(irTextRaw: String): List (String, String) = {
+  let irText = stripCrBytes(irTextRaw);
+  let n = strLen(irText);
+  let blocksRev: Cell (List (String, String)) = cell Nil;
+  let inBlock = cell false;
+  let inBody = cell false;
+  let bodyDepth = cell 0;
+  let sawAt = cell false;
+  let sawParam = cell false;
+  let paramDepth = cell 0;
+  let headerDone = cell false;
+  let curSym = cell "";
+  let curStart = cell 0;
+  let lineStart = cell 0;
+
+  let emitBlock = (sym: String, sOff: Int, endOff: Int) -> {
+    if (sym != "" && extractSliceBoundsValid(n, sOff, endOff)) {
+      blocksRev <- Cons((sym, strSlice(irText, sOff, endOff)), @blocksRev)
+    }
+  };
+
+  for (pos = 0) {
+    if (pos <= n) {
+      if (pos == n || strByteAt(irText, pos) == 10) {
+        let ls = @lineStart;
+        let line = strSlice(irText, ls, pos);
+        let isDef = strStartsWith(line, "define ");
+        let prevInBlock = @inBlock;
+        let prevSawAt = @sawAt;
+        let prevHeaderDone = @headerDone;
+        let (nSawAt, nSawParam, nPDepth, nHDone, bodyOpens, bodyCloses) =
+          if (isDef) scanIrLineForBlock(line, false, false, 0, false)
+          else if (prevInBlock) scanIrLineForBlock(line, prevSawAt, @sawParam, @paramDepth, prevHeaderDone)
+          else (false, false, 0, false, 0, 0);
+        let (nextIn, nextInBody, nextDepth, ev) =
+          stepIrBlockScan(prevInBlock, @inBody, @bodyDepth, isDef, bodyOpens, bodyCloses);
+        inBlock <- nextIn;
+        inBody <- nextInBody;
+        bodyDepth <- nextDepth;
+        if (nextIn) {
+          sawAt <- nSawAt;
+          sawParam <- nSawParam;
+          paramDepth <- nPDepth;
+          headerDone <- nHDone
+        } else {
+          sawAt <- false;
+          sawParam <- false;
+          paramDepth <- 0;
+          headerDone <- false
+        };
+        if (!isDef && prevInBlock && !prevHeaderDone && !prevSawAt && nSawAt && @curSym == "") {
+          curSym <- match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" }
+        };
+        let blockEnd = if (pos < n) pos + 1 else n;
+        match ev {
+          IbeNone -> (),
+          IbeSingleLine -> {
+            let sym = match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" };
+            emitBlock(sym, ls, blockEnd);
+            curSym <- ""
+          },
+          IbeStart -> {
+            curStart <- ls;
+            curSym <- match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" }
+          },
+          IbeEnd -> {
+            emitBlock(@curSym, @curStart, blockEnd);
+            curSym <- ""
+          },
+        };
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  listRev(@blocksRev)
+}

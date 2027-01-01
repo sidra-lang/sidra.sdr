@@ -1,0 +1,670 @@
+/// Compact, Stage-0-compatible linear-time Thompson NFA regex engine for `compiletest`.
+///
+/// Supports literals, escapes (`\d`/`\D`/`\w`/`\W`/`\s`/`\S`/`\n`/`\r`/`\t`/`\b`),
+/// `.` (non-newline), bracket classes (`[a-z_]`, `[^"\s]`, `[\s\S]`), anchors (`^`, `$`),
+/// groups `(...)` / `(?:...)`, alternation `|`, and quantifiers (`*`, `+`, `?`, `{m,n}`).
+/// Compiled `Regex` values hold only `ImmArray` and are immutable and `Send`-safe.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecAt, vecSet}
+use std.control.forEach
+use compiletest.kernel.{regexBudgetAdd, regexRepeatBudget}
+
+data CharPred {
+  CpAnyNonNl,
+  CpByte(Int),
+  CpRange(Int, Int),
+  CpDigit,
+  CpWord,
+  CpSpace,
+  CpNotDigit,
+  CpNotWord,
+  CpNotSpace,
+}
+
+data ClassAtom {
+  CaSingle(CharPred),
+  CaSet(Bool, ImmArray CharPred),
+}
+
+data AnchorKind {
+  AkLineStart,
+  AkLineEnd,
+  AkWordBound,
+}
+
+data NfaInst {
+  NiMatch,
+  NiChar(ClassAtom),
+  NiAnchor(AnchorKind),
+  NiJmp(Int),
+  NiSplit(Int, Int),
+}
+
+/// Immutable, `Send`-safe compiled regular expression.
+pub data Regex {
+  reInsts: ImmArray NfaInst,
+}
+
+data ParseState {
+  psPat: String,
+  psLen: Int,
+  psPos: Cell Int,
+}
+
+data AstNode {
+  AnEmpty,
+  AnAtom(ClassAtom),
+  AnAnchor(AnchorKind),
+  AnSeq(List AstNode),
+  AnAlt(AstNode, AstNode),
+  AnQuest(AstNode),
+  AnStar(AstNode),
+  AnPlus(AstNode),
+  AnRepeat(AstNode, Int, Option Int),
+}
+
+def isDigitByte(b: Int): Bool = b >= 48 && b <= 57
+
+def isWordByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def isSpaceByte(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+
+def predMatches(p: CharPred, b: Int): Bool = match p {
+  CpAnyNonNl -> b != 10,
+  CpByte(x) -> b == x,
+  CpRange(lo, hi) -> b >= lo && b <= hi,
+  CpDigit -> isDigitByte(b),
+  CpWord -> isWordByte(b),
+  CpSpace -> isSpaceByte(b),
+  CpNotDigit -> !isDigitByte(b),
+  CpNotWord -> !isWordByte(b),
+  CpNotSpace -> !isSpaceByte(b),
+}
+
+def atomMatches(a: ClassAtom, b: Int): Bool = match a {
+  CaSingle(p) -> predMatches(p, b),
+  CaSet(neg, preds) -> {
+    let n = immArrayLen(preds);
+    let hit = for (i = 0, hit = false) {
+      if (i < n && !hit) continue(i + 1, predMatches(immArrayGet(preds, i), b))
+      else hit
+    };
+    if (neg) !hit else hit
+  },
+}
+
+def anchorMatches(kind: AnchorKind, input: String, n: Int, pos: Int): Bool = match kind {
+  AkLineStart -> pos == 0 || (pos > 0 && strByteAt(input, pos - 1) == 10),
+  AkLineEnd -> pos == n || (pos < n && strByteAt(input, pos) == 10),
+  AkWordBound -> {
+    let leftW = pos > 0 && isWordByte(strByteAt(input, pos - 1));
+    let rightW = pos < n && isWordByte(strByteAt(input, pos));
+    leftW != rightW
+  },
+}
+
+def peekByte(st: ParseState): Option Int = {
+  let p = @st.psPos;
+  if (p < st.psLen) Some(strByteAt(st.psPat, p)) else None
+}
+
+def advance(st: ParseState): Void = st.psPos <- @st.psPos + 1
+
+def parseEscapePred(b: Int): CharPred =
+  if (b == 100) CpDigit
+  else if (b == 68) CpNotDigit
+  else if (b == 119) CpWord
+  else if (b == 87) CpNotWord
+  else if (b == 115) CpSpace
+  else if (b == 83) CpNotSpace
+  else if (b == 110) CpByte(10)
+  else if (b == 114) CpByte(13)
+  else if (b == 116) CpByte(9)
+  else CpByte(b)
+
+def freezePredVec(v: Vec CharPred): ImmArray CharPred = {
+  let n = vecLen(v);
+  if (n == 0) arrayFreeze(arrayNew(0, CpAnyNonNl))
+  else {
+    let a = arrayNew(n, vecAt(v, 0));
+    for (i = 0) {
+      if (i < n) {
+        arraySet(a, i, vecAt(v, i));
+        continue(i + 1)
+      }
+    };
+    arrayFreeze(a)
+  }
+}
+
+def parseBracketClass(st: ParseState): Result AstNode String = {
+  let neg = match peekByte(st) {
+    Some(94) -> { advance(st); true },
+    _ -> false,
+  };
+  let preds: Vec CharPred = vecNew();
+  let first = cell true;
+  let closed = cell false;
+  let err = cell "";
+  for () {
+    if (!@closed && @err == "") {
+      match peekByte(st) {
+        None -> err <- "unterminated character class '['",
+        Some(93) if (!@first) -> {
+          advance(st);
+          closed <- true
+        },
+        Some(b) -> {
+          first <- false;
+          advance(st);
+          let itemRes: Result (Option Int, CharPred) String =
+            if (b == 92) {
+              match peekByte(st) {
+                None -> Err("trailing backslash inside character class"),
+                Some(eb) -> {
+                  advance(st);
+                  let pr = parseEscapePred(eb);
+                  let litOpt = match pr { CpByte(c) -> Some(c), _ -> None };
+                  Ok((litOpt, pr))
+                },
+              }
+            } else Ok((Some(b), CpByte(b)));
+          match itemRes {
+            Err(e) -> err <- e,
+            Ok((loOpt, pr)) -> {
+              // Check for range `a-z`
+              let isDashRange = match (loOpt, peekByte(st)) {
+                (Some(_), Some(45)) -> {
+                  let nextPos = @st.psPos + 1;
+                  nextPos < st.psLen && strByteAt(st.psPat, nextPos) != 93
+                },
+                _ -> false,
+              };
+              if (isDashRange) {
+                advance(st);
+                match (loOpt, peekByte(st)) {
+                  (Some(lo), Some(hb0)) -> {
+                    advance(st);
+                    let hiRes =
+                      if (hb0 == 92) {
+                        match peekByte(st) {
+                          None -> Err("trailing backslash in character range"),
+                          Some(eb2) -> {
+                            advance(st);
+                            match parseEscapePred(eb2) {
+                              CpByte(c) -> Ok(c),
+                              _ -> Err("character class shorthand cannot end a range"),
+                            }
+                          },
+                        }
+                      } else Ok(hb0);
+                    match hiRes {
+                      Err(e2) -> err <- e2,
+                      Ok(hi) ->
+                        if (lo > hi) err <- "invalid character range (lo > hi)"
+                        else vecPush(preds, CpRange(lo, hi)),
+                    }
+                  },
+                  _ -> err <- "malformed character range",
+                }
+              } else {
+                vecPush(preds, pr)
+              }
+            },
+          }
+        },
+      };
+      continue()
+    }
+  };
+  if (@err != "") Err(@err)
+  else Ok(AnAtom(CaSet(neg, freezePredVec(preds))))
+}
+
+def parseUnsignedInt(st: ParseState): Option Int = {
+  let start = @st.psPos;
+  let acc = for (v = 0, cnt = 0) {
+    match peekByte(st) {
+      Some(b) if (isDigitByte(b)) -> {
+        advance(st);
+        let nv = if (v > 100000) 100000 else v * 10 + (b - 48);
+        continue(nv, cnt + 1)
+      },
+      _ -> if (cnt == 0) -1 else v,
+    }
+  };
+  if (acc < 0) {
+    st.psPos <- start;
+    None
+  } else Some(acc)
+}
+
+def parseBracedQuant(st: ParseState): Result (Int, Option Int) String = {
+  match parseUnsignedInt(st) {
+    None -> Err("expected integer in '{m,n}' quantifier"),
+    Some(lo) -> match peekByte(st) {
+      Some(125) -> {
+        advance(st);
+        if (lo > 128) Err("repetition bound exceeds limit (128)")
+        else Ok((lo, Some(lo)))
+      },
+      Some(44) -> {
+        advance(st);
+        match peekByte(st) {
+          Some(125) -> {
+            advance(st);
+            if (lo > 128) Err("repetition bound exceeds limit (128)")
+            else Ok((lo, None))
+          },
+          _ -> match parseUnsignedInt(st) {
+            None -> Err("expected upper bound or '}' in '{m,n}'"),
+            Some(hi) -> match peekByte(st) {
+              Some(125) -> {
+                advance(st);
+                if (hi < lo) Err("invalid quantifier bounds (max < min)")
+                else if (hi > 128) Err("repetition bound exceeds limit (128)")
+                else Ok((lo, Some(hi)))
+              },
+              _ -> Err("unterminated '{m,n}' quantifier"),
+            },
+          },
+        }
+      },
+      _ -> Err("unterminated '{m,n}' quantifier"),
+    },
+  }
+}
+
+def parseAtom(st: ParseState): Result AstNode String = match peekByte(st) {
+  None -> Err("unexpected end of pattern"),
+  Some(46) -> { advance(st); Ok(AnAtom(CaSingle(CpAnyNonNl))) },
+  Some(94) -> { advance(st); Ok(AnAnchor(AkLineStart)) },
+  Some(36) -> { advance(st); Ok(AnAnchor(AkLineEnd)) },
+  Some(91) -> { advance(st); parseBracketClass(st) },
+  Some(40) -> {
+    advance(st);
+    // Support non-capturing `(?:...)`
+    let p = @st.psPos;
+    if (p + 1 < st.psLen && strByteAt(st.psPat, p) == 63 && strByteAt(st.psPat, p + 1) == 58) {
+      st.psPos <- p + 2
+    };
+    match parseAlt(st) {
+      Err(e) -> Err(e),
+      Ok(inner) -> match peekByte(st) {
+        Some(41) -> { advance(st); Ok(inner) },
+        _ -> Err("unterminated '(' group"),
+      },
+    }
+  },
+  Some(92) -> {
+    advance(st);
+    match peekByte(st) {
+      None -> Err("trailing backslash in regex"),
+      Some(98) -> { advance(st); Ok(AnAnchor(AkWordBound)) },
+      Some(eb) -> { advance(st); Ok(AnAtom(CaSingle(parseEscapePred(eb)))) },
+    }
+  },
+  Some(b) ->
+    if (b == 42 || b == 43 || b == 63 || b == 41 || b == 124) {
+      Err("unexpected quantifier or metacharacter")
+    } else {
+      advance(st);
+      Ok(AnAtom(CaSingle(CpByte(b))))
+    },
+}
+
+def parseQuant(st: ParseState): Result AstNode String =
+  match parseAtom(st) {
+    Err(e) -> Err(e),
+    Ok(base) ->
+      for (cur = base) {
+        match peekByte(st) {
+          Some(42) -> {
+            advance(st);
+            match peekByte(st) { Some(63) -> advance(st), _ -> () };
+            continue(AnStar(cur))
+          },
+          Some(43) -> {
+            advance(st);
+            match peekByte(st) { Some(63) -> advance(st), _ -> () };
+            continue(AnPlus(cur))
+          },
+          Some(63) -> {
+            advance(st);
+            match peekByte(st) { Some(63) -> advance(st), _ -> () };
+            continue(AnQuest(cur))
+          },
+          Some(123) -> {
+            advance(st);
+            match parseBracedQuant(st) {
+              Err(qe) -> Err(qe),
+              Ok((lo, hiOpt)) -> {
+                match peekByte(st) { Some(63) -> advance(st), _ -> () };
+                continue(AnRepeat(cur, lo, hiOpt))
+              },
+            }
+          },
+          _ -> Ok(cur),
+        }
+      },
+  }
+
+def parseSeq(st: ParseState): Result AstNode String = {
+  let items: Vec AstNode = vecNew();
+  let seqErr = for () {
+    match peekByte(st) {
+      None -> "",
+      Some(124) -> "",
+      Some(41) -> "",
+      Some(_) -> match parseQuant(st) {
+        Err(e) -> e,
+        Ok(nd) -> {
+          vecPush(items, nd);
+          continue()
+        },
+      },
+    }
+  };
+  if (seqErr != "") Err(seqErr)
+  else {
+    let n = vecLen(items);
+    if (n == 0) Ok(AnEmpty)
+    else if (n == 1) Ok(vecAt(items, 0))
+    else {
+      let acc = for (i = (n - 1), acc = Nil) {
+        if (i >= 0) continue(i - 1, Cons(vecAt(items, i), acc))
+        else acc
+      };
+      Ok(AnSeq(acc))
+    }
+  }
+}
+
+def parseAlt(st: ParseState): Result AstNode String =
+  match parseSeq(st) {
+    Err(e) -> Err(e),
+    Ok(first) ->
+      for (lhs = first) {
+        match peekByte(st) {
+          Some(124) -> {
+            advance(st);
+            match parseSeq(st) {
+              Err(e2) -> Err(e2),
+              Ok(rhs) -> continue(AnAlt(lhs, rhs)),
+            }
+          },
+          _ -> Ok(lhs),
+        }
+      },
+  }
+
+def addBudgetPair(a: (Int, Int), b: (Int, Int), limit: Int): Option (Int, Int) =
+  match (a, b) {
+    ((ai, aw), (bi, bw)) -> match regexBudgetAdd(ai, bi, limit) {
+      None -> None,
+      Some(si) -> match regexBudgetAdd(aw, bw, limit) {
+        None -> None,
+        Some(sw) -> Some((si, sw)),
+      },
+    },
+  }
+
+def estimateSeqBudget(xs: List AstNode, accInst: Int, accWork: Int, limit: Int): Option (Int, Int) =
+  for (cur = xs, totalInst = accInst, totalWork = accWork) {
+    match cur {
+      Nil -> Some((totalInst, totalWork)),
+      Cons(hd, tl) -> match estimateNodeBudget(hd, limit) {
+        None -> None,
+        Some((ci, cw)) -> match addBudgetPair((totalInst, totalWork), (ci, cw), limit) {
+          None -> None,
+          Some((ni, nw)) -> continue(tl, ni, nw),
+        },
+      },
+    }
+  }
+
+/// Compute exact `(nfaInsts, emitNodeCalls)` expansion budget for `node`, bounding both
+/// emitted NFA instructions and recursive `emitNode` visits (including zero-instruction
+/// repetitions such as `(((){128}){128}){128}`) via verified `regexBudgetAdd`/`regexBudgetMul`.
+def estimateNodeBudget(node: AstNode, limit: Int): Option (Int, Int) = match node {
+  AnEmpty -> Some((0, 1)),
+  AnAtom(_) -> Some((1, 1)),
+  AnAnchor(_) -> Some((1, 1)),
+  AnSeq(xs) -> estimateSeqBudget(xs, 0, 1, limit),
+  AnAlt(a, b) -> match estimateNodeBudget(a, limit) {
+    None -> None,
+    Some(ba) -> match estimateNodeBudget(b, limit) {
+      None -> None,
+      Some(bb) -> match addBudgetPair(ba, bb, limit) {
+        None -> None,
+        Some(sum) -> addBudgetPair(sum, (2, 1), limit),
+      },
+    },
+  },
+  AnQuest(a) -> match estimateNodeBudget(a, limit) {
+    None -> None,
+    Some(ba) -> addBudgetPair(ba, (1, 1), limit),
+  },
+  AnStar(a) -> match estimateNodeBudget(a, limit) {
+    None -> None,
+    Some(ba) -> addBudgetPair(ba, (2, 1), limit),
+  },
+  AnPlus(a) -> match estimateNodeBudget(a, limit) {
+    None -> None,
+    Some(ba) -> addBudgetPair(ba, (1, 1), limit),
+  },
+  AnRepeat(a, lo, hiOpt) -> match estimateNodeBudget(a, limit) {
+    None -> None,
+    Some((ci, cw)) -> match hiOpt {
+      None -> regexRepeatBudget(ci, cw, lo, false, lo, limit),
+      Some(hi) -> regexRepeatBudget(ci, cw, lo, true, hi, limit),
+    },
+  },
+}
+
+def emitNode(out: Vec NfaInst, node: AstNode): Void = match node {
+  AnEmpty -> (),
+  AnAtom(a) -> vecPush(out, NiChar(a)),
+  AnAnchor(k) -> vecPush(out, NiAnchor(k)),
+  AnSeq(xs) -> forEach(xs, x -> emitNode(out, x)),
+  AnAlt(a, b) -> {
+    let splitIdx = vecLen(out);
+    vecPush(out, NiSplit(0, 0));
+    let l1 = vecLen(out);
+    emitNode(out, a);
+    let jmpIdx = vecLen(out);
+    vecPush(out, NiJmp(0));
+    let l2 = vecLen(out);
+    emitNode(out, b);
+    let endIdx = vecLen(out);
+    vecSet(out, splitIdx, NiSplit(l1, l2));
+    vecSet(out, jmpIdx, NiJmp(endIdx))
+  },
+  AnQuest(a) -> {
+    let splitIdx = vecLen(out);
+    vecPush(out, NiSplit(0, 0));
+    let l1 = vecLen(out);
+    emitNode(out, a);
+    let endIdx = vecLen(out);
+    vecSet(out, splitIdx, NiSplit(l1, endIdx))
+  },
+  AnStar(a) -> {
+    let splitIdx = vecLen(out);
+    vecPush(out, NiSplit(0, 0));
+    let l1 = vecLen(out);
+    emitNode(out, a);
+    vecPush(out, NiJmp(splitIdx));
+    let endIdx = vecLen(out);
+    vecSet(out, splitIdx, NiSplit(l1, endIdx))
+  },
+  AnPlus(a) -> {
+    let l1 = vecLen(out);
+    emitNode(out, a);
+    let splitIdx = vecLen(out);
+    vecPush(out, NiSplit(l1, splitIdx + 1))
+  },
+  AnRepeat(a, lo, hiOpt) -> {
+    for (i = 0) {
+      if (i < lo) {
+        emitNode(out, a);
+        continue(i + 1)
+      }
+    };
+    match hiOpt {
+      None -> emitNode(out, AnStar(a)),
+      Some(hi) -> {
+        let extra = hi - lo;
+        for (i = 0) {
+          if (i < extra) {
+            emitNode(out, AnQuest(a));
+            continue(i + 1)
+          }
+        }
+      },
+    }
+  },
+}
+
+/// Compile a regex pattern into an immutable, `Send`-safe Thompson NFA `Regex`.
+/// Rejects patterns whose expanded NFA exceeds the compile-time instruction budget (8192).
+pub def compile(pat: String): Result Regex String = {
+  let maxInsts = 8192;
+  let st = ParseState { psPat: pat, psLen: strLen(pat), psPos: cell 0 };
+  match parseAlt(st) {
+    Err(e) -> Err(e),
+    Ok(ast) ->
+      if (@st.psPos < st.psLen) Err("unexpected trailing ')' in regex")
+      else {
+        let budgetOk = match estimateNodeBudget(ast, maxInsts) {
+          None -> false,
+          Some((estInst, _estWork)) -> match regexBudgetAdd(estInst, 1, maxInsts) {
+            None -> false,
+            Some(_) -> true,
+          },
+        };
+        if (!budgetOk) {
+          Err("regex expansion exceeds NFA instruction budget (8192)")
+        } else {
+          let out: Vec NfaInst = vecNew();
+          emitNode(out, ast);
+          vecPush(out, NiMatch);
+          let n = vecLen(out);
+          let a = arrayNew(n, NiMatch);
+          for (i = 0) {
+            if (i < n) {
+              arraySet(a, i, vecAt(out, i));
+              continue(i + 1)
+            }
+          };
+          Ok(Regex { reInsts: arrayFreeze(a) })
+        }
+      },
+  }
+}
+
+def addState(
+  insts: ImmArray NfaInst,
+  input: String,
+  inputLen: Int,
+  pos: Int,
+  startPc: Int,
+  gen: Int,
+  seen: MutArray Int,
+  stack: MutArray Int,
+  outBuf: MutArray Int,
+  initOutLen: Int
+): (Bool, Int) = {
+  let nInst = immArrayLen(insts);
+  arraySet(stack, 0, startPc);
+  for (sp = 1, hit = false, outLen = initOutLen) {
+    if (sp > 0 && !hit) {
+      let curPc = arrayGet(stack, sp - 1);
+      let sp1 = sp - 1;
+      if (curPc < 0 || curPc >= nInst || arrayGet(seen, curPc) == gen) {
+        continue(sp1, hit, outLen)
+      } else {
+        arraySet(seen, curPc, gen);
+        match immArrayGet(insts, curPc) {
+          NiMatch -> continue(0, true, outLen),
+          NiChar(_) -> {
+            arraySet(outBuf, outLen, curPc);
+            continue(sp1, hit, outLen + 1)
+          },
+          NiAnchor(ak) ->
+            if (anchorMatches(ak, input, inputLen, pos)) {
+              arraySet(stack, sp1, curPc + 1);
+              continue(sp1 + 1, hit, outLen)
+            } else continue(sp1, hit, outLen),
+          NiJmp(tgt) -> {
+            arraySet(stack, sp1, tgt);
+            continue(sp1 + 1, hit, outLen)
+          },
+          NiSplit(a, b) -> {
+            arraySet(stack, sp1, b);
+            arraySet(stack, sp1 + 1, a);
+            continue(sp1 + 2, hit, outLen)
+          },
+        }
+      }
+    } else (hit, outLen)
+  }
+}
+
+/// Return `true` iff `re` matches anywhere in `input` (linear-time Thompson NFA).
+pub def isMatch(re: Regex, input: String): Bool = {
+  let insts = re.reInsts;
+  let nInst = immArrayLen(insts);
+  let nIn = strLen(input);
+  let seen = arrayNew(nInst, 0);
+  // Each state can be visited at most once per gen, so stack size <= 2 * nInst + 4.
+  let stack = arrayNew(nInst * 2 + 4, 0);
+  let curStates = arrayNew(nInst + 1, 0);
+  let nxtStates = arrayNew(nInst + 1, 0);
+
+  let (hit0, curLen0) = addState(insts, input, nIn, 0, 0, 1, seen, stack, curStates, 0);
+  if (hit0) true
+  else {
+    for (pos = 0, curLen = curLen0, gen = 1) {
+      if (pos >= nIn) false
+      else {
+        let b = strByteAt(input, pos);
+        let nextPos = pos + 1;
+        let nextGen = gen + 1;
+        let (stepHit1, nxtLen1) = for (k = 0, hit = false, nl = 0) {
+          if (k < curLen && !hit) {
+            let pc = arrayGet(curStates, k);
+            match immArrayGet(insts, pc) {
+              NiChar(atom) ->
+                if (atomMatches(atom, b)) {
+                  let (h2, nl2) = addState(insts, input, nIn, nextPos, pc + 1, nextGen, seen, stack, nxtStates, nl);
+                  continue(k + 1, h2, nl2)
+                } else continue(k + 1, hit, nl),
+              NiMatch -> continue(k + 1, hit, nl),
+              NiAnchor(_) -> continue(k + 1, hit, nl),
+              NiJmp(_) -> continue(k + 1, hit, nl),
+              NiSplit(_, _) -> continue(k + 1, hit, nl),
+            }
+          } else (hit, nl)
+        };
+        if (stepHit1) true
+        else {
+          // Unanchored search: allow a fresh match starting at `nextPos`.
+          let (stepHit2, nxtLen2) = addState(insts, input, nIn, nextPos, 0, nextGen, seen, stack, nxtStates, nxtLen1);
+          if (stepHit2) true
+          else {
+            for (j = 0) {
+              if (j < nxtLen2) {
+                arraySet(curStates, j, arrayGet(nxtStates, j));
+                continue(j + 1)
+              }
+            };
+            continue(nextPos, nxtLen2, nextGen)
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,676 @@
+// Pure-Sidra migration parity suite (`sidra test`):
+//   1. Wave J3 5-way release/cold/warm cache matrix + pre-warmed SIDRA_JOBS=1/4 IR determinism
+//   2. P8.4 positive `[sidra-refinement]` 5-field same-line numeric thresholds (>=20, >=20, >=3)
+//   3. Spec-First Wave 2A `checkDivNeg1` CFG basic-block guard association (entry -> sdiv & srem via same guard)
+//   4. Wave 0-B `std.map` REPL `:load ... -> runAll()` quoted output parity
+//   5. Implicit local RC `l2_stack_positive` all-matching `tryRun|runBranch` (non-closure) IR set check
+//   6. Static RC Elim Track A `per_fn_checks` JOBS=1/4 diff + dynamic `define internal @.f*` helper verification
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesLen, bytesGet}
+use std.str.{intToStr, strTrim, strContains, strStartsWith, strEndsWith, strJoin, parseInt}
+use std.list.{listRev, listAppend}
+use std.control.{forEach, any}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapEntries}
+use std.path.{pathJoin, isWinHost}
+use std.regex.{compile as reCompile, find as reFind, findAll as reFindAll, matchGroup as reGroup}
+use compiletest.ir_blocks.extractLlvmFnBlocks
+use compiletest.kernel.stripTrailingLf
+use sys.env.{getEnv}
+use sys.time.{monotonicNanos}
+use sys.fs.{fileExists, mkdirAll, writeFile, readFile, readFileBytes, removeDirAll}
+use sys.proc.{
+  Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, ExitStatus, Exited,
+  run as procRun, spawn as procSpawn, childStdin, childStdout, childStderr, childWait,
+  pipeWrite, pipeReadAll, pipeClose
+}
+
+def resolveSidraBin(): String = match getEnv("SIDRA_BIN") {
+  Some(p) if (strLen(p) > 0) -> p,
+  _ -> if (fileExists("build/sidra2")) "build/sidra2"
+    else if (fileExists("build/sidra2.exe")) "build/sidra2.exe"
+    else if (fileExists("build/sidra")) "build/sidra"
+    else "sidra",
+}
+
+def resolveSidraRuntime(): String = match getEnv("SIDRA_RUNTIME") {
+  Some(p) if (strLen(p) > 0) -> p,
+  _ -> if (fileExists("build/libsidra_runtime.a")) "build/libsidra_runtime.a"
+    else panic("migrated_ir_parity: SIDRA_RUNTIME not set and build/libsidra_runtime.a not found"),
+}
+
+def exePath(dir: String, stem: String): String =
+  pathJoin(dir, if (isWinHost()) stem + ".exe" else stem)
+
+def makeTempDir(tag: String): String = {
+  let base = match getEnv("TMPDIR") {
+    Some(d) if (strLen(d) > 0) -> d,
+    _ -> match getEnv("TEMP") {
+      Some(d) if (strLen(d) > 0) -> d,
+      _ -> "/tmp",
+    },
+  };
+  let dir = pathJoin(base, "sidra_mig_" + tag + "_" + intToStr(monotonicNanos()));
+  match mkdirAll(dir) {
+    Ok(()) -> dir,
+    Err(e) -> panic("mkdirAll failed: " + e),
+  }
+}
+
+def runCmd(prog: String, args: List String, envMode: EnvMode): (Int, String, String) = {
+  let cmd = Command {
+    program: prog,
+    args: args,
+    cwd: None,
+    env: envMode,
+    stdin: Null,
+    stdout: Piped,
+    stderr: Piped,
+    ownGroup: false,
+  };
+  match procRun(cmd) {
+    Err(e) -> panic("failed to spawn " + prog + ": " + e),
+    Ok(out) -> {
+      let rc = match out.status { Exited(c) -> c, _ -> -1 };
+      (rc, out.stdout, out.stderr)
+    },
+  }
+}
+
+def runCmdWithStdin(prog: String, args: List String, payload: String): (Int, String, String) = {
+  let cmd = Command {
+    program: prog,
+    args: args,
+    cwd: None,
+    env: InheritEnv,
+    stdin: Piped,
+    stdout: Piped,
+    stderr: Piped,
+    ownGroup: false,
+  };
+  match procSpawn(cmd) {
+    Err(e) -> panic("failed to spawn " + prog + ": " + e),
+    Ok(ch) -> {
+      match childStdin(ch) {
+        Some(pin) -> {
+          let _ = pipeWrite(pin, payload);
+          pipeClose(pin)
+        },
+        None -> (),
+      };
+      let outStr = match childStdout(ch) {
+        Some(pout) -> match pipeReadAll(pout) { Ok(s) -> s, Err(_) -> "" },
+        None -> "",
+      };
+      let errStr = match childStderr(ch) {
+        Some(perr) -> match pipeReadAll(perr) { Ok(s) -> s, Err(_) -> "" },
+        None -> "",
+      };
+      let rc = match childWait(ch) {
+        Ok(Exited(c)) -> c,
+        _ -> -1,
+      };
+      (rc, outStr, errStr)
+    },
+  }
+}
+
+def stripCr(s: String): String = {
+  let n = strLen(s);
+  let linesRev: Cell (List String) = cell Nil;
+  let start = cell 0;
+  for (i = 0) {
+    if (i <= n) {
+      if (i == n || strByteAt(s, i) == 13) {
+        linesRev <- Cons(strSlice(s, @start, i), @linesRev);
+        start <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  strJoin(listRev(@linesRev), "")
+}
+
+def splitLinesLf(s: String): List String = {
+  let norm = stripCr(s);
+  let n = strLen(norm);
+  let rev: Cell (List String) = cell Nil;
+  let start = cell 0;
+  for (i = 0) {
+    if (i <= n) {
+      if (i == n || strByteAt(norm, i) == 10) {
+        rev <- Cons(strSlice(norm, @start, i), @rev);
+        start <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  listRev(@rev)
+}
+
+def bytesEqual(a: Bytes, b: Bytes): Bool = {
+  let na = bytesLen(a);
+  if (na != bytesLen(b)) false
+  else {
+    for (i = 0) {
+      if (i >= na) true
+      else if (bytesGet(a, i) != bytesGet(b, i)) false
+      else continue(i + 1)
+    }
+  }
+}
+
+def assertFilesByteEqual(tag: String, p1: String, p2: String): Void =
+  match (readFileBytes(p1), readFileBytes(p2)) {
+    (Ok(b1), Ok(b2)) ->
+      if (!bytesEqual(b1, b2)) panic(f"FAIL [{tag}]: '{p1}' and '{p2}' bytes diverged"),
+    (Err(e), _) -> panic(f"FAIL [{tag}]: read '{p1}' failed: {e}"),
+    (_, Err(e)) -> panic(f"FAIL [{tag}]: read '{p2}' failed: {e}"),
+  }
+
+def mustRegex(pat: String) = match reCompile(pat) {
+  Ok(re) -> re,
+  Err(e) -> panic(f"invalid test regex '{pat}': {e}"),
+}
+
+def splitFnBlock(fullBlock: String): (String, String) = {
+  let n = strLen(fullBlock);
+  let nl = for (i = 0) {
+    if (i >= n) -1
+    else if (strByteAt(fullBlock, i) == 10) i
+    else continue(i + 1)
+  };
+  if (nl < 0) (fullBlock, fullBlock)
+  else (strSlice(fullBlock, 0, nl), strSlice(fullBlock, nl + 1, n))
+}
+
+def extractFnDefs(ir: String): List (String, String, String) = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let outRev: Cell (List (String, String, String)) = cell Nil;
+  forEach(blocks, ((sym, full)) -> {
+    let (hdr, body) = splitFnBlock(full);
+    outRev <- Cons((sym, hdr, body), @outRev)
+  });
+  listRev(@outRev)
+}
+
+// ============================================================================
+// 1. Wave J3 5-Way Release + Cold/Warm Cache + Pre-Warmed JOBS=1/4 IR Matrix
+// ============================================================================
+def test_wave_j3_5way_cache_and_prewarmed_ir(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let tmp = makeTempDir("j3_cache");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let src = "tests/cases/migrated/wave_j3_bce_licm/j3_ir_and_run_rel.sdr";
+  let expected = "100,100,100,10,10,80,80,80,80,352,200,1010,ok,97,ok,97";
+  let cacheJ1 = pathJoin(tmp, "cache_j1");
+  let cacheJ4 = pathJoin(tmp, "cache_j4");
+
+  let buildAndRun = (tag: String, binPath: String, extraFlags: List String, envMode: EnvMode) -> {
+    let args = listAppend(
+      ["build", "--no-project", "--runtime", rt],
+      listAppend(extraFlags, ["-o", binPath, src])
+    );
+    let (bc, bo, be) = runCmd(sidra, args, envMode);
+    if (bc != 0) panic(f"FAIL [{tag}_build]: rc={bc}\n{bo}\n{be}");
+    let (rc, ro, re) = runCmd(binPath, Nil, InheritEnv);
+    if (rc != 0) panic(f"FAIL [{tag}_run]: rc={rc}\n{ro}\n{re}");
+    let actual = stripTrailingLf(stripCr(ro));
+    if (actual != expected) panic(f"FAIL [{tag}_out]: expected '{expected}', got '{actual}'")
+  };
+
+  buildAndRun("j3_rel_nocache", exePath(tmp, "j3_rel"), ["--release", "--no-cache"], InheritEnv);
+  buildAndRun("j3_j1", exePath(tmp, "j3_j1"), ["--release"], OverrideEnv([("SIDRA_CACHE_DIR", cacheJ1), ("SIDRA_JOBS", "1")]));
+  buildAndRun("j3_j4_cold", exePath(tmp, "j3_j4_cold"), ["--release"], OverrideEnv([("SIDRA_CACHE_DIR", cacheJ4), ("SIDRA_JOBS", "4")]));
+  buildAndRun("j3_j4_warm", exePath(tmp, "j3_j4_warm"), ["--release"], OverrideEnv([("SIDRA_CACHE_DIR", cacheJ4), ("SIDRA_JOBS", "4")]));
+
+  // Pre-warmed cache IR determinism: JOBS=1 vs JOBS=4 using the exact warmed caches above
+  let ll1 = pathJoin(tmp, "j3_ir_j1.ll");
+  let ll4 = pathJoin(tmp, "j3_ir_j4.ll");
+  let (c1, o1, e1) = runCmd(sidra, ["--no-project", "-e", src, "-o", ll1], OverrideEnv([("SIDRA_CACHE_DIR", cacheJ1), ("SIDRA_JOBS", "1")]));
+  if (c1 != 0) panic(f"FAIL [j3_ir_j1]: rc={c1}\n{o1}\n{e1}");
+  let (c4, o4, e4) = runCmd(sidra, ["--no-project", "-e", src, "-o", ll4], OverrideEnv([("SIDRA_CACHE_DIR", cacheJ4), ("SIDRA_JOBS", "4")]));
+  if (c4 != 0) panic(f"FAIL [j3_ir_j4]: rc={c4}\n{o4}\n{e4}");
+  assertFilesByteEqual("j3_prewarmed_jobs_ir", ll1, ll4);
+
+  // Bind call sites in vecMutate{Pop,Alias,Closure}InLoop directly to verified cold noinline noreturn leaf defs
+  let j3Ir = match readFile(ll1) { Ok(s) -> s, Err(e) -> panic(e) };
+  let j3Fns = extractFnDefs(j3Ir);
+  let j3Map: Map String (String, String) = mapNew();
+  forEach(j3Fns, ((sym, hdr, body)) -> mapInsert(j3Map, sym, (hdr, body)));
+  let reDirectPanic = mustRegex("call\\s+[^\\n]*@sdr_panic_len\\(");
+  let reOobCall = mustRegex("call\\s+[^\\n]*@\"?(__sdr_fn_std\\.vec\\.vecOobFail[^(\"\\s]*)\"?\\(");
+  let reLeafPanic = mustRegex("call void @sdr_panic_len\\([^\\n]*\\n\\s*unreachable([^A-Za-z0-9_]|$)");
+  let verifyLeafDef = (leafSym: String) -> match mapGet(j3Map, leafSym) {
+    None -> false,
+    Some((lhdr, lbody)) ->
+      strContains(lhdr, "cold noinline noreturn")
+      && match reFind(reLeafPanic, lbody) { Some(_) -> true, None -> false },
+  };
+  forEach(["vecMutatePopInLoop", "vecMutateAliasInLoop", "vecMutateClosureInLoop"], target -> {
+    let foundFn = cell false;
+    forEach(j3Fns, ((sym, _hdr, body)) -> {
+      if (sym == target || strEndsWith(sym, "." + target) || sym == "__sdr_fn_" + target) {
+        foundFn <- true;
+        let hasDirect = match reFind(reDirectPanic, body) { Some(_) -> true, None -> false };
+        let hasVerifiedLeaf = any(reFindAll(reOobCall, body), m ->
+          match reGroup(m, 1) {
+            Some(calleeSym) -> verifyLeafDef(calleeSym),
+            None -> false,
+          }
+        );
+        if (!hasDirect && !hasVerifiedLeaf) {
+          panic(f"FAIL [j3_vec_mutate_call_bind]: {sym} lacks real call to @sdr_panic_len or verified cold noinline noreturn vecOobFail leaf:\n{body}")
+        }
+      }
+    });
+    if (!@foundFn) panic(f"FAIL [j3_vec_mutate_call_bind]: missing function {target} in IR")
+  })
+}
+
+// ============================================================================
+// 2. P8.4 Positive `[sidra-refinement]` 5-Field Same-Line Numeric Thresholds
+// ============================================================================
+def test_p84_pos_refinement_stats_thresholds(): Void = {
+  let sidra = resolveSidraBin();
+  let tmp = makeTempDir("p84_stats");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let src = "tests/cases/migrated/p8_4_refinement_elide/p84_pos_o2_ir_run.sdr";
+  let outLl = pathJoin(tmp, "p84_pos.ll");
+  let (rc, out, err) = runCmd(
+    sidra,
+    ["--no-project", "--no-cache", "-O2", "-e", "-o", outLl, src],
+    OverrideEnv([("SIDRA_REFINEMENT_STATS", "1")])
+  );
+  if (rc != 0) panic(f"FAIL [p84_stats_emit]: rc={rc}\n{out}\n{err}");
+  let re = mustRegex("\\[sidra-refinement\\] div_zero_elided=([0-9]+) div_ov_elided=([0-9]+) branch_folded=([0-9]+) contract_facts=([0-9]+) ensures_propagated=([0-9]+)");
+  match reFind(re, err) {
+    None -> panic(f"FAIL [p84_stats_line]: missing 5-field [sidra-refinement] line in stderr:\n{err}"),
+    Some(m) -> {
+      let g = (idx: Int) -> match reGroup(m, idx) {
+        Some(s) -> match parseInt(s) { Ok(v) -> v, Err(_) -> panic(f"bad int group {idx}: {s}") },
+        None -> panic(f"missing regex capture group {idx}"),
+      };
+      let dz = g(1);
+      let ov = g(2);
+      let bf = g(3);
+      let _cf = g(4);
+      let _ep = g(5);
+      if (dz < 20 || ov < 20 || bf < 3) {
+        panic(f"FAIL [p84_stats_thresh]: expected div_zero_elided>=20, div_ov_elided>=20, branch_folded>=3; got {dz}, {ov}, {bf}")
+      }
+    },
+  }
+}
+
+// ============================================================================
+// 3. Spec-First Wave 2A `checkDivNeg1` CFG Guard Association + Execution
+// ============================================================================
+def test_spec_w2a_div_neg1_contract_cfg_edges(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let tmp = makeTempDir("w2a_divneg1");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let srcPath = pathJoin(tmp, "t_div_neg1_contract.sdr");
+  let srcCode =
+    "use std.str.intToStr\n\n"
+    + "def checkDivNeg1(x: Int): Int\n"
+    + "    requires x != ((-9223372036854775807) - 1) ==> (x / -1 != x || x == 0)\n"
+    + "    requires x != ((-9223372036854775807) - 1) ==> (x % -1 == 0)\n"
+    + "= x\n\n"
+    + "def main(): Void = {\n"
+    + "    let mn = (-9223372036854775807) - 1;\n"
+    + "    let r = checkDivNeg1(mn);\n"
+    + "    printLn(intToStr(r))\n"
+    + "}\n";
+  match writeFile(srcPath, srcCode) { Err(e) -> panic(e), Ok(()) -> () };
+
+  let llPath = pathJoin(tmp, "t_div_neg1_contract.ll");
+  let (ec, eo, ee) = runCmd(sidra, ["--no-project", "--no-cache", "-O2", "--contracts=check", "-e", "-o", llPath, srcPath], InheritEnv);
+  if (ec != 0) panic(f"FAIL [w2a_divneg1_ir]: rc={ec}\n{eo}\n{ee}");
+  let ir = match readFile(llPath) { Ok(s) -> s, Err(e) -> panic(e) };
+  let fns = extractFnDefs(ir);
+  let bodyOpt = cell None;
+  forEach(fns, ((sym, _hdr, body)) -> {
+    if (strEndsWith(sym, "checkDivNeg1")) bodyOpt <- Some(body)
+  });
+  let body = match @bodyOpt {
+    Some(b) -> b,
+    None -> panic("FAIL [w2a_divneg1_ir]: missing checkDivNeg1 definition in IR"),
+  };
+
+  // Parse basic blocks of `checkDivNeg1`
+  let blocks: Map String (List String) = mapNew();
+  let curBlk = cell "";
+  let curLinesRev: Cell (List String) = cell Nil;
+  let flushBlk = () -> {
+    if (@curBlk != "") {
+      mapInsert(blocks, @curBlk, listRev(@curLinesRev))
+    }
+  };
+  forEach(splitLinesLf(body), rawLn -> {
+    let s = strTrim(rawLn);
+    if (strEndsWith(s, ":")) {
+      flushBlk();
+      curBlk <- strSlice(s, 0, strLen(s) - 1);
+      curLinesRev <- Nil
+    } else if (@curBlk != "") {
+      curLinesRev <- Cons(s, @curLinesRev)
+    }
+  });
+  flushBlk();
+
+  let entryLines = match mapGet(blocks, "entry") {
+    Some(ls) -> ls,
+    None -> panic("FAIL [w2a_divneg1_cfg]: missing entry block"),
+  };
+  let entryTxt = strJoin(entryLines, "\n");
+  if (!strContains(entryTxt, "icmp ne i64 %arg0, -9223372036854775808")) {
+    panic("FAIL [w2a_divneg1_cfg]: missing INT64_MIN guard in entry:\n" + body)
+  };
+  if (strContains(entryTxt, "sdiv ") || strContains(entryTxt, "srem ")) {
+    panic("FAIL [w2a_divneg1_cfg]: sdiv/srem emitted unguarded in entry:\n" + body)
+  };
+  let reBr = mustRegex("br i1 %([A-Za-z0-9_]+),label%([A-Za-z0-9_.]+),label%[A-Za-z0-9_.]+");
+  let (guardVar, sdivBlk) = match reFind(reBr, entryTxt) {
+    None -> panic("FAIL [w2a_divneg1_cfg]: missing guard branch in entry:\n" + entryTxt),
+    Some(m) -> (
+      match reGroup(m, 1) { Some(v) -> v, None -> "" },
+      match reGroup(m, 2) { Some(v) -> v, None -> "" },
+    ),
+  };
+  let sdivLines = match mapGet(blocks, sdivBlk) {
+    Some(ls) -> ls,
+    None -> panic(f"FAIL [w2a_divneg1_cfg]: missing sdiv block '{sdivBlk}'"),
+  };
+  if (!any(sdivLines, ln -> strContains(ln, "sdiv i64 %arg0, -1"))) {
+    panic(f"FAIL [w2a_divneg1_cfg]: sdiv missing from guarded block '{sdivBlk}':\n{body}")
+  };
+
+  let sremBlkOpt = cell None;
+  let allEntries = mapEntries(blocks);
+  forEach(allEntries, ((blkName, lines)) -> {
+    if (match @sremBlkOpt { None -> true, Some(_) -> false }
+      && any(lines, ln -> strContains(ln, "srem i64 %arg0, -1"))) {
+      sremBlkOpt <- Some(blkName)
+    }
+  });
+  let sremBlk = match @sremBlkOpt {
+    Some(nm) -> nm,
+    None -> panic("FAIL [w2a_divneg1_cfg]: missing srem in checkDivNeg1:\n" + body),
+  };
+  let wantBranch = f"br i1 %{guardVar},label%{sremBlk},";
+  let sremGuarded = any(allEntries, ((_, lines)) -> strContains(strJoin(lines, "\n"), wantBranch));
+  if (!sremGuarded) {
+    panic(f"FAIL [w2a_divneg1_cfg]: srem block '{sremBlk}' not guarded by '%{guardVar}':\n{body}")
+  };
+
+  // Build & run with --contracts=check to verify runtime value
+  let binPath = exePath(tmp, "t_div_neg1_contract");
+  let (bc, bo, be) = runCmd(sidra, ["build", "--no-project", "--no-cache", "--contracts=check", "--runtime", rt, "-o", binPath, srcPath], InheritEnv);
+  if (bc != 0) panic(f"FAIL [w2a_divneg1_build]: rc={bc}\n{bo}\n{be}");
+  let (rc, ro, re) = runCmd(binPath, Nil, InheritEnv);
+  let actualW2a = if (isWinHost()) stripTrailingLf(stripCr(ro)) else stripTrailingLf(ro);
+  if (rc != 0 || actualW2a != "-9223372036854775808") {
+    panic(f"FAIL [w2a_divneg1_run]: rc={rc} out='{ro}' err='{re}'")
+  }
+}
+
+// ============================================================================
+// 4. Wave 0-B `std.map` REPL `:load ... -> runAll()` & Conditional `mapInsert_*` IR Check
+// ============================================================================
+def checkMapSwarInsertIrNoOob(ir: String): Result Void String = {
+  let fns = extractFnDefs(ir);
+  let sawFast = cell false;
+  let sawGrow = cell false;
+  let badMsg = cell "";
+  forEach(fns, ((sym, _hdr, body)) -> {
+    if (strContains(sym, "std.map.mapInsertFast_")) sawFast <- true;
+    if (strContains(sym, "std.map.mapInsertGrow_")) sawGrow <- true;
+    if (
+      (strContains(sym, "std.map.mapInsert_")
+        || strContains(sym, "std.map.mapInsertFast_")
+        || strContains(sym, "std.map.mapInsertGrow_"))
+      && strContains(body, "arr.oob_trap")
+      && @badMsg == ""
+    ) {
+      badMsg <- f"unexpected arr.oob_trap in {sym}"
+    }
+  });
+  if (!@sawFast) Err("missing required std.map.mapInsertFast_* definition")
+  else if (!@sawGrow) Err("missing required std.map.mapInsertGrow_* definition")
+  else if (@badMsg != "") Err(@badMsg)
+  else Ok(())
+}
+
+def test_map_swar_repl_load_runall(): Void = {
+  let sidra = resolveSidraBin();
+  let payload = ":load tests/cases/migrated/map_swar_nobounds/map_swar_sem_o2.sdr\nrunAll()\n:quit\n";
+  let (rc, out, err) = runCmdWithStdin(sidra, ["repl"], payload);
+  let combined = out + "\n" + err;
+  if (rc != 0 || !strContains(combined, "\"1:1:1:1:1:1\"")) {
+    panic(f"FAIL [map_swar_repl]: expected '\"1:1:1:1:1:1\"' in REPL output (rc={rc}), got:\n{combined}")
+  };
+
+  // Conditional `std.map.mapInsert_*` arr.oob_trap check on real O2 IR (plus negative self-probe)
+  let tmp = makeTempDir("map_swar_insert_ir");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let llPath = pathJoin(tmp, "map_swar_ir.ll");
+  let (ec, eo, ee) = runCmd(sidra, ["--no-project", "--no-cache", "-O2", "-e", "-o", llPath, "tests/cases/migrated/map_swar_nobounds/map_swar_ir.sdr"], InheritEnv);
+  if (ec != 0) panic(f"FAIL [map_swar_insert_ir_emit]: rc={ec}\n{eo}\n{ee}");
+  let ir = match readFile(llPath) { Ok(s) -> s, Err(e) -> panic(e) };
+  match checkMapSwarInsertIrNoOob(ir) {
+    Ok(()) -> (),
+    Err(e) -> panic(f"FAIL [map_swar_insert_ir]: {e}"),
+  };
+  let badProbeIr =
+    ir
+    + "\ndefine void @__sdr_fn_std.map.mapInsert_Int_Int() {\nentry:\n  br label %arr.oob_trap\narr.oob_trap:\n  unreachable\n}\n";
+  match checkMapSwarInsertIrNoOob(badProbeIr) {
+    Ok(()) -> panic("FAIL [map_swar_insert_ir_neg]: conditional mapInsert_* check failed to reject injected arr.oob_trap"),
+    Err(_) -> (),
+  }
+}
+
+// ============================================================================
+// 5. Implicit Local RC `l2_stack_positive` All-Matching Function Set Check
+// ============================================================================
+def test_rc_l2_stack_positive_ir_set(): Void = {
+  let sidra = resolveSidraBin();
+  let tmp = makeTempDir("rc_l2_ir");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let srcPath = pathJoin(tmp, "l2_stack_positive.sdr");
+  let srcCode =
+    "use std.option.{Option, Some, None}\n"
+    + "effect Abort { def abort(code: Int): Never, }\n"
+    + "def tryRun(body: () -> Int / Abort): Option Int =\n"
+    + "    match body() { v -> Some(v), effect Abort.abort(_) -> None }\n"
+    + "def runBranch(flag: Bool, k: Int): Option Int = {\n"
+    + "    let f1: () -> Int / Abort = () -> if (k % 3 == 0) Abort.abort(k) else k + 1;\n"
+    + "    let f2: () -> Int / Abort = () -> if (k % 5 == 0) Abort.abort(k) else k + 2;\n"
+    + "    let chosen = if (flag) f1 else f2;\n"
+    + "    tryRun(chosen)\n"
+    + "}\n"
+    + "def runLoop(n: Int): Int = {\n"
+    + "    let acc = cell 0;\n"
+    + "    for (i = 0) {\n"
+    + "        if (i < n) {\n"
+    + "            let k = i;\n"
+    + "            match runBranch(k % 2 == 0, k) { Some(v) -> acc <- @acc + v, None -> () };\n"
+    + "            continue(k + 1)\n"
+    + "        }\n"
+    + "    };\n"
+    + "    @acc\n"
+    + "}\n"
+    + "def main(): Void = { let r = runLoop(20); if (r <= 0) panic(\"bad\") }\n";
+  match writeFile(srcPath, srcCode) { Err(e) -> panic(e), Ok(()) -> () };
+  let llPath = pathJoin(tmp, "l2_stack_positive.ll");
+  let (ec, eo, ee) = runCmd(sidra, ["--no-project", "-e", "-o", llPath, srcPath], InheritEnv);
+  if (ec != 0) panic(f"FAIL [l2_stack_ir]: rc={ec}\n{eo}\n{ee}");
+  let ir = match readFile(llPath) { Ok(s) -> s, Err(e) -> panic(e) };
+  let fns = extractFnDefs(ir);
+  let checked = cell 0;
+  forEach(fns, ((name, _hdr, body)) -> {
+    if ((strContains(name, "tryRun") || strContains(name, "runBranch")) && !strContains(name, "closure")) {
+      checked <- @checked + 1;
+      if (strContains(body, "@__sdr_rc_alloc_fast(")) {
+        panic(f"FAIL [l2_stack_ir]: {name} unexpectedly heap-allocated L2 closure:\n{body}")
+      };
+      if (strContains(body, "@__sdr_rc_dup_cyc_st(") || strContains(body, "@__sdr_rc_drop_cyc_st(")) {
+        panic(f"FAIL [l2_stack_ir]: {name} emitted dead RC ops on stack L2 closure:\n{body}")
+      }
+    }
+  });
+  if (@checked < 1) panic("FAIL [l2_stack_ir]: no tryRun/runBranch function found in IR")
+}
+
+// ============================================================================
+// 6. Static Elim Track A: Per-Fn IR + Dynamic `define internal @.f*` + JOBS=1/4
+// ============================================================================
+def test_static_elim_per_fn_and_internal_helper(): Void = {
+  let sidra = resolveSidraBin();
+  let tmp = makeTempDir("static_elim_ta");
+  defer {
+    let _ = removeDirAll(tmp);
+    ()
+  };
+  let srcPath = pathJoin(tmp, "per_fn_checks.sdr");
+  let srcCode =
+    "use std.str.intToStr\n"
+    + "use std.control.{Mappable, Filterable, Foldable, Len, (|>), map, filter, foldl, any, findMap, len}\n"
+    + "use std.option.{Option, Some, None}\n"
+    + "use std.vec.Vec\n"
+    + "use std.map.{Map, mapKeys}\n"
+    + "extern \"sdr_sys_getpid\" def c_getpid(): Int\n"
+    + "data BoxedPair { BoxedPair(Int, String) }\n"
+    + "pub def makeAndRead(k: Int): Int = {\n"
+    + "    let p = BoxedPair(k, \"s\" + intToStr(k));\n"
+    + "    let pid = c_getpid();\n"
+    + "    match p { BoxedPair(a, s) -> a + strLen(s) + (if (pid > 0) 1 else 0) }\n"
+    + "}\n"
+    + "pub def readMutArrStr(a: MutArray String, i: Int): Int = strLen(arrayGet(a, i))\n"
+    + "data InlineHost { InlineHost(Cell String, String) }\n"
+    + "pub def readInlineHostBoth(h: InlineHost): Int = match h {\n"
+    + "    InlineHost(mc, imm) -> { mc <- imm + \"!\"; strLen(@mc) + strLen(imm) },\n"
+    + "}\n"
+    + "pub def pipeList(xs: List Int): Int =\n"
+    + "    xs |> (s -> map(s, x -> x * 3 + 1)) |> (s -> filter(s, y -> (y & 1) == 0)) |> (s -> foldl(s, 0, (a, b) -> a + b))\n"
+    + "pub def pipeVec(v: Vec Int): Int =\n"
+    + "    v |> (s -> map(s, x -> x * 3 + 1)) |> (s -> filter(s, y -> (y & 1) == 0)) |> (s -> foldl(s, 0, (a, b) -> a + b))\n"
+    + "pub def pipeMutArr(a: MutArray Int): Int =\n"
+    + "    a |> (s -> map(s, x -> x * 3 + 1)) |> (s -> filter(s, y -> (y & 1) == 0)) |> (s -> foldl(s, 0, (a, b) -> a + b))\n"
+    + "pub def pipeImmArr(a: ImmArray Int): Int =\n"
+    + "    a |> (s -> map(s, x -> x * 3 + 1)) |> (s -> filter(s, y -> (y & 1) == 0)) |> (s -> foldl(s, 0, (a, b) -> a + b))\n"
+    + "pub def pipeMutArrLen(a: MutArray Int): Int =\n"
+    + "    a |> (s -> map(s, x -> x + 1)) |> (s -> len(s))\n"
+    + "pub def pipeImmArrFilterLen(a: ImmArray Int): Int =\n"
+    + "    a |> (s -> map(s, x -> x * 2 + 1)) |> (s -> filter(s, y -> y > 5)) |> (s -> len(s))\n"
+    + "pub def pipeVecAnyFind(v: Vec Int): Int = {\n"
+    + "    let hit = v |> (s -> map(s, x -> x * 10)) |> (s -> filter(s, y -> y >= 20)) |> (s -> any(s, y -> y == 30));\n"
+    + "    let fm = v |> (s -> map(s, x -> x + 1)) |> (s -> findMap(s, y -> if (y == 4) Some(y * 10) else None));\n"
+    + "    (if (hit) 1 else 0) + (fm ?? 0)\n"
+    + "}\n"
+    + "pub def pipeMapKeysPipe(m: Map Int Int): Int =\n"
+    + "    mapKeys(m) |> (s -> map(s, k -> k * 2)) |> (s -> filter(s, x -> x >= 4)) |> (s -> foldl(s, 0, (a, b) -> a + b))\n"
+    + "def main(): Void = ()\n";
+  match writeFile(srcPath, srcCode) { Err(e) -> panic(e), Ok(()) -> () };
+
+  let ll1 = pathJoin(tmp, "per_fn_j1.ll");
+  let ll4 = pathJoin(tmp, "per_fn_j4.ll");
+  let (c1, o1, e1) = runCmd(sidra, ["-c", "--no-project", "--no-cache", "-e", "-o", ll1, srcPath], OverrideEnv([("SIDRA_JOBS", "1")]));
+  if (c1 != 0) panic(f"FAIL [static_elim_j1]: rc={c1}\n{o1}\n{e1}");
+  let (c4, o4, e4) = runCmd(sidra, ["-c", "--no-project", "--no-cache", "-e", "-o", ll4, srcPath], OverrideEnv([("SIDRA_JOBS", "4")]));
+  if (c4 != 0) panic(f"FAIL [static_elim_j4]: rc={c4}\n{o4}\n{e4}");
+  assertFilesByteEqual("static_elim_jobs_ir", ll1, ll4);
+
+  let ir = match readFile(ll1) { Ok(s) -> s, Err(e) -> panic(e) };
+  if (strContains(ir, "call i64 @sdr_sched_enter_blocking(") || strContains(ir, "call void @sdr_sched_leave_blocking(")) {
+    panic("FAIL [static_elim]: unexpected blocking sched calls in IR")
+  };
+  let fns = extractFnDefs(ir);
+  let fnMap: Map String (String, String) = mapNew();
+  forEach(fns, ((sym, hdr, body)) -> mapInsert(fnMap, sym, (hdr, body)));
+
+  let mustFn = (sym: String) -> match mapGet(fnMap, sym) {
+    Some(p) -> p,
+    None -> panic(f"FAIL [static_elim]: missing function {sym}"),
+  };
+
+  let (_, bMr) = mustFn("__sdr_fn_makeAndRead");
+  if (strContains(bMr, "@__sdr_rc_dup_mt(") || strContains(bMr, "@__sdr_rc_drop_mt(")) {
+    panic("FAIL [static_elim]: makeAndRead emitted MT RC ops")
+  };
+
+  let (_, bMut) = mustFn("__sdr_fn_readMutArrStr");
+  let mutLines = splitLinesLf(bMut);
+  if (!any(mutLines, ln -> strContains(ln, "load ptr,"))) {
+    panic("FAIL [static_elim]: readMutArrStr missing load ptr,")
+  };
+  if (any(mutLines, ln -> strContains(ln, "load ptr,") && strContains(ln, "!invariant.group"))) {
+    panic("FAIL [static_elim]: readMutArrStr unexpectedly tagged load ptr with !invariant.group")
+  };
+
+  let (_, bIh) = mustFn("__sdr_fn_readInlineHostBoth");
+  let ihLines = splitLinesLf(bIh);
+  if (any(ihLines, ln -> strContains(ln, "load ptr,") && strContains(ln, "!invariant.group"))) {
+    panic("FAIL [static_elim]: readInlineHostBoth directly tagged mutable load ptr with !invariant.group")
+  };
+  // Dynamically follow every `@(.f[A-Z]\w*)\(` helper called by `readInlineHostBoth` and REQUIRE `define internal`!
+  let reHelper = mustRegex("@(\\.f[A-Z][A-Za-z0-9_]*)\\(");
+  let helperMatches = reFindAll(reHelper, bIh);
+  let reInv0 = mustRegex("!invariant\\.group\\s*!0([^0-9]|$)");
+  let foundInternalHelperInv = cell false;
+  forEach(helperMatches, m -> {
+    match reGroup(m, 1) {
+      Some(hSym) -> match mapGet(fnMap, hSym) {
+        Some((hHdr, hBody)) -> {
+          if (strStartsWith(hHdr, "define internal ")) {
+            if (any(splitLinesLf(hBody), ln -> strContains(ln, "load ptr,") && match reFind(reInv0, ln) { Some(_) -> true, None -> false })) {
+              foundInternalHelperInv <- true
+            }
+          }
+        },
+        None -> (),
+      },
+      None -> (),
+    }
+  });
+  if (!@foundInternalHelperInv) {
+    panic("FAIL [static_elim]: no `define internal` @.f* helper called by readInlineHostBoth had `load ptr, ... !invariant.group !0`")
+  };
+
+  let pipeFns = [
+    "pipeList", "pipeVec", "pipeMutArr", "pipeImmArr",
+    "pipeMutArrLen", "pipeImmArrFilterLen", "pipeVecAnyFind", "pipeMapKeysPipe",
+  ];
+  let forbidden = [
+    "rc_alloc", "vecWithCap", "arrayNewZeroed", "listMap",
+    "listFilter", "Mappable", "Filterable", "bar_gt",
+  ];
+  forEach(pipeFns, fn -> {
+    let (hdr, body) = mustFn("__sdr_fn_" + fn);
+    forEach(forbidden, bad -> {
+      if (strContains(body, bad)) panic(f"FAIL [static_elim]: {fn} not fused ({bad}):\n{body}")
+    });
+    if (fn == "pipeMutArrLen" && !strContains(hdr, "willreturn memory(read) nosync nofree")) {
+      panic(f"FAIL [static_elim]: pipeMutArrLen missing header attrs: {hdr}")
+    }
+  })
+}
