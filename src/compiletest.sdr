@@ -24,19 +24,19 @@ use std.control.{len, forEach, any, all, map, foldl}
 use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert}
-use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+use std.bytes.{bytesNew, bytesZeroed, bytesClear, bytesLen, bytesFromString, bytesPushByte, bytesPushStr, bytesPushSlice, bytesToString}
 use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.getEnv
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFile, removeDirAll}
-use sys.io.eprintLn
+use sys.io.{eprintLn, Ready, WouldBlock, IoErr}
 use sys.proc.{
-  command, cmdCwd, cmdEnv, cmdStdio, Piped, run, runTimeout,
-  spawn as procSpawn, childStdin, childStdout, childStderr, childWait, childWaitTimeout, childSignal, SigKill,
-  pipeWrite, pipeClose, pipeReadAll,
+  command, cmdCwd, cmdEnv, cmdStdio, cmdOwnGroup, Piped, run, runTimeout,
+  spawn as procSpawn, childStdin, childStdout, childStderr, childTryWait, childWait, childSignal, SigKill,
+  pipeTryWriteBytes, pipeTryReadBytes, pipeClose,
   ExitStatus, Exited, Signaled
 }
-use sys.time.{nowMs, monotonicMs, monotonicNanos}
+use sys.time.{nowMs, monotonicMs, monotonicNanos, sleepMs}
 use std.codec.Value
 use par_pool.setParLongLivedSession
 use stdlib_sdri.loadPrebakedBuiltinMod
@@ -76,7 +76,7 @@ use compiletest.kernel.{
   isAsciiDigitByte, isAsciiWsByte,
   isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
   findFirstEq, splitEnvAtFirstEq,
-  advanceLineSeqCursor, shouldSkipTestMode, shouldSkipNodeMode, evalVerifyProvedMatch,
+  advanceLineSeqCursor, shouldSkipTestMode, shouldSkipNodeMode, evalVerifyProvedMatch, finalizeStdinExecOutcome,
   stepAndRequired, stepOrGroupMatch, stepForbidCheck, combineStderrRules,
   buildVerifyRequest, parseVerifyRespMode,
   parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
@@ -1285,34 +1285,6 @@ def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Bool, Strin
   (@allOk, @firstMissing)
 }
 
-def checkNoLineSeqGroups(hay: String, groups: List (List String)): (Bool, String) = {
-  let lines = splitLines(hay);
-  let clean = cell true;
-  let firstHit = cell "";
-  forEach(groups, segs -> {
-    let hit = cell false;
-    let lCur = cell lines;
-    let lDone = cell false;
-    for () {
-      if (!@lDone && !@hit) {
-        match @lCur {
-          Nil -> lDone <- true,
-          Cons(line, lRest) -> {
-            hit <- stepOrGroupMatch(@hit, lineMatchesOrderedSegments(line, segs));
-            lCur <- lRest
-          },
-        };
-        continue()
-      }
-    };
-    clean <- stepForbidCheck(@clean, @hit);
-    if (@hit && @firstHit == "") {
-      firstHit <- strJoin(segs, " ;; ")
-    }
-  });
-  (@clean, @firstHit)
-}
-
 def parseEnvEntry(raw: String): Option (String, String) = {
   let eqIdx = findFirstEq(raw);
   if (eqIdx <= 0) None
@@ -1437,7 +1409,7 @@ def execWithTimeout(program: String, args: List String, envVars: List (String, S
 }
 
 def execWithStdin(program: String, args: List String, stdinData: String, envVars: List (String, String), workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
-  let base = cmdStdio(cmdCwd(command(program, args), workDir), Piped, Piped, Piped);
+  let base = cmdOwnGroup(cmdStdio(cmdCwd(command(program, args), workDir), Piped, Piped, Piped), true);
   let cmd = match envVars {
     Nil -> base,
     _ -> cmdEnv(base, envVars),
@@ -1445,53 +1417,168 @@ def execWithStdin(program: String, args: List String, stdinData: String, envVars
   match procSpawn(cmd) {
     Err(err) -> (ExSpawnErr, "", err),
     Ok(child) -> {
-      let writer = match childStdin(child) {
-        None -> None,
-        Some(sin) -> Some(spawn(() -> {
-          let _ = pipeWrite(sin, stdinData);
-          pipeClose(sin)
-        })),
+      let deadlineNs = monotonicNanos() + timeoutMs * 1000000;
+      let chunkCap = 16384;
+      let inBytes = bytesFromString(stdinData);
+      let inLen = bytesLen(inBytes);
+      let inOff = cell 0;
+      let wrBuf = bytesNew();
+      let scratch = bytesZeroed(chunkCap);
+      let outBuf = bytesNew();
+      let errBuf = bytesNew();
+      let inPipeOpt = childStdin(child);
+      let outPipeOpt = childStdout(child);
+      let errPipeOpt = childStderr(child);
+      let inOpen = cell (match inPipeOpt {
+        Some(p) ->
+          if (inLen > 0) true
+          else { pipeClose(p); false },
+        None -> false,
+      });
+      let outOpen = cell (match outPipeOpt { Some(_) -> true, None -> false });
+      let errOpen = cell (match errPipeOpt { Some(_) -> true, None -> false });
+      let waitDone = cell false;
+      let waitOutcome: Cell ExecOutcome = cell ExSpawnErr;
+      let timedOut = cell false;
+      let inErr = cell "";
+      let outErr = cell "";
+      let errErr = cell "";
+
+      for () {
+        if ((!@waitDone || @inOpen || @outOpen || @errOpen) && !@timedOut) {
+          if (monotonicNanos() >= deadlineNs) {
+            timedOut <- true
+          } else {
+            let madeProgress = cell false;
+            if (@inOpen) {
+              match inPipeOpt {
+                None -> inOpen <- false,
+                Some(sin) -> {
+                  let rem = inLen - @inOff;
+                  let take = if (rem < chunkCap) rem else chunkCap;
+                  bytesClear(wrBuf);
+                  bytesPushSlice(wrBuf, inBytes, @inOff, take);
+                  match pipeTryWriteBytes(sin, wrBuf, take) {
+                    Ready(n) ->
+                      if (n > 0) {
+                        inOff <- @inOff + n;
+                        madeProgress <- true;
+                        if (@inOff >= inLen) {
+                          pipeClose(sin);
+                          inOpen <- false
+                        }
+                      } else {
+                        pipeClose(sin);
+                        inOpen <- false;
+                        inErr <- "failed writing child stdin (0-byte write)"
+                      },
+                    WouldBlock -> (),
+                    IoErr(_) -> {
+                      pipeClose(sin);
+                      inOpen <- false;
+                      inErr <- "failed writing child stdin"
+                    },
+                  }
+                },
+              }
+            };
+            if (@outOpen) {
+              match outPipeOpt {
+                None -> outOpen <- false,
+                Some(sout) -> match pipeTryReadBytes(sout, scratch, chunkCap) {
+                  Ready(0) -> {
+                    pipeClose(sout);
+                    outOpen <- false;
+                    madeProgress <- true
+                  },
+                  Ready(n) -> {
+                    bytesPushSlice(outBuf, scratch, 0, n);
+                    madeProgress <- true
+                  },
+                  WouldBlock -> (),
+                  IoErr(_) -> {
+                    pipeClose(sout);
+                    outOpen <- false;
+                    outErr <- "failed reading child stdout"
+                  },
+                },
+              }
+            };
+            if (@errOpen) {
+              match errPipeOpt {
+                None -> errOpen <- false,
+                Some(serr) -> match pipeTryReadBytes(serr, scratch, chunkCap) {
+                  Ready(0) -> {
+                    pipeClose(serr);
+                    errOpen <- false;
+                    madeProgress <- true
+                  },
+                  Ready(n) -> {
+                    bytesPushSlice(errBuf, scratch, 0, n);
+                    madeProgress <- true
+                  },
+                  WouldBlock -> (),
+                  IoErr(_) -> {
+                    pipeClose(serr);
+                    errOpen <- false;
+                    errErr <- "failed reading child stderr"
+                  },
+                },
+              }
+            };
+            if (!@waitDone) {
+              match childTryWait(child) {
+                Ok(Some(Exited(code))) -> {
+                  waitDone <- true;
+                  waitOutcome <- ExExited(code);
+                  madeProgress <- true
+                },
+                Ok(Some(Signaled(sig))) -> {
+                  waitDone <- true;
+                  waitOutcome <- ExSignaled(sig);
+                  madeProgress <- true
+                },
+                Ok(None) -> (),
+                Err(e) -> {
+                  waitDone <- true;
+                  waitOutcome <- ExSpawnErr;
+                  errErr <- e
+                },
+              }
+            };
+            if (!@madeProgress && (!@waitDone || @inOpen || @outOpen || @errOpen) && !@timedOut) {
+              sleepMs(1)
+            }
+          };
+          continue()
+        }
       };
-      let outTask = match childStdout(child) {
-        None -> None,
-        Some(sout) -> Some(spawn(() -> {
-          let r = pipeReadAll(sout);
-          pipeClose(sout);
-          match r { Ok(s) -> s, Err(_) -> "" }
-        })),
+
+      if (@inOpen) { match inPipeOpt { Some(p) -> pipeClose(p), None -> () } };
+      if (@outOpen) { match outPipeOpt { Some(p) -> pipeClose(p), None -> () } };
+      if (@errOpen) { match errPipeOpt { Some(p) -> pipeClose(p), None -> () } };
+      if (@timedOut || !@waitDone) {
+        let _ = childSignal(child, SigKill);
+        let _ = childWait(child);
+        ()
       };
-      let errTask = match childStderr(child) {
-        None -> None,
-        Some(serr) -> Some(spawn(() -> {
-          let r = pipeReadAll(serr);
-          pipeClose(serr);
-          match r { Ok(s) -> s, Err(_) -> "" }
-        })),
-      };
-      let waitRes = childWaitTimeout(child, timeoutMs);
-      let ex = match waitRes {
-        Err(_) -> {
-          let _ = childSignal(child, SigKill);
-          let _ = childWait(child);
-          ExSpawnErr
-        },
-        Ok(None) -> {
-          let _ = childSignal(child, SigKill);
-          let _ = childWait(child);
-          ExTimedOut
-        },
-        Ok(Some(st)) -> match st {
-          Exited(code) -> ExExited(code),
-          Signaled(sig) -> ExSignaled(sig),
-        },
-      };
-      match writer { Some(t) -> await(t), None -> () };
-      let outStr = match outTask { Some(t) -> await(t), None -> "" };
-      let errStr = match errTask { Some(t) -> await(t), None -> "" };
-      match ex {
+
+      let outStr = bytesToString(outBuf);
+      let errStr = bytesToString(errBuf);
+      let finalEx = finalizeStdinExecOutcome(
+        @waitOutcome, @timedOut, @inErr != "", @outErr != "", @errErr != ""
+      );
+      match finalEx {
         ExTimedOut -> (ExTimedOut, outStr, f"timed out after {timeoutMs}ms"),
-        ExSpawnErr -> (ExSpawnErr, outStr, errStr),
-        _ -> (ex, outStr, errStr),
+        ExSpawnErr -> {
+          let detail =
+            if (@inErr != "") @inErr
+            else if (@outErr != "") @outErr
+            else if (@errErr != "") @errErr
+            else errStr;
+          (ExSpawnErr, outStr, if (errStr == "") detail else errStr + "\n" + detail)
+        },
+        _ -> (finalEx, outStr, errStr),
       }
     },
   }
@@ -2398,8 +2485,8 @@ def runSingleTestSubprocess(
         ModeFmt -> {
           let args1 = listAppend(["fmt", "--stdout"], listAppend(spec.tsFlags, [spec.tsPath]));
           let (exec1, out1, err1) = execWithTimeout(compiler, args1, spec.tsEnv, tmpDir, timeoutMs);
-          let ok1 = match exec1 { ExExited(0) -> true, _ -> false };
-          if (!ok1) {
+          let step1Verdict = evalCompileStepVerdict(exec1);
+          if (step1Verdict != FrNone) {
             let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err1, spec);
             let verdict = evalModeVerdict(
               ModeFmt, exec1, true, stderrOk, forbidClean,

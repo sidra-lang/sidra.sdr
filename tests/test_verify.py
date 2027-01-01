@@ -21161,6 +21161,10 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("verdict_ignore_fmt_idem", "evalModeVerdict", "else if (!fmtIdempotent) FrFmtNotIdempotent", "else if (false) FrFmtNotIdempotent"),
             ("verdict_ignore_verify_proved", "evalModeVerdict", "else if (!verifyProvedMatch) FrVerifyProvedMismatch", "else if (false) FrVerifyProvedMismatch"),
             ("verdict_eval_fail_zero_ok", "evalModeVerdict", "ModeEvalFail ->\n        if (code == 0) FrUnexpectedSuccess", "ModeEvalFail ->\n        if (false) FrUnexpectedSuccess"),
+            ("stdin_drop_timeout", "finalizeStdinExecOutcome", "= if (timedOut) ExTimedOut", "= if (false) ExTimedOut"),
+            ("stdin_drop_in_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdoutReadErr || stderrReadErr) ExSpawnErr"),
+            ("stdin_drop_out_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdinWriteErr || stderrReadErr) ExSpawnErr"),
+            ("stdin_drop_err_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdinWriteErr || stdoutReadErr) ExSpawnErr"),
         ]),
         ("stdlib_sdri_kernel", sk_slice, [
             ("infer_drop_for_verify", "inferNeedsBodyLowering", "= isFreestanding || forVerify || (if (hasOrigCache) requireCachedForm else !forCheck)", "= isFreestanding || (if (hasOrigCache) requireCachedForm else !forCheck)"),

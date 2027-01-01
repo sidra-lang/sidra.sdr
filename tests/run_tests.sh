@@ -40025,11 +40025,14 @@ PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (built-in in-process `sidra compiletest` + neg regressions)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
+    CT_ARGS=""
     if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
-        CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60 --skip-verify
-    else
-        CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60
+        CT_ARGS="$CT_ARGS --skip-verify"
     fi
+    if ! command -v node >/dev/null 2>&1; then
+        CT_ARGS="$CT_ARGS --skip-node"
+    fi
+    CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     if [ "$IS_WIN" != "1" ]; then
         CC="$CC" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
     fi

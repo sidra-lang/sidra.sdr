@@ -68,8 +68,12 @@ echo "PASS [compiletest_cli_partition]: --list, exact --filter subset, --shard 0
 # --- 2. -j 1 vs -j 4 deterministic verbose output ---
 OUT_J1="$TMP_DIR/j1.out"
 OUT_J4="$TMP_DIR/j4.out"
-run_ct --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
-run_ct --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
+DET_SKIP_NODE=""
+if ! command -v node >/dev/null 2>&1; then
+    DET_SKIP_NODE="--skip-node"
+fi
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -1418,3 +1422,44 @@ if command -v node >/dev/null 2>&1; then
 else
     echo "PASS [w3_node_skip_only]: --skip-node verified (node not installed)"
 fi
+
+# --- 18. R1 regressions: execWithStdin descendant-pipe timeout & stdin write error rejection ---
+cat > "$TMP_DIR/fake_eval_hold_pipe.sh" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+sleep 30 &
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_eval_hold_pipe.sh"
+mkdir -p "$TMP_DIR/w3_stdin_timeout"
+cat > "$TMP_DIR/w3_stdin_timeout/hang.sdr" <<'EOF'
+// @mode: eval
+// @expect-stdout: never
+def main(): Void = ()
+EOF
+if run_ct --dir "$TMP_DIR/w3_stdin_timeout" --timeout 1 --compiler "$TMP_DIR/fake_eval_hold_pipe.sh" --runtime "$ABS_RT" > "$TMP_DIR/w3_stdin_timeout.out" 2>&1; then
+    echo "FAIL [w3_stdin_timeout]: expected timeout when descendant holds stdout/stderr pipe open" >&2
+    cat "$TMP_DIR/w3_stdin_timeout.out" >&2
+    exit 1
+fi
+grep -Fq "timeout" "$TMP_DIR/w3_stdin_timeout.out"
+echo "PASS [w3_stdin_timeout]: shared deadline kills & times out when descendant inherits pipes"
+
+cat > "$TMP_DIR/fake_eval_close_stdin.sh" <<'EOF'
+#!/bin/sh
+exec 0<&-
+echo "simulated early exit" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_eval_close_stdin.sh"
+mkdir -p "$TMP_DIR/w3_stdin_werr"
+python3 - "$TMP_DIR/w3_stdin_werr/big.sdr" <<'PY'
+import sys
+# Write >128KB so non-blocking pipe write hits EPIPE when child closes stdin early.
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("// @mode: eval-fail\n// @expect-stderr: simulated early exit\n")
+    for i in range(4000):
+        f.write(f"// padding line {i:04d} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n")
+    f.write("def main(): Void = ()\n")
+PY
+expect_fail_case w3_stdin_werr "spawn-error" "$TMP_DIR/fake_eval_close_stdin.sh"
