@@ -12,7 +12,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.codec.{Value, VBool, VInt, VStr, VArr}
+use std.codec.{Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj}
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.list.{listAppend, listRev}
 use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
@@ -25,7 +25,7 @@ use sys.proc.{
   childSignal, pipeWrite, pipeClose,
 }
 use compiletest.ir_blocks.{stripCrBytes}
-use compiletest.json.{parseJson, jsonObjGet, jsonAsInt}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsInt, jsonIsObj}
 use suites.harness.{
   TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, fileUriOf,
   withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
@@ -125,6 +125,82 @@ def findHitsInt(text: String): Option Int = {
   @found
 }
 
+def jsonValEq(a: Value, b: Value): Bool = match (a, b) {
+  (VNull, VNull) -> true,
+  (VBool(x), VBool(y)) -> x == y,
+  (VInt(x), VInt(y)) -> x == y,
+  (VFloat(x), VFloat(y)) -> x == y,
+  (VStr(x), VStr(y)) -> x == y,
+  (VArr(x), VArr(y)) -> jsonListEq(x, y),
+  (VObj(x), VObj(y)) -> jsonFieldsEq(x, y),
+  _ -> false,
+}
+
+def jsonListEq(xs: List Value, ys: List Value): Bool = match (xs, ys) {
+  (Nil, Nil) -> true,
+  (Cons(x, xr), Cons(y, yr)) -> if (jsonValEq(x, y)) jsonListEq(xr, yr) else false,
+  _ -> false,
+}
+
+def jsonFieldLookup(fields: List (String, Value), key: String): Option Value = match fields {
+  Nil -> None,
+  Cons((k, v), rest) -> if (k == key) Some(v) else jsonFieldLookup(rest, key),
+}
+
+def jsonListLenFields(xs: List (String, Value)): Int = match xs {
+  Nil -> 0,
+  Cons(_, r) -> 1 + jsonListLenFields(r),
+}
+
+def jsonFieldsSubsetEq(xs: List (String, Value), ys: List (String, Value)): Bool = match xs {
+  Nil -> true,
+  Cons((k, v), rest) -> match jsonFieldLookup(ys, k) {
+    Some(yv) -> if (jsonValEq(v, yv)) jsonFieldsSubsetEq(rest, ys) else false,
+    None -> false,
+  },
+}
+
+def jsonFieldsEq(xs: List (String, Value), ys: List (String, Value)): Bool =
+  jsonListLenFields(xs) == jsonListLenFields(ys) && jsonFieldsSubsetEq(xs, ys)
+
+def jsonErrsOrEmpty(stdout: String, label: String): List Value / TestFail = {
+  let v = match parseJson(stdout) {
+    Ok(x) -> x,
+    Err(e) -> failTest(label + ": invalid JSON (" + e + "):\n" + stdout),
+  };
+  if (!jsonIsObj(v)) failTest(label + ": expected JSON object:\n" + stdout);
+  match jsonObjGet(v, "errors") {
+    None -> Nil,
+    Some(VArr(xs)) -> xs,
+    Some(_) -> failTest(label + ": 'errors' field is not an array:\n" + stdout),
+  }
+}
+
+def assertJsonErrorPayload(stdout: String, label: String): List String / TestFail = {
+  let v = match parseJson(stdout) {
+    Ok(x) -> x,
+    Err(e) -> failTest(label + ": invalid JSON (" + e + "):\n" + stdout),
+  };
+  match jsonObjGet(v, "ok") {
+    Some(VBool(false)) -> (),
+    _ -> failTest(label + ": expected boolean 'ok': false in JSON:\n" + stdout),
+  };
+  let arr = match jsonObjGet(v, "errors") {
+    Some(VArr(xs)) -> xs,
+    _ -> failTest(label + ": missing 'errors' array:\n" + stdout),
+  };
+  let rev: Cell (List String) = cell Nil;
+  for item in arr {
+    match item {
+      VStr(s) -> rev <- Cons(s, @rev),
+      _ -> rev <- Cons("", @rev),
+    }
+  };
+  let errs = listRev(@rev);
+  if (listLenStr(errs) < 1) failTest(label + ": expected >=1 error in JSON:\n" + stdout);
+  errs
+}
+
 def jsonErrorsList(stdout: String, label: String): List String / TestFail = {
   let v = match parseJson(stdout) {
     Ok(x) -> x,
@@ -216,13 +292,80 @@ def normLoc(text: String, filePath: String): String = {
   bytesToString(b)
 }
 
+data LspDiagEntry {
+  line: Int,
+  character: Int,
+  msg: String,
+} : Eq
+
+data LspFileDiags {
+  uri: String,
+  fname: String,
+  entries: List LspDiagEntry,
+} : Eq
+
+def uriBasename(uri: String): String =
+  for (cur = strSplitChar(uri, '/'), last = uri) {
+    match cur {
+      Nil -> last,
+      Cons(h, t) -> continue(t, h),
+    }
+  }
+
+def upsertFileDiags(
+  xs: List LspFileDiags,
+  uri: String,
+  fname: String,
+  entries: List LspDiagEntry
+): List LspFileDiags = match xs {
+  Nil -> [LspFileDiags { uri: uri, fname: fname, entries: entries }],
+  Cons(x, rest) ->
+    if (x.uri == uri) Cons(LspFileDiags { uri: uri, fname: fname, entries: entries }, rest)
+    else Cons(x, upsertFileDiags(rest, uri, fname, entries)),
+}
+
+def findFileDiagsByName(xs: List LspFileDiags, fname: String): List LspFileDiags = match xs {
+  Nil -> Nil,
+  Cons(x, rest) ->
+    if (x.fname == fname) Cons(x, findFileDiagsByName(rest, fname))
+    else findFileDiagsByName(rest, fname),
+}
+
+def extractDiagEntry(d: Value): LspDiagEntry / TestFail = {
+  let rng = match jsonObjGet(d, "range") {
+    Some(r) -> r,
+    None -> failTest("lsp diagnostic missing 'range'"),
+  };
+  let startFields = match jsonObjGet(rng, "start") {
+    Some(VObj(fields)) -> fields,
+    _ -> failTest("lsp diagnostic 'range.start' is not a JSON object"),
+  };
+  let st = VObj(startFields);
+  let ln = match jsonObjGet(st, "line") {
+    Some(VInt(x)) -> x,
+    _ -> failTest("lsp diagnostic 'range.start.line' is not an integer"),
+  };
+  let ch = match jsonObjGet(st, "character") {
+    Some(VInt(x)) -> x,
+    _ -> failTest("lsp diagnostic 'range.start.character' is not an integer"),
+  };
+  if (jsonListLenFields(startFields) != 2) {
+    failTest("lsp diagnostic 'range.start' must have exactly 'line' and 'character'")
+  };
+  let msg = match jsonObjGet(d, "message") {
+    Some(VStr(m)) -> match strSplitChar(m, '\n') { Cons(h, _) -> h, Nil -> "" },
+    _ -> failTest("lsp diagnostic 'message' is not a string"),
+  };
+  LspDiagEntry { line: ln, character: ch, msg: msg }
+}
+
 def collectLspDiagnostics(
   sidra: String,
   rootDir: String,
   mainPath: String,
   mainText: String,
   env: EnvMode
-): String / TestFail = {
+): List LspFileDiags / TestFail = {
   let cmd = Command {
     program: sidra,
     args: ["lsp"],
@@ -237,13 +380,13 @@ def collectLspDiagnostics(
     Err(e) -> failTest("lsp spawn failed: " + e),
     Ok(child) -> match (childStdin(child), childStdout(child)) {
       (Some(pin), Some(pout)) -> {
-        let res: Result String String = match {
+        let res: Result (List LspFileDiags) String = match {
           let send = (body: String) -> match pipeWrite(pin, lspEncodeFrame(body)) {
             Ok(()) -> (),
             Err(e) -> failTest("lsp send failed: " + e),
           };
-          let diagsRev: Cell (List String) = cell Nil;
-          let waitResp = (wantId: Int) -> {
+          let published: Cell (List LspFileDiags) = cell Nil;
+          let waitResp = (wantId: Int, recordDiags: Bool) -> {
             for (step = 0) {
               if (step > 500) failTest("lsp wait exceeded 500 frames for id " + intToStr(wantId));
               match lspReadFrame(pout) {
@@ -256,44 +399,30 @@ def collectLspDiagnostics(
                       _ -> continue(step + 1),
                     },
                     None -> {
-                      match jsonObjGet(v, "method") {
-                        Some(VStr("textDocument/publishDiagnostics")) -> match jsonObjGet(v, "params") {
-                          Some(params) -> match jsonObjGet(params, "diagnostics") {
-                            Some(VArr(dxs)) if (match dxs { Cons(_, _) -> true, Nil -> false }) -> {
-                              let uri = match jsonObjGet(params, "uri") { Some(VStr(u)) -> u, _ -> "" };
-                              let fname = pathBasename(uri);
-                              let itemsRev: Cell (List String) = cell Nil;
-                              for d in dxs {
-                                let (ln, ch) = match jsonObjGet(d, "range") {
-                                  Some(rng) -> match jsonObjGet(rng, "start") {
-                                    Some(st) -> (
-                                      match jsonObjGet(st, "line") { Some(VInt(x)) -> x, _ -> -1 },
-                                      match jsonObjGet(st, "character") { Some(VInt(x)) -> x, _ -> -1 }
-                                    ),
-                                    None -> (-1, -1),
-                                  },
-                                  None -> (-1, -1),
-                                };
-                                let msg = match jsonObjGet(d, "message") {
-                                  Some(VStr(m)) -> match strSplitChar(m, '\n') { Cons(h, _) -> h, Nil -> "" },
-                                  _ -> "",
-                                };
-                                itemsRev <- Cons(f"{ln}:{ch}:{msg}", @itemsRev)
-                              };
-                              let buf = bytesNew();
-                              let pushS = (s: String) -> {
-                                let sn = strLen(s);
-                                for (k = 0) { if (k < sn) { bytesPushByte(buf, strByteAt(s, k)); continue(k + 1) } }
-                              };
-                              pushS(fname + "=>");
-                              for it in listRev(@itemsRev) { pushS(it + ";") };
-                              diagsRev <- Cons(bytesToString(buf), @diagsRev)
+                      if (recordDiags) {
+                        match jsonObjGet(v, "method") {
+                          Some(VStr("textDocument/publishDiagnostics")) -> match jsonObjGet(v, "params") {
+                            Some(params) -> match jsonObjGet(params, "diagnostics") {
+                              Some(VArr(dxs)) -> match dxs {
+                                Cons(_, _) -> {
+                                  let uri = match jsonObjGet(params, "uri") {
+                                    Some(VStr(u)) -> u,
+                                    _ -> failTest("lsp publishDiagnostics missing string 'uri'"),
+                                  };
+                                  let entriesRev: Cell (List LspDiagEntry) = cell Nil;
+                                  for d in dxs {
+                                    entriesRev <- Cons(extractDiagEntry(d), @entriesRev)
+                                  };
+                                  published <- upsertFileDiags(@published, uri, uriBasename(uri), listRev(@entriesRev))
+                                },
+                                Nil -> (),
+                              },
+                              _ -> failTest("lsp publishDiagnostics missing array 'diagnostics'"),
                             },
-                            _ -> (),
+                            None -> failTest("lsp publishDiagnostics missing 'params'"),
                           },
                           _ -> (),
-                        },
-                        _ -> (),
+                        }
                       };
                       continue(step + 1)
                     },
@@ -305,21 +434,16 @@ def collectLspDiagnostics(
           let rootUri = fileUriOf(rootDir);
           let mainUri = fileUriOf(mainPath);
           send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" + jsonEscape(rootUri) + "\"}}");
-          let _ = waitResp(1);
+          let _ = waitResp(1, true);
           send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscape(mainUri) + "\",\"languageId\":\"sidra\",\"version\":1,\"text\":\"" + jsonEscape(mainText) + "\"}}}");
           send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"__barrier__\"}}");
-          let _ = waitResp(2);
+          let _ = waitResp(2, true);
+          // Snapshot at barrier before shutdown so post-barrier notifications cannot leak in.
+          let atBarrier = @published;
           send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\",\"params\":{}}");
-          let _ = waitResp(3);
+          let _ = waitResp(3, false);
           send("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
-          // Combine last published non-empty entry per filename
-          let combined = bytesNew();
-          let pushC = (s: String) -> {
-            let sn = strLen(s);
-            for (k = 0) { if (k < sn) { bytesPushByte(combined, strByteAt(s, k)); continue(k + 1) } }
-          };
-          for entry in listRev(@diagsRev) { pushC(entry + "\n") };
-          bytesToString(combined)
+          atBarrier
         } {
           v -> Ok(v),
           effect TestFail.fail(m) -> Err(m),
@@ -491,6 +615,7 @@ def test_p7_7_rec_mix_inc_parallel(): Void = {
 
     let refOut = cell "";
     let refErr = cell "";
+    let refRunOut = cell "";
     let hasRef = cell false;
     for j in ["1", "4", "8"] {
       let rChk = runCmd(sidra, ["check", "--no-cache"], Some(recProj), p77Env(home, pathJoin(tmp, "c_rec_" + j), [("SIDRA_JOBS", j)]));
@@ -499,10 +624,11 @@ def test_p7_7_rec_mix_inc_parallel(): Void = {
       let _ = runOkStdout("rec_bld_" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-o", binP], Some(recProj), p77Env(home, pathJoin(tmp, "b_rec_" + j), [("SIDRA_JOBS", j)]));
       let runOut = runOkStdout("rec_run_" + j, binP, Nil, None, InheritEnv);
       assertEqCmdSubst("rec_run_val_" + j, "55|1|36|77|77", runOut);
-      if (!@hasRef) { refOut <- rChk.stdout; refErr <- rChk.stderr; hasRef <- true }
+      if (!@hasRef) { refOut <- rChk.stdout; refErr <- rChk.stderr; refRunOut <- runOut; hasRef <- true }
       else {
         assertEqExact("rec_chk_out_parity_" + j, @refOut, rChk.stdout);
-        assertEqExact("rec_chk_err_parity_" + j, @refErr, rChk.stderr)
+        assertEqExact("rec_chk_err_parity_" + j, @refErr, rChk.stderr);
+        assertEqExact("rec_run_out_parity_" + j, @refRunOut, runOut)
       }
     };
 
@@ -685,8 +811,8 @@ def test_p7_7_lsp_chain_and_mode_err_parity(): Void = {
       let lMain = pathJoin(lRoot, "src/main.sdr");
       writeFileOrFail(lMain, mainSrc);
       writeFileOrFail(pathJoin(lRoot, "src/subject.sdr"), subSrc + padDefs);
-      let refErrs = cell "";
-      let refPub = cell "";
+      let refErrs: Cell (List Value) = cell Nil;
+      let refPub: Cell (List LspFileDiags) = cell Nil;
       let hasRef = cell false;
       for j in ["1", "4", "8"] {
         let chk = runCmd(sidra, ["check", "--no-cache", "--json"], Some(lRoot), p77Env(home, pathJoin(tmp, f"c_{modeName}_{j}"), [("SIDRA_JOBS", j), ("SIDRA_TIME_PHASES", "1")]));
@@ -697,6 +823,7 @@ def test_p7_7_lsp_chain_and_mode_err_parity(): Void = {
             _ -> failTest(f"expected hits>=77 for {modeName} J={j}, got:\n{chk.stderr}"),
           }
         };
+        let chkErrs = jsonErrsOrEmpty(chk.stdout, f"lsp_chk_{modeName}_{j}");
         let published = collectLspDiagnostics(
           sidra,
           lRoot,
@@ -705,17 +832,28 @@ def test_p7_7_lsp_chain_and_mode_err_parity(): Void = {
           p77Env(pathJoin(tmp, f"home_{modeName}_{j}"), pathJoin(tmp, f"lsp_c_{modeName}_{j}"), [("SIDRA_JOBS", j)])
         );
         if (modeName == "chain_err") {
-          assertContains(f"lsp_subj_{j}", published, "subject.sdr=>");
-          assertNotContains(f"lsp_no_main_{j}", published, "main.sdr=>");
-          assertContains(f"lsp_pos1_{j}", published, "2:22:");
-          assertContains(f"lsp_pos2_{j}", published, "6:0:")
+          let subjMatches = findFileDiagsByName(published, "subject.sdr");
+          let mainMatches = findFileDiagsByName(published, "main.sdr");
+          assertTrue(f"lsp_no_main_{j}", match mainMatches { Nil -> true, _ -> false }, "Pass 5+6 errors must not map to main.sdr");
+          match subjMatches {
+            Cons(fd, Nil) -> match fd.entries {
+              Cons(d0, Cons(d1, _)) -> {
+                assertEqInt(f"lsp_pos0_line_{j}", 2, d0.line);
+                assertEqInt(f"lsp_pos0_char_{j}", 22, d0.character);
+                assertEqInt(f"lsp_pos1_line_{j}", 6, d1.line);
+                assertEqInt(f"lsp_pos1_char_{j}", 0, d1.character)
+              },
+              _ -> failTest(f"expected >=2 diagnostics for subject.sdr at J={j}"),
+            },
+            _ -> failTest(f"Pass 5+6 errors must map to subject.sdr URI exactly once at J={j}"),
+          }
         } else {
-          assertEqExact(f"lsp_green_empty_{j}", "", published)
+          assertTrue(f"lsp_green_empty_{j}", match published { Nil -> true, _ -> false }, "expected zero diagnostics for " + modeName)
         };
-        if (!@hasRef) { refErrs <- chk.stdout; refPub <- published; hasRef <- true }
+        if (!@hasRef) { refErrs <- chkErrs; refPub <- published; hasRef <- true }
         else {
-          assertEqExact(f"lsp_chk_parity_{modeName}_{j}", @refErrs, chk.stdout);
-          assertEqExact(f"lsp_pub_parity_{modeName}_{j}", @refPub, published)
+          assertTrue(f"lsp_chk_parity_{modeName}_{j}", jsonListEq(@refErrs, chkErrs), f"CLI JSON errors mismatch for {modeName} J={j}");
+          assertTrue(f"lsp_pub_parity_{modeName}_{j}", @refPub == published, f"LSP published diagnostics mismatch for {modeName} J={j}")
         }
       }
     };
@@ -847,8 +985,7 @@ def test_p7_7_diag_var_norm_and_stub_par(): Void = {
             assertNotContains(f"norm_no_rig_{name}_{mName}_{idx}_{j}", comb, "$rig_");
             assertContains(f"norm_want_{name}_{mName}_{idx}_{j}", comb, want);
             if (mName == "check") {
-              let errs = jsonErrorsList(p.stdout, name);
-              assertTrue(f"norm_json_errs_{name}_{j}", listLenStr(errs) >= 1, "expected >=1 error")
+              let _ = assertJsonErrorPayload(p.stdout, f"norm_json_{name}_{idx}_{j}")
             };
             if (!@hasR0) { r0Out <- p.stdout; r0Err <- p.stderr; hasR0 <- true }
             else {

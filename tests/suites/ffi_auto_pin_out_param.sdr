@@ -7,16 +7,40 @@
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.list.{listAppend, listRev}
 use std.option.{Option, Some, None}
-use std.path.{pathJoin}
+use std.path.{pathJoin, isWinHost}
 use std.str.{intToStr, strContains, strSplitChar, strStartsWith, strTrim}
+use sys.env.{getEnv}
 use sys.proc.{EnvMode, OverrideEnv}
 use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
 use suites.harness.{
   TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
   hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir,
   writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
-  verifyLlvmIrOrFail, fnBodyAfterHeader, findSubstr,
+  verifyLlvmIrOrFail, fnBodyAfterHeader, findSubstr, stripAllTrailingLf,
   assertEqCmdSubst, assertEqExact, assertTrue, assertContains, assertNotContains,
+}
+
+def stripLineTrailingCr(s: String): String = {
+  let n = strLen(s);
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      let ch = strByteAt(s, i);
+      let isTrailingCr = ch == 13 && (i + 1 == n || strByteAt(s, i + 1) == 10);
+      if (!isTrailingCr) bytesPushByte(b, ch);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def assertEqLibTest(label: String, expected: String, actual: String): Void / TestFail = {
+  let doStrip = isWinHost() || match getEnv("SIDRA_TEST_STRIP_CRLF") { Some("1") -> true, _ -> false };
+  if (doStrip) {
+    assertEqExact(label, stripLineTrailingCr(stripAllTrailingLf(expected)), stripLineTrailingCr(stripAllTrailingLf(actual)))
+  } else {
+    assertEqCmdSubst(label, expected, actual)
+  }
 }
 
 def ffiEnv(cacheDir: String, extra: List (String, String)): EnvMode =
@@ -97,6 +121,13 @@ def extractFirstPtrArgReg(line: String, callPrefix: String): Option String = {
   }
 }
 
+data PinScanState {
+  SeekingCall,
+  MaybeLeaveBlocking,
+  CollectingPins,
+  ScanDone,
+}
+
 def findCallAndPins(
   body: String,
   callPrefix: String,
@@ -105,46 +136,46 @@ def findCallAndPins(
 ): (String, List String) / TestFail = {
   let lines = strSplitChar(stripCrBytes(body), '\n');
   let rawBufOpt: Cell (Option String) = cell None;
-  let state = cell 0; // 0=seeking call, 1=optional leave_blocking, 2=collecting pins, 3=done
+  let state: Cell PinScanState = cell SeekingCall;
   let pinsRev: Cell (List String) = cell Nil;
   for rawLine in lines {
     let t = strTrim(rawLine);
-    let st = @state;
-    if (st == 0) {
-      match extractFirstPtrArgReg(rawLine, callPrefix) {
+    match @state {
+      SeekingCall -> match extractFirstPtrArgReg(rawLine, callPrefix) {
         Some(reg) -> {
           rawBufOpt <- Some(reg);
-          state <- if (skipLeaveBlocking) 1 else 2
+          state <- if (skipLeaveBlocking) MaybeLeaveBlocking else CollectingPins
         },
         None -> (),
-      }
-    } else if (st == 1) {
-      if (strStartsWith(t, "call void @sdr_sched_leave_blocking(")) {
-        state <- 2
-      } else if (strContains(rawLine, "store ")
-        || strContains(rawLine, "call void @")
-        || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
-        || strContains(rawLine, "br ")) {
-        state <- 3
-      } else {
-        match extractKeepAlivePinReg(rawLine) {
-          Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
-          None -> (),
-        };
-        state <- 2
-      }
-    } else if (st == 2) {
-      if (strContains(rawLine, "store ")
-        || strContains(rawLine, "call void @")
-        || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
-        || strContains(rawLine, "br ")) {
-        state <- 3
-      } else {
-        match extractKeepAlivePinReg(rawLine) {
-          Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
-          None -> (),
-        }
-      }
+      },
+      MaybeLeaveBlocking ->
+        if (strStartsWith(t, "call void @sdr_sched_leave_blocking(")) {
+          state <- CollectingPins
+        } else if (strContains(rawLine, "store ")
+          || strContains(rawLine, "call void @")
+          || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
+          || strContains(rawLine, "br ")) {
+          state <- ScanDone
+        } else {
+          match extractKeepAlivePinReg(rawLine) {
+            Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
+            None -> (),
+          };
+          state <- CollectingPins
+        },
+      CollectingPins ->
+        if (strContains(rawLine, "store ")
+          || strContains(rawLine, "call void @")
+          || (stopOnFastccVoid && strContains(rawLine, "call fastcc void @"))
+          || strContains(rawLine, "br ")) {
+          state <- ScanDone
+        } else {
+          match extractKeepAlivePinReg(rawLine) {
+            Some(reg) -> pinsRev <- Cons(reg, @pinsRev),
+            None -> (),
+          }
+        },
+      ScanDone -> (),
     }
   };
   match @rawBufOpt {
@@ -153,14 +184,41 @@ def findCallAndPins(
   }
 }
 
+def isIrLhsReg(lhs: String): Bool = {
+  let n = strLen(lhs);
+  if (n < 2 || strByteAt(lhs, 0) != 37) false
+  else for (i = 1) {
+    if (i >= n) true
+    else {
+      let b = strByteAt(lhs, i);
+      if (b == 32 || b == 9 || b == 10 || b == 13 || b == 61) false else continue(i + 1)
+    }
+  }
+}
+
 def extractLhsRegOfFpGet(line: String): Option String = {
   let t = strTrim(line);
   let eqPos = findSubstr(t, "=");
-  if (eqPos <= 1 || strByteAt(t, 0) != 37) None
+  if (eqPos <= 1) None
   else {
     let lhs = strTrim(strSlice(t, 0, eqPos));
     let rhs = strTrim(strSlice(t, eqPos + 1, strLen(t)));
-    if (strStartsWith(rhs, "call ptr @rc_foreign_ptr_get(")) Some(lhs) else None
+    if (isIrLhsReg(lhs) && strStartsWith(rhs, "call ptr @rc_foreign_ptr_get(") && strContains(rhs, ")")) {
+      Some(lhs)
+    } else None
+  }
+}
+
+def isFpGetCallWithArg(rhs: String, wantArg: String): Bool = {
+  let prefix = "call ptr @rc_foreign_ptr_get(ptr " + wantArg + ")";
+  if (!strStartsWith(rhs, prefix)) false
+  else {
+    let plen = strLen(prefix);
+    if (strLen(rhs) == plen) true
+    else {
+      let nextB = strByteAt(rhs, plen);
+      nextB == 32 || nextB == 9 || nextB == 59
+    }
   }
 }
 
@@ -170,19 +228,22 @@ def hasDoubleFpGetUnwrap(body: String): Bool = {
   for rawLine in strSplitChar(stripCrBytes(body), '\n') {
     if (!@found) {
       let t = strTrim(rawLine);
-      match @prevLhs {
-        Some(prev) -> {
-          let eqPos = findSubstr(t, "=");
-          if (eqPos > 1 && strByteAt(t, 0) == 37) {
-            let rhs = strTrim(strSlice(t, eqPos + 1, strLen(t)));
-            if (rhs == "call ptr @rc_foreign_ptr_get(ptr " + prev + ")") {
-              found <- true
+      if (strLen(t) > 0) {
+        match @prevLhs {
+          Some(prev) -> {
+            let eqPos = findSubstr(t, "=");
+            if (eqPos > 1) {
+              let lhs = strTrim(strSlice(t, 0, eqPos));
+              let rhs = strTrim(strSlice(t, eqPos + 1, strLen(t)));
+              if (isIrLhsReg(lhs) && isFpGetCallWithArg(rhs, prev)) {
+                found <- true
+              }
             }
-          }
-        },
-        None -> (),
-      };
-      prevLhs <- extractLhsRegOfFpGet(rawLine)
+          },
+          None -> (),
+        };
+        prevLhs <- extractLhsRegOfFpGet(rawLine)
+      }
     }
   };
   @found
@@ -684,7 +745,7 @@ def test_ffi_auto_pin_out_param(): Void = {
       );
       let _ = runOkStdout("link_" + tag, cc, linkArgs, None, ffiEnv(cacheDir, Nil));
       let out = runOkStdout("run_" + tag, binPath, Nil, None, OverrideEnv(Nil));
-      assertEqCmdSubst("pos_ffi_" + tag, "OK", out)
+      assertEqLibTest("pos_ffi_" + tag, "OK", out)
     };
 
     // 4. Multi-target rejections: JS & WasmGC
