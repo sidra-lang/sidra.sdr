@@ -90,6 +90,10 @@ package_one() {
     if [ -f "tools/sidra_lldb.py" ]; then
         cp "tools/sidra_lldb.py" "$stage_root/lib/sidra_lldb.py"
     fi
+    if [ -f "skills/sidra/SKILL.md" ]; then
+        mkdir -p "$stage_root/share/skills/sidra"
+        cp "skills/sidra/SKILL.md" "$stage_root/share/skills/sidra/SKILL.md"
+    fi
     cp README.md "$stage_root/README.md"
 
     if [ "$pkg_os" = "windows" ]; then

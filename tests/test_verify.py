@@ -10997,6 +10997,7 @@ def main() -> int:
     sched.submit(test_verify_state_for_entry_soundness, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_state_for_entry_soundness", weight=58)
     from test_verify_wave1_engine import test_verify_wave1_smt_engine
     sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=19)
+    sched.submit(test_verify_native_wave_n0_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n0_kernels", weight=18)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -20519,6 +20520,101 @@ def test_verify_filewriter_and_sys_mem(sidra: str, z3_bin: str, repo_root: Path)
             assert refuted[0].get("failed_action") == expected_action or expected_action in str(refuted[0]), (pm_name, expected_action, refuted[0])
 
     print(f"PASS [verify_filewriter_and_sys_mem]: sys.fs + sys.mem + file_writer_protocol + {len(mutants)} kernel mutants + {len(proto_mutants)} protocol mutants verified")
+
+
+def test_verify_native_wave_n0_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N0 kernels:
+      - Mach-O `LC_BUILD_VERSION` (`machoPlatformId`, `machoEncodeVersion32`)
+      - CLI Apple/native target routing (`nativeBackendTargetAllowed`, `machoPlatformForTargetCode`)
+      - x86_64 128-bit SIMD planners (`selectX64SimdBinPlan`, `selectX64SimdUnaryPlan`,
+        `selectX64SimdCmpPlan`, `selectX64SimdShiftPlan`, `x64SimdUnsignedSignFlipWord`)
+      - Scoped stack-slot rewind kernel (`rewindLocalStackCursor`)
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    plat_decl = slice_between("src/backend/target.sdr", "pub data MachOPlatform", "/// Apple Mach-O") + "\n"
+    macho_bv_src = slice_between("src/backend/macho.sdr", "/// Verified Mach-O `LC_BUILD_VERSION` platform", "// 3. Little-Endian", prefix=plat_decl)
+    cli_apple_src = slice_between("src/sidra.sdr", "/// Verified target compatibility predicate", "def cliTargetToCode", prefix=plat_decl)
+    x64_simd_src = slice_between("src/backend/x86_64_enc.sdr", "/// Hardware x86_64 128-bit binary SIMD", "/// Emit unaligned 128-bit load")
+    rewind_src = slice_between("src/backend/lir/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("macho_bv", macho_bv_src, [
+            ("plat_ios_sim", "machoPlatformId", "MpIosSim -> 7,", "MpIosSim -> 2,"),
+            ("ver32_minor_shift", "machoEncodeVersion32", "(major << 16) | (minor << 8) | patch", "(major << 16) | (minor << 4) | patch"),
+        ]),
+        ("cli_apple", cli_apple_src, [
+            ("allow_js", "nativeBackendTargetAllowed", "= targetCode <= 5", "= targetCode <= 6"),
+            ("plat_ios_sim_swap", "machoPlatformForTargetCode", "else if (targetCode == 3 || targetCode == 5) MpIosSim", "else if (targetCode == 3 || targetCode == 5) MpIos"),
+        ]),
+        ("x64_simd", x64_simd_src, [
+            ("bin_pmulld", "selectX64SimdBinPlan", "else if (elemBytes == 4) XbpSse38(64) // PMULLD (SSE4.1)", "else if (elemBytes == 4) XbpSse38(65) // PMULLD (SSE4.1)"),
+            ("bin_fmin_hw", "selectX64SimdBinPlan", "else if (op == 3) XbpSse2(pfx, 94) // DIVPS / DIVPD\n    else XbpScalar", "else if (op == 3) XbpSse2(pfx, 94) // DIVPS / DIVPD\n    else XbpSse2(pfx, 93)"),
+            ("bin_pminsb", "selectX64SimdBinPlan", "if (elemBytes == 1) (if (isUnsigned) XbpSse2(102, 218) else XbpSse38(56))", "if (elemBytes == 1) (if (isUnsigned) XbpSse2(102, 218) else XbpSse38(60))"),
+            ("un_roundeven", "selectX64SimdUnaryPlan", "else XupFpRound(isF64, 8) // roundeven (nearest-even) | no-PE", "else XupFpRound(isF64, 9) // roundeven (nearest-even) | no-PE"),
+            ("un_pabsd", "selectX64SimdUnaryPlan", "XupIntAbs(30) // PABSD", "XupIntAbs(29) // PABSD"),
+            ("cmp_fp_gt_noswap", "selectX64SimdCmpPlan", "else if (op == 4) XcpFp(isF64, true, 1)", "else if (op == 4) XcpFp(isF64, false, 1)"),
+            ("cmp_pcmpeqq", "selectX64SimdCmpPlan", "else XcpIntEq(true, 41, inv) // PCMPEQQ (SSE4.1)", "else XcpIntEq(false, 41, inv) // PCMPEQQ (SSE4.1)"),
+            ("cmp_unsigned_noflip", "selectX64SimdCmpPlan", "let op2 = if (elemBytes == 1) 100 else if (elemBytes == 2) 101 else 102; // PCMPGTB/W/D\n    let flip = if (isUnsigned) elemBytes else 0;", "let op2 = if (elemBytes == 1) 100 else if (elemBytes == 2) 101 else 102; // PCMPGTB/W/D\n    let flip = 0;"),
+            ("shift_ashr64_hw", "selectX64SimdShiftPlan", "else if (elemBytes == 4) XspSse2(226) // PSRAD\n    else XspScalar", "else if (elemBytes == 4) XspSse2(226) // PSRAD\n    else XspSse2(227)"),
+            ("sign_flip_u8", "x64SimdUnsignedSignFlipWord", "= if (elemBytes == 1) -9187201950435737472", "= if (elemBytes == 1) -9223231297218904064"),
+            ("bitmask_i16_hw", "selectX64SimdBitmaskPlan", "else if (elemBytes == 8) XbmpHw(102, 80, 2)\n  else XbmpScalar", "else if (elemBytes == 8) XbmpHw(102, 80, 2)\n  else XbmpHw(102, 215, 8)"),
+            ("bitmask_chunk_shift0", "x64SimdBitmaskChunkShift", "= chunkIdx * lanesPerChunk", "= 0"),
+            ("swizzle_bias_0x60", "x64Swizzle16BiasWord", "= 8102099357864587376", "= 6944656592455360608"),
+            ("swizzle_bias_0x71", "x64Swizzle16BiasWord", "= 8102099357864587376", "= 8174439530702664049"),
+        ]),
+        ("stack_rewind", rewind_src, [
+            ("rewind_ignore_pin", "rewindLocalStackCursor", "= (if (pinnedWater > savedCursor) pinnedWater else savedCursor, maxLocalBytes)", "= (savedCursor, maxLocalBytes)"),
+            ("entry_alloc_from_cur", "planEntryLifetimeStackSlot", "let st = planLocalStackSlot(maxLocalBytes, reqBytes, alignBytes);", "let st = planLocalStackSlot(curLocalBytes, reqBytes, alignBytes);"),
+            ("entry_alloc_no_pin", "planEntryLifetimeStackSlot", "essaNextPinned: st.ssaNextLocalBytes,", "essaNextPinned: pinnedWater,"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n0_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave N0 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N0 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N0 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n0_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
 
 
 if __name__ == "__main__":

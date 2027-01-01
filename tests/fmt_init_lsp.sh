@@ -952,6 +952,12 @@ done
 grep -q '^\[lints\]$' "$APP_DIR/sidra.toml" || { echo "FAIL [init_lints]: missing [lints] in sidra.toml" >&2; exit 1; }
 grep -q 'Zero `while`' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_while]: AGENTS.md missing zero-while rule" >&2; exit 1; }
 grep -q 'sidra verify --check-wired' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_verify]: AGENTS.md missing verify workflow" >&2; exit 1; }
+grep -q 'sidra doc <module|file.sdr>' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_doc]: AGENTS.md missing sidra doc guidance" >&2; exit 1; }
+grep -q 'def test_\*(): Void' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_pure_test]: AGENTS.md missing pure-Sidra test rule" >&2; exit 1; }
+grep -q 'without `def main()`' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_no_main_discovery]: AGENTS.md missing no-main auto-discovery rule" >&2; exit 1; }
+grep -qE '^sidra fmt[[:space:]]+#' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_fmt]: AGENTS.md missing default sidra fmt command" >&2; exit 1; }
+grep -q '^def test_smoke(): Void' "$APP_DIR/tests/spec.sdr" || { echo "FAIL [init_app_spec_test_fn]: starter app tests/spec.sdr missing def test_smoke(): Void" >&2; exit 1; }
+if grep -q '^def main(' "$APP_DIR/tests/spec.sdr"; then echo "FAIL [init_app_spec_no_main]: starter app tests/spec.sdr must not define main()" >&2; exit 1; fi
 
 HOOK_PATH="$APP_DIR/.git/hooks/pre-commit"
 [ -f "$HOOK_PATH" ] || { echo "FAIL [init_hook_missing]: pre-commit hook missing at $HOOK_PATH" >&2; exit 1; }
@@ -960,6 +966,7 @@ sh -n "$HOOK_PATH"
 
 (cd "$APP_DIR" && "$SIDRA_ABS" fmt --check)
 (cd "$APP_DIR" && "$SIDRA_ABS" check)
+(cd "$APP_DIR" && "$SIDRA_ABS" test >/dev/null)
 
 # Live hook behavior inside APP_DIR (P1-2 & P1-3):
 git -C "$APP_DIR" config user.email "test@example.com"
@@ -1251,6 +1258,9 @@ LIB_DIR="$TMP_DIR/starter_lib"
 for rel in sidra.toml .gitignore AGENTS.md src/starter_lib.sdr tests/spec.sdr; do
     [ -f "$LIB_DIR/$rel" ] || { echo "FAIL [init_lib_missing]: missing $rel" >&2; exit 1; }
 done
+grep -q '^def test_hello(): Void' "$LIB_DIR/tests/spec.sdr" || { echo "FAIL [init_lib_spec_test_fn]: starter lib tests/spec.sdr missing def test_hello(): Void" >&2; exit 1; }
+if grep -q '^def main(' "$LIB_DIR/tests/spec.sdr"; then echo "FAIL [init_lib_spec_no_main]: starter lib tests/spec.sdr must not define main()" >&2; exit 1; fi
+(cd "$LIB_DIR" && "$SIDRA_ABS" test >/dev/null)
 (cd "$LIB_DIR" && "$SIDRA_ABS" fmt --check)
 (cd "$LIB_DIR" && "$SIDRA_ABS" check)
 

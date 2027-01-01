@@ -1,0 +1,399 @@
+// Pure-Sidra Native Backend Wave N0 test suite (`sidra test`):
+//   1. Mach-O `LC_BUILD_VERSION` verification for `--target ios`, `--target ios-sim`, and `native`
+//   2. Apple `macos-app` native bundle build & execution + non-native target (`js`/`wasm-gc`) rejection
+//   3. Cross-target `x86_64` ELF64 128-bit SIMD (SSE2 / SSSE3 / SSE4.1) machine-code verification
+//   4. `sidra test --backend=native` smoke execution
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesLen, bytesGet}
+use std.str.{intToStr, strContains}
+use std.path.{pathJoin}
+use sys.env.{getEnv, hostOs, hostArch}
+use sys.time.{monotonicNanos}
+use sys.fs.{fileExists, mkdirAll, writeFile, readFileBytes, removeDirAll}
+use sys.proc.{Command, EnvMode, InheritEnv, OverrideEnv, Stdio, Piped, Null, ExitStatus, Exited, run as procRun}
+
+def resolveSidraBin(): String = match getEnv("SIDRA_BIN") {
+  Some(p) if (strLen(p) > 0) -> p,
+  _ -> if (fileExists("build/sidra2")) "build/sidra2"
+    else if (fileExists("build/sidra2.exe")) "build/sidra2.exe"
+    else if (fileExists("build/sidra")) "build/sidra"
+    else "sidra",
+}
+
+def resolveSidraRuntime(): Option String = match getEnv("SIDRA_RUNTIME") {
+  Some(p) if (strLen(p) > 0) -> Some(p),
+  _ -> if (fileExists("build/libsidra_runtime.a")) Some("build/libsidra_runtime.a")
+    else None,
+}
+
+def makeTempDir(tag: String): String = {
+  let base = match getEnv("TMPDIR") {
+    Some(d) if (strLen(d) > 0) -> d,
+    _ -> match getEnv("TEMP") {
+      Some(d) if (strLen(d) > 0) -> d,
+      _ -> "/tmp",
+    },
+  };
+  let dir = pathJoin(base, "sidra_n0_" + tag + "_" + intToStr(monotonicNanos()));
+  match mkdirAll(dir) {
+    Ok(()) -> dir,
+    Err(e) -> panic("mkdirAll failed: " + e),
+  }
+}
+
+def runCmd(prog: String, args: List String, envMode: EnvMode, cwdOpt: Option String): (Int, String, String) = {
+  let cmd = Command {
+    program: prog,
+    args: args,
+    cwd: cwdOpt,
+    env: envMode,
+    stdin: Null,
+    stdout: Piped,
+    stderr: Piped,
+    ownGroup: false,
+  };
+  match procRun(cmd) {
+    Err(e) -> panic("failed to spawn " + prog + ": " + e),
+    Ok(out) -> {
+      let rc = match out.status { Exited(c) -> c, _ -> -1 };
+      (rc, out.stdout, out.stderr)
+    },
+  }
+}
+
+def readU16Le(b: Bytes, off: Int): Int =
+  bytesGet(b, off) | (bytesGet(b, off + 1) << 8)
+
+def readU32Le(b: Bytes, off: Int): Int =
+  bytesGet(b, off)
+  | (bytesGet(b, off + 1) << 8)
+  | (bytesGet(b, off + 2) << 16)
+  | (bytesGet(b, off + 3) << 24)
+
+def readU64Le(b: Bytes, off: Int): Int =
+  readU32Le(b, off) | (readU32Le(b, off + 4) << 32)
+
+/// Parse 64-bit Mach-O header and locate `LC_BUILD_VERSION (50)` -> `Some((cpuType, platform, minos, sdk))`.
+def parseMachOBuildVersion(b: Bytes): Option (Int, Int, Int, Int) = {
+  let n = bytesLen(b);
+  if (n < 32) None
+  else {
+    let magic = readU32Le(b, 0);
+    if (magic != 4277009103) None // 0xFEEDFACF
+    else {
+      let cpuType = readU32Le(b, 4);
+      let ncmds = readU32Le(b, 16);
+      let found: Cell (Option (Int, Int, Int, Int)) = cell None;
+      let off = cell 32;
+      for (i = 0) {
+        if (i < ncmds && @off + 8 <= n && match @found { None -> true, Some(_) -> false }) {
+          let cmd = readU32Le(b, @off);
+          let cmdSize = readU32Le(b, @off + 4);
+          if (cmd == 50 && cmdSize >= 24 && @off + 24 <= n) {
+            let plat = readU32Le(b, @off + 8);
+            let minos = readU32Le(b, @off + 12);
+            let sdk = readU32Le(b, @off + 16);
+            found <- Some((cpuType, plat, minos, sdk))
+          };
+          if (cmdSize <= 0) off <- n else off <- @off + cmdSize;
+          continue(i + 1)
+        }
+      };
+      @found
+    }
+  }
+}
+
+/// Check if byte slice `needle` occurs inside `hay[start .. start + length)`.
+def bytesContainsSubseq(hay: Bytes, start: Int, length: Int, needle: List Int): Bool = {
+  let m = match needle {
+    Nil -> 0,
+    _ -> {
+      let c = cell 0;
+      let cur = cell needle;
+      for () {
+        match @cur {
+          Cons(_, rest) -> { c <- @c + 1; cur <- rest; continue() },
+          Nil -> (),
+        }
+      };
+      @c
+    },
+  };
+  if (m == 0 || m > length) false
+  else {
+    let lim = start + length - m;
+    let hit = cell false;
+    for (i = start) {
+      if (i <= lim && !@hit) {
+        let ok = cell true;
+        let cur = cell needle;
+        let j = cell 0;
+        for () {
+          if (@ok) {
+            match @cur {
+              Cons(nb, rest) -> {
+                if (bytesGet(hay, i + @j) != nb) ok <- false;
+                cur <- rest;
+                j <- @j + 1;
+                continue()
+              },
+              Nil -> (),
+            }
+          }
+        };
+        if (@ok) hit <- true;
+        continue(i + 1)
+      }
+    };
+    @hit
+  }
+}
+
+def test_macho_lc_build_version_targets(): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir("macho_bv");
+  let src = pathJoin(dir, "sample.sdr");
+  match writeFile(src, "pub def add(a: Int, b: Int): Int = a + b\ndef main(): Void = printLn(\"ok\")\n") {
+    Ok(()) -> (),
+    Err(e) -> panic(e),
+  };
+
+  let checkObj = (target: String, objName: String, expPlat: Int, expVer: Int) -> {
+    let outO = pathJoin(dir, objName);
+    let (rc, _out, err) = runCmd(
+      sidra,
+      ["build", "--no-project", "--no-cache", "--backend=native", "--target", target, "-c", "-o", outO, src],
+      InheritEnv,
+      None
+    );
+    if (rc != 0) panic(f"build --target {target} failed (rc={rc}): {err}");
+    match readFileBytes(outO) {
+      Err(e) -> panic("readFileBytes failed: " + e),
+      Ok(b) -> match parseMachOBuildVersion(b) {
+        None -> panic(f"target {target}: missing LC_BUILD_VERSION in Mach-O"),
+        Some((cpu, plat, minos, sdk)) -> {
+          if (cpu != 16777228) panic(f"target {target}: expected CPU_TYPE_ARM64, got {cpu}");
+          if (plat != expPlat) panic(f"target {target}: expected platform {expPlat}, got {plat}");
+          if (minos != expVer || sdk != expVer) panic(f"target {target}: expected ver {expVer}, got minos={minos} sdk={sdk}")
+        },
+      },
+    }
+  };
+
+  // Cross-emit iOS device (PLATFORM_IOS = 2, 16.0 = 1048576) & iOS Simulator (PLATFORM_IOSSIMULATOR = 7, 16.0 = 1048576)
+  // on ALL host OSes!
+  checkObj("ios", "ios.o", 2, 1048576);
+  checkObj("ios-sim", "ios_sim.o", 7, 1048576);
+
+  // Explicit `--target ios-sim -c` must ignore `SIDRA_NATIVE_TARGET=linux-x86_64` and still emit ARM64 Mach-O
+  let outIosOverride = pathJoin(dir, "ios_sim_env.o");
+  let (rcEnv, _, errEnv) = runCmd(
+    sidra,
+    ["build", "--no-project", "--no-cache", "--backend=native", "--target", "ios-sim", "-c", "-o", outIosOverride, src],
+    OverrideEnv([("SIDRA_NATIVE_TARGET", "linux-x86_64")]),
+    None
+  );
+  if (rcEnv != 0) panic(f"ios-sim with SIDRA_NATIVE_TARGET env failed (rc={rcEnv}): {errEnv}");
+  match readFileBytes(outIosOverride) {
+    Err(e) -> panic("readFileBytes ios_sim_env failed: " + e),
+    Ok(b) -> match parseMachOBuildVersion(b) {
+      None -> panic("ios-sim with SIDRA_NATIVE_TARGET env did not emit Mach-O with LC_BUILD_VERSION"),
+      Some((cpu, plat, minos, _)) ->
+        if (cpu != 16777228 || plat != 7 || minos != 1048576) {
+          panic(f"ios-sim env override mismatch: cpu={cpu} plat={plat} minos={minos}")
+        },
+    },
+  };
+
+  // On macOS arm64, also verify native host Mach-O (PLATFORM_MACOS = 1, 14.0 = 917504)
+  if (hostOs() == "macos" && hostArch() == "arm64") {
+    checkObj("native", "macos.o", 1, 917504)
+  };
+
+  let _ = removeDirAll(dir);
+  ()
+}
+
+def test_apple_macos_app_and_reject_non_native(): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir("apple_bundle");
+  let src = pathJoin(dir, "tiny.sdr");
+  match writeFile(src, "def main(): Void = printLn(\"ok\")\n") {
+    Ok(()) -> (),
+    Err(e) -> panic(e),
+  };
+
+  // Non-native targets (`js`, `wasm-gc`) must remain cleanly rejected under `--backend=native`
+  let (rcJs, _, errJs) = runCmd(sidra, ["build", "--no-project", "--backend=native", "--target", "js", src], InheritEnv, None);
+  if (rcJs == 0 || !strContains(errJs, "--backend=native")) panic("expected --target js rejection under --backend=native");
+  let (rcWasm, _, errWasm) = runCmd(sidra, ["build", "--no-project", "--backend=native", "--target", "wasm-gc", src], InheritEnv, None);
+  if (rcWasm == 0 || !strContains(errWasm, "--backend=native")) panic("expected --target wasm-gc rejection under --backend=native");
+
+  // On macOS arm64, build & execute a complete `macos-app` bundle via `--backend=native` with custom min_os = "14.5"
+  if (hostOs() == "macos" && hostArch() == "arm64") {
+    let projDir = pathJoin(dir, "macapp");
+    let srcDir = pathJoin(projDir, "src");
+    let _ = mkdirAll(srcDir);
+    let toml = "name = \"macapp\"\nversion = \"0.1.0\"\n\n[target.macos]\nbundle_id = \"com.sidra.test.macapp\"\nbundle_name = \"MacApp\"\nmin_os = \"14.5\"\ncodesign = \"-\"\n";
+    let _ = writeFile(pathJoin(projDir, "sidra.toml"), toml);
+    let mainSrc = pathJoin(srcDir, "main.sdr");
+    let _ = writeFile(mainSrc, "def main(): Void = printLn(\"MACOS_APP_NATIVE_OK\")\n");
+    let appOut = pathJoin(projDir, "MacApp.app");
+    let baseArgs = ["build", "--no-cache", "--backend=native", "--target", "macos-app", "-o", appOut, mainSrc];
+    let args = match resolveSidraRuntime() {
+      Some(rt) -> ["build", "--no-cache", "--backend=native", "--target", "macos-app", "--runtime", rt, "-o", appOut, mainSrc],
+      None -> baseArgs,
+    };
+    let (rcApp, _, errApp) = runCmd(sidra, args, InheritEnv, None);
+    if (rcApp != 0) panic(f"macos-app native build failed (rc={rcApp}): {errApp}");
+    let binPath = pathJoin(pathJoin(pathJoin(appOut, "Contents"), "MacOS"), "MacApp");
+    let (rcRun, outRun, errRun) = runCmd(binPath, Nil, InheritEnv, None);
+    if (rcRun != 0 || !strContains(outRun, "MACOS_APP_NATIVE_OK")) panic(f"macos-app run failed rc={rcRun} out={outRun} err={errRun}");
+    match readFileBytes(binPath) {
+      Err(e) -> panic("readFileBytes macos-app failed: " + e),
+      Ok(b) -> match parseMachOBuildVersion(b) {
+        None -> panic("macos-app binary missing LC_BUILD_VERSION"),
+        Some((cpu, plat, minos, _sdk)) -> {
+          let expMinOs = (14 << 16) | (5 << 8);
+          if (cpu != 16777228 || plat != 1 || minos != expMinOs) {
+            panic(f"macos-app LC_BUILD_VERSION mismatch: cpu={cpu} plat={plat} minos={minos} exp={expMinOs}")
+          }
+        },
+      },
+    }
+  };
+
+  let _ = removeDirAll(dir);
+  ()
+}
+
+def test_x86_64_simd_elf_encoding(): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir("x64_simd");
+  let src = pathJoin(dir, "simd_x64.sdr");
+  let code =
+    "use std.simd.{I8x16, U8x16, I32x4, U32x4, I64x2, F32x4, F64x2, splat, extract, simdMin, simdMax, simdAbs, simdFloor, simdRound, swizzleZero, bitmask, anyNonZero, reduceAdd, (==~)}\n"
+    + "pub def kernel(x: Int): Int = {\n"
+    + "  let a: I32x4 = splat(x);\n"
+    + "  let b: I32x4 = splat(7);\n"
+    + "  let m = simdAbs(a * b);\n"
+    + "  let a8: I8x16 = splat(x);\n"
+    + "  let b8: I8x16 = splat(3);\n"
+    + "  let mn8 = simdMin(a8, b8);\n"
+    + "  let au32: U32x4 = splat(x);\n"
+    + "  let bu32: U32x4 = splat(9);\n"
+    + "  let mxu32 = simdMax(au32, bu32);\n"
+    + "  let tbl: U8x16 = splat(5);\n"
+    + "  let idx: U8x16 = splat(2);\n"
+    + "  let sw = swizzleZero(tbl, idx);\n"
+    + "  let f32: F32x4 = simdRound(splat(2.5f32));\n"
+    + "  let f64: F64x2 = simdFloor(splat(3.7));\n"
+    + "  let i64a: I64x2 = splat(x);\n"
+    + "  let eq64 = bitmask(i64a ==~ splat(5));\n"
+    + "  let eq8 = bitmask(sw ==~ tbl);\n"
+    + "  let nz = if (anyNonZero(m)) 1 else 0;\n"
+    + "  reduceAdd(m) + extract(mn8, 0) + extract(mxu32, 0) + eq64 + eq8 + nz + (if (extract(f32, 0) > 0.0f32 && extract(f64, 0) > 0.0) 1 else 0)\n"
+    + "}\n"
+    + "def main(): Void = printLn(\"ok\")\n";
+  match writeFile(src, code) {
+    Ok(()) -> (),
+    Err(e) -> panic(e),
+  };
+
+  let outO = pathJoin(dir, "simd_x64.o");
+  let (rc, _out, err) = runCmd(
+    sidra,
+    ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", outO, src],
+    OverrideEnv([("SIDRA_NATIVE_TARGET", "linux-x86_64")]),
+    None
+  );
+  if (rc != 0) panic(f"cross linux-x86_64 SIMD emit failed (rc={rc}): {err}");
+
+  match readFileBytes(outO) {
+    Err(e) -> panic("readFileBytes elf failed: " + e),
+    Ok(b) -> {
+      // Verify ELF64 header: magic 0x7F 'E' 'L' 'F', class=2 (64-bit), e_machine=62 (EM_X86_64)
+      if (bytesLen(b) < 64) panic("ELF64 object too short");
+      if (bytesGet(b, 0) != 127 || bytesGet(b, 1) != 69 || bytesGet(b, 2) != 76 || bytesGet(b, 3) != 70) panic("bad ELF magic");
+      if (bytesGet(b, 4) != 2) panic("not ELF64");
+      let eMachine = readU16Le(b, 18);
+      if (eMachine != 62) panic(f"expected EM_X86_64 (62), got {eMachine}");
+
+      // Locate section 1 (.text) via section header table (`e_shoff` at +40, `e_shentsize` at +58)
+      let shOff = readU64Le(b, 40);
+      let shEntSz = readU16Le(b, 58);
+      let textSh = shOff + shEntSz; // section 1 is .text
+      let textOff = readU64Le(b, textSh + 24);
+      let textSz = readU64Le(b, textSh + 32);
+      if (textSz < 64) panic(f".text unexpectedly small: {textSz}");
+
+      // Verify COMPLETE SSE2 / SSSE3 / SSE4.1 machine-code encodings (prefix + REX + 0F-map + opcode + ModRM [+ imm8])
+      // on SysV AMD64 (`fpScratch0 = xmm14`, `fpScratch1 = xmm15`, `xmm0` temp):
+      let requireSeq = (name: String, seq: List Int) ->
+        if (!bytesContainsSubseq(b, textOff, textSz, seq)) {
+          panic(f"x86_64 .text missing expected full instruction encoding for {name}")
+        };
+      // pmulld %xmm15, %xmm14  -> 66 45 0F 38 40 F7
+      requireSeq("PMULLD xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 64, 247]);
+      // pabsd %xmm14, %xmm14   -> 66 45 0F 38 1E F6
+      requireSeq("PABSD xmm14, xmm14 (SSSE3)", [102, 69, 15, 56, 30, 246]);
+      // pminsb %xmm15, %xmm14  -> 66 45 0F 38 38 F7
+      requireSeq("PMINSB xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 56, 247]);
+      // pmaxud %xmm15, %xmm14  -> 66 45 0F 38 3F F7
+      requireSeq("PMAXUD xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 63, 247]);
+      // paddusb %xmm0, %xmm15  -> 66 44 0F DC F8 (swizzleZero 0x70 saturation bias)
+      requireSeq("PADDUSB xmm15, xmm0 (SSE2)", [102, 68, 15, 220, 248]);
+      // pshufb %xmm15, %xmm14  -> 66 45 0F 38 00 F7
+      requireSeq("PSHUFB xmm14, xmm15 (SSSE3)", [102, 69, 15, 56, 0, 247]);
+      // roundps $8, %xmm14, %xmm14 -> 66 45 0F 3A 08 F6 08
+      requireSeq("ROUNDPS xmm14, xmm14, 8 (SSE4.1)", [102, 69, 15, 58, 8, 246, 8]);
+      // roundpd $9, %xmm14, %xmm14 -> 66 45 0F 3A 09 F6 09
+      requireSeq("ROUNDPD xmm14, xmm14, 9 (SSE4.1)", [102, 69, 15, 58, 9, 246, 9]);
+      // pcmpeqq %xmm15, %xmm14 -> 66 45 0F 38 29 F7
+      requireSeq("PCMPEQQ xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 41, 247]);
+      // ptest %xmm14, %xmm14   -> 66 45 0F 38 17 F6
+      requireSeq("PTEST xmm14, xmm14 (SSE4.1)", [102, 69, 15, 56, 23, 246]);
+      // psrldq $8, %xmm15      -> 66 41 0F 73 DF 08
+      requireSeq("PSRLDQ xmm15, 8 (SSE2)", [102, 65, 15, 115, 223, 8]);
+      // paddd %xmm15, %xmm14   -> 66 45 0F FE F7
+      requireSeq("PADDD xmm14, xmm15 (SSE2)", [102, 69, 15, 254, 247]);
+      // movdqu load/store with REX.R (xmm14/xmm15): F3 45 0F 6F / F3 45 0F 7F (or F3 44 when base < r8)
+      if (!(bytesContainsSubseq(b, textOff, textSz, [243, 69, 15, 111]) || bytesContainsSubseq(b, textOff, textSz, [243, 68, 15, 111]))) {
+        panic("x86_64 .text missing full MOVDQU load prefix+REX+opcode")
+      };
+      if (!(bytesContainsSubseq(b, textOff, textSz, [243, 69, 15, 127]) || bytesContainsSubseq(b, textOff, textSz, [243, 68, 15, 127]))) {
+        panic("x86_64 .text missing full MOVDQU store prefix+REX+opcode")
+      };
+      // pmovmskb %xmm14, r32 -> 66 41 0F D7 (r0..r7) or 66 45 0F D7 (r8..r15)
+      if (!(bytesContainsSubseq(b, textOff, textSz, [102, 65, 15, 215]) || bytesContainsSubseq(b, textOff, textSz, [102, 69, 15, 215]))) {
+        panic("x86_64 .text missing full PMOVMSKB prefix+REX+opcode")
+      }
+    },
+  };
+
+  let _ = removeDirAll(dir);
+  ()
+}
+
+def test_native_test_subcommand_smoke(): Void = {
+  let sidra = resolveSidraBin();
+  let dir = makeTempDir("nat_test_sub");
+  let tf = pathJoin(dir, "smoke_test.sdr");
+  match writeFile(tf, "def test_add(): Void = if (20 + 22 != 42) panic(\"bad\")\n") {
+    Ok(()) -> (),
+    Err(e) -> panic(e),
+  };
+  let args = match resolveSidraRuntime() {
+    Some(rt) -> ["test", "--backend=native", "--runtime", rt, tf],
+    None -> ["test", "--backend=native", tf],
+  };
+  let (rc, out, err) = runCmd(sidra, args, InheritEnv, None);
+  if (rc != 0 || !strContains(out, "All 1 test target(s) passed.")) {
+    panic(f"sidra test --backend=native failed rc={rc} out={out} err={err}")
+  };
+  let _ = removeDirAll(dir);
+  ()
+}
