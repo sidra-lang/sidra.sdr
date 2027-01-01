@@ -39348,7 +39348,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/tagged_union_zst.sh
 PASS=$((PASS + 1))
 
-# 171. Wave J3: TmJoin optimizer alignment (wave_j3_bce_licm migrated to tests/cases/migrated/wave_j3_bce_licm/; tailrec_joinrec_bce_borrow remains below)
+# 171. Wave J3: tailrec/joinrec BCE, borrow & safepoint alignment (wave_j3_bce_licm migrated to tests/cases/migrated/wave_j3_bce_licm/ + tests/suites/migrated_ir_parity.sdr; tailrec_joinrec_bce_borrow remains below)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/tailrec_joinrec_bce_borrow.sh
 PASS=$((PASS + 1))
 
@@ -40030,9 +40030,9 @@ else
     echo "INFO [compiletest_full_skipped_in_platform_subset]"
 fi
 
-# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, static_elim_track_a, rc_implicit_local_elim, stdout_file)
+# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, static_elim_track_a, rc_implicit_local_elim, wave_j3_bce_licm, stdout_file)
 if [ "${SIDRA_TEST_SUBSET:-}" = "platform" ]; then
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim; do
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm; do
         CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     done
     CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
@@ -40072,7 +40072,7 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 PASS=$((PASS + 1))
 
 # 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Wave 3C-2 std.bigint/std.regex + Taste Linter)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)

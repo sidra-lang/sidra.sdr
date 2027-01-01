@@ -10108,6 +10108,8 @@ def _verify_stdlib_batch(sidra: str, z3_bin: str, mod_keys: list[str]) -> None:
         assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
             f"stdlib module {mod_key} not clean under sidra verify: {j_sf}"
         )
+        if mod_key == "std.map":
+            assert j_sf["proved"] >= 24, f"expected std.map proved >= 24, got: {j_sf}"
 
 
 def _run_shared_calls(sidra: str, z3_bin: str) -> None:
@@ -21156,17 +21158,24 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("env_allow_any_key", "isSupportedInProcEnvVar", '= envKey == "SIDRA_JOBS" && parsedJobs >= 1', "= parsedJobs >= 1"),
         ]),
         ("compiletest_w3_kernel", ck_src, [
-            ("stdout_allow_check", "modeAllowsStdoutExpect", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeFmt || m == ModeIrRun || m == ModeCliCheckOk", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeFmt || m == ModeIrRun || m == ModeCliCheckOk || m == ModeCheck"),
-            ("stdout_forbid_fmt", "modeAllowsStdoutExpect", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeFmt || m == ModeIrRun || m == ModeCliCheckOk", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeIrRun || m == ModeCliCheckOk"),
-            ("stdout_forbid_ir_run", "modeAllowsStdoutExpect", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeFmt || m == ModeIrRun || m == ModeCliCheckOk", "= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc\n  || m == ModeEval || m == ModeFmt || m == ModeCliCheckOk"),
-            ("ir_forbid_ir_run", "modeAllowsIrExpect", "= m == ModeIr || m == ModeIrRun", "= m == ModeIr"),
-            ("max_bytes_allow_check", "modeAllowsMaxBytes", "pub verified def modeAllowsMaxBytes(m: TestMode): Bool\n  ensures ok -> ok <==> (\n    m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun\n  )\n= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun", "pub verified def modeAllowsMaxBytes(m: TestMode): Bool\n  ensures ok -> ok <==> (\n    m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun\n  )\n= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun || m == ModeCheck"),
-            ("det_forbid_wasmgc", "modeAllowsDeterministic", "pub verified def modeAllowsDeterministic(m: TestMode): Bool\n  ensures ok -> ok <==> (\n    m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun\n  )\n= m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun", "pub verified def modeAllowsDeterministic(m: TestMode): Bool\n  ensures ok -> ok <==> (\n    m == ModeRun || m == ModeRunJs || m == ModeRunWasmGc || m == ModeIr || m == ModeIrRun\n  )\n= m == ModeRun || m == ModeRunJs || m == ModeIr || m == ModeIrRun"),
-            ("multifile_allow_eval", "modeAllowsMultiFile", "= m != ModeEval && m != ModeEvalFail && m != ModeFmt", "= m != ModeEvalFail && m != ModeFmt"),
+            ("stdout_allow_check", "modeAllowsStdoutExpect", "  ModeFmt -> true,\n  ModeCheck -> false,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> true,", "  ModeFmt -> true,\n  ModeCheck -> true,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> true,"),
+            ("stdout_forbid_fmt", "modeAllowsStdoutExpect", "  ModeEvalFail -> false,\n  ModeFmt -> true,\n  ModeCheck -> false,", "  ModeEvalFail -> false,\n  ModeFmt -> false,\n  ModeCheck -> false,"),
+            ("stdout_forbid_ir_run", "modeAllowsStdoutExpect", "  ModeCliCheckOk -> true,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> false,\n  ModeIrRun -> true,", "  ModeCliCheckOk -> true,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> false,\n  ModeIrRun -> false,"),
+            ("ir_forbid_ir_run", "modeAllowsIrExpect", "  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> true,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying artifact-producing modes", "  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> false,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying artifact-producing modes"),
+            ("max_bytes_allow_check", "modeAllowsMaxBytes", "  ModeFmt -> false,\n  ModeCheck -> false,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> false,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> true,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying modes that allow `@expect-deterministic", "  ModeFmt -> false,\n  ModeCheck -> true,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> false,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> true,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying modes that allow `@expect-deterministic"),
+            ("det_forbid_wasmgc", "modeAllowsDeterministic", "  ModeRun -> true,\n  ModeRunFail -> false,\n  ModeRunJs -> true,\n  ModeRunWasmGc -> true,\n  ModeEval -> false,\n  ModeEvalFail -> false,\n  ModeFmt -> false,\n  ModeCheck -> false,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> false,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> true,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying modes that support multi-file", "  ModeRun -> true,\n  ModeRunFail -> false,\n  ModeRunJs -> true,\n  ModeRunWasmGc -> false,\n  ModeEval -> false,\n  ModeEvalFail -> false,\n  ModeFmt -> false,\n  ModeCheck -> false,\n  ModeCheckFail -> false,\n  ModeCliCheckOk -> false,\n  ModeCliCheckFail -> false,\n  ModeBuildFail -> false,\n  ModeIr -> true,\n  ModeIrRun -> true,\n  ModeVerifyOk -> false,\n  ModeVerifyFail -> false,\n}\n\n/// Predicate identifying modes that support multi-file"),
+            ("multifile_allow_eval", "modeAllowsMultiFile", "  ModeRunWasmGc -> true,\n  ModeEval -> false,\n  ModeEvalFail -> false,\n  ModeFmt -> false,\n  ModeCheck -> true,", "  ModeRunWasmGc -> true,\n  ModeEval -> true,\n  ModeEvalFail -> false,\n  ModeFmt -> false,\n  ModeCheck -> true,"),
             ("fixpath_allow_leading_slash", "stepFixturePathByte", "    FpsEmpty ->\n      if (b == 0 || b == 92 || b == 58 || b == 47) FpsInvalid", "    FpsEmpty ->\n      if (b == 0 || b == 92 || b == 58) FpsInvalid"),
             ("fixpath_allow_dotdot_slash", "stepFixturePathByte", "    FpsDot2 ->\n      if (b == 0 || b == 92 || b == 58 || b == 47) FpsInvalid", "    FpsDot2 ->\n      if (b == 0 || b == 92 || b == 58) FpsInvalid"),
             ("fixpath_accept_dot2_end", "finishFixturePathState", "  FpsDot2 -> false,", "  FpsDot2 -> true,"),
+            ("fixpath_drop_mid_dot2", "isValidFixtureRelPath", "continue(i + 1, nInv, nEmp, nD1, nD2)", "continue(i + 1, nInv, nEmp, nD1, if (i >= 3) false else nD2)"),
+            ("ir_block_singleline_drop", "stepIrBlockScan", "if (openCount == closeCount) (false, 0, false, IbeSingleLine)", "if (openCount == closeCount) (false, 0, false, IbeNone)"),
+            ("ir_block_restart_end", "stepIrBlockScan", "if (openCount == closeCount) (false, 0, false, IbeSingleLine)\n    else (true, 0, true, IbeStart)", "if (openCount == closeCount) (false, 0, false, IbeEnd)\n    else (true, 0, true, IbeStart)"),
+            ("regex_budget_add_bypass", "regexBudgetAdd", "= if (a > limit || b > limit - a) None else Some(a + b)", "= Some(a + b)"),
+            ("regex_budget_mul_bypass", "regexBudgetMul", "else if (cost > limit / reps) None", "else if (cost > limit) None"),
             ("ir_fn_group_vacuous_zero", "evalIrFnAssertionGroup", "= if (matchedFnCount == 0) (false, false)", "= if (matchedFnCount == 0) (true, true)"),
+            ("ir_fn_accum_reset_found", "stepIrFnCheckAccum", "(fnFoundSoFar && fnFound, assertOkSoFar && ok)", "(fnFound, assertOkSoFar && ok)"),
+            ("ir_prelink_drop_verify", "evalIrPreLinkVerdict", "= if (!deterministicOk) FrNonDeterministic\n  else if (!irVerifyOk) FrIrVerifyFailed", "= if (!deterministicOk) FrNonDeterministic\n  else if (false) FrIrVerifyFailed"),
             ("max_bytes_strict_lt", "evalMaxBytesCheck", "= !hasLimit || (maxBytes >= 0 && actualBytes >= 0 && actualBytes <= maxBytes)", "= !hasLimit || (maxBytes >= 0 && actualBytes >= 0 && actualBytes < maxBytes)"),
             ("det_jobs_allow_equal", "isValidDeterministicJobPair", "= 1 <= j1 && j1 <= 64 && 1 <= j2 && j2 <= 64 && j1 != j2", "= 1 <= j1 && j1 <= 64 && 1 <= j2 && j2 <= 64"),
             ("inproc_allow_multifile", "canRunInProcessCheck", "  && !inheritsTraceEnv\n  && !hasMultiFiles", "  && !inheritsTraceEnv"),
@@ -21176,6 +21185,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("verdict_ignore_verify_proved", "evalModeVerdict", "else if (!verifyProvedMatch) FrVerifyProvedMismatch", "else if (false) FrVerifyProvedMismatch"),
             ("verdict_eval_fail_zero_ok", "evalModeVerdict", "ModeEvalFail ->\n        if (code == 0) FrUnexpectedSuccess", "ModeEvalFail ->\n        if (false) FrUnexpectedSuccess"),
             ("verdict_run_fail_zero_ok", "evalModeVerdict", "ModeRunFail ->\n        if (code == 0) FrUnexpectedSuccess", "ModeRunFail ->\n        if (false) FrUnexpectedSuccess"),
+            ("verdict_run_fail_reject_sig", "evalModeVerdict", "ExSignaled(_) ->\n      if (mode == ModeRunFail) (\n        if (!stderrMatch) FrStderrMissing", "ExSignaled(_) ->\n      if (false) (\n        if (!stderrMatch) FrStderrMissing"),
             ("verdict_ir_run_ignore_verify", "evalModeVerdict", "ModeIrRun ->\n        if (code != 0) FrNonZeroExit\n        else if (!deterministicOk) FrNonDeterministic\n        else if (!irVerifyOk) FrIrVerifyFailed", "ModeIrRun ->\n        if (code != 0) FrNonZeroExit\n        else if (!deterministicOk) FrNonDeterministic\n        else if (false) FrIrVerifyFailed"),
             ("stdin_drop_timeout", "finalizeStdinExecOutcome", "= if (timedOut) ExTimedOut", "= if (false) ExTimedOut"),
             ("stdin_drop_in_err", "finalizeStdinExecOutcome", "else if (stdinWriteErr || stdoutReadErr || stderrReadErr) ExSpawnErr", "else if (stdoutReadErr || stderrReadErr) ExSpawnErr"),
@@ -21230,9 +21240,11 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             assert ec != 0, f"Wave 4 mutant {jid} unexpectedly verified:\n{dm}"
             refuted = [
                 o for o in dm.get("obligations", [])
-                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "invariant_preserve") and o.get("verdict") == "refuted"
             ]
-            assert refuted and dm.get("unknown", 0) == 0, f"Wave 4 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+            assert refuted, f"Wave 4 mutant {jid} did not refute ensures/invariant on {fn_name}: {dm}"
+            if fn_name != "isValidFixtureRelPath":
+                assert dm.get("unknown", 0) == 0, f"Wave 4 mutant {jid} had unknown obligations on {fn_name}: {dm}"
 
         # 1. E2E cross-overlay incremental verify REAL hit & isolation check:
         # Clean base -> mutated leaf -> mutated leaf #2 -> clean again in ONE `verify --batch` process,

@@ -38,6 +38,8 @@ use sys.proc.{
   ExitStatus, Exited, Signaled
 }
 use sys.time.{nowMs, monotonicMs, monotonicNanos, sleepMs}
+use host_ffi.hostWriteExcl
+use pkg.{parseManifestToml, resolveDefaultEntryFile}
 use std.codec.Value
 use par_pool.setParLongLivedSession
 use stdlib_sdri.loadPrebakedBuiltinMod
@@ -59,7 +61,7 @@ use compiletest.kernel.{
   DirectiveKind, DkMode, DkFlags, DkEnv, DkFile, DkExpectStdout, DkExpectStdoutFile, DkExpectExactStdout,
   DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkExpectStderrLine, DkForbidStderr,
   DkExpectIr, DkForbidIr, DkExpectIrLine, DkForbidIrLine, DkIrVerify, DkIrFnHas, DkIrFnNot,
-  DkExpectMaxBytes, DkExpectDeterministic, DkExpectVerifyFail, DkExpectVerifyProved,
+  DkExpectMaxBytes, DkExpectDeterministic, DkExpectVerifyFail, DkExpectVerifyProved, DkUnknown,
   DirectiveFlags, emptyDirectiveFlags,
   DirectiveErr, DeOk, DeDuplicateFixturePath, DeMalformedVerifyFailSpec, DeInvalidVerifyProvedCount,
   DeInvalidMaxBytes, DeInvalidDeterministic, DeMalformedIrFnSpec, DeInvalidIrFnRegex,
@@ -80,8 +82,8 @@ use compiletest.kernel.{
   classifyFlagPathKind, directiveErrLabel,
   stepDirectiveLine, applyDirective, finishDirectiveParse,
   stepPathDepth, isValidFixtureRelPath,
-  IrBlockEvent, IbeNone, IbeStart, IbeEnd, IbeRestart,
-  stepIrBlockScan, extractSliceBoundsValid, evalIrFnAssertionGroup,
+  IrBlockEvent, IbeNone, IbeStart, IbeEnd, IbeSingleLine,
+  stepIrBlockScan, extractSliceBoundsValid, stepIrFnCheckAccum, evalIrPreLinkVerdict,
   evalMaxBytesCheck, isValidDeterministicJobPair, classifyLinkOptFlag,
   stripTrailingLf, unquoteLiteralToken,
   isAsciiDigitByte, isAsciiWsByte,
@@ -921,7 +923,7 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
       let extraFlagsRev: Cell (List String) = cell Nil;
       let envRev: Cell (List (String, String)) = cell Nil;
       let filesRev: Cell (List (String, String)) = cell Nil;
-      let seenFiles: Map String Bool = mapNew();
+      let seenFiles: Map String String = mapNew();
       let activeFilePath: Cell (Option String) = cell None;
       let activeFileLinesRev: Cell (List String) = cell Nil;
       let stdoutLinesRev: Cell (List String) = cell Nil;
@@ -991,14 +993,17 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                     errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@file')"
                   } else if (!isValidFixtureRelPath(fval)) {
                     errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidFixturePath)}: '{fval}'"
-                  } else match mapGet(seenFiles, fval) {
-                    Some(_) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDuplicateFixturePath)}: '{fval}'",
-                    None -> {
-                      flags <- nextFlags;
-                      mapInsert(seenFiles, fval, true);
-                      activeFilePath <- Some(fval);
-                      activeFileLinesRev <- Nil
-                    },
+                  } else {
+                    let foldKey = strToLowerAscii(fval);
+                    match mapGet(seenFiles, foldKey) {
+                      Some(prevPath) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDuplicateFixturePath)}: '{fval}' conflicts with '{prevPath}'",
+                      None -> {
+                        flags <- nextFlags;
+                        mapInsert(seenFiles, foldKey, fval);
+                        activeFilePath <- Some(fval);
+                        activeFileLinesRev <- Nil
+                      },
+                    }
                   }
                 },
                 LaParseHeaderDirective -> {
@@ -1106,7 +1111,7 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                               Ok(n) if (n >= 0) -> verifyProvedVal <- n,
                               _ -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidVerifyProvedCount)}",
                             },
-                          _ -> errMsg <- f"{relPath}:{@lineNo}: unknown directive '@{key}'",
+                          DkUnknown -> errMsg <- f"{relPath}:{@lineNo}: unknown directive '@{key}'",
                         }
                       }
                     }
@@ -2483,49 +2488,148 @@ def traceCompiletestInProcCheck(relPath: String): Void =
 // Wave 5A Helpers: Multi-File Fixtures, IR Extraction/Verify/Link, Size, Determinism
 // ============================================================================
 
-def discoverOptBin(): Option String =
-  match getEnv("OPT_BIN") {
-    Some(p) if (strTrim(p) != "") -> Some(strTrim(p)),
-    _ -> {
-      let cands =
+data IrVerifier {
+  IvOpt(String),
+  IvLlvmAs(String),
+  IvClang(String, List String),
+  IvMissing(String),
+}
+
+def probeExecutable(cands: List String): Option String =
+  for (cur = cands) {
+    match cur {
+      Nil -> None,
+      Cons(cand, rest) -> {
+        let ok = match run(command(cand, ["--version"])) {
+          Ok(out) -> match out.status { Exited(0) -> true, _ -> false },
+          Err(_) -> false,
+        };
+        if (ok) Some(cand) else continue(rest)
+      },
+    }
+  }
+
+def clangTargetArgs(): List String = {
+  let os = hostOs();
+  let arch = hostArch();
+  if (os == "macos" && (arch == "arm64" || arch == "x86_64"))
+    ["-target", arch + "-apple-macosx14.0"]
+  else Nil
+}
+
+def clangHostEnv(): List (String, String) =
+  if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil
+
+def probeClangIrVerifier(cc: String, tmpRoot: String, runNonce: String): Option (List String) = {
+  let probeDir = pathJoin(tmpRoot, f"sidra_ct_irprobe_{runNonce}");
+  match mkdirAll(probeDir) {
+    Err(_) -> None,
+    Ok(()) -> {
+      defer {
+        let _ = removeDirAll(probeDir);
+        ()
+      };
+      let probeLl = pathJoin(probeDir, "dom_probe.ll");
+      let probeObj = pathJoin(probeDir, "dom_probe.o");
+      let probeIr =
+        "define i32 @__sidra_verifier_dominance_probe(i1 %flag) {\n"
+        + "entry:\n"
+        + "  br i1 %flag, label %a, label %b\n"
+        + "a:\n"
+        + "  %value = add i32 7, 8\n"
+        + "  br label %b\n"
+        + "b:\n"
+        + "  ret i32 %value\n"
+        + "}\n";
+      match writeFile(probeLl, probeIr) {
+        Err(_) -> None,
+        Ok(()) -> {
+          let modes: List (List String) = [["-Xclang", "-llvm-verify-each"], Nil];
+          for (cur = modes) {
+            match cur {
+              Nil -> None,
+              Cons(modeFlags, rest) -> {
+                let args = listAppend(
+                  clangTargetArgs(),
+                  listAppend(
+                    ["-x", "ir", "-c", "-O0"],
+                    listAppend(modeFlags, ["-Wno-override-module", "-o", probeObj, probeLl])
+                  )
+                );
+                let (ex, out, err) = execWithTimeout(cc, args, clangHostEnv(), probeDir, 15000);
+                let low = strToLowerAscii(out + "\n" + err);
+                let rejected = match ex {
+                  ExExited(code) -> code != 0 && (strContains(low, "dominat") || strContains(low, "invalid llvm ir")),
+                  _ -> false,
+                };
+                if (rejected) Some(modeFlags) else continue(rest)
+              },
+            }
+          }
+        },
+      }
+    },
+  }
+}
+
+def discoverIrVerifier(tmpRoot: String, runNonce: String): IrVerifier = {
+  let forceClang = match getEnv("SIDRA_VERIFY_IR_FORCE_CLANG") {
+    Some(v) -> strTrim(v) == "1",
+    None -> false,
+  };
+  let optOpt =
+    if (forceClang) None
+    else match getEnv("OPT_BIN") {
+      Some(p) if (strTrim(p) != "") -> Some(strTrim(p)),
+      _ -> probeExecutable(
         if (isWinHost()) [
           "opt", "opt-20", "opt-19", "opt-18",
           "C:/Program Files/LLVM/bin/opt.exe",
-        ]
-        else [
+        ] else [
           "opt", "opt-20", "opt-19", "opt-18",
           "/opt/homebrew/opt/llvm@20/bin/opt",
           "/opt/homebrew/opt/llvm/bin/opt",
           "/usr/local/opt/llvm@20/bin/opt",
           "/usr/local/opt/llvm/bin/opt",
-        ];
-      let found: Cell (Option String) = cell None;
-      let cur = cell cands;
-      for () {
-        if (match @found { None -> true, Some(_) -> false }) {
-          match @cur {
-            Nil -> found <- None,
-            Cons(cand, rest) -> {
-              let ok = match run(command(cand, ["--version"])) {
-                Ok(out) -> match out.status { Exited(0) -> true, _ -> false },
-                Err(_) -> false,
-              };
-              if (ok) {
-                found <- Some(cand)
-              } else {
-                cur <- rest;
-                match rest {
-                  Nil -> (),
-                  _ -> continue(),
-                }
-              }
-            },
+        ]
+      ),
+    };
+  match optOpt {
+    Some(optBin) -> IvOpt(optBin),
+    None -> {
+      let asOpt =
+        if (forceClang) None
+        else match getEnv("LLVM_AS_BIN") {
+          Some(p) if (strTrim(p) != "") -> Some(strTrim(p)),
+          _ -> probeExecutable(
+            if (isWinHost()) [
+              "llvm-as", "llvm-as-20", "llvm-as-19", "llvm-as-18",
+              "C:/Program Files/LLVM/bin/llvm-as.exe",
+            ] else [
+              "llvm-as", "llvm-as-20", "llvm-as-19", "llvm-as-18",
+              "/opt/homebrew/opt/llvm@20/bin/llvm-as",
+              "/opt/homebrew/opt/llvm/bin/llvm-as",
+              "/usr/local/opt/llvm@20/bin/llvm-as",
+              "/usr/local/opt/llvm/bin/llvm-as",
+            ]
+          ),
+        };
+      match asOpt {
+        Some(asBin) -> IvLlvmAs(asBin),
+        None -> {
+          let cc = match getEnv("CC") {
+            Some(c) if (strTrim(c) != "") -> strTrim(c),
+            _ -> "clang",
+          };
+          match probeClangIrVerifier(cc, tmpRoot, runNonce) {
+            Some(flags) -> IvClang(cc, flags),
+            None -> IvMissing(f"no working LLVM IR verifier found (opt/llvm-as missing, and '{cc}' fallback did not reject SSA dominance violation)"),
           }
-        }
-      };
-      @found
+        },
+      }
     },
   }
+}
 
 def escapeForDisplay(s: String): String = {
   let n = strLen(s);
@@ -2585,18 +2689,66 @@ def parseDefineFnSymbol(defineLine: String): Option String = {
   }
 }
 
-def extractLlvmFnBlocks(irText: String): List (String, String) = {
+def stripCrBytes(s: String): String = {
+  let n = strLen(s);
+  let hasCr = for (i = 0) {
+    if (i < n) {
+      if (strByteAt(s, i) == 13) true else continue(i + 1)
+    } else false
+  };
+  if (!hasCr) s
+  else {
+    let b = bytesNew();
+    for (i = 0) {
+      if (i < n) {
+        let ch = strByteAt(s, i);
+        if (ch != 13) bytesPushByte(b, ch);
+        continue(i + 1)
+      }
+    };
+    bytesToString(b)
+  }
+}
+
+def countIrLineBraces(line: String): (Int, Int) = {
+  let n = strLen(line);
+  for (i = 0, inStr = false, opens = 0, closes = 0) {
+    if (i >= n) (opens, closes)
+    else {
+      let b = strByteAt(line, i);
+      if (inStr) {
+        if (b == 92 && i + 1 < n) continue(i + 2, true, opens, closes)
+        else if (b == 34) continue(i + 1, false, opens, closes)
+        else continue(i + 1, true, opens, closes)
+      } else if (b == 59) {
+        (opens, closes)
+      } else if (b == 34) {
+        continue(i + 1, true, opens, closes)
+      } else if (b == 123) {
+        continue(i + 1, false, opens + 1, closes)
+      } else if (b == 125) {
+        continue(i + 1, false, opens, closes + 1)
+      } else {
+        continue(i + 1, false, opens, closes)
+      }
+    }
+  }
+}
+
+def extractLlvmFnBlocks(irTextRaw: String): List (String, String) = {
+  let irText = stripCrBytes(irTextRaw);
   let n = strLen(irText);
   let blocksRev: Cell (List (String, String)) = cell Nil;
   let inBlock = cell false;
+  let braceDepth = cell 0;
+  let sawOpen = cell false;
   let curSym = cell "";
   let curStart = cell 0;
   let lineStart = cell 0;
 
-  let emitBlock = (endOff: Int) -> {
-    let sOff = @curStart;
-    if (@curSym != "" && extractSliceBoundsValid(n, sOff, endOff)) {
-      blocksRev <- Cons((@curSym, strSlice(irText, sOff, endOff)), @blocksRev)
+  let emitBlock = (sym: String, sOff: Int, endOff: Int) -> {
+    if (sym != "" && extractSliceBoundsValid(n, sOff, endOff)) {
+      blocksRev <- Cons((sym, strSlice(irText, sOff, endOff)), @blocksRev)
     }
   };
 
@@ -2604,29 +2756,29 @@ def extractLlvmFnBlocks(irText: String): List (String, String) = {
     if (pos <= n) {
       if (pos == n || strByteAt(irText, pos) == 10) {
         let ls = @lineStart;
-        let lineEndNoCr =
-          if (pos > ls && strByteAt(irText, pos - 1) == 13) pos - 1
-          else pos;
-        let line = strSlice(irText, ls, lineEndNoCr);
+        let line = strSlice(irText, ls, pos);
         let isDef = strStartsWith(line, "define ");
-        let isClose = line == "}";
-        let (nextIn, ev) = stepIrBlockScan(@inBlock, isDef, isClose);
+        let (openCnt, closeCnt) = countIrLineBraces(line);
+        let (nextIn, nextDepth, nextSaw, ev) =
+          stepIrBlockScan(@inBlock, @braceDepth, @sawOpen, isDef, openCnt, closeCnt);
         inBlock <- nextIn;
+        braceDepth <- nextDepth;
+        sawOpen <- nextSaw;
+        let blockEnd = if (pos < n) pos + 1 else n;
         match ev {
           IbeNone -> (),
+          IbeSingleLine -> {
+            let sym = match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" };
+            emitBlock(sym, ls, blockEnd);
+            curSym <- ""
+          },
           IbeStart -> {
             curStart <- ls;
             curSym <- match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" }
           },
           IbeEnd -> {
-            let blockEnd = if (pos < n) pos + 1 else n;
-            emitBlock(blockEnd);
+            emitBlock(@curSym, @curStart, blockEnd);
             curSym <- ""
-          },
-          IbeRestart -> {
-            emitBlock(ls);
-            curStart <- ls;
-            curSym <- match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" }
           },
         };
         lineStart <- pos + 1
@@ -2691,16 +2843,14 @@ def checkIrFnAssertions(
             }
           }
         });
-        let (fnFound, ok) = evalIrFnAssertionGroup(@matchedCnt, @allSat);
-        if (!fnFound) {
-          allFnFound <- false;
-          if (@firstDetail == "")
-            firstDetail <- f"  @ir-fn-has: no LLVM function matched '{a.ifaFnPattern}'\n"
-        } else if (!ok) {
-          allHasOk <- false;
-          if (@firstDetail == "")
-            firstDetail <- f"  @ir-fn-has: function '{@badSym}' missing expected pattern {a.ifaRawPattern}\n"
-        }
+        let (nextFound, nextHasOk) = stepIrFnCheckAccum(@allFnFound, @allHasOk, @matchedCnt, @allSat);
+        if (@matchedCnt == 0 && @firstDetail == "") {
+          firstDetail <- f"  @ir-fn-has: no LLVM function matched '{a.ifaFnPattern}'\n"
+        } else if (!@allSat && @firstDetail == "") {
+          firstDetail <- f"  @ir-fn-has: function '{@badSym}' missing expected pattern {a.ifaRawPattern}\n"
+        };
+        allFnFound <- nextFound;
+        allHasOk <- nextHasOk
       });
 
       forEach(notList, (a: IrFnAssertion) -> {
@@ -2716,23 +2866,22 @@ def checkIrFnAssertions(
             }
           }
         });
-        let (fnFound, ok) = evalIrFnAssertionGroup(@matchedCnt, @allClean);
-        if (!fnFound) {
-          allFnFound <- false;
-          if (@firstDetail == "")
-            firstDetail <- f"  @ir-fn-not: no LLVM function matched '{a.ifaFnPattern}'\n"
-        } else if (!ok) {
-          allNotClean <- false;
-          if (@firstDetail == "")
-            firstDetail <- f"  @ir-fn-not: function '{@badSym}' matched forbidden pattern {a.ifaRawPattern}\n"
-        }
+        let (nextFound, nextNotClean) = stepIrFnCheckAccum(@allFnFound, @allNotClean, @matchedCnt, @allClean);
+        if (@matchedCnt == 0 && @firstDetail == "") {
+          firstDetail <- f"  @ir-fn-not: no LLVM function matched '{a.ifaFnPattern}'\n"
+        } else if (!@allClean && @firstDetail == "") {
+          firstDetail <- f"  @ir-fn-not: function '{@badSym}' matched forbidden pattern {a.ifaRawPattern}\n"
+        };
+        allFnFound <- nextFound;
+        allNotClean <- nextNotClean
       });
 
       (@allFnFound, @allHasOk, @allNotClean, @firstDetail)
     },
   }
 
-def checkAllIrConstraints(irText: String, spec: TestSpec): (Bool, Bool, Bool, String) = {
+def checkAllIrConstraints(irTextRaw: String, spec: TestSpec): (Bool, Bool, Bool, String) = {
+  let irText = stripCrBytes(irTextRaw);
   let missingIr = checkAllSubstringsPresent(irText, spec.tsExpectIr);
   let badIr = checkAllSubstringsAbsent(irText, spec.tsForbidIr);
   let (expLineOk, expLineMsg) = checkAllLineSeqGroups(irText, spec.tsExpectIrLine);
@@ -2765,15 +2914,16 @@ def checkAllIrConstraints(irText: String, spec: TestSpec): (Bool, Bool, Bool, St
 
 def runOptVerify(
   wantVerify: Bool,
-  optBinOpt: Option String,
+  irVerifier: IrVerifier,
   llPath: String,
+  tmpDir: String,
   workDir: String,
   timeoutMs: Int
 ): (Bool, String) =
   if (!wantVerify) (true, "")
-  else match optBinOpt {
-    None -> (true, ""),
-    Some(optBin) -> {
+  else match irVerifier {
+    IvMissing(msg) -> (false, f"  {msg}\n"),
+    IvOpt(optBin) -> {
       let (vExec, vOut, vErr) = execWithTimeout(optBin, ["-passes=verify", "-disable-output", llPath], Nil, workDir, timeoutMs);
       match vExec {
         ExExited(0) -> (true, ""),
@@ -2781,6 +2931,35 @@ def runOptVerify(
         ExSignaled(sig) -> (false, f"  opt -passes=verify terminated by signal {sig}\n" + formatSnippet("opt stderr", vErr)),
         ExTimedOut -> (false, f"  opt -passes=verify timed out after {timeoutMs}ms\n"),
         ExSpawnErr -> (false, f"  failed to invoke opt verifier '{optBin}': {vErr}\n"),
+      }
+    },
+    IvLlvmAs(asBin) -> {
+      let nullSink = if (isWinHost()) "NUL" else "/dev/null";
+      let (vExec, vOut, vErr) = execWithTimeout(asBin, ["-o", nullSink, llPath], Nil, workDir, timeoutMs);
+      match vExec {
+        ExExited(0) -> (true, ""),
+        ExExited(c) -> (false, f"  llvm-as verify failed (exit {c}):\n" + formatSnippet("llvm-as stdout", vOut) + formatSnippet("llvm-as stderr", vErr)),
+        ExSignaled(sig) -> (false, f"  llvm-as verify terminated by signal {sig}\n" + formatSnippet("llvm-as stderr", vErr)),
+        ExTimedOut -> (false, f"  llvm-as verify timed out after {timeoutMs}ms\n"),
+        ExSpawnErr -> (false, f"  failed to invoke llvm-as verifier '{asBin}': {vErr}\n"),
+      }
+    },
+    IvClang(cc, cflags) -> {
+      let objPath = pathJoin(tmpDir, "verify_ir_check.o");
+      let args = listAppend(
+        clangTargetArgs(),
+        listAppend(
+          ["-x", "ir", "-c", "-O0"],
+          listAppend(cflags, ["-Wno-override-module", "-o", objPath, llPath])
+        )
+      );
+      let (vExec, vOut, vErr) = execWithTimeout(cc, args, clangHostEnv(), workDir, timeoutMs);
+      match vExec {
+        ExExited(0) -> (true, ""),
+        ExExited(c) -> (false, f"  clang IR verify failed (exit {c}):\n" + formatSnippet("clang stdout", vOut) + formatSnippet("clang stderr", vErr)),
+        ExSignaled(sig) -> (false, f"  clang IR verify terminated by signal {sig}\n" + formatSnippet("clang stderr", vErr)),
+        ExTimedOut -> (false, f"  clang IR verify timed out after {timeoutMs}ms\n"),
+        ExSpawnErr -> (false, f"  failed to invoke clang IR verifier '{cc}': {vErr}\n"),
       }
     },
   }
@@ -2852,13 +3031,13 @@ def filesByteEqual(p1: String, p2: String): Result (Bool, String) String =
     },
   }
 
-def checkArtifactMaxBytes(hasLimit: Bool, maxBytes: Int, path: String): (Bool, String) =
-  if (!hasLimit) (true, "")
-  else {
-    let actual = match fileSize(path) { Some(n) -> n, None -> -1 };
-    if (evalMaxBytesCheck(true, maxBytes, actual)) (true, "")
-    else (false, f"  artifact '{path}' size ({actual} bytes) exceeds @expect-max-bytes: {maxBytes}\n")
-  }
+def checkArtifactMaxBytes(hasLimit: Bool, maxBytes: Int, path: String): (Bool, String) = {
+  let actual =
+    if (!hasLimit) 0
+    else match fileSize(path) { Some(n) -> n, None -> -1 };
+  if (evalMaxBytesCheck(hasLimit, maxBytes, actual)) (true, "")
+  else (false, f"  artifact '{path}' size ({actual} bytes) exceeds @expect-max-bytes: {maxBytes}\n")
+}
 
 def overrideJobAndCacheEnv(baseEnv: List (String, String), jobs: Int, cacheDir: String): List (String, String) = {
   let filteredRev: Cell (List (String, String)) = cell Nil;
@@ -2868,24 +3047,6 @@ def overrideJobAndCacheEnv(baseEnv: List (String, String), jobs: Int, cacheDir: 
     }
   });
   Cons(("SIDRA_JOBS", intToStr(jobs)), Cons(("SIDRA_CACHE_DIR", cacheDir), listRev(@filteredRev)))
-}
-
-def extractManifestEntryRel(tomlSrc: String): Option String = {
-  let lines = splitLines(tomlSrc);
-  let found: Cell (Option String) = cell None;
-  forEach(lines, ln -> {
-    if (match @found { None -> true, Some(_) -> false }) {
-      let t = strTrim(ln);
-      if (strStartsWith(t, "entry")) {
-        let eqIdx = findByte(t, 61);
-        if (eqIdx > 0 && strTrim(strSlice(t, 0, eqIdx)) == "entry") {
-          let rhs = unquoteLiteralToken(strTrim(strSlice(t, eqIdx + 1, strLen(t))));
-          if (rhs != "" && isValidFixtureRelPath(rhs)) found <- Some(rhs)
-        }
-      }
-    }
-  });
-  @found
 }
 
 def materializeFixtureProject(tmpDir: String, files: List (String, String)): Result (String, Bool, String) String = {
@@ -2904,28 +3065,33 @@ def materializeFixtureProject(tmpDir: String, files: List (String, String)): Res
           let parent = pathDirname(dst);
           match mkdirAll(parent) {
             Err(me) -> writeErr <- f"failed to create fixture parent dir '{parent}': {me}",
-            Ok(()) -> match writeFile(dst, content) {
-              Err(we) -> writeErr <- f"failed to write fixture file '{relP}': {we}",
-              Ok(()) -> {
-                if (relP == "sidra.toml") manifestSrc <- Some(content);
+            Ok(()) -> {
+              let rc = hostWriteExcl(dst, content, strLen(content), 0o644);
+              if (rc == 1) {
+                writeErr <- f"fixture file path collision (already exists on filesystem): '{relP}'"
+              } else if (rc != 0) {
+                writeErr <- f"failed to create fixture file '{relP}' exclusively"
+              } else {
+                let lowRel = strToLowerAscii(relP);
+                if (lowRel == "sidra.toml") manifestSrc <- Some(content);
                 if (relP == "src/main.sdr") hasSrcMain <- true;
                 if (relP == "main.sdr") hasRootMain <- true;
-                if (strEndsWith(relP, ".sdr") && match @firstSdr { None -> true, Some(_) -> false }) {
+                if (strEndsWith(lowRel, ".sdr") && match @firstSdr { None -> true, Some(_) -> false }) {
                   firstSdr <- Some(relP)
                 }
-              },
+              }
             },
           }
         }
       });
       if (@writeErr != "") Err(@writeErr)
       else match @manifestSrc {
-        Some(toml) -> {
-          let targetEntry = match extractManifestEntryRel(toml) {
-            Some(ep) -> pathJoin(projDir, ep),
-            None -> projDir,
-          };
-          Ok((projDir, true, targetEntry))
+        Some(toml) -> match parseManifestToml(toml, "fixture") {
+          Err(pe) -> Err(f"invalid fixture sidra.toml: {pe}"),
+          Ok(mf) -> match resolveDefaultEntryFile(projDir, mf) {
+            Err(re) -> Err(f"failed to resolve fixture manifest entry: {re}"),
+            Ok(targetEntry) -> Ok((projDir, true, targetEntry)),
+          },
         },
         None ->
           if (@hasSrcMain) Ok((projDir, false, pathJoin(projDir, "src/main.sdr")))
@@ -2957,7 +3123,7 @@ def runSingleTest(
   inProcEnabled: Bool,
   compiler: String,
   runtime: String,
-  optBinOpt: Option String,
+  irVerifier: IrVerifier,
   tmpRoot: String,
   timeoutMs: Int,
   runNonce: String,
@@ -2979,12 +3145,12 @@ def runSingleTest(
     match planOpt {
       Some(plan) -> match runInProcessCheckTest(spec, plan, jobsOverrideOpt, t0) {
         Some(res) -> { traceCompiletestInProcCheck(spec.tsRelPath); res },
-        None -> runSingleTestSubprocess(spec, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0),
+        None -> runSingleTestSubprocess(spec, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0),
       },
-      None -> runSingleTestSubprocess(spec, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0),
+      None -> runSingleTestSubprocess(spec, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0),
     }
   } else {
-    runSingleTestSubprocess(spec, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0)
+    runSingleTestSubprocess(spec, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, idx, keepTmp, t0)
   }
 }
 
@@ -2992,7 +3158,7 @@ def runSingleTestSubprocess(
   spec: TestSpec,
   compiler: String,
   runtime: String,
-  optBinOpt: Option String,
+  irVerifier: IrVerifier,
   tmpRoot: String,
   timeoutMs: Int,
   runNonce: String,
@@ -3113,8 +3279,7 @@ def runSingleTestSubprocess(
                 (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
               } else {
                 let (rExec, rOut, rErr) = execWithTimeout(outBin, Nil, spec.tsEnv, workDir, timeoutMs);
-                let combined = combineStdStreams(rOut, rErr);
-                let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(combined, spec);
+                let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(rErr, spec);
                 let verdict = evalModeVerdict(
                   ModeRunFail, rExec, false, stderrOk, forbidClean,
                   false, "", "", false, false,
@@ -3126,7 +3291,7 @@ def runSingleTestSubprocess(
                     "  expected runtime failure (non-zero exit), but binary exited 0\n"
                       + formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
                   } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
-                    f"  {stderrMsg}\n" + formatSnippet("output", combined)
+                    f"  {stderrMsg}\n" + formatSnippet("stderr", rErr) + formatSnippet("stdout", rOut)
                   } else if (!isPassVerdict(verdict)) {
                     formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
                   } else "";
@@ -3186,40 +3351,51 @@ def runSingleTestSubprocess(
               }
             },
             ModeRunWasmGc -> {
-              let outWasm = pathJoin(tmpDir, "out.wasm");
-              let outMjs = pathJoin(tmpDir, "out.mjs");
               let buildArgsFor = (dst: String) -> listAppend(
                 listAppend(["build"], noProjArgs),
                 listAppend(["--target", "wasm-gc"], listAppend(effFlags, listAppend(["-o", dst], posArgs)))
               );
-              let (bVerdict, detOk, detDetail, bOut, bErr) = match spec.tsDetJobs {
+              let (bVerdict, detOk, detDetail, outWasm, outMjs, bOut, bErr) = match spec.tsDetJobs {
                 None -> {
-                  let (be, bo, berr) = execWithTimeout(compiler, buildArgsFor(outWasm), spec.tsEnv, workDir, timeoutMs);
-                  (evalCompileStepVerdict(be), true, "", bo, berr)
+                  let w = pathJoin(tmpDir, "out.wasm");
+                  let m = pathJoin(tmpDir, "out.mjs");
+                  let (be, bo, berr) = execWithTimeout(compiler, buildArgsFor(w), spec.tsEnv, workDir, timeoutMs);
+                  (evalCompileStepVerdict(be), true, "", w, m, bo, berr)
                 },
                 Some((j1, j2)) -> {
-                  let outWasm2 = pathJoin(tmpDir, "out_j2.wasm");
-                  let outMjs2 = pathJoin(tmpDir, "out_j2.mjs");
-                  let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
-                  let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
-                  let (be1, bo1, berr1) = execWithTimeout(compiler, buildArgsFor(outWasm), env1, workDir, timeoutMs);
-                  let v1 = evalCompileStepVerdict(be1);
-                  if (v1 != FrNone) (v1, true, "", bo1, berr1)
-                  else {
-                    let (be2, bo2, berr2) = execWithTimeout(compiler, buildArgsFor(outWasm2), env2, workDir, timeoutMs);
-                    let v2 = evalCompileStepVerdict(be2);
-                    if (v2 != FrNone) (v2, true, "", bo2, berr2)
-                    else match filesByteEqual(outWasm, outWasm2) {
-                      Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", bo1, berr1),
-                      Ok((false, dMsg)) -> (FrNone, false, f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .wasm:\n{dMsg}", bo1, berr1),
-                      Ok((true, _)) ->
-                        if (fileExists(outMjs) && fileExists(outMjs2)) {
-                          match filesByteEqual(outMjs, outMjs2) {
-                            Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", bo1, berr1),
-                            Ok((eq, dMsg)) -> (FrNone, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .mjs glue:\n{dMsg}", bo1, berr1),
-                          }
-                        } else (FrNone, true, "", bo1, berr1),
-                    }
+                  let dir1 = pathJoin(tmpDir, "wgc_j1");
+                  let dir2 = pathJoin(tmpDir, "wgc_j2");
+                  match (mkdirAll(dir1), mkdirAll(dir2)) {
+                    (Err(me), _) -> (FrSpawnErr, false, f"  failed to create '{dir1}': {me}\n", "", "", "", ""),
+                    (_, Err(me)) -> (FrSpawnErr, false, f"  failed to create '{dir2}': {me}\n", "", "", "", ""),
+                    (Ok(()), Ok(())) -> {
+                      let outWasm1 = pathJoin(dir1, "out.wasm");
+                      let outMjs1 = pathJoin(dir1, "out.mjs");
+                      let outWasm2 = pathJoin(dir2, "out.wasm");
+                      let outMjs2 = pathJoin(dir2, "out.mjs");
+                      let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
+                      let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
+                      let (be1, bo1, berr1) = execWithTimeout(compiler, buildArgsFor(outWasm1), env1, workDir, timeoutMs);
+                      let v1 = evalCompileStepVerdict(be1);
+                      if (v1 != FrNone) (v1, true, "", outWasm1, outMjs1, bo1, berr1)
+                      else {
+                        let (be2, bo2, berr2) = execWithTimeout(compiler, buildArgsFor(outWasm2), env2, workDir, timeoutMs);
+                        let v2 = evalCompileStepVerdict(be2);
+                        if (v2 != FrNone) (v2, true, "", outWasm1, outMjs1, bo2, berr2)
+                        else if (!fileExists(outWasm1) || !fileExists(outWasm2)) {
+                          (FrCompileFailed, false, "  wasm-gc determinism build missing expected .wasm artifact\n", outWasm1, outMjs1, bo1, berr1)
+                        } else if (!fileExists(outMjs1) || !fileExists(outMjs2)) {
+                          (FrCompileFailed, false, "  wasm-gc determinism build missing companion .mjs glue in one or both runs\n", outWasm1, outMjs1, bo1, berr1)
+                        } else match filesByteEqual(outWasm1, outWasm2) {
+                          Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", outWasm1, outMjs1, bo1, berr1),
+                          Ok((false, dMsg)) -> (FrNone, false, f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .wasm:\n{dMsg}", outWasm1, outMjs1, bo1, berr1),
+                          Ok((true, _)) -> match filesByteEqual(outMjs1, outMjs2) {
+                            Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", outWasm1, outMjs1, bo1, berr1),
+                            Ok((eq, dMsg)) -> (FrNone, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .mjs glue:\n{dMsg}", outWasm1, outMjs1, bo1, berr1),
+                          },
+                        }
+                      }
+                    },
                   }
                 },
               };
@@ -3431,8 +3607,7 @@ def runSingleTestSubprocess(
                 listAppend(effFlags, posArgs)
               );
               let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, workDir, timeoutMs);
-              let combined = combineStdStreams(out, err);
-              let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(combined, spec);
+              let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
               let verdict = evalModeVerdict(
                 ModeCliCheckFail, exec, false, stderrOk, forbidClean,
                 false, "", "", false, false,
@@ -3444,7 +3619,7 @@ def runSingleTestSubprocess(
                   "  expected failure from CLI `sidra check`, but check succeeded\n"
                     + formatSnippet("stdout", out) + formatSnippet("stderr", err)
                 } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
-                  f"  {stderrMsg}\n" + formatSnippet("output", combined)
+                  f"  {stderrMsg}\n" + formatSnippet("stderr", err) + formatSnippet("stdout", out)
                 } else if (!isPassVerdict(verdict)) {
                   formatSnippet("stdout", out) + formatSnippet("stderr", err)
                 } else "";
@@ -3513,7 +3688,7 @@ def runSingleTestSubprocess(
                 Err(re) -> (FrSpawnErr, f"  failed to read emitted IR '{outLl}': {re}\n"),
                 Ok(irText) -> {
                   let (irVerOk, irVerDet) = match exec {
-                    ExExited(0) -> runOptVerify(spec.tsIrVerify, optBinOpt, outLl, workDir, timeoutMs),
+                    ExExited(0) -> runOptVerify(spec.tsIrVerify, irVerifier, outLl, tmpDir, workDir, timeoutMs),
                     _ -> (true, ""),
                   };
                   let (fnFound, irExpectOk, irForbidOk, irDet) = match exec {
@@ -3576,20 +3751,15 @@ def runSingleTestSubprocess(
               } else match readFile(outLl) {
                 Err(re) -> (FrSpawnErr, f"  failed to read emitted IR '{outLl}': {re}\n"),
                 Ok(irText) -> {
-                  let (irVerOk, irVerDet) = runOptVerify(spec.tsIrVerify, optBinOpt, outLl, workDir, timeoutMs);
+                  let (irVerOk, irVerDet) = runOptVerify(spec.tsIrVerify, irVerifier, outLl, tmpDir, workDir, timeoutMs);
                   let (fnFound, irExpectOk, irForbidOk, irDet) = checkAllIrConstraints(irText, spec);
-                  if (!detOk || !irVerOk || !fnFound || !irExpectOk || !irForbidOk) {
-                    let verdict = evalModeVerdict(
-                      ModeIrRun, ExExited(0), true, true, true,
-                      false, "", "", false, false,
-                      irVerOk, fnFound, irExpectOk, irForbidOk, true, detOk,
-                      false, false, false, true, true
-                    );
+                  let preLinkVerdict = evalIrPreLinkVerdict(detOk, irVerOk, fnFound, irExpectOk, irForbidOk);
+                  if (!isPassVerdict(preLinkVerdict)) {
                     let det =
-                      if (verdict == FrNonDeterministic) detDetail
-                      else if (verdict == FrIrVerifyFailed) irVerDet
+                      if (preLinkVerdict == FrNonDeterministic) detDetail
+                      else if (preLinkVerdict == FrIrVerifyFailed) irVerDet
                       else irDet;
-                    (verdict, det)
+                    (preLinkVerdict, det)
                   } else {
                     let (lExec, lOut, lErr) = linkLlvmIrToBin(outLl, outBin, runtime, effFlags, workDir, timeoutMs);
                     let lVerdict = evalCompileStepVerdict(lExec);
@@ -3604,11 +3774,14 @@ def runSingleTestSubprocess(
                       let verdict = evalModeVerdict(
                         ModeIrRun, rExec, stdoutOk, stderrOk, forbidClean,
                         false, "", "", false, false,
-                        true, true, true, true, sizeOk, true,
+                        irVerOk, fnFound, irExpectOk, irForbidOk, sizeOk, detOk,
                         false, false, false, true, true
                       );
                       let det =
-                        if (verdict == FrArtifactTooLarge) sizeDetail
+                        if (verdict == FrNonDeterministic) detDetail
+                        else if (verdict == FrIrVerifyFailed) irVerDet
+                        else if (verdict == FrIrFnMissing || verdict == FrIrMissing || verdict == FrIrForbidden) irDet
+                        else if (verdict == FrArtifactTooLarge) sizeDetail
                         else if (verdict == FrStdoutMismatch) stdoutDiff + formatSnippet("stderr", combinedErr)
                         else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) f"  {stderrMsg}\n" + formatSnippet("stderr", combinedErr)
                         else if (!isPassVerdict(verdict)) formatSnippet("stdout", rOut) + formatSnippet("stderr", combinedErr)
@@ -3848,7 +4021,7 @@ def runUnityRunCase(
   dispatchIdx: Int,
   compiler: String,
   runtime: String,
-  optBinOpt: Option String,
+  irVerifier: IrVerifier,
   tmpRoot: String,
   timeoutMs: Int,
   runNonce: String,
@@ -3909,7 +4082,7 @@ def runUnityRunCase(
   match decideUnityRunCaseOutcome(batchCompiledOk, caseLaunched, casePassed) {
     UroAcceptPass -> match directResOpt {
       Some(res) -> res,
-      None -> runSingleTestSubprocess(spec, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
+      None -> runSingleTestSubprocess(spec, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
     },
     UroReportFail -> match directResOpt {
       Some(res) -> res,
@@ -3921,7 +4094,7 @@ def runUnityRunCase(
         trDurationMs: monotonicMs() - t0,
       },
     },
-    UroFallbackStandalone -> runSingleTestSubprocess(spec, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
+    UroFallbackStandalone -> runSingleTestSubprocess(spec, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp, t0),
   }
 }
 
@@ -3983,7 +4156,7 @@ def executeAllTests(
   inProcEnabled: Bool,
   compiler: String,
   runtime: String,
-  optBinOpt: Option String,
+  irVerifier: IrVerifier,
   tmpRoot: String,
   timeoutMs: Int,
   jobs: Int,
@@ -4201,9 +4374,9 @@ def executeAllTests(
 
     let runTask = (task: ExecTaskItem) -> match task {
       EtiStandalone(origIdx, sp) ->
-        (origIdx, runSingleTest(sp, inProcEnabled, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp)),
+        (origIdx, runSingleTest(sp, inProcEnabled, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp)),
       EtiUnityRun(origIdx, sp, bOk, uBin, localIdx) ->
-        (origIdx, runUnityRunCase(sp, bOk, uBin, localIdx, compiler, runtime, optBinOpt, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp)),
+        (origIdx, runUnityRunCase(sp, bOk, uBin, localIdx, compiler, runtime, irVerifier, tmpRoot, timeoutMs, runNonce, origIdx, keepTmp)),
     };
 
     let placeholder = TestResult {
@@ -4600,15 +4773,17 @@ pub def cmdCompiletest(args: List String, selfExePath: String): Result Int Strin
                         warmPreludeInferSnapshots();
                         setParLongLivedSession(true)
                       };
+                      let runNonce = f"{nowMs()}_{monotonicNanos()}";
                       let needsOptVerify = any(specs, sp -> sp.tsIrVerify);
-                      let optBinOpt = if (needsOptVerify) discoverOptBin() else None;
+                      let irVerifier =
+                        if (needsOptVerify) discoverIrVerifier(tmpRoot, runNonce)
+                        else IvMissing("unused");
                       let jobs = normalizeJobs(cfg.ccJobs, numCpu());
                       let timeoutMs = timeoutSecsToMs(cfg.ccTimeoutSec);
-                      let runNonce = f"{nowMs()}_{monotonicNanos()}";
 
                       let tStart = monotonicMs();
                       let results = executeAllTests(
-                        specs, inProcEnabled, absCompiler, absRuntime, optBinOpt,
+                        specs, inProcEnabled, absCompiler, absRuntime, irVerifier,
                         tmpRoot, timeoutMs, jobs, runNonce, cfg.ccKeepTmp
                       );
                       let elapsedMs = monotonicMs() - tStart;

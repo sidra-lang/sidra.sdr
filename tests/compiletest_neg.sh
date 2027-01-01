@@ -72,8 +72,8 @@ DET_SKIP_NODE=""
 if ! command -v node >/dev/null 2>&1; then
     DET_SKIP_NODE="--skip-node"
 fi
-run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
-run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
+run_ct --dir "$CASES_DIR" --filter "check/" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+run_ct --dir "$CASES_DIR" --filter "check/" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -1819,3 +1819,150 @@ cat > "$TMP_DIR/w5a_run_fail_wrong_err/bad.sdr" <<'EOF'
 def main(): Void = panic("actual_trap_marker")
 EOF
 expect_fail_case w5a_run_fail_wrong_err "missing-expected-stderr"
+
+# 20h. Wave 5A R1 regressions: case-insensitive fixture collision, single-line & CRLF IR slicing,
+#      strict stderr stream isolation, regex NFA budget cap, verify_ir fallback/missing fail-closed,
+#      and WasmGC determinism missing companion .mjs glue rejection.
+mkdir -p "$TMP_DIR/w5a_file_case_dup"
+cat > "$TMP_DIR/w5a_file_case_dup/bad.sdr" <<'EOF'
+// @mode: check
+// @file: src/Main.sdr
+def bad(): Int = "oops"
+// @file: src/main.sdr
+def main(): Void = ()
+EOF
+expect_fail_case w5a_file_case_dup "duplicate @file fixture path"
+
+cat > "$TMP_DIR/fake_singleline_ir.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+printf 'define void @foo() { ret void }\n@another = global i64 0\ndefine void @bar() { ret void }\n' > "$out"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_singleline_ir.sh"
+mkdir -p "$TMP_DIR/w5a_singleline_eof_ok"
+cat > "$TMP_DIR/w5a_singleline_eof_ok/ok.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: foo ret void
+// @ir-fn-has: bar ret void
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w5a_singleline_eof_ok" --compiler "$TMP_DIR/fake_singleline_ir.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_singleline_eof_ok.out"
+echo "PASS [w5a_singleline_ir_ok]: single-line define blocks extracted cleanly at middle and EOF"
+
+mkdir -p "$TMP_DIR/w5a_singleline_no_bleed"
+cat > "$TMP_DIR/w5a_singleline_no_bleed/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: foo @another
+def main(): Void = ()
+EOF
+expect_fail_case w5a_singleline_no_bleed "missing-expected-ir" "$TMP_DIR/fake_singleline_ir.sh"
+
+cat > "$TMP_DIR/fake_crlf_ir.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+printf 'define void @crlfFn() {\r\nentry:\r\n  ret void\r\n}\r\n' > "$out"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_crlf_ir.sh"
+mkdir -p "$TMP_DIR/w5a_crlf_ir_anchor"
+cat > "$TMP_DIR/w5a_crlf_ir_anchor/ok.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: crlfFn /^  ret void$/
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w5a_crlf_ir_anchor" --compiler "$TMP_DIR/fake_crlf_ir.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_crlf_ir_anchor.out"
+echo "PASS [w5a_crlf_ir_anchor]: CRLF IR match view normalizes CR for /^  ret void$/"
+
+mkdir -p "$TMP_DIR/w5a_run_fail_stdout_only"
+cat > "$TMP_DIR/w5a_run_fail_stdout_only/bad.sdr" <<'EOF'
+// @mode: run-fail
+// @expect-stderr: ONLY_ON_STDOUT_MARKER
+def main(): Void = {
+    printLn("ONLY_ON_STDOUT_MARKER");
+    panic("different_stderr_reason")
+}
+EOF
+expect_fail_case w5a_run_fail_stdout_only "missing-expected-stderr"
+
+cat > "$TMP_DIR/fake_cli_check_stdout_only.sh" <<'EOF'
+#!/bin/sh
+echo "ONLY_ON_STDOUT_DIAG"
+echo "unrelated_stderr_diag" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_cli_check_stdout_only.sh"
+mkdir -p "$TMP_DIR/w5a_cli_cfail_stdout_only"
+cat > "$TMP_DIR/w5a_cli_cfail_stdout_only/bad.sdr" <<'EOF'
+// @mode: cli-check-fail
+// @expect-stderr: ONLY_ON_STDOUT_DIAG
+def main(): Void = ()
+EOF
+expect_fail_case w5a_cli_cfail_stdout_only "missing-expected-stderr" "$TMP_DIR/fake_cli_check_stdout_only.sh"
+
+mkdir -p "$TMP_DIR/w5a_regex_budget"
+cat > "$TMP_DIR/w5a_regex_budget/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: main /((a{128}){128}){128}/
+def main(): Void = ()
+EOF
+expect_fail_case w5a_regex_budget "invalid regex pattern"
+
+cat > "$TMP_DIR/fake_cc_accept_all.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_cc_accept_all.sh"
+mkdir -p "$TMP_DIR/w5a_ir_verify_missing_tool"
+cat > "$TMP_DIR/w5a_ir_verify_missing_tool/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-verify
+def main(): Void = ()
+EOF
+if (SIDRA_VERIFY_IR_FORCE_CLANG=1 CC="$TMP_DIR/fake_cc_accept_all.sh" run_ct --dir "$TMP_DIR/w5a_ir_verify_missing_tool" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_ir_verify_missing_tool.out" 2>&1); then
+    echo "FAIL [neg_w5a_ir_verify_missing_tool]: expected ir-verify-failed when no verifier rejects dominance probe" >&2
+    cat "$TMP_DIR/w5a_ir_verify_missing_tool.out" >&2
+    exit 1
+fi
+grep -Fq "ir-verify-failed" "$TMP_DIR/w5a_ir_verify_missing_tool.out"
+echo "PASS [neg_w5a_ir_verify_missing_tool]: failed closed with 'ir-verify-failed' when no IR verifier works"
+
+(SIDRA_VERIFY_IR_FORCE_CLANG=1 run_ct --dir "$TMP_DIR/w5a_ir_verify_missing_tool" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_ir_verify_clang_ok.out")
+echo "PASS [w5a_ir_verify_clang_fallback]: self-probed clang fallback verified valid IR cleanly"
+
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/fake_wgc_missing_second_mjs.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+printf '\000asm\001\000\000\000' > "$out"
+if [ "${SIDRA_JOBS:-1}" = "1" ]; then
+    mjs="${out%.wasm}.mjs"
+    printf 'console.log("ok");\n' > "$mjs"
+fi
+exit 0
+EOF
+    chmod +x "$TMP_DIR/fake_wgc_missing_second_mjs.sh"
+    mkdir -p "$TMP_DIR/w5a_wgc_missing_mjs2"
+    cat > "$TMP_DIR/w5a_wgc_missing_mjs2/bad.sdr" <<'EOF'
+// @mode: run-wasmgc
+// @expect-deterministic: jobs=1,4
+// @expect-stdout: ok
+def main(): Void = ()
+EOF
+    expect_fail_case w5a_wgc_missing_mjs2 "missing companion .mjs glue" "$TMP_DIR/fake_wgc_missing_second_mjs.sh"
+fi
