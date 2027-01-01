@@ -120,7 +120,7 @@ use verify.batch.{VerifyBatchDefaults, VerifyBatchJob, PreparedVerifyLoad, runVe
 use compiletest.{cmdCompiletest, printCompiletestUsage}
 use taste_lint.{
   Finding, LintSeverity, classifyTasteSeverity, tasteCheckExitCode,
-  lintProgram, formatFinding, findingToJson
+  runTasteAfterCheck, formatFinding, findingToJson
 }
 use diag.{
   isFormattedDiag, diagReset, diagRegisteredFiles, SourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings,
@@ -2058,8 +2058,10 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
   let noProjMsg = "no sidra.toml found and no .sdr file specified (usage: sidra check [file.sdr] [--json] [--lint] [--deny-lint])";
   let useCache = !opts.optNoCache && !opts.optFreestanding && !loaderHasOverlays();
   let capturedDefs: Cell (Option (List ast.Def)) = cell None;
-  let reloadForTaste: Cell (Option (() -> Result(List ast.Def) String)) = cell None;
-  let wrapLoadDefs = (loaderFn: () -> Result(List ast.Def) String) -> {
+  let reloadForTaste: Cell (Option (() -> Result (List ast.Def) String)) = cell None;
+  let rootPkgIdCell: Cell String = cell "";
+  let rootPkgIdOf = (rs: PkgSpec) -> if (rs.entryLibraryId != "") rs.entryLibraryId else rs.pkgId;
+  let wrapLoadDefs = (loaderFn: () -> Result (List ast.Def) String) -> {
     reloadForTaste <- Some(loaderFn);
     () -> match loaderFn() {
       Ok(defs) -> { capturedDefs <- Some(defs); Ok(defs) },
@@ -2072,6 +2074,7 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
       (lbl, Err(msg), preW, false)
     },
     Ok(TargetEntryFile(entryFile, _, useProjLoader, rootSpec, extSpecs)) -> {
+      rootPkgIdCell <- rootPkgIdOf(rootSpec);
       let preW = if (opts.optJson) vecToList(diagTakeCapturedWarnings()) else Nil;
       let wtRoot = if (useProjLoader) match findProjectRoot(pathDirname(entryFile)) {
         Some(pd) -> pd,
@@ -2083,6 +2086,7 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
       )
     },
     Ok(TargetMultiModule(projDir, scopeDir, _, sortedMods, rootSpec, extSpecs)) -> {
+      rootPkgIdCell <- rootPkgIdOf(rootSpec);
       let preW = if (opts.optJson) vecToList(diagTakeCapturedWarnings()) else Nil;
       runCheckCached(
         opts, useCache, preW, "multi", scopeDir, projDir, true, true, sortedMods, rootSpec, extSpecs,
@@ -2090,67 +2094,77 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
       )
     },
   };
-  let findings =
-    if (!opts.optTasteLint) Nil
-    else match res {
-      Err(_) -> Nil,
-      Ok(_) -> {
-        let defsOpt = match @capturedDefs {
-          Some(ds) -> Some(ds),
-          None -> match @reloadForTaste {
-            None -> None,
-            Some(reloadFn) -> {
-              diagReset();
-              diagSetCaptureWarnings(true);
-              let loaded = reloadFn();
-              let _ = diagTakeCapturedWarnings();
-              diagSetCaptureWarnings(false);
-              match loaded {
-                Ok(ds) -> Some(ds),
-                Err(_) -> None,
-              }
-            },
-          },
-        };
-        match defsOpt {
-          Some(ds) -> lintProgram(ds),
-          None -> Nil,
-        }
-      },
+  let typecheckOk = match res { Ok(_) -> true, Err(_) -> false };
+  let (exitCode, tasteRes) =
+    if (!opts.optTasteLint) {
+      (tasteCheckExitCode(typecheckOk, true, false, 0), Ok(Nil))
+    } else {
+      let reloadFn = () -> match @reloadForTaste {
+        None -> Err("taste lint failed: missing AST reloader after check cache hit"),
+        Some(loaderFn) -> {
+          diagReset();
+          diagSetCaptureWarnings(true);
+          let loaded = loaderFn();
+          let _ = diagTakeCapturedWarnings();
+          diagSetCaptureWarnings(false);
+          loaded
+        },
+      };
+      runTasteAfterCheck(typecheckOk, @capturedDefs, reloadFn, @rootPkgIdCell, opts.optDenyLint)
     };
   let tasteSev = classifyTasteSeverity(opts.optDenyLint);
-  let formattedLints = if (opts.optTasteLint) map(findings, f -> formatFinding(f, tasteSev)) else Nil;
-  let typecheckOk = match res { Ok(_) -> true, Err(_) -> false };
-  let exitCode = tasteCheckExitCode(typecheckOk, opts.optDenyLint, len(findings));
   if (opts.optJson) {
     diagSetCaptureWarnings(false);
     let warnsVal = VArr(map(allWarns, w -> VStr(w)));
-    let lintsVal = VArr(map(findings, f -> findingToJson(f, tasteSev)));
     match res {
-      Ok(_) -> {
-        diagClearErrors();
-        if (exitCode == 0) {
-          let fields =
-            if (opts.optTasteLint) [("ok", VBool(true)), ("file", VStr(entryLabel)), ("errors", VArr(Nil)), ("warnings", warnsVal), ("lints", lintsVal)]
-            else [("ok", VBool(true)), ("file", VStr(entryLabel)), ("errors", VArr(Nil)), ("warnings", warnsVal)];
-          printLn(jsonStringify(VObj(fields)));
-          Ok(0)
-        } else {
-          let firstErr = match formattedLints {
-            Cons(h, _) -> h,
-            Nil -> "taste lint failed",
+      Ok(_) -> match tasteRes {
+        Err(reloadErr) -> {
+          let errList = match diagTakeErrors() {
+            Nil -> [reloadErr],
+            xs -> xs,
           };
-          let errsVal = VArr(map(formattedLints, e -> VStr(e)));
+          let firstErr = match errList {
+            Cons(h, _) -> h,
+            Nil -> reloadErr,
+          };
+          let errsVal = VArr(map(errList, e -> VStr(e)));
           printLn(jsonStringify(VObj([
             ("ok", VBool(false)),
             ("file", VStr(entryLabel)),
             ("error", VStr(firstErr)),
             ("errors", errsVal),
             ("warnings", warnsVal),
-            ("lints", lintsVal),
+            ("lints", VArr(Nil)),
           ])));
           Ok(exitCode)
-        }
+        },
+        Ok(findings) -> {
+          let formattedLints = if (opts.optTasteLint) map(findings, f -> formatFinding(f, tasteSev)) else Nil;
+          let lintsVal = VArr(map(findings, f -> findingToJson(f, tasteSev)));
+          diagClearErrors();
+          if (exitCode == 0) {
+            let fields =
+              if (opts.optTasteLint) [("ok", VBool(true)), ("file", VStr(entryLabel)), ("errors", VArr(Nil)), ("warnings", warnsVal), ("lints", lintsVal)]
+              else [("ok", VBool(true)), ("file", VStr(entryLabel)), ("errors", VArr(Nil)), ("warnings", warnsVal)];
+            printLn(jsonStringify(VObj(fields)));
+            Ok(0)
+          } else {
+            let firstErr = match formattedLints {
+              Cons(h, _) -> h,
+              Nil -> "taste lint failed",
+            };
+            let errsVal = VArr(map(formattedLints, e -> VStr(e)));
+            printLn(jsonStringify(VObj([
+              ("ok", VBool(false)),
+              ("file", VStr(entryLabel)),
+              ("error", VStr(firstErr)),
+              ("errors", errsVal),
+              ("warnings", warnsVal),
+              ("lints", lintsVal),
+            ])));
+            Ok(exitCode)
+          }
+        },
       },
       Err(msg) -> {
         let errList = match diagTakeErrors() {
@@ -2170,19 +2184,29 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
       },
     }
   } else {
-    diagClearErrors();
     if (wasHit) forEach(allWarns, w -> eprintLn(w));
     match res {
-      Ok(_) -> {
-        forEach(formattedLints, s -> eprintLn(s));
-        if (exitCode == 0) {
-          printLn("OK: " + entryLabel);
-          Ok(0)
-        } else {
-          Ok(exitCode)
-        }
+      Ok(_) -> match tasteRes {
+        Err(reloadErr) -> {
+          diagClearErrors();
+          Err(reloadErr)
+        },
+        Ok(findings) -> {
+          let formattedLints = if (opts.optTasteLint) map(findings, f -> formatFinding(f, tasteSev)) else Nil;
+          diagClearErrors();
+          forEach(formattedLints, s -> eprintLn(s));
+          if (exitCode == 0) {
+            printLn("OK: " + entryLabel);
+            Ok(0)
+          } else {
+            Ok(exitCode)
+          }
+        },
       },
-      Err(msg) -> Err(msg),
+      Err(msg) -> {
+        diagClearErrors();
+        Err(msg)
+      },
     }
   }
 }

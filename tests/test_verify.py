@@ -20716,6 +20716,8 @@ def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> 
     """Cold Z3 verification + negative mutation tests for Sidra Taste Linter (`src/taste_lint.sdr`):
       - `classifyTasteSeverity`
       - `tasteCheckExitCode`
+      - `isDefInRootPackage`
+      - `isMutableContainerType`
       - `isMutableCtxBagCandidate`
       - `isMagicIntDispatchChain`
       - `isStutterWordBoundaryByte`
@@ -20730,7 +20732,17 @@ def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> 
         ("sev_inverted", "classifyTasteSeverity", "= if (denyLint) SevError else SevHint", "= if (denyLint) SevHint else SevError"),
         ("exit_advisory_fails", "tasteCheckExitCode", "else if (denyLint && findingCount > 0) 1", "else if (findingCount > 0) 1"),
         ("exit_deny_ignores", "tasteCheckExitCode", "else if (denyLint && findingCount > 0) 1", "else if (denyLint && findingCount > 1) 1"),
-        ("exit_typecheck_zero", "tasteCheckExitCode", "= if (!typecheckOk) 1", "= if (!typecheckOk) 0"),
+        ("exit_typecheck_zero", "tasteCheckExitCode", "= if (!typecheckOk || !reloadOk) 1", "= if (!reloadOk) 1"),
+        ("exit_reload_fail_zero", "tasteCheckExitCode", "= if (!typecheckOk || !reloadOk) 1", "= if (!typecheckOk) 1"),
+        ("pkg_drop_self_lib", "isDefInRootPackage", "= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))", "= !ownerIsStdlib && ownerIsEmpty"),
+        ("pkg_allow_ext_dep", "isDefInRootPackage", "= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))", "= !ownerIsStdlib"),
+        ("pkg_allow_stdlib", "isDefInRootPackage", "= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))", "= ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg)"),
+        ("pkg_ignore_has_root", "isDefInRootPackage", "= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))", "= !ownerIsStdlib && (ownerIsEmpty || ownerMatchesRootPkg)"),
+        ("mc_allow_user_local", "isMutableContainerType", "OriginUserLocal -> false,", "OriginUserLocal -> true,"),
+        ("mc_allow_user_shadow", "isMutableContainerType", "OriginUserShadow -> false,", "OriginUserShadow -> true,"),
+        ("mc_builtin_bytes", "isMutableContainerType", "CkStdBytes -> false,\n    CkOther -> false,\n  },\n  OriginStdlib", "CkStdBytes -> true,\n    CkOther -> false,\n  },\n  OriginStdlib"),
+        ("mc_stdlib_drop_bytes", "isMutableContainerType", "CkStdBytes -> true,\n    CkCell -> false,", "CkStdBytes -> false,\n    CkCell -> false,"),
+        ("mc_stdlib_allow_cell", "isMutableContainerType", "CkStdBytes -> true,\n    CkCell -> false,", "CkStdBytes -> true,\n    CkCell -> true,"),
         ("ctx_bag_3_fields", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 3 && paramPassCount >= 2"),
         ("ctx_bag_5_fields", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 5 && paramPassCount >= 2"),
         ("ctx_bag_1_pass", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 1"),
@@ -20779,7 +20791,7 @@ def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> 
             ]
             assert refuted and dm.get("unknown", 0) == 0, f"taste_lint mutant {mname} did not refute ensures on {fn_name}: {dm}"
 
-    print(f"PASS [verify_taste_lint_kernels]: 6 kernels + {len(muts)} cold Z3 mutants verified")
+    print(f"PASS [verify_taste_lint_kernels]: 8 kernels + {len(muts)} cold Z3 mutants verified")
 
 
 if __name__ == "__main__":

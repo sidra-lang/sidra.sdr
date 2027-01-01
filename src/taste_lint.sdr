@@ -1,9 +1,12 @@
 /// Lightweight mechanical Sidra Taste linter (`taste_lint`).
 ///
 /// Enforces 4 high-signal idiomatic Sidra rules on user-authored AST definitions:
-///   1. `mutable-ctx-bag`: single-constructor `data` struct holding >= 4 mutable
-///      container fields (`Cell`/`Vec`/`Map`/`MutArray`/`Bytes`) threaded as a
-///      parameter across >= 2 functions -> suggest L1 `std.eff.{Emit, Fresh, Ask}`.
+///   1. `mutable-ctx-bag`: single-constructor `data` struct holding >= 4 genuine
+///      builtin/stdlib mutable container fields (`Cell`/`MutArray`/`std.vec.Vec`/
+///      `std.map.Map`/`std.bytes.Bytes`, resolving `type` aliases with cycle
+///      protection and excluding user-defined types of the same bare name)
+///      threaded as a parameter across >= 2 functions -> suggest L1
+///      `std.eff.{Emit, Fresh, Ask}`.
 ///   2. `magic-int-dispatch`: >= 3 consecutive `if / else if` branches comparing
 ///      the same variable against distinct integer literals via `==` -> suggest
 ///      a closed ADT + exhaustive `match`.
@@ -19,6 +22,7 @@
 /// Spec-First `verified def` decision kernels wired directly into hot paths.
 
 use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
 use std.list.listRev
 use std.control.len
 use std.map.{Map, mapNew, mapGet, mapInsert}
@@ -27,7 +31,7 @@ use std.str.{strStartsWith, strEndsWith}
 use std.eff.{Emit, collectEmit}
 use std.codec.{Value, VObj, VStr, VInt}
 use ast.{
-  Span, Type, Scheme, schemeBody, stripModeType, headTypeConName,
+  Span, Type, TyCon, TyVar, TyComp, Scheme, schemeBody, stripModeType,
   Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
   BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
   OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -91,6 +95,24 @@ pub def severityLabel(sev: LintSeverity): String = match sev {
   SevError -> "error",
 }
 
+/// Origin namespace of a resolved type constructor head.
+pub data TypeOrigin {
+  OriginBuiltinPrim,
+  OriginStdlib,
+  OriginUserShadow,
+  OriginUserLocal,
+} : Eq
+
+/// Canonical mutable container family classification.
+pub data ContainerKind {
+  CkCell,
+  CkMutArray,
+  CkStdVec,
+  CkStdMap,
+  CkStdBytes,
+  CkOther,
+} : Eq
+
 /// Pure decision kernel: classify `--deny-lint` into diagnostic severity.
 pub verified def classifyTasteSeverity(denyLint: Bool): LintSeverity
   ensures s -> (denyLint <==> (s == SevError))
@@ -98,21 +120,80 @@ pub verified def classifyTasteSeverity(denyLint: Bool): LintSeverity
 = if (denyLint) SevError else SevHint
 
 /// Pure decision kernel: `sidra check` exit code under `--lint` / `--deny-lint`.
-/// Preserves exit code `0` for advisory `--lint` while gating CI on `--deny-lint`.
+/// Fails closed (`1`) on typecheck failure OR cache-hit AST reload failure;
+/// preserves exit code `0` for advisory `--lint` when both succeed, while
+/// gating CI (`1`) on `--deny-lint` when `findingCount > 0`.
 pub verified def tasteCheckExitCode(
   typecheckOk: Bool,
+  reloadOk: Bool,
   denyLint: Bool,
   findingCount: Int
 ): Int
   requires findingCount >= 0
   ensures rc -> (rc == 0 || rc == 1)
   ensures rc -> (!typecheckOk ==> rc == 1)
-  ensures rc -> ((typecheckOk && !denyLint) ==> rc == 0)
-  ensures rc -> ((typecheckOk && denyLint && findingCount == 0) ==> rc == 0)
-  ensures rc -> ((typecheckOk && denyLint && findingCount > 0) ==> rc == 1)
-= if (!typecheckOk) 1
+  ensures rc -> (!reloadOk ==> rc == 1)
+  ensures rc -> ((typecheckOk && reloadOk && !denyLint) ==> rc == 0)
+  ensures rc -> ((typecheckOk && reloadOk && denyLint && findingCount == 0) ==> rc == 0)
+  ensures rc -> ((typecheckOk && reloadOk && denyLint && findingCount > 0) ==> rc == 1)
+= if (!typecheckOk || !reloadOk) 1
   else if (denyLint && findingCount > 0) 1
   else 0
+
+/// Pure decision kernel: whether a loaded definition's package owner belongs
+/// to the target root package being linted.
+///   - Builtin stdlib (`ownerIsStdlib`) is always excluded.
+///   - Anonymous root entry (`ownerIsEmpty`) is always included.
+///   - Self-library root package (`hasRootPkgId && ownerMatchesRootPkg`) is included.
+///   - External dependencies are excluded.
+pub verified def isDefInRootPackage(
+  ownerIsEmpty: Bool,
+  hasRootPkgId: Bool,
+  ownerMatchesRootPkg: Bool,
+  ownerIsStdlib: Bool
+): Bool
+  ensures r -> (ownerIsStdlib ==> !r)
+  ensures r -> ((!ownerIsStdlib && ownerIsEmpty) ==> r)
+  ensures r -> ((!ownerIsStdlib && hasRootPkgId && ownerMatchesRootPkg) ==> r)
+  ensures r -> ((!ownerIsEmpty && !hasRootPkgId) ==> !r)
+  ensures r -> ((!ownerIsEmpty && !ownerMatchesRootPkg) ==> !r)
+= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))
+
+/// Pure decision kernel: only genuine builtin (`Cell`, `MutArray`) or stdlib
+/// (`std.vec.Vec`, `std.map.Map`, `std.bytes.Bytes`) mutable containers count
+/// toward `mutable-ctx-bag`. User-defined types (including `$root.Cell` or
+/// bare user `data Bytes`) are strictly excluded.
+pub verified def isMutableContainerType(
+  origin: TypeOrigin,
+  kind: ContainerKind
+): Bool
+  ensures r -> (origin == OriginUserShadow ==> !r)
+  ensures r -> (origin == OriginUserLocal ==> !r)
+  ensures r -> (kind == CkOther ==> !r)
+  ensures r -> ((origin == OriginBuiltinPrim && (kind == CkCell || kind == CkMutArray)) ==> r)
+  ensures r -> ((origin == OriginBuiltinPrim && (kind == CkStdVec || kind == CkStdMap || kind == CkStdBytes)) ==> !r)
+  ensures r -> ((origin == OriginStdlib && (kind == CkStdVec || kind == CkStdMap || kind == CkStdBytes)) ==> r)
+  ensures r -> ((origin == OriginStdlib && (kind == CkCell || kind == CkMutArray)) ==> !r)
+= match origin {
+  OriginBuiltinPrim -> match kind {
+    CkCell -> true,
+    CkMutArray -> true,
+    CkStdVec -> false,
+    CkStdMap -> false,
+    CkStdBytes -> false,
+    CkOther -> false,
+  },
+  OriginStdlib -> match kind {
+    CkStdVec -> true,
+    CkStdMap -> true,
+    CkStdBytes -> true,
+    CkCell -> false,
+    CkMutArray -> false,
+    CkOther -> false,
+  },
+  OriginUserShadow -> false,
+  OriginUserLocal -> false,
+}
 
 /// Pure decision kernel for `mutable-ctx-bag`:
 /// fires iff a single-constructor `data` struct has >= 4 mutable container
@@ -254,50 +335,124 @@ def stripLeadingUnderscores(s: String): String = {
   strSlice(s, start, n)
 }
 
-def isUserAuthoredDef(d: Def): Bool =
+def isUserAuthoredDef(d: Def, rootPkgId: String): Bool =
   if (d.dpos.fileId <= 0 || hasAttrDerived(d.attrs)) false
   else if (diagIsBuiltinFile(d.dpos.fileId)) false
-  else if (loaderFilePkgOwner(d.dpos.fileId) != "") false
-  else match diagGetFile(d.dpos.fileId) {
-    None -> false,
-    Some(sf) ->
-      !sf.sfIsBuiltinStdlib
-      && sf.sfPath != "<check-pkg>"
-      && !strStartsWith(sf.sfPath, "<builtin>/"),
+  else {
+    let owner = loaderFilePkgOwner(d.dpos.fileId);
+    if (!isDefInRootPackage(owner == "", rootPkgId != "", owner == rootPkgId, owner == "__stdlib")) false
+    else match diagGetFile(d.dpos.fileId) {
+      None -> false,
+      Some(sf) ->
+        !sf.sfIsBuiltinStdlib
+        && sf.sfPath != "<check-pkg>"
+        && !strStartsWith(sf.sfPath, "<builtin>/"),
+    }
   }
 
 // ============================================================================
-// Rule 1: `mutable-ctx-bag`
+// Rule 1: `mutable-ctx-bag` (with Type Alias Resolution & Qualified Identity)
 // ============================================================================
 
-def isMutableContainerHead(name: String): Bool =
-  name == "Cell"
-  || name == "$root.Cell"
-  || name == "MutArray"
-  || name == "$root.MutArray"
-  || name == "Vec"
-  || name == "std.vec.Vec"
-  || name == "Map"
-  || name == "std.map.Map"
-  || name == "Bytes"
-  || name == "std.bytes.Bytes"
+def strListHas(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(h, rest) -> if (h == target) true else strListHas(rest, target),
+}
 
-def countMutableFields(fields: List FieldDecl, acc: Int): Int = match fields {
-  Nil -> acc,
-  Cons(fd, rest) -> {
-    let inc = match headTypeConName(stripModeType(fd.fty)) {
-      Some(nm) -> if (isMutableContainerHead(nm)) 1 else 0,
-      None -> 0,
+def collectTypeAliasesRec(defs: List Def, aliases: Map String (List String, Type)): Void = match defs {
+  Nil -> (),
+  Cons(d, rest) -> {
+    match d.item {
+      ItAlias(tparams, scm) -> mapInsert(aliases, d.ident, (tparams, schemeBody(scm))),
+      ItForm(_) -> (),
+      ItExtern(_, _, _, _) -> (),
+      ItAlg(_, _, _) -> (),
+      ItConcept(_, _, _, _, _) -> (),
+      ItInstance(_, _, _, _, _) -> (),
+      ItEffect(_, _) -> (),
     };
-    countMutableFields(rest, acc + inc)
+    collectTypeAliasesRec(rest, aliases)
   },
 }
 
-def variantMutableFieldCount(body: VariantBody): Int = match body {
-  VarUnit -> 0,
-  VarTuple(fields) -> countMutableFields(fields, 0),
-  VarStruct(fields) -> countMutableFields(fields, 0),
-}
+def splitTypeApp(ty: Type, argsAcc: List Type): (Type, List Type) =
+  match stripModeType(ty) {
+    TyComp(base, arg) -> splitTypeApp(base, Cons(arg, argsAcc)),
+    head -> (head, argsAcc),
+  }
+
+def lookupTypeParamArg(tparams: List String, args: List Type, target: String): Option Type =
+  match (tparams, args) {
+    (Cons(p, pr), Cons(a, ar)) ->
+      if (p == target) Some(a)
+      else lookupTypeParamArg(pr, ar, target),
+    (Nil, _) -> None,
+    (_, Nil) -> None,
+  }
+
+def resolveTypeHeadConRec(
+  ty: Type,
+  aliases: Map String (List String, Type),
+  visited: List String,
+  fuel: Int
+): Option String =
+  if (fuel <= 0) None
+  else {
+    let (head, args) = splitTypeApp(ty, Nil);
+    match head {
+      TyCon(nm) ->
+        if (strListHas(visited, nm)) None
+        else match mapGet(aliases, nm) {
+          None -> Some(nm),
+          Some((tparams, rhs)) -> match stripModeType(rhs) {
+            TyVar(v) -> match lookupTypeParamArg(tparams, args, v) {
+              Some(argTy) -> resolveTypeHeadConRec(argTy, aliases, Nil, fuel - 1),
+              None -> None,
+            },
+            _ -> resolveTypeHeadConRec(rhs, aliases, Cons(nm, visited), fuel - 1),
+          },
+        },
+      _ -> None,
+    }
+  }
+
+def resolveTypeHeadCon(ty: Type, aliases: Map String (List String, Type)): Option String =
+  resolveTypeHeadConRec(ty, aliases, Nil, 16)
+
+def classifyTypeHead(qname: String): (TypeOrigin, ContainerKind) =
+  if (qname == "Cell") (OriginBuiltinPrim, CkCell)
+  else if (qname == "MutArray") (OriginBuiltinPrim, CkMutArray)
+  else if (qname == "std.vec.Vec") (OriginStdlib, CkStdVec)
+  else if (qname == "std.map.Map") (OriginStdlib, CkStdMap)
+  else if (qname == "std.bytes.Bytes") (OriginStdlib, CkStdBytes)
+  else if (strStartsWith(qname, "$root.")) (OriginUserShadow, CkOther)
+  else if (strStartsWith(qname, "std.") || strStartsWith(qname, "sys.")) (OriginStdlib, CkOther)
+  else (OriginUserLocal, CkOther)
+
+def isMutableContainerFieldType(ty: Type, aliases: Map String (List String, Type)): Bool =
+  match resolveTypeHeadCon(ty, aliases) {
+    None -> false,
+    Some(qname) -> {
+      let (origin, kind) = classifyTypeHead(qname);
+      isMutableContainerType(origin, kind)
+    },
+  }
+
+def countMutableFields(fields: List FieldDecl, aliases: Map String (List String, Type), acc: Int): Int =
+  match fields {
+    Nil -> acc,
+    Cons(fd, rest) -> {
+      let inc = if (isMutableContainerFieldType(fd.fty, aliases)) 1 else 0;
+      countMutableFields(rest, aliases, acc + inc)
+    },
+  }
+
+def variantMutableFieldCount(body: VariantBody, aliases: Map String (List String, Type)): Int =
+  match body {
+    VarUnit -> 0,
+    VarTuple(fields) -> countMutableFields(fields, aliases, 0),
+    VarStruct(fields) -> countMutableFields(fields, aliases, 0),
+  }
 
 def unwrapAbsParams(form: Form): List VarDecl = match form.node {
   ExAbs(params, _, _, _) -> params,
@@ -305,19 +460,18 @@ def unwrapAbsParams(form: Form): List VarDecl = match form.node {
   _ -> Nil,
 }
 
-def strListHas(xs: List String, target: String): Bool = match xs {
-  Nil -> false,
-  Cons(h, rest) -> if (h == target) true else strListHas(rest, target),
-}
-
-def collectDistinctParamHeads(params: List VarDecl, acc: List String): List String = match params {
+def collectDistinctParamHeads(
+  params: List VarDecl,
+  aliases: Map String (List String, Type),
+  acc: List String
+): List String = match params {
   Nil -> acc,
   Cons(vd, rest) -> {
-    let nextAcc = match headTypeConName(stripModeType(schemeBody(vd.vscm))) {
+    let nextAcc = match resolveTypeHeadCon(schemeBody(vd.vscm), aliases) {
       Some(tyName) -> if (strListHas(acc, tyName)) acc else Cons(tyName, acc),
       None -> acc,
     };
-    collectDistinctParamHeads(rest, nextAcc)
+    collectDistinctParamHeads(rest, aliases, nextAcc)
   },
 }
 
@@ -333,50 +487,72 @@ def recordParamTypeHeads(counts: Map String Int, heads: List String): Void = mat
   },
 }
 
-def recordFormParamTypes(counts: Map String Int, form: Form): Void =
-  recordParamTypeHeads(counts, collectDistinctParamHeads(unwrapAbsParams(form), Nil))
+def recordFormParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  form: Form
+): Void =
+  recordParamTypeHeads(counts, collectDistinctParamHeads(unwrapAbsParams(form), aliases, Nil))
 
-def recordMethodImplParamTypes(counts: Map String Int, methods: List MethodImpl): Void = match methods {
+def recordMethodImplParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  methods: List MethodImpl
+): Void = match methods {
   Nil -> (),
   Cons(m, rest) -> {
-    recordFormParamTypes(counts, m.implBody);
-    recordMethodImplParamTypes(counts, rest)
+    recordFormParamTypes(counts, aliases, m.implBody);
+    recordMethodImplParamTypes(counts, aliases, rest)
   },
 }
 
-def recordMethodDeclParamTypes(counts: Map String Int, methods: List MethodDecl): Void = match methods {
+def recordMethodDeclParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  methods: List MethodDecl
+): Void = match methods {
   Nil -> (),
   Cons(m, rest) -> {
     match m.mdefault {
-      Some(defBody) -> recordFormParamTypes(counts, defBody),
+      Some(defBody) -> recordFormParamTypes(counts, aliases, defBody),
       None -> (),
     };
-    recordMethodDeclParamTypes(counts, rest)
+    recordMethodDeclParamTypes(counts, aliases, rest)
   },
 }
 
-def collectParamPassCountsRec(defs: List Def, counts: Map String Int): Void = match defs {
+def collectParamPassCountsRec(
+  defs: List Def,
+  rootPkgId: String,
+  aliases: Map String (List String, Type),
+  counts: Map String Int
+): Void = match defs {
   Nil -> (),
   Cons(d, rest) -> {
-    if (isUserAuthoredDef(d)) {
+    if (isUserAuthoredDef(d, rootPkgId)) {
       match d.item {
-        ItForm(body) -> recordFormParamTypes(counts, body),
-        ItInstance(_, _, _, _, methods) -> recordMethodImplParamTypes(counts, methods),
-        ItConcept(_, _, _, _, methods) -> recordMethodDeclParamTypes(counts, methods),
+        ItForm(body) -> recordFormParamTypes(counts, aliases, body),
+        ItInstance(_, _, _, _, methods) -> recordMethodImplParamTypes(counts, aliases, methods),
+        ItConcept(_, _, _, _, methods) -> recordMethodDeclParamTypes(counts, aliases, methods),
         ItExtern(_, _, _, _) -> (),
         ItAlias(_, _) -> (),
         ItAlg(_, _, _) -> (),
         ItEffect(_, _) -> (),
       }
     };
-    collectParamPassCountsRec(rest, counts)
+    collectParamPassCountsRec(rest, rootPkgId, aliases, counts)
   },
 }
 
-def checkMutableCtxBagDef(d: Def, variants: List VariantDef, passCounts: Map String Int): Void / Emit Finding = {
+def checkMutableCtxBagDef(
+  d: Def,
+  variants: List VariantDef,
+  aliases: Map String (List String, Type),
+  passCounts: Map String Int
+): Void / Emit Finding = {
   let ctorCount = len(variants);
   let mutCount = match variants {
-    Cons(v, Nil) -> variantMutableFieldCount(v.vbody),
+    Cons(v, Nil) -> variantMutableFieldCount(v.vbody, aliases),
     Nil -> 0,
     Cons(_, Cons(_, _)) -> 0,
   };
@@ -404,12 +580,8 @@ def checkModulePrefixStutterDef(d: Def): Void / Emit Finding = {
   let normMod = normalizeModTail(modTail);
   let modLen = strLen(normMod);
   let typeLen = strLen(shortName);
-  let (pfxMatch, nextByte) =
-    if (modLen >= 2 && typeLen > modLen) {
-      (startsWithIgnoreAsciiCase(shortName, normMod), strByteAt(shortName, modLen))
-    } else {
-      (false, 0)
-    };
+  let pfxMatch = startsWithIgnoreAsciiCase(shortName, normMod);
+  let nextByte = if (modLen < typeLen) strByteAt(shortName, modLen) else 0;
   if (isModulePrefixStutter(modLen, typeLen, pfxMatch, nextByte)) {
     let rawSuffix = strSlice(shortName, modLen, typeLen);
     let suggested = stripLeadingUnderscores(rawSuffix);
@@ -752,16 +924,21 @@ def walkMethodImpls(methods: List MethodImpl): Void / Emit Finding = match metho
   },
 }
 
-def lintDefsRec(defs: List Def, passCounts: Map String Int): Void / Emit Finding = match defs {
+def lintDefsRec(
+  defs: List Def,
+  rootPkgId: String,
+  aliases: Map String (List String, Type),
+  passCounts: Map String Int
+): Void / Emit Finding = match defs {
   Nil -> (),
   Cons(d, rest) -> {
-    if (isUserAuthoredDef(d)) {
+    if (isUserAuthoredDef(d, rootPkgId)) {
       match d.item {
         ItForm(body) -> walkForm(body),
         ItExtern(_, _, _, _) -> (),
         ItAlias(_, _) -> (),
         ItAlg(_, variants, invs) -> {
-          checkMutableCtxBagDef(d, variants, passCounts);
+          checkMutableCtxBagDef(d, variants, aliases, passCounts);
           checkModulePrefixStutterDef(d);
           walkTypeInvariants(invs)
         },
@@ -770,7 +947,7 @@ def lintDefsRec(defs: List Def, passCounts: Map String Int): Void / Emit Finding
         ItEffect(_, _) -> (),
       }
     };
-    lintDefsRec(rest, passCounts)
+    lintDefsRec(rest, rootPkgId, aliases, passCounts)
   },
 }
 
@@ -778,13 +955,42 @@ def lintDefsRec(defs: List Def, passCounts: Map String Int): Void / Emit Finding
 // Public Entrypoints & Diagnostic / JSON Formatters
 // ============================================================================
 
-/// Lint all user-authored AST definitions and return findings in source order.
-pub def lintProgram(defs: List Def): List Finding = {
+/// Lint all user-authored AST definitions owned by `""` or `rootPkgId`
+/// and return findings in source order.
+pub def lintProgram(defs: List Def, rootPkgId: String): List Finding = {
+  let aliases: Map String (List String, Type) = mapNew();
+  collectTypeAliasesRec(defs, aliases);
   let passCounts: Map String Int = mapNew();
-  collectParamPassCountsRec(defs, passCounts);
-  let (_, findings) = collectEmit(() -> lintDefsRec(defs, passCounts));
+  collectParamPassCountsRec(defs, rootPkgId, aliases, passCounts);
+  let (_, findings) = collectEmit(() -> lintDefsRec(defs, rootPkgId, aliases, passCounts));
   findings
 }
+
+/// Orchestrate post-check taste linting with fail-closed reload handling.
+/// Returns `(exitCode, Ok(findings))` on success, or `(1, Err(errMsg))` if
+/// reloading the AST after a check cache hit fails.
+pub def runTasteAfterCheck(
+  typecheckOk: Bool,
+  capturedDefs: Option (List Def),
+  reloadFn: () -> Result (List Def) String,
+  rootPkgId: String,
+  denyLint: Bool
+): (Int, Result (List Finding) String) =
+  if (!typecheckOk) {
+    (tasteCheckExitCode(false, true, denyLint, 0), Ok(Nil))
+  } else {
+    let defsRes = match capturedDefs {
+      Some(ds) -> Ok(ds),
+      None -> reloadFn(),
+    };
+    match defsRes {
+      Err(e) -> (tasteCheckExitCode(true, false, denyLint, 0), Err(e)),
+      Ok(ds) -> {
+        let findings = lintProgram(ds, rootPkgId);
+        (tasteCheckExitCode(true, true, denyLint, len(findings)), Ok(findings))
+      },
+    }
+  }
 
 /// Format a finding through `diag` (`hint[taste]` or `error[taste]`).
 pub def formatFinding(f: Finding, sev: LintSeverity): String = {
