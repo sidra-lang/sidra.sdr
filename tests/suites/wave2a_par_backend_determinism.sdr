@@ -1,0 +1,520 @@
+// Migrated from tests/wave2a_par_backend_determinism.sh (Wave 5E).
+// Wave 2A regression test:
+// 1. Parallel Perceus + parallel single-CGU codegen produce byte-identical LLVM IR between
+//    SIDRA_JOBS=1 and SIDRA_JOBS=4 across >80 functions with quoted external symbols containing
+//    "!1073741824" and literal SOH bytes.
+// 2. sys.rc.markImmortal lowers to @rc_mark_immortal with non-readonly/noalias param 0 and runs
+//    cleanly at both -O0 and -O2 with SIDRA_THREADS=4.
+// 3. par_pool.immortalizeParReadOnly emits non-null @rc_mark_immortal(ptr %...) (JOBS=1 == JOBS=4).
+// 4. Ordinary user par_pool.sdr functions calling extern rc_mark_immortal(None) stay untouched.
+// 5. WasmGC target compiles and runs sys.rc.markImmortal as a safe no-op.
+// 6. scripts/stage0_build.py syncs equal-length same-second and pinned-mtime edits by content.
+
+use std.option.{Option, Some, None}
+use std.bytes.{Bytes, bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr, strContains, strSplitChar, strTrim, strStartsWith}
+use sys.env.{getEnv}
+use sys.fs.{mkdirAll, chmod, writeFileBytes}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use host_path.{absPath}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath, findTool,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout, runWgc,
+  fnHeaderLine, extractIrCallTarget, isIrCallOrInvokeRhs, stripIrAssignLhs,
+  countSubstr, findSubstr, stripAllTrailingLf, assertEqInt, assertEqExact, assertEqCmdSubst, assertNotContains, assertTrue,
+}
+
+def pushStr(b: Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) { bytesPushByte(b, strByteAt(s, i)); continue(i + 1) }
+  }
+}
+
+def resolvePython(): String / TestFail =
+  match getEnv("PYTHON") {
+    Some(p) if (strLen(p) > 0) -> match findTool(p) {
+      Some(full) -> full,
+      None -> failTest("PYTHON env var set but not executable: " + p),
+    },
+    _ -> match findTool("python3") {
+      Some(p) -> p,
+      None -> match findTool("python") {
+        Some(p) -> p,
+        None -> failTest("missing python3/python for scripts/stage0_build.py test"),
+      },
+    },
+  }
+
+def isHws(b: Int): Bool = b == 32 || b == 9
+
+def isVoidCallToRcMarkImmortal(rawLine: String): Option String = {
+  let trimmed = strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) None
+  else {
+    match extractIrCallTarget(rawLine) {
+      Some("rc_mark_immortal") -> {
+        let rhs = stripIrAssignLhs(trimmed);
+        if (!isIrCallOrInvokeRhs(rhs)) None
+        else {
+          let p = findSubstr(rhs, "@rc_mark_immortal");
+          let p2 = if (p >= 0) p else findSubstr(rhs, "@\"rc_mark_immortal\"");
+          if (p2 < 0) None
+          else {
+            let openP = findSubstr(strSlice(rhs, p2, strLen(rhs)), "(");
+            if (openP < 0) None
+            else {
+              let argStart = p2 + openP + 1;
+              let trimmedArg = strTrim(strSlice(rhs, argStart, strLen(rhs)));
+              // Verify void return type preceding callee
+              let prefix = strTrim(strSlice(rhs, 0, p2));
+              if (strContains(prefix, "void")) Some(trimmedArg) else None
+            }
+          }
+        }
+      },
+      _ -> None,
+    }
+  }
+}
+
+def isPtrNullArg(arg: String): Bool =
+  if (!strStartsWith(arg, "ptr")) false
+  else {
+    let n = strLen(arg);
+    let afterPtr = for (i = 3) {
+      if (i < n && isHws(strByteAt(arg, i))) continue(i + 1) else i
+    };
+    if (afterPtr > 3 && afterPtr + 4 <= n && strSlice(arg, afterPtr, afterPtr + 4) == "null") {
+      let e = afterPtr + 4;
+      e == n || strByteAt(arg, e) == 41 || strByteAt(arg, e) == 44 || isHws(strByteAt(arg, e))
+    } else false
+  }
+
+def isPtrRegArg(arg: String): Bool =
+  if (!strStartsWith(arg, "ptr")) false
+  else {
+    let n = strLen(arg);
+    let afterPtr = for (i = 3) {
+      if (i < n && isHws(strByteAt(arg, i))) continue(i + 1) else i
+    };
+    afterPtr > 3 && afterPtr < n && strByteAt(arg, afterPtr) == 37
+  }
+
+def countRcMarkImmortalCalls(ir: String, mode: String): Int = {
+  let c = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(ir), '\n') {
+    match isVoidCallToRcMarkImmortal(rawLine) {
+      Some(arg) -> {
+        let matched = if (mode == "any_ptr") strStartsWith(arg, "ptr ") || strStartsWith(arg, "ptr\t")
+          else if (mode == "ptr_reg") isPtrRegArg(arg)
+          else if (mode == "ptr_null") isPtrNullArg(arg)
+          else false;
+        if (matched) c <- @c + 1
+      },
+      None -> (),
+    }
+  };
+  @c
+}
+
+def firstParamInHeader(hdr: String): String = {
+  let op = findSubstr(hdr, "(");
+  if (op < 0) ""
+  else {
+    let rest = strSlice(hdr, op + 1, strLen(hdr));
+    let cl = findSubstr(rest, ")");
+    let inner = if (cl >= 0) strSlice(rest, 0, cl) else rest;
+    let comma = findSubstr(inner, ",");
+    if (comma >= 0) strSlice(inner, 0, comma) else inner
+  }
+}
+
+def checkMarkImmortalParams(label: String, ir: String): Void / TestFail =
+  for (sym, body) in extractLlvmFnBlocks(ir) {
+    if (strContains(sym, "markImmortal")) {
+      let hdr = fnHeaderLine(body);
+      let p0 = firstParamInHeader(hdr);
+      assertNotContains(label + "_p0_no_readonly_" + sym, p0, "readonly");
+      assertNotContains(label + "_p0_no_noalias_" + sym, p0, "noalias")
+    }
+  }
+
+def test_wave2a_par_backend_determinism(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("wave2a_par_backend", tmp -> {
+    let isoCache = pathJoin(tmp, "cache");
+    let _ = mkdirAll(isoCache);
+
+    // 1. >80-function module with quoted external symbols containing "!1073741824" and literal SOH (0x01)
+    let parSrc = pathJoin(tmp, "par_det.sdr");
+    let sb = bytesNew();
+    pushStr(
+      sb,
+      "use std.option.{Option, Some, None}\n"
+      + "use std.control.{len, map}\n"
+      + "use std.str.intToStr\n"
+      + "use std.bits.{leadingZeros, trailingZeros}\n"
+      + "use sys.io.print\n\n"
+      + "extern \"native!1073741824\" def outsideBang(x: Int): Int\n"
+      + "extern \"native!"
+    );
+    bytesPushByte(sb, 1);
+    pushStr(
+      sb,
+      "m0"
+    );
+    bytesPushByte(sb, 1);
+    pushStr(
+      sb,
+      "\" def outsideSoh(x: Int): Int\n\n"
+      + "data PairBox { PbEmpty, PbNode(Int, String, PairBox) }\n"
+      + "data RecInfo { riA: Int, riB: String, riC: Option Int, riD: (Int, Int) }\n\n"
+      + "def buildList(n: Int, tag: String): PairBox =\n"
+      + "    if (n <= 0) PbEmpty\n"
+      + "    else PbNode(n, tag + intToStr(n), buildList(n - 1, tag))\n\n"
+      + "def sumList(xs: PairBox): Int = match xs {\n"
+      + "    PbEmpty -> 0,\n"
+      + "    PbNode(v, s, rest) -> v + strLen(s) + sumList(rest),\n"
+      + "}\n\n"
+    );
+    for (i = 0) {
+      if (i < 80) {
+        let si = intToStr(i);
+        pushStr(
+          sb,
+          "def workerFn_" + si + "(x: Int, prefix: String): Int = {\n"
+          + "    let r = RecInfo { riA: x + " + si + ", riB: prefix + \"_k" + si + "\", riC: if ((x & 1) == 0) Some(x + " + si + ") else None, riD: (x, " + si + ") };\n"
+          + "    let f = (k: Int) -> k + r.riA + strLen(r.riB);\n"
+          + "    let lst = buildList(3, \"p" + si + "_\");\n"
+          + "    let z = leadingZeros(x | 1) + trailingZeros(x | 1);\n"
+          + "    let optV = match r.riC { Some(v) -> v, None -> 0 };\n"
+          + "    let extV = if (x < -999999) outsideBang(x) + outsideSoh(x) else 0;\n"
+          + "    f(" + si + ") + sumList(lst) + z + optV + extV\n"
+          + "}\n\n"
+        );
+        continue(i + 1)
+      }
+    };
+    pushStr(sb, "def main(): Void = {\n    let total = ");
+    for (i = 0) {
+      if (i < 80) {
+        if (i > 0) pushStr(sb, " + ");
+        pushStr(sb, "workerFn_" + intToStr(i) + "(" + intToStr(i + 1) + ", \"s" + intToStr(i % 7) + "\")");
+        continue(i + 1)
+      }
+    };
+    pushStr(sb, " + outsideBang(0) + outsideSoh(0);\n    print(intToStr(total))\n}\n");
+    match writeFileBytes(parSrc, sb) {
+      Ok(()) -> (),
+      Err(e) -> failTest("writeFileBytes failed for par_det.sdr: " + e),
+    };
+
+    let parJ1 = pathJoin(tmp, "par_det_j1.ll");
+    let parJ4 = pathJoin(tmp, "par_det_j4.ll");
+    let _ = runOkStdout(
+      "par_det_emit_j1",
+      sidra,
+      ["--no-project", "--no-cache", "-e", parSrc, "-o", parJ1],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "par_det_emit_j4",
+      sidra,
+      ["--no-project", "--no-cache", "-e", parSrc, "-o", parJ4],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let irJ1 = readFileOrFail(parJ1);
+    let irJ4 = readFileOrFail(parJ4);
+    assertEqExact("wave2a_par_backend_determinism", irJ1, irJ4);
+
+    let sohNeedleB = bytesNew();
+    pushStr(sohNeedleB, "\"native!");
+    bytesPushByte(sohNeedleB, 1);
+    pushStr(sohNeedleB, "m0");
+    bytesPushByte(sohNeedleB, 1);
+    pushStr(sohNeedleB, "\"");
+    let sohNeedle = bytesToString(sohNeedleB);
+    assertTrue("par_det_bang_count", countSubstr(irJ4, "\"native!1073741824\"") >= 81, "expected >= 81 occurrences of quoted native!1073741824");
+    assertTrue("par_det_soh_count", countSubstr(irJ4, sohNeedle) >= 82, "expected >= 82 occurrences of quoted native!\\x01m0\\x01");
+    assertNotContains("par_det_no_rewrite_11", irJ4, "native!11");
+    assertNotContains("par_det_no_rewrite_15", irJ4, "native!15");
+
+    let bangC = pathJoin(tmp, "outside_bang.c");
+    let bangO = pathJoin(tmp, "outside_bang.o");
+    let parBin = exePath(tmp, "par_det_bin");
+    writeFileOrFail(
+      bangC,
+      "#include <stdint.h>\n"
+      + "#ifdef __APPLE__\n"
+      + "int64_t outside_bang_impl(int64_t x) __asm__(\"_native!1073741824\");\n"
+      + "int64_t outside_soh_impl(int64_t x) __asm__(\"_native!\\x01m0\\x01\");\n"
+      + "#else\n"
+      + "int64_t outside_bang_impl(int64_t x) __asm__(\"native!1073741824\");\n"
+      + "int64_t outside_soh_impl(int64_t x) __asm__(\"native!\\x01m0\\x01\");\n"
+      + "#endif\n"
+      + "int64_t outside_bang_impl(int64_t x) { return x + 1; }\n"
+      + "int64_t outside_soh_impl(int64_t x) { return x + 7; }\n"
+    );
+    let _ = runOkStdout(
+      "outside_bang_cc",
+      cc,
+      listAppend(hostCcTargetFlags(), ["-O1", "-c", bangC, "-o", bangO]),
+      None,
+      InheritEnv
+    );
+    let parLinkArgs = listAppend(
+      hostCcTargetFlags(),
+      listAppend(
+        ["-O1", "-Wno-override-module", "-x", "ir", parJ4, "-x", "none", bangO, rt],
+        listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", parBin]))
+      )
+    );
+    let _ = runOkStdout("par_det_link", cc, parLinkArgs, None, InheritEnv);
+    let parOut = runOkStdout("par_det_run", parBin, Nil, None, InheritEnv);
+    assertTrue("par_det_nonempty_out", strLen(stripAllTrailingLf(parOut)) > 0, "empty runtime output");
+
+    // 2. sys.rc.markImmortal IR lowering, param-0 attrs, and -O0/-O2 runtime execution
+    let immO0Ll = pathJoin(tmp, "mark_imm_o0.ll");
+    let immO2Ll = pathJoin(tmp, "mark_imm_o2.ll");
+    let _ = runOkStdout(
+      "imm_emit_o0",
+      sidra,
+      ["--no-project", "--no-cache", "-O0", "-e", "tests/rc_mark_immortal_sanitizer_test.sdr", "-o", immO0Ll],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "imm_emit_o2",
+      sidra,
+      ["--no-project", "--no-cache", "-O2", "-e", "tests/rc_mark_immortal_sanitizer_test.sdr", "-o", immO2Ll],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let immO0Ir = readFileOrFail(immO0Ll);
+    let immO2Ir = readFileOrFail(immO2Ll);
+    assertTrue("imm_o0_has_call", countRcMarkImmortalCalls(immO0Ir, "any_ptr") >= 1, "missing @rc_mark_immortal call in -O0 IR");
+    assertEqInt("imm_o0_no_null", 0, countRcMarkImmortalCalls(immO0Ir, "ptr_null"));
+    checkMarkImmortalParams("imm_o0", immO0Ir);
+    assertTrue("imm_o2_has_call", countRcMarkImmortalCalls(immO2Ir, "any_ptr") >= 1, "missing @rc_mark_immortal call in -O2 IR");
+    assertEqInt("imm_o2_no_null", 0, countRcMarkImmortalCalls(immO2Ir, "ptr_null"));
+    checkMarkImmortalParams("imm_o2", immO2Ir);
+
+    let immO0Bin = exePath(tmp, "mark_imm_o0");
+    let immO2Bin = exePath(tmp, "mark_imm_o2");
+    suites.harness.linkLlvmIr(["-O0"], immO0Ll, immO0Bin);
+    let immO0Out = runOkStdout("imm_o0_run", immO0Bin, Nil, None, OverrideEnv([("SIDRA_THREADS", "4")]));
+    assertEqCmdSubst("wave2a_mark_immortal_o0", "MARK_IMMORTAL_SAN_OK", immO0Out);
+    suites.harness.linkLlvmIr(["-O2"], immO2Ll, immO2Bin);
+    let immO2Out = runOkStdout("imm_o2_run", immO2Bin, Nil, None, OverrideEnv([("SIDRA_THREADS", "4")]));
+    assertEqCmdSubst("wave2a_mark_immortal_o2", "MARK_IMMORTAL_SAN_OK", immO2Out);
+
+    // 3. par_pool.immortalizeParReadOnly emits non-null @rc_mark_immortal(ptr %...) (JOBS=1 == JOBS=4)
+    let brSrc = pathJoin(tmp, "par_bridge_probe.sdr");
+    let brJ1 = pathJoin(tmp, "par_bridge_j1.ll");
+    let brJ4 = pathJoin(tmp, "par_bridge_j4.ll");
+    writeFileOrFail(
+      brSrc,
+      "use par_pool.{immortalizeParReadOnly, setParLongLivedSession, isParLongLivedSession}\n"
+      + "use sys.io.print\n\n"
+      + "data BridgeSnap { bsTag: String, bsItems: List String }\n\n"
+      + "def main(): Void = {\n"
+      + "    let s1 = BridgeSnap { bsTag: \"snap_1\", bsItems: [\"a\", \"b\"] };\n"
+      + "    immortalizeParReadOnly(s1);\n"
+      + "    setParLongLivedSession(true);\n"
+      + "    let s2 = BridgeSnap { bsTag: \"snap_2\", bsItems: [\"c\"] };\n"
+      + "    immortalizeParReadOnly(s2);\n"
+      + "    if (isParLongLivedSession()) print(s1.bsTag + \":\" + s2.bsTag) else print(\"BAD\")\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "br_emit_j1",
+      sidra,
+      ["--no-project", "--no-cache", "--src-root", "src", "-e", brSrc, "-o", brJ1],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "br_emit_j4",
+      sidra,
+      ["--no-project", "--no-cache", "--src-root", "src", "-e", brSrc, "-o", brJ4],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let brIr1 = readFileOrFail(brJ1);
+    let brIr4 = readFileOrFail(brJ4);
+    assertEqExact("br_det", brIr1, brIr4);
+    assertTrue("br_nonnull_call", countRcMarkImmortalCalls(brIr1, "ptr_reg") >= 1, "par_pool.immortalizeParReadOnly failed to emit non-null @rc_mark_immortal(ptr %...)");
+    assertEqInt("br_no_null_call", 0, countRcMarkImmortalCalls(brIr1, "ptr_null"));
+
+    // 4. Ordinary user par_pool.sdr functions stay untouched at -O0 and -O2
+    let userPp = pathJoin(tmp, "user_par_pool");
+    let _ = mkdirAll(userPp);
+    writeFileOrFail(
+      pathJoin(userPp, "par_pool.sdr"),
+      "use std.option.{Option, None}\n"
+      + "use sys.io.print\n\n"
+      + "extern \"rc_mark_immortal\" def c_user_mark_immortal(p: Option Ptr): Void\n\n"
+      + "pub def parMarkImmortalRaw(x: String): Void = {\n"
+      + "    print(\"before-\");\n"
+      + "    c_user_mark_immortal(None)\n"
+      + "}\n\n"
+      + "def __sidraBootstrapMarkImmortal(x: String): Void = c_user_mark_immortal(None)\n\n"
+      + "pub def wrapPrivateBridge(x: String): Void = __sidraBootstrapMarkImmortal(x)\n"
+    );
+    let userMain = pathJoin(userPp, "main.sdr");
+    writeFileOrFail(
+      userMain,
+      "use par_pool.{parMarkImmortalRaw, wrapPrivateBridge}\n"
+      + "use std.str.intToStr\n"
+      + "use sys.rc.{trim, liveBytes}\n"
+      + "use sys.io.print\n\n"
+      + "def main(): Void = {\n"
+      + "    parMarkImmortalRaw(\"hello\");\n"
+      + "    trim();\n"
+      + "    let before = liveBytes();\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 1000) {\n"
+      + "            let s = \"dyn_user_str_\" + intToStr(i);\n"
+      + "            wrapPrivateBridge(s);\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    trim();\n"
+      + "    let after = liveBytes();\n"
+      + "    let delta = after - before;\n"
+      + "    print(\"after:\" + intToStr(delta))\n"
+      + "}\n"
+    );
+    let uppO0Ll = pathJoin(tmp, "user_pp_o0.ll");
+    let uppO2Ll = pathJoin(tmp, "user_pp_o2.ll");
+    let _ = runOkStdout(
+      "upp_emit_o0",
+      sidra,
+      ["--no-project", "--no-cache", "--src-root", userPp, "-O0", "-e", userMain, "-o", uppO0Ll],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "upp_emit_o2",
+      sidra,
+      ["--no-project", "--no-cache", "--src-root", userPp, "-O2", "-e", userMain, "-o", uppO2Ll],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let uppO0Ir = readFileOrFail(uppO0Ll);
+    let uppO2Ir = readFileOrFail(uppO2Ll);
+    assertTrue("upp_o0_has_null", countRcMarkImmortalCalls(uppO0Ir, "ptr_null") >= 1, "expected ptr null call in user par_pool -O0 IR");
+    assertEqInt("upp_o0_no_reg", 0, countRcMarkImmortalCalls(uppO0Ir, "ptr_reg"));
+    assertTrue("upp_o2_has_null", countRcMarkImmortalCalls(uppO2Ir, "ptr_null") >= 1, "expected ptr null call in user par_pool -O2 IR");
+    assertEqInt("upp_o2_no_reg", 0, countRcMarkImmortalCalls(uppO2Ir, "ptr_reg"));
+
+    let uppO0Bin = exePath(tmp, "user_pp_o0");
+    let uppO2Bin = exePath(tmp, "user_pp_o2");
+    suites.harness.linkLlvmIr(["-O0"], uppO0Ll, uppO0Bin);
+    assertEqCmdSubst("wave2a_user_par_pool_o0", "before-after:0", runOkStdout("upp_o0_run", uppO0Bin, Nil, None, InheritEnv));
+    suites.harness.linkLlvmIr(["-O2"], uppO2Ll, uppO2Bin);
+    assertEqCmdSubst("wave2a_user_par_pool_o2", "before-after:0", runOkStdout("upp_o2_run", uppO2Bin, Nil, None, InheritEnv));
+
+    // 5. WasmGC target compiles sys.rc.markImmortal cleanly as a no-op
+    let wgcSrc = pathJoin(tmp, "wgc_mark.sdr");
+    let wgcWasm = pathJoin(tmp, "wgc_mark.wasm");
+    let wgcMjs = pathJoin(tmp, "wgc_mark.mjs");
+    writeFileOrFail(
+      wgcSrc,
+      "use sys.rc.markImmortal\nuse sys.io.print\n\ndef main(): Void = {\n    let s = \"wgc_imm_ok\";\n    markImmortal(s);\n    print(s)\n}\n"
+    );
+    let _ = runOkStdout(
+      "wgc_mark_build",
+      sidra,
+      ["--no-project", "--no-cache", "--target", "wasm-gc", wgcSrc, "-o", wgcWasm],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let rw = runWgc(nodeBin, wgcWasm, wgcMjs);
+        assertEqInt("wgc_mark_rc", 0, rw.rc);
+        assertEqCmdSubst("wave2a_wasmgc_mark_immortal", "wgc_imm_ok", rw.stdout)
+      },
+      None -> (),
+    };
+
+    // 6. scripts/stage0_build.py content sync regression
+    let py = resolvePython();
+    let stage0Script = absPath("scripts/stage0_build.py");
+    let s0Proj = pathJoin(tmp, "stage0_sync_proj");
+    let _ = mkdirAll(pathJoin(s0Proj, "src"));
+    writeFileOrFail(
+      pathJoin(s0Proj, "sidra.toml"),
+      "[package]\nname = \"stage0_sync_proj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n"
+    );
+    writeFileOrFail(
+      pathJoin(s0Proj, "src/par_pool.sdr"),
+      "use sys.rc.markImmortal\npub def touch(s: String): Void = markImmortal(s)\n"
+    );
+    let wrapper = if (!isWinHost()) {
+      let w = pathJoin(tmp, "fake_stage0.sh");
+      writeFileOrFail(
+        w,
+        "#!/bin/sh\n"
+        + "if [ \"$1\" = \"doc\" ] && [ \"$2\" = \"sys.rc\" ]; then\n"
+        + "  echo \"module sys.rc\"\n"
+        + "  exit 0\n"
+        + "fi\n"
+        + "exec \"" + sidra + "\" \"$@\"\n"
+      );
+      match chmod(w, 493) {
+        Ok(()) -> w,
+        Err(e) -> failTest("chmod fake_stage0.sh failed: " + e),
+      }
+    } else {
+      let w = pathJoin(tmp, "fake_stage0.cmd");
+      writeFileOrFail(
+        w,
+        "@echo off\r\n"
+        + "if \"%~1\"==\"doc\" if \"%~2\"==\"sys.rc\" (\r\n"
+        + "  echo module sys.rc\r\n"
+        + "  exit /b 0\r\n"
+        + ")\r\n"
+        + "\"" + sidra + "\" %*\r\n"
+      );
+      w
+    };
+    let s0Main = pathJoin(s0Proj, "src/main.sdr");
+    let s0WsMain = pathJoin(s0Proj, "build/stage1_ws/src/main.sdr");
+    let s0Out = exePath(pathJoin(s0Proj, "build"), "app");
+    let tags = [("ONE", true), ("TWO", true), ("THR", false), ("FOU", false)];
+    for (tag, pinMtime) in tags {
+      let srcTxt = "use sys.io.print\nuse par_pool.touch\ndef main(): Void = { let s = \"" + tag + "\"; touch(s); print(s) }\n";
+      writeFileOrFail(s0Main, srcTxt);
+      if (pinMtime) {
+        let _ = runOkStdout(
+          "stage0_utime_" + tag,
+          py,
+          ["-c", "import os,sys; os.utime(sys.argv[1], (1700000000.125, 1700000000.125))", s0Main],
+          None,
+          InheritEnv
+        )
+      };
+      let _ = runOkStdout(
+        "stage0_build_" + tag,
+        py,
+        [stage0Script, wrapper, "build", "--no-cache", "--runtime", rt, "-o", s0Out],
+        Some(s0Proj),
+        OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+      );
+      let got = runOkStdout("stage0_run_" + tag, s0Out, Nil, None, InheritEnv);
+      assertEqCmdSubst("wave2a_stage0_sync_" + tag, tag, got);
+      assertEqExact("wave2a_stage0_ws_" + tag, srcTxt, readFileOrFail(s0WsMain))
+    }
+  })
+}

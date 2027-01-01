@@ -1,0 +1,804 @@
+// Migrated from tests/effect_tier_transparency.sh (Wave 5E).
+// PR E: Performance Tier Transparency — LSP Hover & Inlay Hints, --report-effects[=json],
+// reusable -W/-Wno-/-D lint flags, sidra.toml [lints], and R2/R3 cache/lint regressions.
+// Env vars from run_tests.sh: SIDRA_BIN, SIDRA_RUNTIME.
+
+use std.option.{Some, None}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.list.{listRev, listAppend}
+use std.str.{intToStr, strContains}
+use std.codec.{Value, VStr, VArr}
+use sys.fs.{mkdirAll}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr, jsonAsBool, jsonAsInt, jsonAsArr}
+use suites.harness.{
+  TestFail, CmdOut, LspSession, resolveSidraBin, resolveSidraRuntime, exePath, withTempDir,
+  withLspSession, lspSend, lspReadFrame, fileUriOf, writeFileOrFail, runCmd, findSubstr,
+  assertEqInt, assertEqExact, assertTrue, assertContains, failTest,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def jsonEscape(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  bytesPushByte(b, 34);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) { bytesPushByte(b, 92); bytesPushByte(b, 34) }
+      else if (c == 92) { bytesPushByte(b, 92); bytesPushByte(b, 92) }
+      else if (c == 10) { bytesPushByte(b, 92); bytesPushByte(b, 110) }
+      else if (c == 13) { bytesPushByte(b, 92); bytesPushByte(b, 114) }
+      else if (c == 9) { bytesPushByte(b, 92); bytesPushByte(b, 116) }
+      else bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  bytesPushByte(b, 34);
+  bytesToString(b)
+}
+
+def findPos(src: String, needle: String, occ: Int): (Int, Int) / TestFail = {
+  let start = cell 0;
+  let idx = cell -1;
+  for (k = 0) {
+    if (k <= occ) {
+      let sub = strSlice(src, @start, strLen(src));
+      let rel = findSubstr(sub, needle);
+      if (rel < 0) failTest(f"findPos: could not find '{needle}' (occ={occ})");
+      idx <- @start + rel;
+      start <- @idx + 1;
+      continue(k + 1)
+    }
+  };
+  let pos = @idx;
+  let line = cell 0;
+  let lineStart = cell 0;
+  for (i = 0) {
+    if (i < pos) {
+      if (strByteAt(src, i) == 10) {
+        line <- @line + 1;
+        lineStart <- i + 1
+      };
+      continue(i + 1)
+    }
+  };
+  (@line, pos - @lineStart)
+}
+
+def countNewlines(s: String): Int = {
+  let c = cell 0;
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      if (strByteAt(s, i) == 10) c <- @c + 1;
+      continue(i + 1)
+    }
+  };
+  @c
+}
+
+def lspReq(
+  sess: LspSession,
+  nextId: Cell Int,
+  notifs: Cell (List String),
+  method: String,
+  paramsJson: String
+): String / TestFail = {
+  let rid = @nextId;
+  nextId <- rid + 1;
+  lspSend(sess, "{\"jsonrpc\":\"2.0\",\"id\":" + intToStr(rid) + ",\"method\":" + jsonEscape(method) + ",\"params\":" + paramsJson + "}");
+  for (step = 0) {
+    if (step > 500) failTest("lspReq: exceeded 500 frames waiting for id " + intToStr(rid));
+    match lspReadFrame(sess.pout) {
+      Err(e) -> failTest("lspReq read failed: " + e),
+      Ok(body) -> match parseJson(body) {
+        Err(e) -> failTest("lspReq invalid JSON (" + e + "): " + body),
+        Ok(v) -> match jsonObjGet(v, "id") {
+          Some(idVal) -> match jsonAsInt(idVal) {
+            Some(k) if (k == rid) -> body,
+            _ -> continue(step + 1),
+          },
+          None -> {
+            notifs <- Cons(body, @notifs);
+            continue(step + 1)
+          },
+        },
+      },
+    }
+  }
+}
+
+def lspNotif(sess: LspSession, method: String, paramsJson: String): Void / TestFail =
+  lspSend(sess, "{\"jsonrpc\":\"2.0\",\"method\":" + jsonEscape(method) + ",\"params\":" + paramsJson + "}")
+
+def lspSync(sess: LspSession, nextId: Cell Int, notifs: Cell (List String)): Void / TestFail = {
+  let _ = lspReq(sess, nextId, notifs, "workspace/symbol", "{\"query\":\"__sync__\"}");
+  ()
+}
+
+def hoverAt(
+  sess: LspSession,
+  nextId: Cell Int,
+  notifs: Cell (List String),
+  uri: String,
+  src: String,
+  needle: String,
+  occ: Int
+): String / TestFail = {
+  let (ln, col) = findPos(src, needle, occ);
+  let resp = lspReq(
+    sess,
+    nextId,
+    notifs,
+    "textDocument/hover",
+    "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"position\":{\"line\":" + intToStr(ln) + ",\"character\":" + intToStr(col) + "}}"
+  );
+  match parseJson(resp) {
+    Err(e) -> failTest("hover invalid JSON: " + e),
+    Ok(v) -> match jsonObjGet(v, "result") {
+      Some(res) -> match jsonObjGet(res, "contents") {
+        Some(c) -> match jsonObjGet(c, "value") {
+          Some(val) -> match jsonAsStr(val) {
+            Some(s) -> s,
+            None -> failTest("hover value not string: " + resp),
+          },
+          None -> failTest("hover missing value: " + resp),
+        },
+        None -> failTest("hover missing contents: " + resp),
+      },
+      None -> failTest("hover missing result: " + resp),
+    },
+  }
+}
+
+def extractTierHints(inlayResp: String): List (Int, String) / TestFail =
+  match parseJson(inlayResp) {
+    Err(e) -> failTest("inlayHint invalid JSON: " + e),
+    Ok(v) -> match jsonObjGet(v, "result") {
+      Some(res) -> match jsonAsArr(res) {
+        None -> failTest("inlayHint result not array: " + inlayResp),
+        Some(items) -> {
+          let outRev: Cell (List (Int, String)) = cell Nil;
+          for item in items {
+            let lbl = match jsonObjGet(item, "label") {
+              Some(lv) -> match jsonAsStr(lv) { Some(s) -> s, None -> "" },
+              None -> "",
+            };
+            if (strContains(lbl, "/* ")) {
+              let ln = match jsonObjGet(item, "position") {
+                Some(pv) -> match jsonObjGet(pv, "line") {
+                  Some(lnv) -> match jsonAsInt(lnv) { Some(k) -> k, None -> -1 },
+                  None -> -1,
+                },
+                None -> -1,
+              };
+              outRev <- Cons((ln, lbl), @outRev)
+            }
+          };
+          listRev(@outRev)
+        },
+      },
+      None -> failTest("inlayHint missing result: " + inlayResp),
+    },
+  }
+
+def runSidra(sidra: String, rt: String, args: List String, cwd: String, extraEnv: List (String, String)): CmdOut / TestFail =
+  runCmd(sidra, args, Some(cwd), OverrideEnv(Cons(("SIDRA_RUNTIME", rt), extraEnv)))
+
+def parseJsonOrFail(label: String, text: String): Value / TestFail =
+  match parseJson(text) {
+    Ok(v) -> v,
+    Err(e) -> failTest(f"FAIL [{label}]: invalid JSON ({e}):\n{text}"),
+  }
+
+def jsonStrList(label: String, obj: Value, field: String): List String / TestFail =
+  match jsonObjGet(obj, field) {
+    None -> failTest(f"FAIL [{label}]: missing field '{field}'"),
+    Some(v) -> match jsonAsArr(v) {
+      None -> failTest(f"FAIL [{label}]: field '{field}' not array"),
+      Some(items) -> {
+        let rev: Cell (List String) = cell Nil;
+        for it in items {
+          match jsonAsStr(it) {
+            Some(s) -> rev <- Cons(s, @rev),
+            None -> failTest(f"FAIL [{label}]: non-string element in '{field}'"),
+          }
+        };
+        listRev(@rev)
+      },
+    },
+  }
+
+def anyContains(xs: List String, needle: String): Bool = {
+  let found = cell false;
+  for x in xs {
+    if (strContains(x, needle)) found <- true
+  };
+  @found
+}
+
+def listLen(xs: List a): Int = {
+  let c = cell 0;
+  for _ in xs { c <- @c + 1 };
+  @c
+}
+
+def hasInstanceTriple(jObj: Value, eff: String, targsWant: List String, tierWant: String): Bool / TestFail =
+  match jsonObjGet(jObj, "instances") {
+    None -> failTest("report JSON missing 'instances'"),
+    Some(v) -> match jsonAsArr(v) {
+      None -> failTest("report JSON 'instances' not array"),
+      Some(items) -> {
+        let found = cell false;
+        for it in items {
+          let e = match jsonObjGet(it, "effect") {
+            Some(ev) -> match jsonAsStr(ev) {
+              Some(s) -> s,
+              None -> failTest("report JSON instance 'effect' is not a string"),
+            },
+            None -> failTest("report JSON instance missing 'effect'"),
+          };
+          let t = match jsonObjGet(it, "tier") {
+            Some(tv) -> match jsonAsStr(tv) {
+              Some(s) -> s,
+              None -> failTest("report JSON instance 'tier' is not a string"),
+            },
+            None -> failTest("report JSON instance missing 'tier'"),
+          };
+          let ta = match jsonObjGet(it, "targs") {
+            Some(av) -> match jsonAsArr(av) {
+              Some(xs) -> {
+                let r: Cell (List String) = cell Nil;
+                for x in xs {
+                  match jsonAsStr(x) {
+                    Some(s) -> r <- Cons(s, @r),
+                    None -> failTest("report JSON instance 'targs' contains non-string"),
+                  }
+                };
+                listRev(@r)
+              },
+              None -> failTest("report JSON instance 'targs' is not an array"),
+            },
+            None -> failTest("report JSON instance missing 'targs'"),
+          };
+          if (e == eff && t == tierWant && strListEq(ta, targsWant)) found <- true
+        };
+        @found
+      },
+    },
+  }
+
+def strListEq(a: List String, b: List String): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons(x, xs), Cons(y, ys)) -> x == y && strListEq(xs, ys),
+  _ -> false,
+}
+
+def test_effect_tier_transparency(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("effect_tier_transparency", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    mkdirOrFail(cacheDir);
+    let baseEnv: List (String, String) = [("SIDRA_CACHE_DIR", cacheDir)];
+
+    // =========================================================================
+    // 1. LSP Hover & Inlay Hints (O(AST), zero monomorphization)
+    // =========================================================================
+    let lspDir = pathJoin(tmp, "lsp_proj");
+    mkdirOrFail(pathJoin(lspDir, "src"));
+    writeFileOrFail(pathJoin(lspDir, "sidra.toml"), "name = \"lsp_proj\"\nversion = \"0.1.0\"\n");
+    let lspSrc =
+      "use std.eff.{State, Fail, Yield, Missing}\n"
+      + "use std.result.{Result, Ok, Err}\n"
+      + "use std.option.{Option, Some, None}\n"
+      + "use std.list.listAppend\n"
+      + "use std.control.{forEach, map, len}\n\n"
+      + "def hL1(f: () -> Int / State Int): Int =\n"
+      + "    match f() {\n"
+      + "        v -> v,\n"
+      + "        effect State.get() -> resume(1),\n"
+      + "        effect State.put(_) -> resume(()),\n"
+      + "    }\n\n"
+      + "def hL1Swapped(f: () -> Int / State Int): Int =\n"
+      + "    match f() {\n"
+      + "        v -> v,\n"
+      + "        effect State.put(_) -> resume(()),\n"
+      + "        effect State.get() -> resume(1),\n"
+      + "    }\n\n"
+      + "def hL2Abort(f: () -> Int / Fail String): Result Int String =\n"
+      + "    match f() {\n"
+      + "        v -> Ok(v),\n"
+      + "        effect Fail.fail(e) -> Err(e),\n"
+      + "    }\n\n"
+      + "def hL3Explicit(f: () -> Int / Yield Int): Int =\n"
+      + "    match f() {\n"
+      + "        v -> v,\n"
+      + "        effect Yield.yield(x), k -> resumeWith(k, ()),\n"
+      + "    }\n\n"
+      + "def hL3Accidental(f: () -> Int / State Int): Int =\n"
+      + "    match f() {\n"
+      + "        v -> v,\n"
+      + "        effect State.get() -> {\n"
+      + "            let r = resume(1);\n"
+      + "            r + 1\n"
+      + "        },\n"
+      + "        effect State.put(_) -> resume(()),\n"
+      + "    }\n\n"
+      + "def useBoundaryLexical(x: Int): Int =\n"
+      + "    boundary done {\n"
+      + "        if (x < 0) exit done 0;\n"
+      + "        x + 1\n"
+      + "    }\n\n"
+      + "def useBoundaryAbort(xs: List Int): Int =\n"
+      + "    boundary done {\n"
+      + "        forEach(xs, x -> if (x < 0) exit done (-1));\n"
+      + "        1\n"
+      + "    }\n";
+    let lspFile = pathJoin(lspDir, "src/main.sdr");
+    writeFileOrFail(lspFile, lspSrc);
+
+    withLspSession(sidra, lspDir, sess -> {
+      let nextId = cell 1;
+      let notifs: Cell (List String) = cell Nil;
+      let uri = fileUriOf(lspFile);
+      let initResp = lspReq(sess, nextId, notifs, "initialize", "{\"rootUri\":" + jsonEscape(fileUriOf(lspDir)) + ",\"capabilities\":{}}");
+      let initJson = parseJsonOrFail("lsp_init_result", initResp);
+      assertTrue("lsp_init_result", match jsonObjGet(initJson, "result") { Some(_) -> true, None -> false }, "initialize response missing top-level 'result': " + initResp);
+      lspNotif(sess, "initialized", "{}");
+      lspNotif(sess, "textDocument/didOpen", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"languageId\":\"sidra\",\"version\":1,\"text\":" + jsonEscape(lspSrc) + "}}");
+      lspSync(sess, nextId, notifs);
+
+      let diagMsgsRev: Cell (List String) = cell Nil;
+      let allSev2 = cell true;
+      for rawN in listRev(@notifs) {
+        match parseJson(rawN) {
+          Ok(nv) -> match (jsonObjGet(nv, "method"), jsonObjGet(nv, "params")) {
+            (Some(mv), Some(pv)) -> if (match jsonAsStr(mv) { Some(m) -> m == "textDocument/publishDiagnostics", None -> false }) {
+              let pUri = match jsonObjGet(pv, "uri") { Some(uv) -> match jsonAsStr(uv) { Some(u) -> u, None -> "" }, None -> "" };
+              if (pUri == uri) {
+                diagMsgsRev <- Nil;
+                allSev2 <- true;
+                match jsonObjGet(pv, "diagnostics") {
+                  Some(dv) -> match jsonAsArr(dv) {
+                    Some(ds) -> for d in ds {
+                      let msg = match jsonObjGet(d, "message") { Some(msv) -> match jsonAsStr(msv) { Some(s) -> s, None -> "" }, None -> "" };
+                      diagMsgsRev <- Cons(msg, @diagMsgsRev);
+                      let sev = match jsonObjGet(d, "severity") { Some(sv) -> match jsonAsInt(sv) { Some(k) -> k, None -> -1 }, None -> -1 };
+                      if (sev != 2) allSev2 <- false
+                    },
+                    None -> (),
+                  },
+                  None -> (),
+                }
+              }
+            },
+            _ -> (),
+          },
+          Err(_) -> (),
+        }
+      };
+      let diagMsgs = @diagMsgsRev;
+      assertTrue(
+        "lsp_default_accidental_l3_warning",
+        anyContains(diagMsgs, "effect-accidental-l3") || anyContains(diagMsgs, "accidentally promotes"),
+        "expected accidental-l3 diagnostic in LSP"
+      );
+      assertTrue("lsp_diags_severity_2", @allSev2, "expected only warning severity (2) in LSP");
+
+      let h1 = hoverAt(sess, nextId, notifs, uri, lspSrc, "State.get()", 0);
+      assertContains("h1_tier", h1, "L1 (Tail-Resumptive)");
+      assertContains("h1_cost", h1, "Runtime Cost");
+      assertContains("h1_reason", h1, "Promotion Reason");
+      let h1Swap = hoverAt(sess, nextId, notifs, uri, lspSrc, "State.get()", 1);
+      assertContains("h1_swap_tier", h1Swap, "L1 (Tail-Resumptive)");
+
+      let h2 = hoverAt(sess, nextId, notifs, uri, lspSrc, "Fail.fail", 0);
+      assertContains("h2_tier", h2, "L2-Abort");
+      assertContains("h2_reason", h2, "aborts without calling 'resume'");
+
+      let h3e = hoverAt(sess, nextId, notifs, uri, lspSrc, "Yield.yield(x), k", 0);
+      assertContains("h3e_tier", h3e, "L3-Fiber");
+      assertContains("h3e_reason", h3e, "explicit continuation binder");
+
+      let h3a = hoverAt(sess, nextId, notifs, uri, lspSrc, "State.get()", 2);
+      assertContains("h3a_tier", h3a, "L3-Fiber");
+      assertContains("h3a_reason", h3a, "non-tail 'resume' inside 'let' binding");
+
+      let hbLex = hoverAt(sess, nextId, notifs, uri, lspSrc, "boundary done", 0);
+      assertContains("hb_lex_tier", hbLex, "L2-Lexical");
+      assertContains("hb_lex_reason", hbLex, "non-escaping lexical boundary");
+      let hbAb = hoverAt(sess, nextId, notifs, uri, lspSrc, "boundary done", 1);
+      assertContains("hb_ab_tier", hbAb, "L2-Abort");
+      assertContains("hb_ab_reason", hbAb, "label captured in closure");
+
+      let totalLines = countNewlines(lspSrc) + 1;
+      let inlayResp = lspReq(
+        sess,
+        nextId,
+        notifs,
+        "textDocument/inlayHint",
+        "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + intToStr(totalLines) + ",\"character\":0}}}"
+      );
+      let tierHints = extractTierHints(inlayResp);
+      let (l1Line, _) = findPos(lspSrc, "def hL1(", 0);
+      let (l1End, _) = findPos(lspSrc, "def hL1Swapped(", 0);
+      let (bndLexLine, _) = findPos(lspSrc, "boundary done", 0);
+      let (bndAbLine, _) = findPos(lspSrc, "boundary done", 1);
+      let (l3ArmLine, _) = findPos(lspSrc, "effect Yield.yield(x), k", 0);
+      let l1Clean = cell true;
+      let lexSuppressed = cell true;
+      let abHighlighted = cell false;
+      let l3Highlighted = cell false;
+      for (ln, lbl) in tierHints {
+        if (ln >= l1Line && ln < l1End) l1Clean <- false;
+        if (ln == bndLexLine) lexSuppressed <- false;
+        if (ln == bndAbLine && strContains(lbl, "L2 abort")) abHighlighted <- true;
+        if (ln == l3ArmLine && strContains(lbl, "L3 fiber")) l3Highlighted <- true
+      };
+      assertTrue("inlay_l1_clean", @l1Clean, "L1 handler should have zero tier inlay hints");
+      assertTrue("inlay_bnd_lex_suppressed", @lexSuppressed, "Tier A boundary should be suppressed");
+      assertTrue("inlay_bnd_ab_hint", @abHighlighted, "Tier B boundary missing L2 abort hint");
+      assertTrue("inlay_l3_arm_hint", @l3Highlighted, "L3 fiber arm missing hint")
+    });
+
+    // =========================================================================
+    // 2. Whole-Program `--report-effects` & `--report-effects=json`
+    // =========================================================================
+    let repDir = pathJoin(tmp, "rep_proj");
+    mkdirOrFail(repDir);
+    let repFile = pathJoin(repDir, "report_demo.sdr");
+    writeFileOrFail(
+      repFile,
+      "use std.eff.{State, Fail, Yield, runState, runFail, collectYield}\n"
+      + "use std.control.len\n\n"
+      + "effect AskFiber { def fetch(): Int, }\n\n"
+      + "def runAskFiber(f: () -> Int / AskFiber): Int =\n"
+      + "    match f() { v -> v, effect AskFiber.fetch(), k -> resumeWith(k, 7), }\n\n"
+      + "def main(): Int = {\n"
+      + "    let (a, _) = runState(10, () -> { State.put(State.get() + 5); State.get() });\n"
+      + "    let _ = runFail(() -> { if (a < 0) Fail.fail(\"neg\"); a });\n"
+      + "    let f1 = runAskFiber(() -> AskFiber.fetch() + 1);\n"
+      + "    let ys = collectYield(() -> { Yield.yield(\"hi\"); Yield.yield(\"lo\") });\n"
+      + "    a + f1 + len(ys)\n}\n"
+    );
+    let outBin = exePath(repDir, "report_demo_bin");
+
+    let rTxt1 = runSidra(sidra, rt, ["build", "--no-cache", "--report-effects", "-o", outBin, repFile], repDir, Cons(("SIDRA_JOBS", "1"), baseEnv));
+    assertEqInt("rep_txt_1_rc", 0, rTxt1.rc);
+    let rTxt4 = runSidra(sidra, rt, ["build", "--no-cache", "--report-effects", "-o", outBin, repFile], repDir, Cons(("SIDRA_JOBS", "4"), baseEnv));
+    assertEqInt("rep_txt_4_rc", 0, rTxt4.rc);
+    assertEqExact("rep_txt_det", rTxt1.stdout, rTxt4.stdout);
+    assertContains("rep_txt_hdr", rTxt1.stdout, "Effect Report (");
+    assertContains("rep_txt_budget", rTxt1.stdout, "budget_fallback: false");
+
+    let rJson1 = runSidra(sidra, rt, ["build", "--no-cache", "--report-effects=json", "-o", outBin, repFile], repDir, Cons(("SIDRA_JOBS", "1"), baseEnv));
+    assertEqInt("rep_json_1_rc", 0, rJson1.rc);
+    let rJson4 = runSidra(sidra, rt, ["build", "--no-cache", "--report-effects=json", "-o", outBin, repFile], repDir, Cons(("SIDRA_JOBS", "4"), baseEnv));
+    assertEqInt("rep_json_4_rc", 0, rJson4.rc);
+    assertEqExact("rep_json_det", rJson1.stdout, rJson4.stdout);
+
+    let jrep = parseJsonOrFail("rep_json", rJson1.stdout);
+    assertTrue("rep_budget_false", match jsonObjGet(jrep, "budget_fallback") { Some(v) -> match jsonAsBool(v) { Some(false) -> true, _ -> false }, _ -> false }, "expected budget_fallback: false");
+    assertEqInt("rep_budget_limit", 4096, match jsonObjGet(jrep, "spec_budget_limit") { Some(v) -> match jsonAsInt(v) { Some(k) -> k, None -> -1 }, None -> -1 });
+    assertTrue("rep_inst_state", hasInstanceTriple(jrep, "std.eff.State", ["Int"], "L1"), "missing State<Int> L1");
+    assertTrue("rep_inst_fail", hasInstanceTriple(jrep, "std.eff.Fail", ["String"], "L2"), "missing Fail<String> L2");
+    assertTrue("rep_inst_ask", hasInstanceTriple(jrep, "AskFiber", Nil, "L3-Fiber"), "missing AskFiber L3-Fiber");
+    assertTrue("rep_inst_yield", hasInstanceTriple(jrep, "std.eff.Yield", ["String"], "L3-Fiber"), "missing Yield<String> L3-Fiber");
+
+    let rJsonWarm = runSidra(sidra, rt, ["build", "--report-effects=json", "-o", outBin, repFile], repDir, baseEnv);
+    assertEqInt("rep_json_warm_rc", 0, rJsonWarm.rc);
+    assertEqExact("rep_json_warm_replay", rJson1.stdout, rJsonWarm.stdout);
+
+    let pureFile = pathJoin(repDir, "pure_only.sdr");
+    writeFileOrFail(pureFile, "def main(): Int = 42\n");
+    let rPure = runSidra(sidra, rt, ["build", "--no-cache", "--report-effects=json", "-o", exePath(repDir, "pure_bin"), pureFile], repDir, baseEnv);
+    assertEqInt("rep_pure_rc", 0, rPure.rc);
+    let jpure = parseJsonOrFail("rep_pure", rPure.stdout);
+    assertEqInt("rep_pure_inst", 0, match jsonObjGet(jpure, "instances") { Some(v) -> match jsonAsArr(v) { Some(xs) -> listLen(xs), None -> -1 }, None -> -1 });
+    assertEqInt("rep_pure_prom", 0, match jsonObjGet(jpure, "promoted_handlers") { Some(v) -> match jsonAsArr(v) { Some(xs) -> listLen(xs), None -> -1 }, None -> -1 });
+    assertTrue("rep_pure_budget", match jsonObjGet(jpure, "budget_fallback") { Some(v) -> match jsonAsBool(v) { Some(false) -> true, _ -> false }, _ -> false }, "expected budget_fallback false");
+
+    let rJs = runSidra(sidra, rt, ["build", "--no-cache", "--target", "js", "--report-effects=json", "-o", pathJoin(repDir, "report_demo.mjs"), repFile], repDir, baseEnv);
+    assertEqInt("rep_js_rc", 0, rJs.rc);
+    let jjs = parseJsonOrFail("rep_js", rJs.stdout);
+    assertTrue("rep_js_ask_cps", hasInstanceTriple(jjs, "AskFiber", Nil, "L3-CPS"), "expected AskFiber L3-CPS on JS target");
+
+    // =========================================================================
+    // 3. Reusable `-W` / `-Wno-` / `-D` Lint Flags & `sidra.toml [lints]`
+    // =========================================================================
+    let lintDir = pathJoin(tmp, "lint_proj");
+    mkdirOrFail(lintDir);
+    let accFile = pathJoin(lintDir, "accidental_l3.sdr");
+    writeFileOrFail(
+      accFile,
+      "use std.eff.{State, Yield}\n\n"
+      + "def accidental(f: () -> Int / State Int): Int =\n"
+      + "    match f() { v -> v, effect State.get() -> { let r = resume(1); r + 1 }, effect State.put(_) -> resume(()), }\n\n"
+      + "def explicitOneShot(f: () -> Int / Yield Int): Int =\n"
+      + "    match f() { v -> v, effect Yield.yield(_), k -> resumeWith(k, ()), }\n\n"
+      + "def shadowedResume(f: () -> Int / State Int): Int =\n"
+      + "    match f() { v -> v, effect State.get() -> { let resume = (x: Int) -> x + 1; let a = resume(1); a + 2 }, effect State.put(_) -> resume(()), }\n\n"
+      + "def main(): Int = 0\n"
+    );
+
+    let rcDef = runSidra(sidra, rt, ["check", "--json", accFile], lintDir, baseEnv);
+    assertEqInt("lint_acc_def_rc", 0, rcDef.rc);
+    let jdef = parseJsonOrFail("lint_acc_def", rcDef.stdout);
+    assertTrue("lint_acc_def_ok", match jsonObjGet(jdef, "ok") { Some(v) -> jsonAsBool(v) == Some(true), None -> false }, rcDef.stdout);
+    let wdef = jsonStrList("lint_acc_def", jdef, "warnings");
+    assertEqInt("lint_acc_def_count", 1, listLen(wdef));
+    assertTrue("lint_acc_def_tag", anyContains(wdef, "warning[effect-accidental-l3]"), "missing warning[effect-accidental-l3]");
+
+    let rcNo = runSidra(sidra, rt, ["check", "--json", "-Wno-effect-accidental-l3", accFile], lintDir, baseEnv);
+    assertEqInt("lint_acc_wno_rc", 0, rcNo.rc);
+    let jno = parseJsonOrFail("lint_acc_wno", rcNo.stdout);
+    assertTrue("lint_acc_wno_ok", match jsonObjGet(jno, "ok") { Some(v) -> jsonAsBool(v) == Some(true), None -> false }, rcNo.stdout);
+    assertEqInt("lint_acc_wno_count", 0, listLen(jsonStrList("lint_acc_wno", jno, "warnings")));
+
+    let rcDeny = runSidra(sidra, rt, ["check", "--json", "-Deffect-accidental-l3", accFile], lintDir, baseEnv);
+    assertEqInt("lint_acc_deny_rc", 1, rcDeny.rc);
+    let jdeny = parseJsonOrFail("lint_acc_deny", rcDeny.stdout);
+    assertTrue("lint_acc_deny_ok", match jsonObjGet(jdeny, "ok") { Some(v) -> jsonAsBool(v) == Some(false), None -> false }, rcDeny.stdout);
+    assertTrue("lint_acc_deny_tag", anyContains(jsonStrList("lint_acc_deny", jdeny, "errors"), "error[effect-accidental-l3]"), "missing error[effect-accidental-l3]");
+
+    let rbDeny = runSidra(sidra, rt, ["build", "-Deffect-accidental-l3", "-o", exePath(lintDir, "acc_bin"), accFile], lintDir, baseEnv);
+    assertTrue("lint_acc_build_deny_rc", rbDeny.rc != 0, "expected build deny failure");
+    assertContains("lint_acc_build_deny_err", rbDeny.stderr, "error[effect-accidental-l3]");
+
+    let l3File = pathJoin(lintDir, "l3_cases.sdr");
+    writeFileOrFail(
+      l3File,
+      "use std.eff.{State, Fail, Yield}\nuse std.result.{Result, Ok, Err}\n"
+      + "def cleanL1(f: () -> Int / State Int): Int = match f() { effect State.get() -> resume(0), effect State.put(_) -> resume(()), }\n"
+      + "def cleanL2Abort(f: () -> Int / Fail String): Result Int String = match f() { v -> Ok(v), effect Fail.fail(e) -> Err(e), }\n"
+      + "def explicitL3(f: () -> Int / Yield Int): Int = match f() { effect Yield.yield(_), k -> resumeWith(k, ()), }\n"
+      + "def main(): Int = 0\n"
+    );
+    let rcL3Def = runSidra(sidra, rt, ["check", "--json", l3File], lintDir, baseEnv);
+    assertEqInt("l3_def_rc", 0, rcL3Def.rc);
+    let jl3Def = parseJsonOrFail("l3_def", rcL3Def.stdout);
+    assertTrue("l3_def_ok", match jsonObjGet(jl3Def, "ok") { Some(v) -> jsonAsBool(v) == Some(true), None -> false }, rcL3Def.stdout);
+    assertEqInt("l3_def_warn", 0, listLen(jsonStrList("l3_def", jl3Def, "warnings")));
+
+    let rcL3W = runSidra(sidra, rt, ["check", "--json", "-Weffect-l3", l3File], lintDir, baseEnv);
+    assertEqInt("l3_w_rc", 0, rcL3W.rc);
+    let jl3W = parseJsonOrFail("l3_w", rcL3W.stdout);
+    assertTrue("l3_w_ok", match jsonObjGet(jl3W, "ok") { Some(v) -> jsonAsBool(v) == Some(true), None -> false }, rcL3W.stdout);
+    let wl3 = jsonStrList("l3_w", jl3W, "warnings");
+    assertEqInt("l3_w_count", 1, listLen(wl3));
+    assertTrue("l3_w_tag", anyContains(wl3, "warning[effect-l3]"), "missing warning[effect-l3]");
+
+    let rcL3D = runSidra(sidra, rt, ["check", "--json", "-Deffect-l3", l3File], lintDir, baseEnv);
+    assertEqInt("l3_d_rc", 1, rcL3D.rc);
+    let jl3D = parseJsonOrFail("l3_d", rcL3D.stdout);
+    assertTrue("l3_d_ok", match jsonObjGet(jl3D, "ok") { Some(v) -> jsonAsBool(v) == Some(false), None -> false }, rcL3D.stdout);
+    assertEqInt("l3_d_err", 1, listLen(jsonStrList("l3_d", jl3D, "errors")));
+
+    let exFile = pathJoin(lintDir, "existing_lints.sdr");
+    writeFileOrFail(
+      exFile,
+      "use std.result.{Result, Ok, Err}\ndata Boxed { MkBoxed(Int) }\ndef mkRes(): Result Int String = Ok(1)\n"
+      + "def useUnused(): Int = { let unusedR = mkRes(); let c = cellNew(1); cellGet(c) }\ndef main(): Int = useUnused()\n"
+    );
+    let reDef = runSidra(sidra, rt, ["check", "--json", exFile], lintDir, baseEnv);
+    assertEqInt("ex_def_rc", 0, reDef.rc);
+    let wsDef = jsonStrList("ex_def", parseJsonOrFail("ex_def", reDef.stdout), "warnings");
+    assertTrue("ex_def_style", anyContains(wsDef, "warning[style]"), "missing warning[style]");
+    assertTrue("ex_def_unused", anyContains(wsDef, "warning[unused-result]"), "missing warning[unused-result]");
+    assertTrue("ex_def_dep", anyContains(wsDef, "warning[deprecated]"), "missing warning[deprecated]");
+
+    let reNo = runSidra(sidra, rt, ["check", "--json", "-Wno-style", "-Wno-unused-result", "-Wno-deprecated", exFile], lintDir, baseEnv);
+    assertEqInt("ex_no_rc", 0, reNo.rc);
+    assertEqInt("ex_no_count", 0, listLen(jsonStrList("ex_no", parseJsonOrFail("ex_no", reNo.stdout), "warnings")));
+
+    for (flag, tag) in [("-Dstyle", "error[style]"), ("-Dunused-result", "error[unused-result]"), ("-Ddeprecated", "error[deprecated]")] {
+      let r = runSidra(sidra, rt, ["check", "--json", flag, exFile], lintDir, baseEnv);
+      assertEqInt("ex_d_rc_" + flag, 1, r.rc);
+      assertTrue("ex_d_tag_" + flag, anyContains(jsonStrList("ex_d_" + flag, parseJsonOrFail("ex_d", r.stdout), "errors"), tag), "missing " + tag)
+    };
+
+    let rBad = runSidra(sidra, rt, ["check", "-Wnot-a-real-lint", pureFile], lintDir, baseEnv);
+    assertTrue("bad_lint_rc", rBad.rc != 0, "expected unknown lint error");
+    assertContains("bad_lint_msg", rBad.stderr, "Unknown lint 'not-a-real-lint'");
+
+    // sidra.toml [lints] + CLI override precedence
+    let tomlProj = pathJoin(tmp, "toml_lint_proj");
+    mkdirOrFail(pathJoin(tomlProj, "src"));
+    writeFileOrFail(pathJoin(tomlProj, "sidra.toml"), "name = \"toml_lint_proj\"\nversion = \"0.1.0\"\n\n[lints]\neffect-l3 = \"deny\"\n");
+    writeFileOrFail(pathJoin(tomlProj, "src/main.sdr"), "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), k -> resumeWith(k, 1), }\n");
+    let rtDeny = runSidra(sidra, rt, ["check", "--json"], tomlProj, baseEnv);
+    assertEqInt("toml_deny_rc", 1, rtDeny.rc);
+    assertTrue("toml_deny_tag", anyContains(jsonStrList("toml_deny", parseJsonOrFail("toml_deny", rtDeny.stdout), "errors"), "error[effect-l3]"), "missing error[effect-l3]");
+    let rtOver = runSidra(sidra, rt, ["check", "--json", "-Wno-effect-l3"], tomlProj, baseEnv);
+    assertEqInt("toml_over_rc", 0, rtOver.rc);
+    assertEqInt("toml_over_warn", 0, listLen(jsonStrList("toml_over", parseJsonOrFail("toml_over", rtOver.stdout), "warnings")));
+    let rtBDeny = runSidra(sidra, rt, ["build", "-o", exePath(tomlProj, "out_bin")], tomlProj, baseEnv);
+    assertTrue("toml_b_deny_rc", rtBDeny.rc != 0, "expected build deny");
+    assertContains("toml_b_deny_msg", rtBDeny.stderr, "error[effect-l3]");
+    let rtBOver = runSidra(sidra, rt, ["build", "-Wno-effect-l3", "-o", exePath(tomlProj, "out_bin")], tomlProj, baseEnv);
+    assertEqInt("toml_b_over_rc", 0, rtBOver.rc);
+
+    // =========================================================================
+    // 4. R2 & R3 Regressions
+    // =========================================================================
+    let p11Proj = pathJoin(tmp, "p11_repeat");
+    mkdirOrFail(pathJoin(p11Proj, "src"));
+    writeFileOrFail(pathJoin(p11Proj, "sidra.toml"), "name = \"p11_repeat\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(p11Proj, "src/main.sdr"), "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { v -> v, effect Ask.ask(), k -> resumeWith(k, 1) }\n");
+    let p11Cache = pathJoin(tmp, "p11_cache");
+    mkdirOrFail(p11Cache);
+    for (rep = 0) {
+      if (rep < 3) {
+        let r = runSidra(sidra, rt, ["build", "-Deffect-l3", "-o", exePath(p11Proj, "app")], p11Proj, [("SIDRA_CACHE_DIR", p11Cache)]);
+        assertTrue("p11_rep_rc_" + intToStr(rep), r.rc != 0, "expected repeat build deny");
+        assertContains("p11_rep_err_" + intToStr(rep), r.stderr, "error[effect-l3]");
+        continue(rep + 1)
+      }
+    };
+    let tgtCases: List (String, List String) = [
+      ("dev", ["build", "--dev", "-o", exePath(p11Proj, "app_dev")]),
+      ("js", ["build", "--target", "js", "-o", pathJoin(p11Proj, "app.mjs")]),
+    ];
+    for (lbl, tArgs) in tgtCases {
+      let tcDir = pathJoin(tmp, "p11_c_" + lbl);
+      mkdirOrFail(tcDir);
+      let tEnv = [("SIDRA_CACHE_DIR", tcDir)];
+      assertEqInt("p11_allow_" + lbl, 0, runSidra(sidra, rt, listAppend(tArgs, ["-Wno-effect-l3"]), p11Proj, tEnv).rc);
+      for (k = 0) {
+        if (k < 2) {
+          let rd = runSidra(sidra, rt, listAppend(tArgs, ["-Deffect-l3"]), p11Proj, tEnv);
+          assertTrue("p11_deny_" + lbl + "_" + intToStr(k), rd.rc != 0, "expected deny");
+          assertContains("p11_deny_msg_" + lbl + "_" + intToStr(k), rd.stderr, "error[effect-l3]");
+          continue(k + 1)
+        }
+      };
+      let rw = runSidra(sidra, rt, listAppend(tArgs, ["-Weffect-l3"]), p11Proj, tEnv);
+      assertEqInt("p11_warn_rc_" + lbl, 0, rw.rc);
+      assertContains("p11_warn_msg_" + lbl, rw.stderr, "warning[effect-l3]");
+      let rwNc = runSidra(sidra, rt, listAppend(tArgs, ["-Weffect-l3", "--no-cache"]), p11Proj, tEnv);
+      assertEqInt("p11_warn_nc_rc_" + lbl, 0, rwNc.rc);
+      assertContains("p11_warn_nc_msg_" + lbl, rwNc.stderr, "warning[effect-l3]")
+    };
+
+    // 4b. Cross-package `-Wno-all` prewarm -> `-D` / `-W` check consistency
+    let crossProj = pathJoin(tmp, "cross_pkg");
+    mkdirOrFail(pathJoin(crossProj, "src"));
+    mkdirOrFail(pathJoin(crossProj, "lib/dep_box/src"));
+    writeFileOrFail(pathJoin(crossProj, "sidra.toml"), "name = \"cross_pkg\"\nversion = \"0.1.0\"\n\n[deps]\ndep_box = { path = \"lib/dep_box\" }\n");
+    writeFileOrFail(pathJoin(crossProj, "lib/dep_box/sidra.toml"), "name = \"dep_box\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(crossProj, "src/main.sdr"), "use dep_box.work\ndef main(): Int = work()\n");
+    let crossCases: List (String, String) = [
+      ("effect-l3", "effect Ask { def ask(): Int }\npub def work(): Int = match Ask.ask() { v -> v, effect Ask.ask(), k -> resumeWith(k, 1) }\n"),
+      ("deprecated", "pub def work(): Int = cellGet(cellNew(3))\n"),
+      ("unused-result", "use std.result.{Result, Ok}\npub def work(): Int = { let ignored: Result Int String = Ok(1); 3 }\n"),
+      ("style", "pub data Box { MkBox(Int) }\npub def work(): Int = 3\n"),
+    ];
+    for (lkey, depBody) in crossCases {
+      writeFileOrFail(pathJoin(crossProj, "lib/dep_box/src/dep_box.sdr"), depBody);
+      let cDir = pathJoin(tmp, "cross_c_" + lkey);
+      mkdirOrFail(cDir);
+      let cEnv = [("SIDRA_CACHE_DIR", cDir)];
+      assertEqInt("cross_prewarm_" + lkey, 0, runSidra(sidra, rt, ["check", "--json", "-Wno-all"], crossProj, cEnv).rc);
+      let rd = runSidra(sidra, rt, ["check", "--json", "-D" + lkey], crossProj, cEnv);
+      assertEqInt("cross_deny_rc_" + lkey, 1, rd.rc);
+      assertTrue("cross_deny_msg_" + lkey, anyContains(jsonStrList("cross_deny", parseJsonOrFail("cross_deny", rd.stdout), "errors"), "error[" + lkey + "]"), "missing error[" + lkey + "]");
+      let rw = runSidra(sidra, rt, ["check", "--json", "-W" + lkey], crossProj, cEnv);
+      assertEqInt("cross_warn_rc_" + lkey, 0, rw.rc);
+      assertTrue("cross_warn_msg_" + lkey, anyContains(jsonStrList("cross_warn", parseJsonOrFail("cross_warn", rw.stdout), "warnings"), "warning[" + lkey + "]"), "missing warning[" + lkey + "]")
+    };
+
+    // 4d. Distinct promoted handler sites
+    let twiceFile = pathJoin(repDir, "twice.sdr");
+    writeFileOrFail(
+      twiceFile,
+      "effect Ping { def ping(): Int }\n"
+      + "def main(): Int = {\n"
+      + "    let a = match Ping.ping() { v -> v, effect Ping.ping(), k -> resumeWith(k, 1) };\n"
+      + "    let b = match Ping.ping() { v -> v, effect Ping.ping(), k -> resumeWith(k, 2) };\n"
+      + "    a + b\n}\n"
+    );
+    let rTwJson = runSidra(sidra, rt, ["build", "--target", "js", "--no-cache", "--report-effects=json", "-o", pathJoin(repDir, "twice.mjs"), twiceFile], repDir, baseEnv);
+    assertEqInt("twice_json_rc", 0, rTwJson.rc);
+    let jtw = parseJsonOrFail("twice_json", rTwJson.stdout);
+    match jsonObjGet(jtw, "promoted_handlers") {
+      Some(pv) -> match jsonAsArr(pv) {
+        Some(Cons(p0, Cons(p1, Nil))) -> {
+          assertEqInt("twice_site0", 0, match jsonObjGet(p0, "site") { Some(sv) -> match jsonAsInt(sv) { Some(k) -> k, None -> -1 }, None -> -1 });
+          assertEqInt("twice_site1", 1, match jsonObjGet(p1, "site") { Some(sv) -> match jsonAsInt(sv) { Some(k) -> k, None -> -1 }, None -> -1 })
+        },
+        _ -> failTest("expected exactly 2 promoted_handlers: " + rTwJson.stdout),
+      },
+      None -> failTest("missing promoted_handlers"),
+    };
+    let rTwTxt = runSidra(sidra, rt, ["build", "--target", "js", "--no-cache", "--report-effects", "-o", pathJoin(repDir, "twice.mjs"), twiceFile], repDir, baseEnv);
+    assertEqInt("twice_txt_rc", 0, rTwTxt.rc);
+    assertContains("twice_txt_count", rTwTxt.stdout, "2 promoted handler(s)");
+    assertContains("twice_txt_s0", rTwTxt.stdout, "main#0:");
+    assertContains("twice_txt_s1", rTwTxt.stdout, "main#1:");
+
+    // 4e. Many-arm single-operation handler linear LSP Hover & Inlay Hints
+    let p14Dir = pathJoin(tmp, "p14_many_arms");
+    mkdirOrFail(pathJoin(p14Dir, "src"));
+    writeFileOrFail(pathJoin(p14Dir, "sidra.toml"), "name = \"p14_many_arms\"\nversion = \"0.1.0\"\n");
+    let p14Buf = bytesNew();
+    let pushStr = (s: String) -> {
+      let n = strLen(s);
+      for (i = 0) { if (i < n) { bytesPushByte(p14Buf, strByteAt(s, i)); continue(i + 1) } }
+    };
+    pushStr("effect Pick { def pick(n: Int): Int }\ndef main(): Int = match Pick.pick(42) {\n");
+    for (i = 0) {
+      if (i < 256) {
+        pushStr("    effect Pick.pick(" + intToStr(i) + ") -> resume(1),\n");
+        continue(i + 1)
+      }
+    };
+    pushStr("    effect Pick.pick(_) -> resume(2),\n}\n");
+    let p14Src = bytesToString(p14Buf);
+    let p14File = pathJoin(p14Dir, "src/main.sdr");
+    writeFileOrFail(p14File, p14Src);
+    withLspSession(sidra, p14Dir, sess -> {
+      let nextId = cell 1;
+      let notifs: Cell (List String) = cell Nil;
+      let uri = fileUriOf(p14File);
+      let _ = lspReq(sess, nextId, notifs, "initialize", "{\"rootUri\":" + jsonEscape(fileUriOf(p14Dir)) + ",\"capabilities\":{}}");
+      lspNotif(sess, "initialized", "{}");
+      lspNotif(sess, "textDocument/didOpen", "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + ",\"languageId\":\"sidra\",\"version\":1,\"text\":" + jsonEscape(p14Src) + "}}");
+      lspSync(sess, nextId, notifs);
+      let hLast = hoverAt(sess, nextId, notifs, uri, p14Src, "Pick.pick(_)", 0);
+      assertContains("p14_hover_l1", hLast, "L1 (Tail-Resumptive)");
+      let inlayResp = lspReq(
+        sess,
+        nextId,
+        notifs,
+        "textDocument/inlayHint",
+        "{\"textDocument\":{\"uri\":" + jsonEscape(uri) + "},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":" + intToStr(countNewlines(p14Src) + 1) + ",\"character\":0}}}"
+      );
+      assertEqInt("p14_no_tier_inlays", 0, listLen(extractTierHints(inlayResp)))
+    });
+
+    // 4f. Incremental `--dev` dirty-module edits enforce denied lints while preserving dev_fast_hit=1
+    let r3Cases: List (String, String, String) = [
+      ("unused-result", "let _ = test(n); n", "let v = test(n); n"),
+      ("deprecated", "let v = cell n; @v", "let v = cellNew(n); cellGet(v)"),
+      ("effect-l3", "n", "match Ask.ask() { v -> v + n, effect Ask.ask(), k -> resumeWith(k, 1) }"),
+    ];
+    for (lintKind, cleanBody, dirtyBody) in r3Cases {
+      for jobs in ["1", "4"] {
+        let ddir = pathJoin(tmp, f"r3_dev_{lintKind}_{jobs}");
+        mkdirOrFail(pathJoin(ddir, "src"));
+        writeFileOrFail(pathJoin(ddir, "sidra.toml"), "name = \"demo\"\nversion = \"0.1.0\"\n");
+        writeFileOrFail(pathJoin(ddir, "src/main.sdr"), "use sub.work\ndef main(): Int = work(1)\n");
+        let subF = pathJoin(ddir, "src/sub.sdr");
+        let devCache = pathJoin(ddir, "cache");
+        mkdirOrFail(devCache);
+        let devEnv = [("SIDRA_JOBS", jobs), ("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", devCache)];
+        let hdr = "effect Ask { def ask(): Int }\ndef test(n: Int): Result Int String = Ok(n)\npub def work(n: Int): Int = { ";
+        writeFileOrFail(subF, hdr + cleanBody + " }\n");
+        let r0 = runSidra(sidra, rt, ["build", "--dev", "-D" + lintKind, "-o", exePath(ddir, "out")], ddir, devEnv);
+        assertEqInt(f"r3_cold_{lintKind}_{jobs}", 0, r0.rc);
+
+        writeFileOrFail(subF, hdr + cleanBody + " + 1 }\n");
+        let rValid = runSidra(sidra, rt, ["build", "--dev", "-D" + lintKind, "-o", exePath(ddir, "out")], ddir, devEnv);
+        assertEqInt(f"r3_valid_rc_{lintKind}_{jobs}", 0, rValid.rc);
+        assertContains(f"r3_valid_fast_{lintKind}_{jobs}", rValid.stderr, "dev_fast_hit=1");
+
+        writeFileOrFail(subF, hdr + dirtyBody + " }\n");
+        let rDirty = runSidra(sidra, rt, ["build", "--dev", "-D" + lintKind, "-o", exePath(ddir, "out")], ddir, devEnv);
+        assertEqInt(f"r3_dirty_rc_{lintKind}_{jobs}", 1, rDirty.rc);
+        assertContains(f"r3_dirty_err_{lintKind}_{jobs}", rDirty.stderr, "error[" + lintKind + "]");
+
+        let rRep = runSidra(sidra, rt, ["build", "--dev", "-D" + lintKind, "-o", exePath(ddir, "out")], ddir, devEnv);
+        assertEqInt(f"r3_rep_rc_{lintKind}_{jobs}", 1, rRep.rc);
+        assertContains(f"r3_rep_err_{lintKind}_{jobs}", rRep.stderr, "error[" + lintKind + "]")
+      }
+    }
+  })
+}

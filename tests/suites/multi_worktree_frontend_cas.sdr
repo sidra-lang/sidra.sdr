@@ -1,0 +1,766 @@
+// Migrated from tests/multi_worktree_frontend_cas.sh (Wave 5E).
+// Cross-worktree frontend CAS, multi-tip ring, Single-Flight deduplication, closure-scoped cmod/bmod,
+// cross-flag/cross-generation/SIDRA_NO_CAS isolation, dev_fast multi-tip, cache governance, qdeps,
+// concurrent ring serialization + fail-closed ring lock, hetero SF, and diamond DAG skip counts.
+// Env vars from run_tests.sh: SIDRA_BIN, SIDRA_RUNTIME.
+
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.list.{listRev, listAppend}
+use std.control.{map as listMap}
+use std.bytes.{bytesPushByte}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.conc.{spawn as concSpawn, waitAll}
+use sys.env.{hostOs}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, readFileBytes, writeFileBytes, chmod, removeFile, removeDirAll}
+use sys.time.{monotonicNanos, sleepMs}
+use sys.proc.{EnvMode, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, CmdOut, resolveSidraBin, resolveSidraRuntime, findTool, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, tryRunCmdStdinTimeout, strReplaceAll,
+  findSubstr, assertEqInt, assertEqExact, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def makeProject(root: String, nMods: Int): Void / TestFail = {
+  let srcDir = pathJoin(root, "src");
+  mkdirOrFail(srcDir);
+  writeFileOrFail(
+    pathJoin(root, "sidra.toml"),
+    "name = \"wb_frontend_cas\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n"
+  );
+  writeFileOrFail(
+    pathJoin(srcDir, "base_math.sdr"),
+    "pub def scaleBase(x: Int): Int = x * 3 + 7\npub def biasBase(x: Int): Int = x + 11\n"
+  );
+  let uses = cell "";
+  let expr = cell "";
+  for (i = 1) {
+    if (i <= nMods) {
+      let si = intToStr(i);
+      let si1 = intToStr(i + 1);
+      writeFileOrFail(
+        pathJoin(srcDir, "m" + si + ".sdr"),
+        "use base_math.{scaleBase, biasBase}\n"
+        + "pub def compute" + si + "(x: Int): Int = scaleBase(x + " + si + ") + biasBase(x * " + si1 + ")\n"
+        + "pub def combine" + si + "(x: Int): Int = compute" + si + "(x) + compute" + si + "(x + 1)\n"
+      );
+      uses <- @uses + "use m" + si + ".combine" + si + "\n";
+      expr <- if (strLen(@expr) == 0) "combine" + si + "(" + si + ")" else @expr + " + combine" + si + "(" + si + ")";
+      continue(i + 1)
+    }
+  };
+  writeFileOrFail(
+    pathJoin(srcDir, "main.sdr"),
+    "use std.str.intToStr\n"
+    + @uses
+    + "pub def totalSum(): Int = " + @expr + "\n"
+    + "def main(): Void = printLn(intToStr(totalSum()))\n"
+  )
+}
+
+def makeEnvVars(homeDir: String, cacheDir: String, extra: List (String, String)): List (String, String) = {
+  let base: List (String, String) = [
+    ("SIDRA_HOME", homeDir),
+    ("SIDRA_CACHE_DIR", cacheDir),
+    ("SIDRA_CACHE_STATS", "1"),
+    ("SIDRA_CACHE_NO_AUTO_GC", "1"),
+    ("SIDRA_NO_COLOR", "1"),
+    ("XDG_CACHE_HOME", ""),
+    ("SIDRA_NO_CAS", ""),
+  ];
+  listAppend(base, extra)
+}
+
+def makeEnv(homeDir: String, cacheDir: String, extra: List (String, String)): EnvMode =
+  OverrideEnv(makeEnvVars(homeDir, cacheDir, extra))
+
+def runTimeout(label: String, prog: String, args: List String, cwdOpt: Option String, envMode: EnvMode): CmdOut / TestFail =
+  match tryRunCmdStdinTimeout(prog, args, cwdOpt, envMode, "", 180000) {
+    Ok(res) -> res,
+    Err(e) -> failTest(f"FAIL [{label}]: failed or timed out (>180s): {e}"),
+  }
+
+def runOk(label: String, prog: String, args: List String, cwd: String, envMode: EnvMode): CmdOut / TestFail = {
+  let r = runTimeout(label, prog, args, Some(cwd), envMode);
+  if (r.rc != 0) {
+    failTest(f"FAIL [{label}]: expected rc=0, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+  };
+  r
+}
+
+def runParallelChecks(
+  label: String,
+  sidra: String,
+  cwds: List String,
+  envVars: List (String, String)
+): List CmdOut / TestFail = {
+  let tasks = listMap(cwds, cwd -> concSpawn(() -> tryRunCmdStdinTimeout(sidra, ["check"], Some(cwd), OverrideEnv(envVars), "", 180000)));
+  let results = waitAll(tasks);
+  let outRev: Cell (List CmdOut) = cell Nil;
+  for res in results {
+    match res {
+      Err(e) -> failTest(f"FAIL [{label}]: spawn/timeout error: {e}"),
+      Ok(r) -> {
+        if (r.rc != 0) {
+          failTest(f"FAIL [{label}]: parallel check rc={r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        };
+        outRev <- Cons(r, @outRev)
+      },
+    }
+  };
+  listRev(@outRev)
+}
+
+def collectMatching(dir: String, matchName: String -> Bool): List String =
+  if (!isDir(dir)) Nil
+  else match readDir(dir) {
+    Err(_) -> Nil,
+    Ok(entries) -> {
+      let outRev: Cell (List String) = cell Nil;
+      for name in entries {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          if (matchName(name)) outRev <- Cons(p, @outRev);
+          for sub in collectMatching(p, matchName) {
+            outRev <- Cons(sub, @outRev)
+          }
+        } else if (matchName(name)) {
+          outRev <- Cons(p, @outRev)
+        }
+      };
+      listRev(@outRev)
+    },
+  }
+
+def collectMatchingFiles(dir: String, prefix: String, suffix: String): List String =
+  if (!isDir(dir)) Nil
+  else match readDir(dir) {
+    Err(_) -> Nil,
+    Ok(entries) -> {
+      let outRev: Cell (List String) = cell Nil;
+      for name in entries {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          for sub in collectMatchingFiles(p, prefix, suffix) {
+            outRev <- Cons(sub, @outRev)
+          }
+        } else if (strStartsWith(name, prefix) && strEndsWith(name, suffix)) {
+          outRev <- Cons(p, @outRev)
+        }
+      };
+      listRev(@outRev)
+    },
+  }
+
+def collectMatchingDirs(dir: String, exactName: String): List String =
+  if (!isDir(dir)) Nil
+  else match readDir(dir) {
+    Err(_) -> Nil,
+    Ok(entries) -> {
+      let outRev: Cell (List String) = cell Nil;
+      for name in entries {
+        let p = pathJoin(dir, name);
+        if (isDir(p)) {
+          if (name == exactName) outRev <- Cons(p, @outRev);
+          for sub in collectMatchingDirs(p, exactName) {
+            outRev <- Cons(sub, @outRev)
+          }
+        }
+      };
+      listRev(@outRev)
+    },
+  }
+
+def listCount(xs: List a): Int = {
+  let c = cell 0;
+  for _ in xs { c <- @c + 1 };
+  @c
+}
+
+def listNth(xs: List String, idx: Int): String / TestFail = match (xs, idx) {
+  (Cons(h, _), 0) -> h,
+  (Cons(_, t), k) if (k > 0) -> listNth(t, k - 1),
+  _ -> failTest("listNth out of bounds: " + intToStr(idx)),
+}
+
+def skipWsAt(s: String, pos: Int): Int = {
+  let n = strLen(s);
+  for (i = pos) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if (b == 32 || b == 9 || b == 10 || b == 13) continue(i + 1) else i
+    } else i
+  }
+}
+
+def parseDigitsAt(s: String, pos: Int): Option (Int, Int) = {
+  let n = strLen(s);
+  let end = for (i = pos) {
+    if (i < n) {
+      let b = strByteAt(s, i);
+      if (b >= 48 && b <= 57) continue(i + 1) else i
+    } else i
+  };
+  if (end <= pos) None
+  else match parseInt(strSlice(s, pos, end)) {
+    Ok(v) -> Some((v, end)),
+    Err(_) -> None,
+  }
+}
+
+def parseCheckModStats(stderr: String): Option (Int, Int) = {
+  let k1 = "check_mod_hit=";
+  let k2 = "check_mod_miss=";
+  let n = strLen(stderr);
+  for (start = 0) {
+    let rel = findSubstr(strSlice(stderr, start, n), k1);
+    if (rel < 0) None
+    else {
+      let p1 = start + rel + strLen(k1);
+      match parseDigitsAt(stderr, p1) {
+        Some((hits, afterHits)) -> {
+          let p2 = skipWsAt(stderr, afterHits);
+          if (p2 > afterHits && strStartsWith(strSlice(stderr, p2, n), k2)) {
+            match parseDigitsAt(stderr, p2 + strLen(k2)) {
+              Some((misses, _)) -> Some((hits, misses)),
+              None -> continue(start + rel + 1),
+            }
+          } else continue(start + rel + 1)
+        },
+        None -> continue(start + rel + 1),
+      }
+    }
+  }
+}
+
+def copyFileExec(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest("copyFileExec read failed: " + e),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Err(e) -> failTest("copyFileExec write failed: " + e),
+      Ok(()) -> if (hostOs() != "windows") {
+        match chmod(dst, 493) {
+          Ok(()) -> (),
+          Err(e) -> failTest("chmod 0755 failed for " + dst + ": " + e),
+        }
+      },
+    },
+  }
+
+def appendTagToFile(path: String, tag: String): Void / TestFail =
+  match readFileBytes(path) {
+    Err(e) -> failTest("appendTag read failed: " + e),
+    Ok(bs) -> {
+      let n = strLen(tag);
+      for (i = 0) {
+        if (i < n) {
+          bytesPushByte(bs, strByteAt(tag, i));
+          continue(i + 1)
+        }
+      };
+      match writeFileBytes(path, bs) {
+        Ok(()) -> (),
+        Err(e) -> failTest("appendTag write failed: " + e),
+      }
+    },
+  }
+
+def distinctCount(xs: List String): Int = {
+  let seen: Cell (List String) = cell Nil;
+  let c = cell 0;
+  for x in xs {
+    let dup = cell false;
+    for s in @seen {
+      if (s == x) dup <- true
+    };
+    if (!@dup) {
+      seen <- Cons(x, @seen);
+      c <- @c + 1
+    }
+  };
+  @c
+}
+
+def isRingEntryLine(raw: String): Bool = {
+  let s = strTrim(raw);
+  strLen(s) > 0 && !strStartsWith(s, "#")
+}
+
+def waitForRing(casDir: String, timeoutMs: Int): Result Void String = {
+  let deadline = monotonicNanos() + timeoutMs * 1000000;
+  for () {
+    if (listCount(collectMatchingFiles(casDir, "chkring_", ".ring")) > 0) Ok(())
+    else if (monotonicNanos() >= deadline) Err("group A did not publish chkring within timeout")
+    else {
+      sleepMs(1);
+      continue()
+    }
+  }
+}
+
+def test_multi_worktree_frontend_cas(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("multi_worktree_frontend_cas", tmp -> {
+    let cas = pathJoin(tmp, "cas");
+    let home = pathJoin(tmp, "home");
+    let wt0 = pathJoin(tmp, "wt_0");
+    let wt1 = pathJoin(tmp, "wt_1");
+    let wt2 = pathJoin(tmp, "wt_2");
+    let wt3 = pathJoin(tmp, "wt_3");
+    let wt4 = pathJoin(tmp, "wt_4");
+    let wts = [wt0, wt1, wt2, wt3, wt4];
+    for wt in wts { makeProject(wt, 8) };
+    let envVars = makeEnvVars(home, cas, Nil);
+    let env = OverrideEnv(envVars);
+
+    // 1. Cross-worktree multi-tip ring & per-worktree tip (zero clobbering)
+    let r0 = runOk("t1_cold", sidra, ["check"], wt0, env);
+    assertContains("t1_cold_miss", r0.stderr, "check=miss");
+
+    let r1Clean = runOk("t1_clean", sidra, ["check"], wt1, env);
+    assertContains("t1_clean_hit", r1Clean.stderr, "check=hit");
+
+    let m1p = pathJoin(wt1, "src/m1.sdr");
+    writeFileOrFail(m1p, strReplaceAll(readFileOrFail(m1p), "x + 1", "x + 101"));
+    let r1Edit = runOk("t1_wt1_edit", sidra, ["check"], wt1, env);
+    assertContains("t1_wt1_dirty1", r1Edit.stderr, "check=sdri_hit dirty_mods=1 ");
+
+    let m2p = pathJoin(wt2, "src/m2.sdr");
+    writeFileOrFail(m2p, strReplaceAll(readFileOrFail(m2p), "x + 2", "x + 202"));
+    let r2Edit = runOk("t1_wt2_edit", sidra, ["check"], wt2, env);
+    assertContains("t1_wt2_dirty1", r2Edit.stderr, "check=sdri_hit dirty_mods=1 ");
+
+    for wt in [wt0, wt1, wt2] {
+      let ra = runOk("t1_recheck", sidra, ["check"], wt, env);
+      assertContains("t1_recheck_hit", ra.stderr, "check=hit")
+    };
+
+    // 2. Concurrent single-file edits across worktrees + concurrent cold SF
+    let m3p = pathJoin(wt3, "src/m3.sdr");
+    let m4p = pathJoin(wt4, "src/m4.sdr");
+    writeFileOrFail(m3p, strReplaceAll(readFileOrFail(m3p), "x + 3", "x + 303"));
+    writeFileOrFail(m4p, strReplaceAll(readFileOrFail(m4p), "x + 4", "x + 404"));
+    let concEdits = runParallelChecks("t2a_conc_edits", sidra, [wt3, wt4], envVars);
+    for cr in concEdits {
+      assertContains("t2a_dirty1", cr.stderr, "check=sdri_hit dirty_mods=1 ")
+    };
+    assertContains("t2a_wt3_hit", runOk("t2a_wt3_re", sidra, ["check"], wt3, env).stderr, "check=hit");
+    assertContains("t2a_wt4_hit", runOk("t2a_wt4_re", sidra, ["check"], wt4, env).stderr, "check=hit");
+
+    let sfCas = pathJoin(tmp, "cas_sf");
+    let sfWtA = pathJoin(tmp, "sf_wt_a");
+    let sfWtB = pathJoin(tmp, "sf_wt_b");
+    makeProject(sfWtA, 10);
+    makeProject(sfWtB, 10);
+    let sfRes = runParallelChecks("t2b_cold_sf", sidra, [sfWtA, sfWtB], makeEnvVars(home, sfCas, Nil));
+    let sfComb = cell "";
+    for sr in sfRes { sfComb <- @sfComb + sr.stderr + "\n" };
+    assertContains("t2b_sf_peer_hit", @sfComb, "check=hit");
+
+    // 3. Closure-scoped per-module CAS (`cmod` / `bmod`) on new file & sig edit
+    let newMod = pathJoin(wt1, "src/extra_leaf.sdr");
+    writeFileOrFail(newMod, "pub def extraVal(x: Int): Int = x * 5 + 1\n");
+    let rNew = runOk("t3_new_mod", sidra, ["check"], wt1, env);
+    match parseCheckModStats(rNew.stderr) {
+      Some((hits, _)) -> assertTrue("t3_new_mod_hits", hits >= 8, "expected >=8 cmod hits, got " + intToStr(hits) + ": " + rNew.stderr),
+      None -> failTest("t3_new_mod missing contiguous check_mod_hit/check_mod_miss stats: " + rNew.stderr),
+    };
+    let _ = removeFile(newMod);
+
+    let sigWt = pathJoin(tmp, "wt_sig");
+    makeProject(sigWt, 8);
+    writeFileOrFail(
+      pathJoin(sigWt, "src/m1.sdr"),
+      "use base_math.{scaleBase, biasBase}\n"
+      + "pub data SigTag { TagVal(Int) }\n"
+      + "pub def compute1(x: Int, y: Int): Int = scaleBase(x + 1) + biasBase(y * 2)\n"
+      + "pub def combine1(x: Int): Int = match TagVal(x) { TagVal(v) -> compute1(v, v + 1) }\n"
+    );
+    let rSig = runOk("t3_sig", sidra, ["check"], sigWt, env);
+    match parseCheckModStats(rSig.stderr) {
+      Some((hits, _)) -> assertTrue("t3_sig_hits", hits >= 8, "expected >=8 cmod hits on ADT edit, got " + intToStr(hits) + ": " + rSig.stderr),
+      None -> failTest("t3_sig missing contiguous check_mod_hit/check_mod_miss stats: " + rSig.stderr),
+    };
+
+    let badWt = pathJoin(tmp, "wt_bad");
+    makeProject(badWt, 8);
+    writeFileOrFail(
+      pathJoin(badWt, "src/m1.sdr"),
+      "use base_math.{scaleBase, biasBase}\n"
+      + "pub def compute1(x: Int): Int = \"not_an_int\"\n"
+      + "pub def combine1(x: Int): Int = compute1(x)\n"
+    );
+    let rBad = runTimeout("t3_bad", sidra, ["check"], Some(badWt), env);
+    assertTrue("t3_bad_rc", rBad.rc != 0, "expected type error failure, got rc=0");
+
+    // 4. Cross-flag, cross-generation, and SIDRA_NO_CAS=1 isolation
+    assertContains("t4a_cc1", runOk("t4a_cc1", sidra, ["check", "--contracts=check"], wt0, env).stderr, "check=miss");
+    assertContains("t4a_cc2", runOk("t4a_cc2", sidra, ["check", "--contracts=check"], wt0, env).stderr, "check=hit");
+    assertContains("t4a_ce", runOk("t4a_ce", sidra, ["check"], wt0, env).stderr, "check=hit");
+
+    let sameBin = exePath(tmp, "sidra_same");
+    copyFileExec(sidra, sameBin);
+    assertContains("t4b_same_hit", runOk("t4b_same", sameBin, ["check"], wt0, env).stderr, "check=hit");
+
+    let altBin = exePath(tmp, "sidra_alt");
+    copyFileExec(sidra, altBin);
+    if (hostOs() == "macos") {
+      let cs = match findTool("codesign") {
+        Some(p) -> p,
+        None -> failTest("missing codesign on darwin"),
+      };
+      let rCs = runTimeout("t4b_codesign", cs, ["--force", "--sign", "-", "--identifier", "com.sidra.test.mwt_alt", altBin], None, OverrideEnv(Nil));
+      assertEqInt("t4b_codesign_rc", 0, rCs.rc)
+    } else {
+      appendTagToFile(altBin, "\n#SIDRA_TEST_MWT_ALT\n")
+    };
+    assertContains("t4b_alt_miss", runOk("t4b_alt", altBin, ["check"], wt0, env).stderr, "check=miss");
+    let genDirs = match readDir(pathJoin(cas, "gen")) {
+      Ok(es) -> {
+        let rev: Cell (List String) = cell Nil;
+        for name in es {
+          if (strStartsWith(name, "g_") && isDir(pathJoin(pathJoin(cas, "gen"), name))) {
+            rev <- Cons(name, @rev)
+          }
+        };
+        listRev(@rev)
+      },
+      Err(e) -> failTest("readDir cas/gen failed: " + e),
+    };
+    assertTrue("t4b_gen_dirs", listCount(genDirs) >= 2, "expected >=2 isolated gen dirs, got " + intToStr(listCount(genDirs)));
+
+    let nocasDir = pathJoin(tmp, "cas_disabled");
+    let rNcWarm = runOk("t4c_warm", sidra, ["check"], wt0, makeEnv(home, cas, [("SIDRA_NO_CAS", "1")]));
+    assertNotContains("t4c_no_hit", rNcWarm.stderr, "check=hit");
+    assertNotContains("t4c_no_sdri_hit", rNcWarm.stderr, "check=sdri_hit");
+    let _ = runOk("t4c_empty", sidra, ["check"], wt0, makeEnv(home, nocasDir, [("SIDRA_NO_CAS", "1")]));
+    let ncFiles = collectMatching(nocasDir, _ -> true);
+    assertEqInt("t4c_no_files_written", 0, listCount(ncFiles));
+
+    // 5. Cross-worktree `build --dev` multi-tip ring (zero bucket ping-pong)
+    let devCas = pathJoin(tmp, "cas_dev");
+    let devEnv = makeEnv(home, devCas, Nil);
+    let devWt0 = pathJoin(tmp, "dev_wt_0");
+    let devWt1 = pathJoin(tmp, "dev_wt_1");
+    let devWt2 = pathJoin(tmp, "dev_wt_2");
+    for w in [devWt0, devWt1, devWt2] { makeProject(w, 14) };
+    let b0 = exePath(tmp, "dev0");
+    let b1 = exePath(tmp, "dev1");
+    let b2 = exePath(tmp, "dev2");
+    let b1Re = exePath(tmp, "dev1_re");
+
+    let _ = runOk("t5_b0", sidra, ["build", "--dev", "--runtime", rt, "-o", b0], devWt0, devEnv);
+    let out0 = strTrim(runOk("t5_run0", b0, Nil, tmp, OverrideEnv(Nil)).stdout);
+
+    let pd1 = pathJoin(devWt1, "src/m1.sdr");
+    let pd2 = pathJoin(devWt2, "src/m2.sdr");
+    writeFileOrFail(pd1, strReplaceAll(readFileOrFail(pd1), "x + 1", "x + 51"));
+    writeFileOrFail(pd2, strReplaceAll(readFileOrFail(pd2), "x + 2", "x + 62"));
+
+    let rd1 = runOk("t5_b1", sidra, ["build", "--dev", "--runtime", rt, "-o", b1], devWt1, devEnv);
+    assertContains("t5_b1_fast", rd1.stderr, "dev_fast_hit=1 dirty_mods=1");
+    let out1 = strTrim(runOk("t5_run1", b1, Nil, tmp, OverrideEnv(Nil)).stdout);
+    assertTrue("t5_out1_changed", out1 != out0, f"expected changed output: {out1} == {out0}");
+
+    let rd2 = runOk("t5_b2", sidra, ["build", "--dev", "--runtime", rt, "-o", b2], devWt2, devEnv);
+    assertContains("t5_b2_fast", rd2.stderr, "dev_fast_hit=1 dirty_mods=1");
+    let out2 = strTrim(runOk("t5_run2", b2, Nil, tmp, OverrideEnv(Nil)).stdout);
+    assertTrue("t5_out2_distinct", out2 != out0 && out2 != out1, f"expected distinct output: {out0}, {out1}, {out2}");
+
+    let rd1Re = runOk("t5_b1_re", sidra, ["build", "--dev", "--runtime", rt, "-o", b1Re], devWt1, devEnv);
+    assertContains("t5_b1_re_fast", rd1Re.stderr, "dev_fast_hit=1 dirty_mods=0");
+    assertEqExact("t5_run1_re", out1, strTrim(runOk("t5_run1_re", b1Re, Nil, tmp, OverrideEnv(Nil)).stdout));
+
+    // 6. `cache status`, `cache gc`, and `cache clean --proj` governance
+    let ringFiles = collectMatchingFiles(cas, "chkring_", ".ring");
+    let tipFiles = collectMatchingFiles(cas, "chktip_", ".tip");
+    let cmodFiles = collectMatchingFiles(cas, "cmod_", ".sdrmeta");
+    assertTrue(
+      "t6_artifacts_present",
+      listCount(ringFiles) > 0 && listCount(tipFiles) > 0 && listCount(cmodFiles) > 0,
+      f"missing CAS artifacts: ring={listCount(ringFiles)} tip={listCount(tipFiles)} cmod={listCount(cmodFiles)}"
+    );
+    let st = runOk("t6_status", sidra, ["cache", "status"], wt0, env);
+    assertContains("t6_status_gens", st.stdout, "generations (");
+    assertContains("t6_status_total", st.stdout, "total:");
+
+    let _ = removeFile(altBin);
+    let gcR = runOk("t6_gc", sidra, ["cache", "gc"], wt0, env);
+    assertContains("t6_gc_reclaimed", gcR.stdout, "Reclaimed");
+
+    let clR = runOk("t6_clean", sidra, ["cache", "clean", "--proj"], wt0, env);
+    assertContains("t6_clean_out", clR.stdout, "Cleaned");
+    assertEqInt("t6_rings_gone", 0, listCount(collectMatchingFiles(cas, "chkring_", ".ring")));
+    assertEqInt("t6_tips_gone", 0, listCount(collectMatchingFiles(cas, "chktip_", ".tip")));
+    assertEqInt("t6_cmods_gone", 0, listCount(collectMatchingFiles(cas, "cmod_", ".sdrmeta")));
+
+    // 7. Cross-mode stage safety: `build --dev` TypedOnly `bmod` never skips `check` CoreChecked
+    let coreCases: List (String, String, List String, String) = [
+      (
+        "fnptr_local",
+        "use sys.ffi.fnPtrTyped\ndef main(): Void = { let f = (x: Int) -> x + 1; let _ = fnPtrTyped(f); () }\n",
+        Nil,
+        "top-level or extern",
+      ),
+      (
+        "double_shot",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { effect Ask.ask() -> { let _ = resume(1); resume(2) } }\n",
+        ["-Wno-all"],
+        "error[effect]: multi-shot effect continuations are not supported",
+      ),
+    ];
+    for (caseName, mainSrc, extraFlags, expectedErr) in coreCases {
+      for jobs in ["1", "4"] {
+        for bmodMode in ["keep", "drop"] {
+          let cdir = pathJoin(tmp, f"t7_{caseName}_j{jobs}_{bmodMode}");
+          let ccas = pathJoin(cdir, "cas");
+          let cenv = makeEnv(home, ccas, [("SIDRA_JOBS", jobs)]);
+          let cWtA = pathJoin(cdir, "wt_a");
+          let cWtB = pathJoin(cdir, "wt_b");
+          for w in [cWtA, cWtB] {
+            mkdirOrFail(pathJoin(w, "src"));
+            writeFileOrFail(pathJoin(w, "sidra.toml"), f"name = \"t7_{caseName}\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+            writeFileOrFail(pathJoin(w, "src/main.sdr"), mainSrc)
+          };
+          let bArgs = listAppend(["build", "--dev"], listAppend(extraFlags, ["--runtime", rt, "-o", exePath(cdir, "app")]));
+          let rb = runTimeout("t7_build", sidra, bArgs, Some(cWtA), cenv);
+          assertTrue(f"t7_{caseName}_{jobs}_{bmodMode}_b_rc", rb.rc != 0, "build --dev must reject invalid Core program");
+          assertContains(f"t7_{caseName}_{jobs}_{bmodMode}_b_err", rb.stderr, expectedErr);
+          let bmods = collectMatchingFiles(ccas, "bmod_", ".sdrbuild");
+          assertTrue(f"t7_{caseName}_{jobs}_{bmodMode}_bmod_pub", listCount(bmods) > 0, "build --dev must publish bmod");
+          if (bmodMode == "drop") {
+            for f in bmods { let _ = removeFile(f) }
+          };
+          let cArgs = Cons("check", extraFlags);
+          let cNcArgs = Cons("check", Cons("--no-cache", extraFlags));
+          for (lbl, args) in [("check1", cArgs), ("check2", cArgs), ("check_nocache", cNcArgs)] {
+            let rc = runTimeout("t7_check", sidra, args, Some(cWtB), cenv);
+            assertTrue(f"t7_{caseName}_{jobs}_{bmodMode}_{lbl}_rc", rc.rc != 0, "must fail Core check, got rc=0");
+            assertContains(f"t7_{caseName}_{jobs}_{bmodMode}_{lbl}_err", rc.stderr, expectedErr)
+          }
+        }
+      }
+    };
+
+    // 8. ConceptQueryDep (`qdeps`) invalidation on downstream instance deletion
+    for jobs in ["1", "4"] {
+      let qdir = pathJoin(tmp, "t8_qdeps_j" + jobs);
+      let qcas = pathJoin(qdir, "cas");
+      let qenv = makeEnv(home, qcas, [("SIDRA_JOBS", jobs)]);
+      let qa = pathJoin(qdir, "wt_a");
+      let qb = pathJoin(qdir, "wt_b");
+      for w in [qa, qb] {
+        mkdirOrFail(pathJoin(w, "src"));
+        writeFileOrFail(pathJoin(w, "sidra.toml"), "name = \"t8_qdeps\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+        writeFileOrFail(pathJoin(w, "src/iface.sdr"), "pub concept Score a { def score(x: a): Int }\n");
+        writeFileOrFail(pathJoin(w, "src/user.sdr"), "use iface.{Score, score}\npub def callScore(x: Int): Int = score(x)\n");
+        writeFileOrFail(
+          pathJoin(w, "src/main.sdr"),
+          "use iface.Score\ninstance Score Int { def score(x: Int): Int = x + 1 }\nuse user.callScore\ndef main(): Void = { let _ = callScore(41); () }\n"
+        )
+      };
+      let _ = runOk("t8_cold_" + jobs, sidra, ["check"], qa, qenv);
+      assertTrue("t8_cmod_" + jobs, listCount(collectMatchingFiles(qcas, "cmod_", ".sdrmeta")) > 0, "expected cmod entry");
+
+      writeFileOrFail(pathJoin(qb, "src/added.sdr"), "pub def extraVal(x: Int): Int = x * 2\n");
+      writeFileOrFail(pathJoin(qb, "src/main.sdr"), "use user.callScore\nuse added.extraVal\ndef main(): Void = { let _ = callScore(extraVal(20)); () }\n");
+      let rqC = runTimeout("t8_cached", sidra, ["check"], Some(qb), qenv);
+      let rqN = runTimeout("t8_nocache", sidra, ["check", "--no-cache"], Some(qb), qenv);
+      assertTrue("t8_cached_rc_" + jobs, rqC.rc != 0, "cached check must fail after instance deletion");
+      assertTrue("t8_nocache_rc_" + jobs, rqN.rc != 0, "nocache check must fail after instance deletion");
+      assertContains("t8_cached_err_" + jobs, rqC.stderr, "No instance of 'iface.Score' for (Int)");
+      assertContains("t8_nocache_err_" + jobs, rqN.stderr, "No instance of 'iface.Score' for (Int)")
+    };
+
+    // 9a. 7 concurrent distinct worktrees writing chkring under shared base anchor
+    let rdir = pathJoin(tmp, "t9_ring");
+    let rcas = pathJoin(rdir, "cas");
+    let renvVars = makeEnvVars(home, rcas, Nil);
+    let renv = OverrideEnv(renvVars);
+    let rBase = pathJoin(rdir, "wt_base");
+    makeProject(rBase, 8);
+    let _ = runOk("t9a_base", sidra, ["check"], rBase, renv);
+    let rWorkersRev: Cell (List String) = cell Nil;
+    for (i = 1) {
+      if (i <= 7) {
+        let si = intToStr(i);
+        let w = pathJoin(rdir, "wt_" + si);
+        makeProject(w, 8);
+        let mp = pathJoin(w, "src/m" + si + ".sdr");
+        writeFileOrFail(mp, strReplaceAll(readFileOrFail(mp), "x + " + si, "x + " + intToStr(i * 1000)));
+        rWorkersRev <- Cons(w, @rWorkersRev);
+        continue(i + 1)
+      }
+    };
+    let rRes = runParallelChecks("t9a_ring_writers", sidra, listRev(@rWorkersRev), renvVars);
+    for rr in rRes { assertContains("t9a_dirty1", rr.stderr, "check=sdri_hit dirty_mods=1 ") };
+    let rings = collectMatchingFiles(rcas, "chkring_", ".ring");
+    assertEqInt("t9a_ring_count", 1, listCount(rings));
+    let ringPath = listNth(rings, 0);
+    let ringLinesRev: Cell (List String) = cell Nil;
+    for raw in strSplitChar(stripCrBytes(readFileOrFail(ringPath)), '\n') {
+      if (isRingEntryLine(raw)) ringLinesRev <- Cons(raw, @ringLinesRev)
+    };
+    let ringLines = listRev(@ringLinesRev);
+    assertEqInt("t9a_ring_entries", 8, listCount(ringLines));
+    assertEqInt("t9a_ring_distinct", 8, distinctCount(ringLines));
+
+    // 9a-2. Fail-closed ring lock
+    let lockDirs = collectMatchingDirs(rcas, "ring_locks");
+    assertEqInt("t9a2_lock_dirs", 1, listCount(lockDirs));
+    let lockDir = listNth(lockDirs, 0);
+    match removeDirAll(lockDir) {
+      Ok(()) -> (),
+      Err(e) -> failTest("removeDirAll ring_locks failed: " + e),
+    };
+    writeFileOrFail(lockDir, "blocked");
+    let beforeRingText = readFileOrFail(ringPath);
+    let wFc = pathJoin(rdir, "wt_failclosed");
+    makeProject(wFc, 8);
+    let mpFc = pathJoin(wFc, "src/m8.sdr");
+    writeFileOrFail(mpFc, strReplaceAll(readFileOrFail(mpFc), "x + 8", "x + 8888"));
+    let rFc1 = runOk("t9a2_fc1", sidra, ["check"], wFc, renv);
+    assertContains("t9a2_fc1_dirty", rFc1.stderr, "check=sdri_hit dirty_mods=1 ");
+    assertEqExact("t9a2_ring_unchanged", beforeRingText, readFileOrFail(ringPath));
+    let rFc2 = runOk("t9a2_fc2", sidra, ["check"], wFc, renv);
+    assertContains("t9a2_fc2_hit", rFc2.stderr, "check=hit");
+    let _ = removeFile(lockDir);
+
+    // 9b. Un-staggered heterogeneous 3xA + 3xB concurrent cold check (20 rounds)
+    for (rnd = 0) {
+      if (rnd < 20) {
+        let hdir = pathJoin(tmp, "t9_hetero_r" + intToStr(rnd));
+        let hcas = pathJoin(hdir, "cas");
+        let henvVars = makeEnvVars(home, hcas, Nil);
+        let hWtsRev: Cell (List String) = cell Nil;
+        for (i = 0) {
+          if (i < 6) {
+            let w = pathJoin(hdir, "wt_" + intToStr(i));
+            makeProject(w, 8);
+            if (i >= 3) {
+              let mp = pathJoin(w, "src/m1.sdr");
+              writeFileOrFail(mp, "pub data TagB { TagB1, TagB2 }\n" + readFileOrFail(mp))
+            };
+            hWtsRev <- Cons(w, @hWtsRev);
+            continue(i + 1)
+          }
+        };
+        let hRes = runParallelChecks("t9b_r" + intToStr(rnd), sidra, listRev(@hWtsRev), henvVars);
+        let misses = cell 0;
+        let sdri = cell 0;
+        let exact = cell 0;
+        for hr in hRes {
+          if (strContains(hr.stderr, "check=miss")) misses <- @misses + 1;
+          if (strContains(hr.stderr, "check=sdri_hit")) sdri <- @sdri + 1;
+          if (strContains(hr.stderr, "check=hit")) exact <- @exact + 1
+        };
+        assertTrue(
+          "t9b_r" + intToStr(rnd),
+          @misses + @sdri <= 2 && @exact >= 4,
+          f"t9b round {rnd}: expected <=2 builds and >=4 exact hits, got miss={@misses} sdri={@sdri} exact={@exact}"
+        );
+        continue(rnd + 1)
+      }
+    };
+
+    // 9c. Staggered heterogeneous 3xA -> ring published -> 3xB (5 rounds)
+    for (rnd = 0) {
+      if (rnd < 5) {
+        let sdir = pathJoin(tmp, "t9_stagger_r" + intToStr(rnd));
+        let scas = pathJoin(sdir, "cas");
+        let senvVars = makeEnvVars(home, scas, Nil);
+        let sWtsRev: Cell (List (String, Bool)) = cell Nil;
+        for (i = 0) {
+          if (i < 6) {
+            let w = pathJoin(sdir, "wt_" + intToStr(i));
+            makeProject(w, 8);
+            if (i >= 3) {
+              let mp = pathJoin(w, "src/m1.sdr");
+              writeFileOrFail(mp, "pub data TagB { TagB1, TagB2 }\n" + readFileOrFail(mp))
+            };
+            sWtsRev <- Cons((w, i >= 3), @sWtsRev);
+            continue(i + 1)
+          }
+        };
+        let sTasks = listMap(listRev(@sWtsRev), pair -> {
+          let (w, waitRing) = pair;
+          concSpawn(() -> {
+            if (waitRing) {
+              match waitForRing(scas, 15000) {
+                Err(e) -> Err(e),
+                Ok(()) -> tryRunCmdStdinTimeout(sidra, ["check"], Some(w), OverrideEnv(senvVars), "", 180000),
+              }
+            } else {
+              tryRunCmdStdinTimeout(sidra, ["check"], Some(w), OverrideEnv(senvVars), "", 180000)
+            }
+          })
+        });
+        let sResults = waitAll(sTasks);
+        let sMiss = cell 0;
+        let sSdri = cell 0;
+        let sExact = cell 0;
+        for res in sResults {
+          match res {
+            Err(e) -> failTest(f"t9c round {rnd}: {e}"),
+            Ok(sr) -> {
+              if (sr.rc != 0) failTest(f"t9c round {rnd}: rc={sr.rc}\nstderr:\n{sr.stderr}");
+              if (strContains(sr.stderr, "check=miss")) sMiss <- @sMiss + 1;
+              if (strContains(sr.stderr, "check=sdri_hit")) sSdri <- @sSdri + 1;
+              if (strContains(sr.stderr, "check=hit")) sExact <- @sExact + 1
+            },
+          }
+        };
+        assertTrue(
+          "t9c_r" + intToStr(rnd),
+          @sMiss + @sSdri <= 2 && @sExact >= 4,
+          f"t9c round {rnd}: expected <=2 builds and >=4 exact hits, got miss={@sMiss} sdri={@sSdri} exact={@sExact}"
+        );
+        continue(rnd + 1)
+      }
+    };
+
+    // 10. Diamond DAG invalidation & ineligible module metric partition
+    let ddir = pathJoin(tmp, "t10_diamond");
+    let dcas = pathJoin(ddir, "cas");
+    let denv = makeEnv(home, dcas, Nil);
+    let dw0 = pathJoin(ddir, "wt_0");
+    let dw1 = pathJoin(ddir, "wt_1");
+    for w in [dw0, dw1] {
+      mkdirOrFail(pathJoin(w, "src"));
+      writeFileOrFail(pathJoin(w, "sidra.toml"), "name = \"t10_diamond\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+      writeFileOrFail(pathJoin(w, "src/leaf.sdr"), "pub def leafVal(): Int = 10\n");
+      writeFileOrFail(pathJoin(w, "src/left.sdr"), "use leaf.leafVal\npub def leftVal(): Int = leafVal() + 1\n");
+      writeFileOrFail(pathJoin(w, "src/right.sdr"), "use leaf.leafVal\npub def rightVal(): Int = leafVal() + 2\n");
+      writeFileOrFail(pathJoin(w, "src/priv_unann.sdr"), "def helperPriv(x) = x + 5\npub def fromPriv(n: Int): Int = helperPriv(n)\n");
+      writeFileOrFail(
+        pathJoin(w, "src/main.sdr"),
+        "use std.str.intToStr\nuse left.leftVal\nuse right.rightVal\nuse priv_unann.fromPriv\n"
+        + "def main(): Void = {\n    let bump = 0;\n    printLn(intToStr(leftVal() + rightVal() + fromPriv(3) + bump))\n}\n"
+      )
+    };
+    let db0 = exePath(ddir, "b0");
+    let db1 = exePath(ddir, "b1");
+    let db2 = exePath(ddir, "b2");
+    let _ = runOk("t10_b0", sidra, ["build", "--dev", "--runtime", rt, "-o", db0], dw0, denv);
+    assertEqExact("t10_run0", "31", strTrim(runOk("t10_run0", db0, Nil, ddir, OverrideEnv(Nil)).stdout));
+
+    let mp0 = pathJoin(dw0, "src/main.sdr");
+    writeFileOrFail(mp0, strReplaceAll(readFileOrFail(mp0), "let bump = 0;", "let bump = 9;"));
+    let rwWarm = runOk("t10_b1", sidra, ["build", "--dev", "--runtime", rt, "-o", db1], dw0, denv);
+    assertEqExact("t10_run1", "40", strTrim(runOk("t10_run1", db1, Nil, ddir, OverrideEnv(Nil)).stdout));
+    assertContains("t10_skip_count", rwWarm.stderr, "build_mod_hit=3 build_mod_miss=1 build_mod_skip=1");
+
+    writeFileOrFail(pathJoin(dw1, "src/leaf.sdr"), "pub def leafVal(): Int = 100\n");
+    let _ = runOk("t10_b2", sidra, ["build", "--dev", "--runtime", rt, "-o", db2], dw1, denv);
+    assertEqExact("t10_run2", "211", strTrim(runOk("t10_run2", db2, Nil, ddir, OverrideEnv(Nil)).stdout))
+  })
+}

@@ -1,0 +1,631 @@
+// Migrated from tests/stdlib_sdri_lazy_pipe.sh (Wave 5E).
+// End-to-end regression suite for pre-baked builtin stdlib `.sdri`, lazy body hydration,
+// `std.pipe` extraction (`(|>)` decoupled from `std.control`), LSP builtin hover docs+contracts,
+// local `Ptr` recursion parity, recheck slot isolation, sys bake JOBS=1/4 parity, and WasmGC extern classification.
+
+use std.option.{Option, Some, None}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapKeys}
+use sys.fs.{mkdirAll}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsStr}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, findTool, exePath, fileUriOf,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runOkStdout,
+  lspRunBatch, lspFindResponseById, findSubstr,
+  assertEqExact, assertEqCmdSubst, assertEqInt, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def pushS(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def hexDigit(n: Int): Int =
+  if (n < 10) 48 + n else 97 + (n - 10)
+
+def jsonEscapeStr(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      if (c == 34) pushS(b, "\\\"")
+      else if (c == 92) pushS(b, "\\\\")
+      else if (c == 10) pushS(b, "\\n")
+      else if (c == 13) pushS(b, "\\r")
+      else if (c == 9) pushS(b, "\\t")
+      else if (c < 32) {
+        pushS(b, "\\u00");
+        bytesPushByte(b, hexDigit((c >> 4) & 0xF));
+        bytesPushByte(b, hexDigit(c & 0xF))
+      } else bytesPushByte(b, c);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
+}
+
+def parseBakedEntries(src: String): Map String String = {
+  let m: Map String String = mapNew();
+  let n = strLen(src);
+  let marker = "key == \"";
+  let mid = "\") Some(\"";
+  let mLen = strLen(marker);
+  let midLen = strLen(mid);
+  for (pos = 0) {
+    if (pos < n) {
+      let rel = findSubstr(strSlice(src, pos, n), marker);
+      if (rel < 0) ()
+      else {
+        let kStart = pos + rel + mLen;
+        let kRel = findSubstr(strSlice(src, kStart, n), mid);
+        if (kRel < 0) ()
+        else {
+          let key = strSlice(src, kStart, kStart + kRel);
+          let vStart = kStart + kRel + midLen;
+          let vEnd = for (j = vStart) {
+            if (j >= n) -1
+            else if (strByteAt(src, j) == 34 && strByteAt(src, j - 1) != 92) j
+            else continue(j + 1)
+          };
+          if (vEnd < 0) ()
+          else {
+            mapInsert(m, key, strSlice(src, vStart, vEnd));
+            continue(vEnd + 1)
+          }
+        }
+      }
+    }
+  };
+  m
+}
+
+def envCache(cacheDir: String): EnvMode =
+  OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)])
+
+def envCacheJobs(cacheDir: String, jobs: String): EnvMode =
+  OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", jobs)])
+
+def test_stdlib_sdri_lazy_pipe(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let nodeOpt = findTool("node");
+  withTempDir("stdlib_sdri_lazy_pipe", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let _ = mkdirAll(cacheDir);
+
+    // 1. `std.pipe` isolation
+    let pipeOnly = pathJoin(tmp, "pipe_only.sdr");
+    writeFileOrFail(pipeOnly, "def inc(x: Int): Int = x + 41\ndef main(): Void = printLn(if ((1 |> inc) == 42) \"pipe_ok_42\" else \"bad\")\n");
+    let _ = runOkStdout("pipe_only_chk", sidra, ["check", "--no-project", "--no-cache", pipeOnly], None, envCache(cacheDir));
+    let tracePipe = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", pipeOnly], None, OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_TRACE_PREBAKED_MODS", "1")]));
+    assertEqInt("pipe_only_trace_rc", 0, tracePipe.rc);
+    assertContains("pipe_only_manifest", tracePipe.output, "[loader-prebaked] mod=std.pipe");
+    assertNotContains("pipe_only_no_control", tracePipe.output, "mod=std.control");
+    assertNotContains("pipe_only_no_map", tracePipe.output, "mod=std.map");
+    assertNotContains("pipe_only_no_bytes", tracePipe.output, "mod=std.bytes");
+
+    let ctrlContrast = pathJoin(tmp, "control_contrast.sdr");
+    writeFileOrFail(ctrlContrast, "use std.control.{(|>)}\ndef main(): Void = printLn(if ((1 |> (x -> x + 41)) == 42) \"ctrl_ok\" else \"bad\")\n");
+    let traceCtrl = runCmd(sidra, ["check", "--no-project", "--no-cache", ctrlContrast], None, OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_TRACE_PREBAKED_MODS", "1")]));
+    assertEqInt("ctrl_contrast_rc", 0, traceCtrl.rc);
+    assertContains("control_contrast_manifest", traceCtrl.stderr, "[loader-prebaked] mod=std.control");
+
+    let pipeBin = exePath(tmp, "pipe_only");
+    let _ = runOkStdout("pipe_only_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, pipeOnly, "-o", pipeBin], None, envCache(cacheDir));
+    assertEqCmdSubst("pipe_only_run", "pipe_ok_42", runOkStdout("pipe_only_run_cmd", pipeBin, Nil, None, InheritEnv));
+
+    // 2. Backward compatibility: `std.control.{(|>)}` & `std.codec.{(|>)}` + Foldable + fusion
+    let compatSdr = pathJoin(tmp, "compat_fold_fusion.sdr");
+    writeFileOrFail(
+      compatSdr,
+      "use std.control.{(|>), Foldable, Mappable, Filterable, foldl, forEach, any, all, map, filter}\n"
+      + "use std.codec.{Value, VInt}\n"
+      + "data Box a { Box(a) }\n"
+      + "instance Foldable Box {\n"
+      + "    def foldl(fa, init, step) = match fa { Box(x) -> step(init, x) }\n"
+      + "}\n"
+      + "def main(): Void = {\n"
+      + "    let b = Box(10);\n"
+      + "    let acc = cell 0;\n"
+      + "    forEach(b, x -> acc <- @acc + x);\n"
+      + "    let ok = all(b, x -> x > 5) && any(b, x -> x == 10);\n"
+      + "    let fused = [1, 2, 3, 4] |> (xs -> map(xs, x -> x * 2)) |> (xs -> filter(xs, x -> x > 4)) |> (xs -> foldl(xs, 0, (a, x) -> a + x));\n"
+      + "    let tag = match VInt(@acc + fused) { VInt(n) -> n, _ -> 0 };\n"
+      + "    printLn(if (ok && tag == 24) \"compat_ok_24\" else \"bad\")\n"
+      + "}\n"
+    );
+    let _ = runOkStdout("compat_chk", sidra, ["check", "--no-project", "--no-cache", compatSdr], None, envCache(cacheDir));
+    let compatBin = exePath(tmp, "compat_fold_fusion");
+    let _ = runOkStdout("compat_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, compatSdr, "-o", compatBin], None, envCache(cacheDir));
+    assertEqCmdSubst("compat_fold_fusion", "compat_ok_24", runOkStdout("compat_run", compatBin, Nil, None, InheritEnv));
+
+    let compatJs = pathJoin(tmp, "compat_fold_fusion.mjs");
+    let _ = runOkStdout("compat_js_bld", sidra, ["build", "--no-project", "--no-cache", "--target", "js", compatSdr, "-o", compatJs], None, envCache(cacheDir));
+    match nodeOpt {
+      Some(nodeBin) -> assertEqCmdSubst("compat_fold_fusion_js", "compat_ok_24", runOkStdout("compat_js_run", nodeBin, [compatJs], None, InheritEnv)),
+      None -> (),
+    };
+    let compatWasm = pathJoin(tmp, "compat_fold_fusion.wasm");
+    let _ = runOkStdout("compat_wgc_bld", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", compatSdr, "-o", compatWasm], None, envCache(cacheDir));
+
+    // 2b. Explicit pipe imports from std.pipe / std.control / std.codec all fuse & eliminate `(|>)`
+    for srcMod in ["std.pipe", "std.control", "std.codec"] {
+      let sdr = pathJoin(tmp, "pipe_fuse_" + srcMod + ".sdr");
+      let ll = pathJoin(tmp, "pipe_fuse_" + srcMod + ".ll");
+      let bin = exePath(tmp, "pipe_fuse_" + srcMod);
+      writeFileOrFail(
+        sdr,
+        "use " + srcMod + ".{(|>)}\n"
+        + "pub def runPipe(xs: List Int): Int =\n"
+        + "    xs |> (s -> map(s, x -> x * 2)) |> (s -> foldl(s, 0, (a, x) -> a + x))\n"
+        + "def main(): Void = printLn(if (runPipe([1, 2, 3]) == 12) \"fuse_ok\" else \"bad\")\n"
+      );
+      let _ = runOkStdout("pipe_fuse_ir_" + srcMod, sidra, ["-O2", "--no-project", "--no-cache", "-e", sdr, "-o", ll], None, envCache(cacheDir));
+      let _ = runOkStdout("pipe_fuse_bld_" + srcMod, sidra, ["-O2", "--no-project", "--no-cache", "--runtime", rt, sdr, "-o", bin], None, envCache(cacheDir));
+      assertEqCmdSubst("pipe_fuse_" + srcMod, "fuse_ok", runOkStdout("pipe_fuse_run_" + srcMod, bin, Nil, None, InheritEnv));
+      assertNotContains("pipe_fuse_no_bar_gt_" + srcMod, readFileOrFail(ll), "bar_gt")
+    };
+
+    // 3. `sidra doc std.pipe`
+    let docPipe = runOkStdout("doc_std_pipe", sidra, ["doc", "std.pipe"], None, envCache(cacheDir));
+    assertContains("doc_std_pipe_op", docPipe, "(|>)");
+
+    // 4. Prebaked `std.generic` deriving + order independence & JOBS=1 vs 4
+    let deriveA = pathJoin(tmp, "derive_a.sdr");
+    let deriveB = pathJoin(tmp, "derive_b.sdr");
+    writeFileOrFail(
+      deriveA,
+      "data Pair { Pair { x: Int, s: String } } : Eq, Ord\n"
+      + "data LocalOnly { LocalOnly(Int) }\n"
+      + "instance !Send LocalOnly {}\n"
+      + "def makePair(n: Int): Pair = Pair { x: n, s: \"ok\" }\n"
+      + "def main(): Void = {\n"
+      + "    let p1 = makePair(7);\n"
+      + "    let p2 = Pair { x: 7, s: \"ok\" };\n"
+      + "    let _ = LocalOnly(1);\n"
+      + "    printLn(if (p1 == p2 && p1 <= p2) \"derive_ok\" else \"bad\")\n"
+      + "}\n"
+    );
+    writeFileOrFail(
+      deriveB,
+      "def main(): Void = {\n"
+      + "    let p1 = makePair(7);\n"
+      + "    let p2 = Pair { x: 7, s: \"ok\" };\n"
+      + "    let _ = LocalOnly(1);\n"
+      + "    printLn(if (p1 == p2 && p1 <= p2) \"derive_ok\" else \"bad\")\n"
+      + "}\n"
+      + "def makePair(n: Int): Pair = Pair { x: n, s: \"ok\" }\n"
+      + "instance !Send LocalOnly {}\n"
+      + "data LocalOnly { LocalOnly(Int) }\n"
+      + "data Pair { Pair { x: Int, s: String } } : Eq, Ord\n"
+    );
+    let traceDerive = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", deriveA], None, OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_TRACE_LOADER_REWRITE_COUNT", "1")]));
+    assertEqInt("derive_trace_rc", 0, traceDerive.rc);
+    assertNotContains("prebaked_std_generic", traceDerive.output, "mod=std.generic");
+    let derJ1 = pathJoin(tmp, "derive_j1.ll");
+    let derJ4 = pathJoin(tmp, "derive_j4.ll");
+    let _ = runOkStdout("derive_j1", sidra, ["build", "--no-project", "--no-cache", "-e", deriveA, "-o", derJ1], None, envCacheJobs(cacheDir, "1"));
+    let _ = runOkStdout("derive_j4", sidra, ["build", "--no-project", "--no-cache", "-e", deriveA, "-o", derJ4], None, envCacheJobs(cacheDir, "4"));
+    assertEqExact("derive_j1_vs_j4", readFileOrFail(derJ1), readFileOrFail(derJ4));
+    let derBin = exePath(tmp, "derive_b");
+    let _ = runOkStdout("derive_b_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, deriveB, "-o", derBin], None, envCache(cacheDir));
+    assertEqCmdSubst("derive_order_indep", "derive_ok", runOkStdout("derive_b_run", derBin, Nil, None, InheritEnv));
+
+    // 5. Contract read-only stdlib trust under prebaked & `.sdri` cache
+    let proj = pathJoin(tmp, "proj");
+    let roCache = pathJoin(tmp, "ro_cache");
+    let _ = mkdirAll(pathJoin(proj, "src"));
+    let _ = mkdirAll(roCache);
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "name = \"ro_purity_proj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(proj, "src/helper.sdr"),
+      "use std.vec.{Vec, vecLen, vecAt}\n"
+      + "use std.map.{Map, mapContains}\n"
+      + "pub verified def checkVec(v: Vec Int): Bool\n"
+      + "    requires vecLen(v) > 0\n"
+      + "    ensures _ -> vecAt(v, 0) == vecAt(v, 0)\n"
+      + "= true\n"
+      + "pub verified def checkMap(m: Map Int Int, k: Int): Bool\n"
+      + "    ensures _ -> mapContains(m, k) == mapContains(m, k)\n"
+      + "= true\n"
+    );
+    let roMain = "use helper.{checkVec, checkMap}\n"
+      + "use std.vec.{vecNew, vecPush}\n"
+      + "use std.map.mapNew\n"
+      + "def main(): Void = {\n"
+      + "    let v = vecNew();\n"
+      + "    vecPush(v, 1);\n"
+      + "    let m: std.map.Map Int Int = mapNew();\n"
+      + "    let _ = checkVec(v);\n"
+      + "    let _ = checkMap(m, 1);\n"
+      + "    printLn(\"ro_purity_ok\")\n"
+      + "}\n";
+    writeFileOrFail(pathJoin(proj, "src/main.sdr"), roMain);
+    let _ = runOkStdout("ro_nocache", sidra, ["check", "--no-cache"], Some(proj), envCache(roCache));
+    let _ = runOkStdout("ro_warm", sidra, ["check"], Some(proj), envCache(roCache));
+    writeFileOrFail(pathJoin(proj, "src/main.sdr"), roMain + "\n// touch main\n");
+    let roHit = runCmd(sidra, ["check"], Some(proj), OverrideEnv([("SIDRA_CACHE_DIR", roCache), ("SIDRA_CACHE_STATS", "1")]));
+    assertEqInt("ro_hit_rc", 0, roHit.rc);
+    assertContains("sdri_cache_ro_purity", roHit.stderr, "check=sdri_hit");
+
+    // 6. User-defined `(|>)` shadowing
+    let shadowSdr = pathJoin(tmp, "shadow_pipe.sdr");
+    writeFileOrFail(shadowSdr, "def (|>)(a: Int, b: Int): Int = a * 10 + b\ndef main(): Void = printLn(if ((4 |> 2) == 42) \"shadow_ok_42\" else \"bad\")\n");
+    let shadowBin = exePath(tmp, "shadow_pipe");
+    let _ = runOkStdout("shadow_pipe_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, shadowSdr, "-o", shadowBin], None, envCache(cacheDir));
+    assertEqCmdSubst("shadow_pipe", "shadow_ok_42", runOkStdout("shadow_pipe_run", shadowBin, Nil, None, InheritEnv));
+
+    // 7. Hydrating derived `Eq` instance from prebaked builtin stdlib (`sys.proc.Stdio`)
+    let derivEq = pathJoin(tmp, "stdlib_derived_eq.sdr");
+    writeFileOrFail(derivEq, "use sys.proc.{Stdio, Inherit, Piped}\ndef main(): Void = printLn(if (Inherit == Inherit && Inherit != Piped) \"stdlib_derived_ok\" else \"bad\")\n");
+    let derivEqBin = exePath(tmp, "stdlib_derived_eq");
+    let _ = runOkStdout("stdlib_derived_eq_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, derivEq, "-o", derivEqBin], None, envCache(cacheDir));
+    assertEqCmdSubst("stdlib_derived_eq", "stdlib_derived_ok", runOkStdout("stdlib_derived_eq_run", derivEqBin, Nil, None, InheritEnv));
+
+    // 8. Hydrating operator-dispatched SIMD/Mask instances (`BitNot ~` on `std.simd.Mask`)
+    let simdSdr = pathJoin(tmp, "stdlib_simd_ops.sdr");
+    writeFileOrFail(
+      simdSdr,
+      "use std.simd.{simdLoadStr, matchByteSet32, byteSetEmpty, byteSetAdd, maskRaw, reduceBitOr}\n"
+      + "def main(): Void = {\n"
+      + "    let s = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\";\n"
+      + "    let v = simdLoadStr(s, 0);\n"
+      + "    let bs = byteSetAdd(byteSetEmpty(), 97);\n"
+      + "    let m = matchByteSet32(bs, v);\n"
+      + "    let inv = ~m;\n"
+      + "    let r = reduceBitOr(maskRaw(inv));\n"
+      + "    printLn(if (r == 0) \"simd_ops_ok\" else \"bad\")\n"
+      + "}\n"
+    );
+    let simdBin = exePath(tmp, "stdlib_simd_ops");
+    let _ = runOkStdout("stdlib_simd_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, simdSdr, "-o", simdBin], None, envCache(cacheDir));
+    assertEqCmdSubst("stdlib_simd_ops", "simd_ops_ok", runOkStdout("stdlib_simd_run", simdBin, Nil, None, InheritEnv));
+
+    // 9. Cached `-O2` followed by cached `--dev` CGU build with prebaked `std.bytes`
+    let cachedDev = pathJoin(tmp, "cached_dev_bytes.sdr");
+    writeFileOrFail(cachedDev, "use std.bytes.{bytesFromString, bytesLen}\ndef main(): Void = printLn(if (bytesLen(bytesFromString(\"hello\")) == 5) \"cached_dev_ok\" else \"bad\")\n");
+    let o2Bin = exePath(tmp, "cached_dev_o2");
+    let devBin = exePath(tmp, "cached_dev_dev");
+    let _ = runOkStdout("cached_dev_o2_bld", sidra, ["-O2", "--no-project", "--runtime", rt, cachedDev, "-o", o2Bin], None, envCache(cacheDir));
+    let _ = runOkStdout("cached_dev_dev_bld", sidra, ["--dev", "--no-project", "--runtime", rt, cachedDev, "-o", devBin], None, envCache(cacheDir));
+    assertEqCmdSubst("cached_dev_o2", "cached_dev_ok", runOkStdout("cached_dev_o2_run", o2Bin, Nil, None, InheritEnv));
+    assertEqCmdSubst("cached_dev_dev", "cached_dev_ok", runOkStdout("cached_dev_dev_run", devBin, Nil, None, InheritEnv));
+
+    // 10. `for` loop protocol over prebaked `List` / `Range` / `String`
+    let forCur = pathJoin(tmp, "for_fundep_cursor.sdr");
+    writeFileOrFail(
+      forCur,
+      "def main(): Void = {\n"
+      + "    let s = cell 0;\n"
+      + "    for x in [10, 20, 12] { s <- @s + x };\n"
+      + "    for i in range(0, 3) { s <- @s + i };\n"
+      + "    let n = cell 0;\n"
+      + "    for _ in \"ab\" { n <- @n + 1 };\n"
+      + "    printLn(if (@s == 45 && @n == 2) \"for_cursor_ok\" else \"bad\")\n"
+      + "}\n"
+    );
+    let forCurBin = exePath(tmp, "for_fundep_cursor");
+    let _ = runOkStdout("for_cur_bld", sidra, ["-O2", "--no-project", "--runtime", rt, forCur, "-o", forCurBin], None, envCache(cacheDir));
+    assertEqCmdSubst("for_fundep_cursor", "for_cursor_ok", runOkStdout("for_cur_run", forCurBin, Nil, None, InheritEnv));
+
+    // 11. Minimal & mixed f-string interpolation (`ExInterpStr`)
+    let interpMin = pathJoin(tmp, "interp_min.sdr");
+    writeFileOrFail(interpMin, "def main(): Void = printLn(f\"{42}\")\n");
+    let _ = runOkStdout("interp_min_chk", sidra, ["check", "--no-project", "--no-cache", interpMin], None, envCache(cacheDir));
+    let interpMinBin = exePath(tmp, "interp_min");
+    let _ = runOkStdout("interp_min_bld", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, interpMin, "-o", interpMinBin], None, envCache(cacheDir));
+    assertEqCmdSubst("interp_min_native", "42", runOkStdout("interp_min_run", interpMinBin, Nil, None, InheritEnv));
+    assertEqCmdSubst("interp_min_eval", "\"42\"", runOkStdout("interp_min_eval", sidra, ["eval", "--no-project", "f\"{42}\""], None, envCache(cacheDir)));
+    let interpMinJs = pathJoin(tmp, "interp_min.mjs");
+    let _ = runOkStdout("interp_min_js_bld", sidra, ["build", "--no-project", "--no-cache", "--target", "js", interpMin, "-o", interpMinJs], None, envCache(cacheDir));
+    match nodeOpt {
+      Some(nodeBin) -> assertEqCmdSubst("interp_min_js", "42", runOkStdout("interp_min_js_run", nodeBin, [interpMinJs], None, InheritEnv)),
+      None -> (),
+    };
+    let _ = runOkStdout("interp_min_wgc_bld", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", interpMin, "-o", pathJoin(tmp, "interp_min.wasm")], None, envCache(cacheDir));
+
+    let interpMix = pathJoin(tmp, "interp_mixed.sdr");
+    writeFileOrFail(
+      interpMix,
+      "def main(): Void = {\n"
+      + "    let s = \"hi\";\n"
+      + "    let pure = f\"lit\";\n"
+      + "    let fast = f\"{s}\";\n"
+      + "    let mixed = f\"{42:04x} {3.25:.2} {42:05} {42:>5} {true} {[1, 2]:?}\";\n"
+      + "    printLn(pure + \"|\" + fast + \"|\" + mixed)\n"
+      + "}\n"
+    );
+    let interpMixBin = exePath(tmp, "interp_mixed");
+    let _ = runOkStdout("interp_mix_bld", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, interpMix, "-o", interpMixBin], None, envCache(cacheDir));
+    assertEqCmdSubst("interp_mixed", "lit|hi|002a 3.25 00042    42 true [1, 2]", runOkStdout("interp_mix_run", interpMixBin, Nil, None, InheritEnv));
+
+    // 12. Concept alias / re-export / shadowed concept default method hydration
+    let aliasLen = pathJoin(tmp, "alias_len.sdr");
+    writeFileOrFail(aliasLen, "use std.control.{Len as Size, isEmpty}\ndata Box { Box(Int) }\ninstance Size Box { def len(b) = match b { Box(n) -> n } }\ndef main(): Void = printLn(if (isEmpty(Box(0)) && !isEmpty(Box(3))) \"alias_len_ok\" else \"bad\")\n");
+    let _ = runOkStdout("alias_len_chk", sidra, ["check", "--no-project", "--no-cache", aliasLen], None, envCache(cacheDir));
+    let aliasLenBin = exePath(tmp, "alias_len");
+    let _ = runOkStdout("alias_len_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, aliasLen, "-o", aliasLenBin], None, envCache(cacheDir));
+    assertEqCmdSubst("alias_len", "alias_len_ok", runOkStdout("alias_len_run", aliasLenBin, Nil, None, InheritEnv));
+
+    let aliasFold = pathJoin(tmp, "alias_foldable.sdr");
+    writeFileOrFail(
+      aliasFold,
+      "use std.control.{Foldable as F, forEach, any, all, findMap, contains}\n"
+      + "data One a { One(a) }\n"
+      + "instance F One {\n"
+      + "    def foldl(fa, init, step) = match fa { One(x) -> step(init, x) }\n"
+      + "}\n"
+      + "def main(): Void = {\n"
+      + "    let c = cell 0;\n"
+      + "    forEach(One(7), x -> c <- @c + x);\n"
+      + "    let ok = all(One(7), x -> x == 7) && any(One(7), x -> x > 5) && contains(One(7), 7);\n"
+      + "    let fm = match findMap(One(7), x -> if (x == 7) Some(10) else None) { Some(v) -> v, None -> 0 };\n"
+      + "    printLn(if (ok && @c == 7 && fm == 10) \"alias_fold_ok\" else \"bad\")\n"
+      + "}\n"
+    );
+    let _ = runOkStdout("alias_fold_chk", sidra, ["check", "--no-project", "--no-cache", aliasFold], None, envCache(cacheDir));
+    let aliasFoldBin = exePath(tmp, "alias_foldable");
+    let _ = runOkStdout("alias_fold_bld", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, aliasFold, "-o", aliasFoldBin], None, envCache(cacheDir));
+    assertEqCmdSubst("alias_foldable", "alias_fold_ok", runOkStdout("alias_fold_run", aliasFoldBin, Nil, None, InheritEnv));
+
+    // 13. LSP hover on first didOpen preserves `///` doc comments & `ensures` contracts for builtin stdlib
+    let lspFile = pathJoin(tmp, "lsp_hover.sdr");
+    let lspText = "use std.bytes.bytesIndexValid\n"
+      + "use std.simd.I64\n"
+      + "use std.eff.State\n"
+      + "use std.buf.StringBuf\n"
+      + "def foo(x: I64, b: StringBuf): I64 / State Int = x\n"
+      + "def main(): Void = printLn(if (bytesIndexValid(1, 0)) \"ok\" else \"bad\")\n";
+    writeFileOrFail(lspFile, lspText);
+    let uri = fileUriOf(lspFile);
+    let payloads = [
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":null,\"capabilities\":{}}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscapeStr(uri) + "\",\"languageId\":\"sidra\",\"version\":1,\"text\":\"" + jsonEscapeStr(lspText) + "\"}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscapeStr(uri) + "\"},\"position\":{\"line\":5,\"character\":34}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscapeStr(uri) + "\"},\"position\":{\"line\":1,\"character\":14}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscapeStr(uri) + "\"},\"position\":{\"line\":2,\"character\":13}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"" + jsonEscapeStr(uri) + "\"},\"position\":{\"line\":3,\"character\":15}}}",
+      "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\",\"params\":null}",
+      "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":null}",
+    ];
+    let frames = lspRunBatch(sidra, None, payloads);
+    let hoverChecks = [
+      (2, ["ensures r -> r <==>", "single-byte index bounds"], "std.bytes.bytesIndexValid"),
+      (3, ["Signed 64-bit integer lane alias"], "std.simd.I64"),
+      (4, ["Mutable state effect holding a single value"], "std.eff.State"),
+      (5, ["StringBuf", "std.bytes.Bytes"], "std.buf.StringBuf"),
+    ];
+    for (reqId, needles, label) in hoverChecks {
+      let body = match lspFindResponseById(frames, reqId) {
+        Some(s) -> s,
+        None -> failTest("missing LSP hover response for " + label),
+      };
+      let doc = match parseJson(body) {
+        Ok(v) -> v,
+        Err(e) -> failTest("invalid JSON for " + label + ": " + e),
+      };
+      let val = match jsonObjGet(doc, "result") {
+        Some(res) -> match jsonObjGet(res, "contents") {
+          Some(contents) -> match jsonObjGet(contents, "value") {
+            Some(vs) -> match jsonAsStr(vs) {
+              Some(s) -> s,
+              None -> failTest("hover contents.value not string for " + label),
+            },
+            None -> match jsonAsStr(contents) {
+              Some(s) -> s,
+              None -> failTest("missing hover contents.value for " + label),
+            },
+          },
+          None -> failTest("missing hover contents for " + label),
+        },
+        None -> failTest("missing hover result for " + label + ": " + body),
+      };
+      for nd in needles {
+        assertContains("lsp_hover_" + label, val, nd)
+      }
+    };
+
+    // 14. Serial vs parallel Pass 6 parity for self-recursive `local Ptr` + negative region check
+    let localPtrRec = pathJoin(tmp, "local_ptr_rec.sdr");
+    writeFileOrFail(localPtrRec, "use std.str.intToStr\nextern \"get\" def ptr(n: Int): Ptr\ndef probe(p: local Ptr, n: Int): Int =\n    if (n <= 0) 0 else probe(ptr(n), n - 1)\ndef main(): Void = printLn(intToStr(1))\n");
+    let _ = runOkStdout("lptr_rec_j1", sidra, ["check", "--no-project", "--no-cache", localPtrRec], None, envCacheJobs(cacheDir, "1"));
+    let _ = runOkStdout("lptr_rec_j4", sidra, ["check", "--no-project", "--no-cache", localPtrRec], None, envCacheJobs(cacheDir, "4"));
+
+    let localPtrBad = pathJoin(tmp, "local_ptr_global_mismatch.sdr");
+    writeFileOrFail(localPtrBad, "extern \"get\" def ptr(n: Int): Ptr\ndef takeGlobal(p: Ptr, n: Int): Int =\n    if (n <= 0) 0 else takeGlobal(p, n - 1)\ndef badScope(p: local Ptr): Int = takeGlobal(p, 1)\ndef main(): Void = ()\n");
+    let badRes = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", localPtrBad], None, envCacheJobs(cacheDir, "1"));
+    assertTrue("local_ptr_global_mismatch", badRes.rc != 0, "expected local Ptr passed to global param to be rejected");
+
+    // 14b. Forward global-first + local-second argument order & 47/48 threshold parity
+    let fwdBeforeBase = "use std.str.intToStr\ndef start(p: Ptr): Int = go(p, 3)\ndef go(q: local Ptr, n: Int): Int = if (n == 0) 7 else go(q, n - 1)\ndef main(): Void = printLn(intToStr(1))\n";
+    let fwdAfter = pathJoin(tmp, "fwd_after.sdr");
+    writeFileOrFail(fwdAfter, "use std.str.intToStr\ndef go(q: local Ptr, n: Int): Int = if (n == 0) 7 else go(q, n - 1)\ndef start(p: Ptr): Int = go(p, 3)\ndef main(): Void = printLn(intToStr(1))\n");
+    for npad in [0, 45, 46] {
+      let buf = bytesNew();
+      pushS(buf, fwdBeforeBase);
+      for (i = 0) {
+        if (i < npad) {
+          pushS(buf, "def aux" + intToStr(i) + "(x: Int): Int = x + 1\n");
+          continue(i + 1)
+        }
+      };
+      let ns = intToStr(npad);
+      let pf = pathJoin(tmp, "fwd_before_pad" + ns + ".sdr");
+      writeFileOrFail(pf, bytesToString(buf));
+      let _ = runOkStdout("fwd_chk_j1_" + ns, sidra, ["check", "--no-project", "--no-cache", pf], None, envCacheJobs(cacheDir, "1"));
+      let _ = runOkStdout("fwd_chk_j4_" + ns, sidra, ["check", "--no-project", "--no-cache", pf], None, envCacheJobs(cacheDir, "4"));
+      let ll1 = pathJoin(tmp, "fwd_p" + ns + "_j1.ll");
+      let ll4 = pathJoin(tmp, "fwd_p" + ns + "_j4.ll");
+      let _ = runOkStdout("fwd_ir_j1_" + ns, sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", pf, "-o", ll1], None, envCacheJobs(cacheDir, "1"));
+      let _ = runOkStdout("fwd_ir_j4_" + ns, sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", pf, "-o", ll4], None, envCacheJobs(cacheDir, "4"));
+      assertEqExact("fwd_pad_" + ns + "_j1_vs_j4", readFileOrFail(ll1), readFileOrFail(ll4))
+    };
+    let _ = runOkStdout("fwd_after_j1", sidra, ["check", "--no-project", "--no-cache", fwdAfter], None, envCacheJobs(cacheDir, "1"));
+    let _ = runOkStdout("fwd_after_j4", sidra, ["check", "--no-project", "--no-cache", fwdAfter], None, envCacheJobs(cacheDir, "4"));
+
+    let pairOks = [
+      ("pair_pq", "use std.str.intToStr\ndef pair(p: Ptr, q: local Ptr): Int = read(p) + read(q)\ndef read(p: local Ptr): Int = 7\ndef main(): Void = printLn(intToStr(1))\n"),
+      ("pair_qp", "use std.str.intToStr\ndef pair(p: Ptr, q: local Ptr): Int = read(q) + read(p)\ndef read(p: local Ptr): Int = 7\ndef main(): Void = printLn(intToStr(1))\n"),
+      ("pair_rec_pq", "data Rec { x: Int }\ndef pair(r1: Rec, r2: local Rec): Int = getX(r1) + getX(r2)\ndef getX(r: local Rec): Int = r.x\ndef main(): Void = ()\n"),
+      ("pair_rec_qp", "data Rec { x: Int }\ndef pair(r1: Rec, r2: local Rec): Int = getX(r2) + getX(r1)\ndef getX(r: local Rec): Int = r.x\ndef main(): Void = ()\n"),
+      ("pair_mixed_ok", "def pair(p: Ptr, q: local Ptr): Int = mixed(p, p) + mixed(p, q)\ndef mixed(a: Ptr, b: local Ptr): Int = 7\ndef main(): Void = ()\n"),
+    ];
+    for (nm, src) in pairOks {
+      let f = pathJoin(tmp, nm + ".sdr");
+      writeFileOrFail(f, src);
+      for j in ["1", "4"] {
+        let _ = runOkStdout(nm + "_j" + j, sidra, ["check", "--no-project", "--no-cache", f], None, envCacheJobs(cacheDir, j))
+      }
+    };
+
+    let pairBads = [
+      ("pair_global_bad_pq", "use std.str.intToStr\ndef pair(p: Ptr, q: local Ptr): Int = takeGlobal(p) + takeGlobal(q)\ndef takeGlobal(p: Ptr): Int = 7\ndef main(): Void = printLn(intToStr(1))\n"),
+      ("pair_global_bad_qp", "use std.str.intToStr\ndef pair(p: Ptr, q: local Ptr): Int = takeGlobal(q) + takeGlobal(p)\ndef takeGlobal(p: Ptr): Int = 7\ndef main(): Void = printLn(intToStr(1))\n"),
+      ("pair_mixed_bad", "def pair(p: Ptr, q: local Ptr): Int = mixed(q, p)\ndef mixed(a: Ptr, b: local Ptr): Int = 7\ndef main(): Void = ()\n"),
+      ("pair_closure_bad", "use sys.ffi.{withStack, readI64Le}\ndef main(): Void = { let _ = withStack(8, p -> weird(p, () -> readI64Le(p, 0))); () }\ndef weird(p: local Ptr, f: () -> Int): Void = { let c = cell f; () }\n"),
+    ];
+    for (nm, src) in pairBads {
+      let f = pathJoin(tmp, nm + ".sdr");
+      writeFileOrFail(f, src);
+      for j in ["1", "4"] {
+        let r = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", f], None, envCacheJobs(cacheDir, j));
+        assertTrue(nm + "_j" + j, r.rc != 0, "expected local Ptr passed to global param to be rejected")
+      }
+    };
+
+    // 15. Clean recheck fresh-slot counter isolation
+    let recheck = pathJoin(tmp, "recheck_slot_isolation.sdr");
+    writeFileOrFail(
+      recheck,
+      "data Opt a { OSome(a), ONone }\n"
+      + "concept Conv a b { def conv(x: a): b }\n"
+      + "instance Conv Int String { def conv(x: Int): String = \"s\" }\n"
+      + "instance Conv Int Bool { def conv(x: Int): Bool = true }\n"
+      + "extern \"__repl_var_tv0\" def mkTv0(): Opt w_0\n"
+      + "def tv0 = mkTv0()\n"
+      + "extern \"__repl_var_c\" def fetchC(p0: Opt w_0): Cell (Opt w_0)\n"
+      + "def c = fetchC(tv0)\n"
+      + "extern \"__repl_var_ticks\" def fetchTicks(): Cell Int\n"
+      + "def ticks: Cell Int = fetchTicks()\n"
+      + "def evalRec() = {\n"
+      + "    let rec = (n: Int) -> if (n == 0) { ticks <- 1; c <- OSome(OSome(conv(1))); () } else rec(n - 1);\n"
+      + "    rec\n"
+      + "}\n"
+      + "def main(): Void = ()\n"
+    );
+    let _ = runOkStdout("recheck_j1", sidra, ["check", "--no-project", "--no-cache", recheck], None, envCacheJobs(cacheDir, "1"));
+    let _ = runOkStdout("recheck_j4", sidra, ["check", "--no-project", "--no-cache", recheck], None, envCacheJobs(cacheDir, "4"));
+
+    // 16. Builtin stdlib baking JOBS=1 vs JOBS=4 effect-polymorphism parity
+    let bake1 = pathJoin(tmp, "bake_j1.sdr");
+    let bake4 = pathJoin(tmp, "bake_j4.sdr");
+    let rB1 = runCmdMerged(sidra, ["--emit-builtin-stdlib-sdri", bake1], None, envCacheJobs(cacheDir, "1"));
+    let rB4 = runCmdMerged(sidra, ["--emit-builtin-stdlib-sdri", bake4], None, envCacheJobs(cacheDir, "4"));
+    assertEqInt("bake_j1_rc", 0, rB1.rc);
+    assertEqInt("bake_j4_rc", 0, rB4.rc);
+    let m1 = parseBakedEntries(readFileOrFail(bake1));
+    let m4 = parseBakedEntries(readFileOrFail(bake4));
+    let keys1 = mapKeys(m1);
+    let keys4 = mapKeys(m4);
+    for k in keys1 {
+      assertTrue("bake_key_in_4_" + k, mapContains(m4, k), "key missing in JOBS=4 bake: " + k)
+    };
+    for k in keys4 {
+      assertTrue("bake_key_in_1_" + k, mapContains(m1, k), "key missing in JOBS=1 bake: " + k)
+    };
+    for mod in ["sys.fs", "sys.poll", "sys.ffi"] {
+      assertTrue("bake_has_" + mod, mapContains(m1, mod), "missing baked module " + mod);
+      let v1 = match mapGet(m1, mod) { Some(v) -> v, None -> "" };
+      let v4 = match mapGet(m4, mod) { Some(v) -> v, None -> "" };
+      assertEqExact("bake_eq_" + mod, v1, v4)
+    };
+    for k in keys1 {
+      if (k != "std.codec") {
+        let v1 = match mapGet(m1, k) { Some(v) -> v, None -> "" };
+        let v4 = match mapGet(m4, k) { Some(v) -> v, None -> "" };
+        assertEqExact("bake_parity_" + k, v1, v4)
+      }
+    };
+
+    let sysEff = pathJoin(tmp, "sys_eff_poly.sdr");
+    writeFileOrFail(
+      sysEff,
+      "use sys.ffi.{withStack, withBytes, withForeign}\n"
+      + "use sys.fs.{mmapWithPtr, withMmap}\n"
+      + "effect Clock { def tick(): Int }\n"
+      + "def runClock(): Int / Clock = withStack(8, p -> Clock.tick())\n"
+      + "def runBytes(): Int / Clock = withBytes(8, p -> Clock.tick())\n"
+      + "def runForeign(fp: ForeignPtr): Int / Clock = withForeign(fp, p -> Clock.tick())\n"
+      + "def runMmapPtr(m: local sys.fs.Mmap): Int / Clock = mmapWithPtr(m, (p, n) -> Clock.tick())\n"
+      + "def runWithMmap(path: String): Result Int String / Clock = withMmap(path, m -> Clock.tick())\n"
+      + "def main(): Void = {\n"
+      + "    let n = match runClock() { v -> v, effect Clock.tick() -> resume(42) };\n"
+      + "    let b = match runBytes() { v -> v, effect Clock.tick() -> resume(7) };\n"
+      + "    printLn(if (n == 42 && b == 7) \"ok\" else \"bad\")\n"
+      + "}\n"
+    );
+    for j in ["1", "4"] {
+      let _ = runOkStdout("sys_eff_chk_j" + j, sidra, ["check", "--no-project", "--no-cache", sysEff], None, envCacheJobs(cacheDir, j))
+    };
+    let sysEffBin = exePath(tmp, "sys_eff_poly_bin");
+    let _ = runOkStdout("sys_eff_bld", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, sysEff, "-o", sysEffBin], None, envCacheJobs(cacheDir, "4"));
+    assertEqCmdSubst("sys_eff_poly", "ok", runOkStdout("sys_eff_run", sysEffBin, Nil, None, InheritEnv));
+
+    // 17. Prebaked builtin `ItExtern` preserves `extIsStdlib == true` on WasmGC
+    let wgcExit = pathJoin(tmp, "wgc_builtin_exit.sdr");
+    let wgcExitWasm = pathJoin(tmp, "wgc_builtin_exit.wasm");
+    let wgcExitMjs = pathJoin(tmp, "wgc_builtin_exit.mjs");
+    writeFileOrFail(wgcExit, "use sys.proc.exit\ndef main(): Void = {\n    let c = cell false;\n    if (@c) exit(0) else ()\n}\n");
+    let wgcExitTrace = runCmd(sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", wgcExit, "-o", wgcExitWasm], None, OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_TRACE_PREBAKED_MODS", "1")]));
+    assertEqInt("wgc_builtin_exit_rc", 0, wgcExitTrace.rc);
+    assertContains("wgc_builtin_exit_trace", wgcExitTrace.stderr, "[loader-prebaked] mod=sys.proc");
+    let exitGlue = readFileOrFail(wgcExitMjs);
+    assertContains("wgc_builtin_exit_glue_has_exit", exitGlue, "exit(c)");
+    assertNotContains("wgc_builtin_exit_glue_no_env", exitGlue, "env:");
+    match nodeOpt {
+      Some(nodeBin) -> {
+        let _ = runOkStdout("wgc_builtin_exit_node", nodeBin, [wgcExitMjs], None, InheritEnv)
+      },
+      None -> (),
+    };
+
+    let wgcRc = pathJoin(tmp, "wgc_builtin_rc_trim.sdr");
+    writeFileOrFail(wgcRc, "use sys.rc.trim\ndef main(): Void = trim()\n");
+    let wgcRcRes = runCmdMerged(sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", wgcRc, "-o", pathJoin(tmp, "wgc_builtin_rc_trim.wasm")], None, OverrideEnv([("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_TRACE_PREBAKED_MODS", "1")]));
+    let rcTraceMarker = "[loader-prebaked] mod=sys.rc";
+    let rcDiagMarker = "WasmGC target does not support extern 'rc_trim' (declared as 'sys.rc.c_rc_trim')";
+    let rcTracePos = findSubstr(wgcRcRes.output, rcTraceMarker);
+    let rcDiagPos = findSubstr(wgcRcRes.output, rcDiagMarker);
+    assertTrue("wgc_builtin_rc_order", rcTracePos >= 0 && rcDiagPos > rcTracePos, f"expected '{rcTraceMarker}' before '{rcDiagMarker}', got:\n{wgcRcRes.output}");
+
+    let wgcBad1 = pathJoin(tmp, "wgc_user_bad_extern_rc.sdr");
+    writeFileOrFail(wgcBad1, "extern \"rc_mark_immortal\" def myMark(x: Option Int): Void\ndef main(): Void = myMark(None)\n");
+    let bad1Res = runCmdMerged(sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", wgcBad1, "-o", pathJoin(tmp, "wgc_user_bad_extern_rc.wasm")], None, envCache(cacheDir));
+    assertTrue("wgc_user_bad_extern_rc_fail", bad1Res.rc != 0, "expected user extern rejection");
+    assertContains("wgc_user_bad_extern_rc_msg", bad1Res.output, "unsupported parameter type in WasmGC host extern");
+
+    let wgcBad2 = pathJoin(tmp, "wgc_user_bad_extern_custom.sdr");
+    writeFileOrFail(wgcBad2, "extern \"my_bad_host\" def myBad(x: Option Int): Void\ndef main(): Void = myBad(None)\n");
+    let bad2Res = runCmdMerged(sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", wgcBad2, "-o", pathJoin(tmp, "wgc_user_bad_extern_custom.wasm")], None, envCache(cacheDir));
+    assertTrue("wgc_user_bad_extern_custom_fail", bad2Res.rc != 0, "expected custom user extern rejection");
+    assertContains("wgc_user_bad_extern_custom_msg", bad2Res.output, "unsupported parameter type in WasmGC host extern");
+
+    let wgcUserExit = pathJoin(tmp, "wgc_user_exit.sdr");
+    let wgcUserExitMjs = pathJoin(tmp, "wgc_user_exit.mjs");
+    writeFileOrFail(wgcUserExit, "extern \"exit\" def userExit(code: Int32): Void\ndef main(): Void = {\n    let c = cell false;\n    if (@c) userExit(0) else ()\n}\n");
+    let _ = runOkStdout("wgc_user_exit_bld", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", wgcUserExit, "-o", pathJoin(tmp, "wgc_user_exit.wasm")], None, envCache(cacheDir));
+    let userExitGlue = readFileOrFail(wgcUserExitMjs);
+    assertContains("wgc_user_exit_has_env", userExitGlue, "env:");
+    assertNotContains("wgc_user_exit_no_exit_c", userExitGlue, "exit(c)")
+  })
+}

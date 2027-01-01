@@ -1,0 +1,381 @@
+// Migrated from tests/wave2b_ground_tls_slim.sh (Wave 5E).
+// Wave 2B regression test:
+// 1. TySubst closed-type ground-bit caching preserves speculative trial rollback semantics
+//    and yields byte-identical IR across SIDRA_JOBS=1 and SIDRA_JOBS=4.
+// 2. Outlined pointer drops inside functions that already loaded %__rc_tls reuse %__rc_tls
+//    via *_tls / *_t{2,3,4} helpers, debug (-g) emits zero caller-TLS drops and no %__rc_tls,
+//    and cold visit_desc / init_descs definitions carry `cold minsize`.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.str.{strContains, strStartsWith, strSplitChar}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, withTempDir, writeFileOrFail, readFileOrFail,
+  runOkStdout, linkLlvmIr, fnHeaderLine, extractIrCallTarget, isIrCallOrInvokeRhs,
+  stripIrAssignLhs, assertEqExact, assertEqCmdSubst, assertNotContains, assertTrue,
+}
+
+def isHws(b: Int): Bool = b == 32 || b == 9
+
+def isWordChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def isAllWordChars(s: String): Bool = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i >= n) true
+    else if (isWordChar(strByteAt(s, i))) continue(i + 1)
+    else false
+  }
+}
+
+def isColdDescSymbol(sym: String): Bool =
+  if (sym == "__sdr_rc_init_descs") true
+  else if (strStartsWith(sym, "__sdr_rc_visit_desc")) {
+    isAllWordChars(strSlice(sym, 19, strLen(sym)))
+  } else false
+
+def hasColdMinsize(hdr: String): Bool = {
+  let n = strLen(hdr);
+  for (i = 0) {
+    if (i + 12 > n) false
+    else if (strSlice(hdr, i, i + 4) == "cold") {
+      let prevOk = i == 0 || isHws(strByteAt(hdr, i - 1));
+      let afterCold = i + 4;
+      if (prevOk && afterCold < n && isHws(strByteAt(hdr, afterCold))) {
+        let mStart = for (j = afterCold) {
+          if (j < n && isHws(strByteAt(hdr, j))) continue(j + 1) else j
+        };
+        if (mStart + 7 <= n && strSlice(hdr, mStart, mStart + 7) == "minsize") {
+          let mEnd = mStart + 7;
+          let nextOk = mEnd == n || isHws(strByteAt(hdr, mEnd)) || strByteAt(hdr, mEnd) == 123;
+          if (nextOk) true else continue(i + 1)
+        } else continue(i + 1)
+      } else continue(i + 1)
+    } else continue(i + 1)
+  }
+}
+
+def isCallerTlsDropSuffix(sym: String, suffixes: List String): Bool = {
+  let variants = ["st", "mt", "mt_nq", "cyc_st", "cyc_mt", "cyc_mt_nq"];
+  let found = cell false;
+  for v in variants {
+    if (!@found) {
+      for sf in suffixes {
+        if (!@found && sym == "__sdr_rc_drop_" + v + sf) found <- true
+      }
+    }
+  };
+  @found
+}
+
+def isVoidCallLine(rawLine: String): Bool = {
+  let trimmed = std.str.strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) false
+  else {
+    let rhs = stripIrAssignLhs(trimmed);
+    if (!isIrCallOrInvokeRhs(rhs)) false
+    else {
+      let n = strLen(rhs);
+      let afterCall = for (i = 0) {
+        if (i + 4 > n) -1
+        else if (strSlice(rhs, i, i + 4) == "call" && (i == 0 || isHws(strByteAt(rhs, i - 1))) && i + 4 < n && isHws(strByteAt(rhs, i + 4))) {
+          i + 4
+        } else continue(i + 1)
+      };
+      if (afterCall < 0) false
+      else {
+        let wsEnd = for (j = afterCall) {
+          if (j < n && isHws(strByteAt(rhs, j))) continue(j + 1) else j
+        };
+        wsEnd + 4 < n && strSlice(rhs, wsEnd, wsEnd + 4) == "void" && isHws(strByteAt(rhs, wsEnd + 4))
+      }
+    }
+  }
+}
+
+def countVoidDropCalls(ir: String, suffixes: List String): Int = {
+  let count = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(ir), '\n') {
+    if (isVoidCallLine(rawLine)) {
+      match extractIrCallTarget(rawLine) {
+        Some(target) if (isCallerTlsDropSuffix(target, suffixes)) -> count <- @count + 1,
+        _ -> (),
+      }
+    }
+  };
+  @count
+}
+
+def copyFileOrFail(src: String, dst: String): Void / suites.harness.TestFail =
+  writeFileOrFail(dst, readFileOrFail(src))
+
+def test_wave2b_ground_tls_slim(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("wave2b_ground_tls_slim", tmp -> {
+    let isoCache = pathJoin(tmp, "cache");
+    let _ = mkdirAll(isoCache);
+    let testSrc = pathJoin(tmp, "w2b_test.sdr");
+    writeFileOrFail(
+      testSrc,
+      "use std.option.{Option, Some, None}\n"
+      + "use std.result.{Result, Ok, Err}\n"
+      + "use std.control.{len, map}\n"
+      + "use std.map.{Map, mapNew, mapInsert, mapGet}\n"
+      + "use std.str.intToStr\n"
+      + "use sys.io.print\n\n"
+      + "data Node {\n"
+      + "    NLeaf(String, Int),\n"
+      + "    NBranch(Node, Node, Option String),\n"
+      + "}\n\n"
+      + "concept Score a {\n"
+      + "    def score(x: a): Int\n"
+      + "}\n\n"
+      + "instance Score Int {\n"
+      + "    def score(x) = x * 2\n"
+      + "}\n\n"
+      + "instance Score String {\n"
+      + "    def score(s) = strLen(s)\n"
+      + "}\n\n"
+      + "instance (Score a) => Score (Option a) {\n"
+      + "    def score(o) = match o { Some(v) -> score(v) + 1, None -> 0 }\n"
+      + "}\n\n"
+      + "instance (Score a, Score b) => Score (a, b) {\n"
+      + "    def score(p) = { let (a, b) = p; score(a) + score(b) }\n"
+      + "}\n\n"
+      + "def (Score a) => totalScore(xs: List a): Int = match xs {\n"
+      + "    Nil -> 0,\n"
+      + "    Cons(h, t) -> score(h) + totalScore(t),\n"
+      + "}\n\n"
+      + "// Loop inside a heap-allocating function (`out <- NLeaf(...)` loads `%__rc_tls`) exhausts\n"
+      + "// the 6-site loop inline budget across two 4-tuple aggregate overwrites so the remaining\n"
+      + "// tuple fields outline directly via a batched `*_t2` caller-TLS drop call site.\n"
+      + "def dropPairLoop(n: Int): Int = {\n"
+      + "    let out = cell NLeaf(\"init\", 0);\n"
+      + "    let c1 = cell (\"a0\", \"a1\", \"a2\", \"a3\");\n"
+      + "    let c2 = cell (\"b0\", \"b1\", \"b2\", \"b3\");\n"
+      + "    let sink = cell 0;\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 2) {\n"
+      + "            out <- NLeaf(\"node_\" + intToStr(n + i), i);\n"
+      + "            c1 <- (\"p1_\" + intToStr(n + i), \"p2_\" + intToStr(n + i), \"p3_\" + intToStr(n + i), \"p4_\" + intToStr(n + i));\n"
+      + "            c2 <- (\"q1_\" + intToStr(n + i), \"q2_\" + intToStr(n + i), \"q3_\" + intToStr(n + i), \"q4_\" + intToStr(n + i));\n"
+      + "            let (u1, u2, u3, u4) = @c1;\n"
+      + "            let (v1, v2, v3, v4) = @c2;\n"
+      + "            // Second overwrite after the 6-site loop inline budget is exhausted emits `*_t4(..., %__rc_tls)`.\n"
+      + "            c2 <- (\"r1_\" + intToStr(n + i), \"r2_\" + intToStr(n + i), \"r3_\" + intToStr(n + i), \"r4_\" + intToStr(n + i));\n"
+      + "            let x = strByteAt(u1, 0) + strByteAt(u2, 0) + strByteAt(u3, 0) + strByteAt(u4, 0)\n"
+      + "                + strByteAt(v1, 0) + strByteAt(v2, 0) + strByteAt(v3, 0) + strByteAt(v4, 0);\n"
+      + "            sink <- @sink + (x - x);\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    let nl = match @out { NLeaf(_, v) -> v - v, _ -> 0 };\n"
+      + "    @sink + nl\n"
+      + "}\n\n"
+      + "// Multiple allocations + many outlined drops in one non-loop function to exercise both\n"
+      + "// single-pointer (`*_tls`) and batched (`*_t{2,3,4}`) caller-TLS drop reuse.\n"
+      + "def makeAndDropMany(n: Int): Int = {\n"
+      + "    let a = NLeaf(\"alpha_\" + intToStr(n), n);\n"
+      + "    let b = NLeaf(\"beta_\" + intToStr(n + 1), n + 1);\n"
+      + "    let c = NLeaf(\"gamma_\" + intToStr(n + 2), n + 2);\n"
+      + "    let d = NLeaf(\"delta_\" + intToStr(n + 3), n + 3);\n"
+      + "    let e = NBranch(a, b, Some(\"e_\" + intToStr(n)));\n"
+      + "    let f = NBranch(c, d, Some(\"f_\" + intToStr(n)));\n"
+      + "    let g = NLeaf(\"eps_\" + intToStr(n + 4), n + 4);\n"
+      + "    let h = NLeaf(\"zeta_\" + intToStr(n + 5), n + 5);\n"
+      + "    let m: Map String Int = mapNew();\n"
+      + "    mapInsert(m, \"k1\", n);\n"
+      + "    mapInsert(m, \"k2\", n + 1);\n"
+      + "    let s1 = match e { NBranch(NLeaf(x, v1), _, _) -> strLen(x) + v1, _ -> 0 };\n"
+      + "    let s2 = match f { NBranch(_, NLeaf(y, v2), _) -> strLen(y) + v2, _ -> 0 };\n"
+      + "    let s3 = dropPairLoop(n)\n"
+      + "        + match (g, h) { (NLeaf(u, _), NLeaf(w, _)) -> strLen(u) - strLen(u) + strLen(w) - strLen(w), _ -> 0 };\n"
+      + "    let v3 = (mapGet(m, \"k1\") ?? 0) + (mapGet(m, \"k2\") ?? 0);\n"
+      + "    s1 + s2 + s3 + v3\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let pairs: List (Option Int, String) = [\n"
+      + "        (Some(3), \"hi\"),\n"
+      + "        (None, \"world\"),\n"
+      + "        (Some(10), \"sidra\")\n"
+      + "    ];\n"
+      + "    let sc = totalScore(pairs);\n"
+      + "    let md = makeAndDropMany(7);\n"
+      + "    let ok: Result Int String = Ok(sc + md);\n"
+      + "    match ok {\n"
+      + "        Ok(v) -> print(\"W2B_OK:\" + intToStr(v)),\n"
+      + "        Err(e) -> print(\"W2B_ERR:\" + e),\n"
+      + "    }\n"
+      + "}\n"
+    );
+
+    let j1Ll = pathJoin(tmp, "w2b_j1.ll");
+    let j4Ll = pathJoin(tmp, "w2b_j4.ll");
+    let dbgLl = pathJoin(tmp, "w2b_dbg.ll");
+    let _ = runOkStdout(
+      "w2b_emit_j1",
+      sidra,
+      ["--no-project", "--no-cache", "-e", testSrc, "-o", j1Ll],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "w2b_emit_j4",
+      sidra,
+      ["--no-project", "--no-cache", "-e", testSrc, "-o", j4Ll],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "w2b_emit_dbg",
+      sidra,
+      ["--no-project", "--no-cache", "-g", "-e", testSrc, "-o", dbgLl],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+
+    let ir = readFileOrFail(j1Ll);
+    let ir4 = readFileOrFail(j4Ll);
+    let dbgIr = readFileOrFail(dbgLl);
+    assertEqExact("wave2b_determinism", ir, ir4);
+
+    let descCount = cell 0;
+    for (sym, body) in extractLlvmFnBlocks(ir) {
+      if (isColdDescSymbol(sym)) {
+        descCount <- @descCount + 1;
+        let hdr = fnHeaderLine(body);
+        assertTrue("w2b_cold_minsize_" + sym, hasColdMinsize(hdr), "descriptor definition missing cold minsize: " + hdr)
+      }
+    };
+    assertTrue("w2b_desc_defs_count", @descCount >= 2, "expected >=2 cold descriptor definitions");
+
+    assertTrue(
+      "w2b_single_tls_drop",
+      countVoidDropCalls(ir, ["_tls"]) >= 1,
+      "expected actual single-pointer caller-TLS drop call site (*_tls)"
+    );
+    assertTrue(
+      "w2b_batch_tls_drop",
+      countVoidDropCalls(ir, ["_t2", "_t3", "_t4"]) >= 1,
+      "expected actual batched caller-TLS drop call site (*_t{2,3,4})"
+    );
+    assertTrue(
+      "w2b_dbg_no_tls_drop",
+      countVoidDropCalls(dbgIr, ["_tls", "_tls_inl", "_t2", "_t3", "_t4"]) == 0,
+      "debug (-g) IR must not emit caller-TLS drop calls"
+    );
+    assertNotContains("w2b_dbg_no_rc_tls", dbgIr, "%__rc_tls");
+
+    let w2bBin = exePath(tmp, "w2b_bin");
+    linkLlvmIr(["-O1"], j1Ll, w2bBin);
+    let out = runOkStdout("wave2b_runtime", w2bBin, Nil, None, InheritEnv);
+    assertEqCmdSubst("wave2b_runtime_out", "W2B_OK:87", out);
+
+    // 2. Whitebox TySubst fixed-point & rollback regression
+    let unitDir = pathJoin(tmp, "w2b_tysubst_unit");
+    let _ = mkdirAll(pathJoin(unitDir, "src/ast"));
+    let _ = mkdirAll(pathJoin(unitDir, "src/infer"));
+    copyFileOrFail("src/ast.sdr", pathJoin(unitDir, "src/ast.sdr"));
+    copyFileOrFail("src/ast/walk.sdr", pathJoin(unitDir, "src/ast/walk.sdr"));
+    copyFileOrFail("src/host_ffi.sdr", pathJoin(unitDir, "src/host_ffi.sdr"));
+    copyFileOrFail("src/host_path.sdr", pathJoin(unitDir, "src/host_path.sdr"));
+    copyFileOrFail("src/diag.sdr", pathJoin(unitDir, "src/diag.sdr"));
+    copyFileOrFail("src/sym.sdr", pathJoin(unitDir, "src/sym.sdr"));
+    copyFileOrFail("src/builtins.sdr", pathJoin(unitDir, "src/builtins.sdr"));
+    copyFileOrFail("src/infer/kernel.sdr", pathJoin(unitDir, "src/infer/kernel.sdr"));
+    copyFileOrFail("src/infer/pass6_kernel.sdr", pathJoin(unitDir, "src/infer/pass6_kernel.sdr"));
+    copyFileOrFail("src/infer/unify.sdr", pathJoin(unitDir, "src/infer/unify.sdr"));
+    writeFileOrFail(
+      pathJoin(unitDir, "src/parser.sdr"),
+      "use ast.{Scheme, ScmMono, TyVoid}\npub def parseTypeSchemeFromStr(_: String): Scheme = ScmMono(TyVoid)\n"
+    );
+    writeFileOrFail(
+      pathJoin(unitDir, "sidra.toml"),
+      "name = \"w2b_tysubst_unit\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n"
+    );
+    writeFileOrFail(
+      pathJoin(unitDir, "src/main.sdr"),
+      "use std.option.{Some, None}\n"
+      + "use std.result.{Ok, Err}\n"
+      + "use std.map.{Map, mapNew, mapInsert}\n"
+      + "use sys.io.print\n"
+      + "use ast.{Type, TyVoid, TyCon, TyFresh, TyVar, TyComp, TyTuple, TyArr, emptySpan, hasExplicitMode, typesEqual}\n"
+      + "use infer.unify.{\n"
+      + "    TySubst, tySubstNew, tySubstWithCap, unifyTypes, zonkType, zonkTypeReadOnly,\n"
+      + "    applyExplicitSubst, tySubstBeginTxn, tySubstRollbackTxn, tySubstCommitTxn\n"
+      + "}\n\n"
+      + "def checkModeNorm(isFlat: Bool): Bool = {\n"
+      + "    let s = if (isFlat) tySubstWithCap(32) else tySubstNew();\n"
+      + "    let x = TyFresh(4);\n"
+      + "    let f = TyFresh(8);\n"
+      + "    let w = TyFresh(12);\n"
+      + "    let a = TyFresh(16);\n"
+      + "    let ok1 = match unifyTypes(s, x, TyComp(f, TyCon(\"Int\")), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let ok2 = match unifyTypes(s, f, TyComp(TyCon(\"$Mode\"), TyCon(\"$Global\")), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let ok3 = match unifyTypes(s, w, TyTuple([x, TyCon(\"Bool\")]), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let ok4 = match unifyTypes(s, a, TyArr(TyVoid, TyVoid, [x], x), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let _first = zonkType(s, x);\n"
+      + "    let spec = zonkTypeReadOnly(s, x);\n"
+      + "    let next = zonkType(s, x);\n"
+      + "    let next2 = zonkType(s, x);\n"
+      + "    let _w1 = zonkType(s, w);\n"
+      + "    let wSpec = zonkTypeReadOnly(s, w);\n"
+      + "    let wNext = zonkType(s, w);\n"
+      + "    let _a1 = zonkType(s, a);\n"
+      + "    let aSpec = zonkTypeReadOnly(s, a);\n"
+      + "    let aNext = zonkType(s, a);\n"
+      + "    ok1 && ok2 && ok3 && ok4\n"
+      + "        && typesEqual(next, spec)\n"
+      + "        && typesEqual(next2, spec)\n"
+      + "        && !hasExplicitMode(next)\n"
+      + "        && typesEqual(wNext, wSpec)\n"
+      + "        && typesEqual(aNext, aSpec)\n"
+      + "}\n\n"
+      + "def checkFreshRollback(isFlat: Bool): Bool = {\n"
+      + "    let s = if (isFlat) tySubstWithCap(32) else tySubstNew();\n"
+      + "    let listOf4 = TyComp(TyCon(\"List\"), TyFresh(4));\n"
+      + "    let ok1 = match unifyTypes(s, TyFresh(2), listOf4, emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let _z0 = zonkType(s, TyFresh(2));\n"
+      + "    let mk = tySubstBeginTxn(s);\n"
+      + "    let okTrial = match unifyTypes(s, TyFresh(4), TyCon(\"String\"), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    let zTrial = zonkType(s, TyFresh(2));\n"
+      + "    tySubstRollbackTxn(s, mk);\n"
+      + "    let zAfterRb = zonkType(s, TyFresh(2));\n"
+      + "    let _mk2 = tySubstBeginTxn(s);\n"
+      + "    let ok2 = match unifyTypes(s, TyFresh(4), TyCon(\"Int\"), emptySpan()) { Ok(_) -> true, Err(_) -> false };\n"
+      + "    tySubstCommitTxn(s);\n"
+      + "    let zFinal = zonkType(s, TyFresh(2));\n"
+      + "    let m: Map String Type = mapNew();\n"
+      + "    mapInsert(m, \"a\", TyCon(\"Bool\"));\n"
+      + "    let exp1 = applyExplicitSubst(TyComp(TyCon(\"List\"), TyCon(\"Int\")), m);\n"
+      + "    let exp2 = applyExplicitSubst(TyComp(TyCon(\"List\"), TyVar(\"a\")), m);\n"
+      + "    ok1 && okTrial && ok2\n"
+      + "        && typesEqual(zTrial, TyComp(TyCon(\"List\"), TyCon(\"String\")))\n"
+      + "        && typesEqual(zAfterRb, listOf4)\n"
+      + "        && typesEqual(zFinal, TyComp(TyCon(\"List\"), TyCon(\"Int\")))\n"
+      + "        && typesEqual(exp1, TyComp(TyCon(\"List\"), TyCon(\"Int\")))\n"
+      + "        && typesEqual(exp2, TyComp(TyCon(\"List\"), TyCon(\"Bool\")))\n"
+      + "}\n\n"
+      + "def main(): Void =\n"
+      + "    if (checkModeNorm(true) && checkModeNorm(false) && checkFreshRollback(true) && checkFreshRollback(false)) {\n"
+      + "        print(\"W2B_TYSUBST_OK\")\n"
+      + "    } else {\n"
+      + "        print(\"W2B_TYSUBST_FAIL\")\n"
+      + "    }\n"
+    );
+    let unitOut = runOkStdout(
+      "wave2b_tysubst_whitebox",
+      sidra,
+      ["run", "--dev", "--no-cache", "--runtime", rt],
+      Some(unitDir),
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    assertEqCmdSubst("wave2b_tysubst_out", "W2B_TYSUBST_OK", unitOut)
+  })
+}

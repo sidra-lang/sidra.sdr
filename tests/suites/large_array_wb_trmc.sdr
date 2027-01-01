@@ -1,0 +1,655 @@
+// Migrated from tests/large_array_wb_trmc.sh (Wave 5E).
+// Pure Perceus RC 0-WB verification, Round 2 inlined intToStr & floated Bytes push IR shapes,
+// TRMC loop & O(1)-stack std.list/std.control cycle freedom after -O2, and end-to-end execution.
+// Note: Original .sh ran under CC/SIDRA_BIN/SIDRA_RUNTIME/EXE_EXT; all resolved via harness helpers.
+
+use std.option.{Option, Some, None}
+use std.list.{listRev, listAppend}
+use std.str.{strContains, strStartsWith, strSplitChar, strTrim}
+use std.path.{pathJoin}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  hostCcTargetFlags, withTempDir, writeFileOrFail, readFileOrFail,
+  runCmd, runOkStdout, requireLlvmFnExact, fnBodyAfterHeader,
+  stripIrAssignLhs, extractIrCallTarget, findSubstr,
+  assertEqInt, assertEqCmdSubst, assertTrue,
+}
+
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+def addUniqueStr(xs: List String, item: String): List String =
+  if (strInList(xs, item)) xs else Cons(item, xs)
+
+def fnHasLegacyWb(irText: String): Bool =
+  strContains(irText, "@.wb(")
+  || strContains(irText, "@.wbs(")
+  || strContains(irText, "@gc_write_barrier")
+
+def moduleHasLegacyWbOrTlab(irText: String): Bool =
+  fnHasLegacyWb(irText)
+  || strContains(irText, "@__sdr_tlab_alloc")
+  || strContains(irText, "@gc_alloc")
+
+def isTailCallRhs(rhs: String): Bool = {
+  let n = strLen(rhs);
+  let i = for (j = 0) {
+    if (j < n && (strByteAt(rhs, j) == 32 || strByteAt(rhs, j) == 9)) continue(j + 1) else j
+  };
+  let rest = strSlice(rhs, i, n);
+  if (!strStartsWith(rest, "tail")) false
+  else {
+    let k = i + 4;
+    if (k >= n || (strByteAt(rhs, k) != 32 && strByteAt(rhs, k) != 9)) false
+    else {
+      let m = for (j = k) {
+        if (j < n && (strByteAt(rhs, j) == 32 || strByteAt(rhs, j) == 9)) continue(j + 1) else j
+      };
+      let rest2 = strSlice(rhs, m, n);
+      strStartsWith(rest2, "call")
+        && m + 4 < n
+        && (strByteAt(rhs, m + 4) == 32 || strByteAt(rhs, m + 4) == 9)
+    }
+  }
+}
+
+def findFnBySym(fns: List (String, String), sym: String): Option String = match fns {
+  Nil -> None,
+  Cons((k, v), rest) -> if (k == sym) Some(v) else findFnBySym(rest, sym),
+}
+
+def hasFnSym(fns: List (String, String), sym: String): Bool = match findFnBySym(fns, sym) {
+  Some(_) -> true,
+  None -> false,
+}
+
+def isFastccVoidCallTo(line: String, targetContains1: String, targetContains2: String): Option String = {
+  match extractIrCallTarget(line) {
+    None -> None,
+    Some(target) -> {
+      let matchTarget = strContains(target, targetContains1)
+        || (strLen(targetContains2) > 0 && strContains(target, targetContains2));
+      if (!matchTarget) None
+      else {
+        let rhs = stripIrAssignLhs(strTrim(line));
+        let hasFastcc = strContains(rhs, "fastcc void") || strContains(rhs, "fastcc\tvoid");
+        if (hasFastcc && strContains(rhs, "call")) Some(target) else None
+      }
+    },
+  }
+}
+
+def collectKnownCallees(fnBlock: String, knownFns: List (String, String)): List String = {
+  let body = fnBodyAfterHeader(fnBlock);
+  let out = cell Nil;
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
+    match extractIrCallTarget(rawLine) {
+      Some(t) if (hasFnSym(knownFns, t)) -> out <- addUniqueStr(@out, t),
+      _ -> (),
+    }
+  };
+  listRev(@out)
+}
+
+def findCallCycle(optFns: List (String, String), start: String): Option (List String) = {
+  let initCallees = match findFnBySym(optFns, start) {
+    Some(b) -> collectKnownCallees(b, optFns),
+    None -> Nil,
+  };
+  let initPending = cell Nil;
+  for nxt in initCallees {
+    initPending <- Cons((nxt, [start, nxt]), @initPending)
+  };
+  let seen = cell Nil;
+  let pending = cell @initPending;
+  let found: Cell (Option (List String)) = cell None;
+  for () {
+    if (match @found { None -> true, Some(_) -> false }) {
+      match @pending {
+        Nil -> (),
+        Cons((node, path), rest) -> {
+          pending <- rest;
+          if (node == start) {
+            found <- Some(path)
+          } else if (!strInList(@seen, node)) {
+            seen <- Cons(node, @seen);
+            let nxts = match findFnBySym(optFns, node) {
+              Some(b) -> collectKnownCallees(b, optFns),
+              None -> Nil,
+            };
+            let nextPending = cell @pending;
+            for nxt in nxts {
+              nextPending <- Cons((nxt, listAppend(path, [nxt])), @nextPending)
+            };
+            pending <- @nextPending;
+            continue()
+          } else {
+            continue()
+          }
+        },
+      }
+    }
+  };
+  @found
+}
+
+def checkTrmcWrapperAndCallees(
+  preFns: List (String, String),
+  optFns: List (String, String),
+  fnPat: String
+): Void / TestFail = {
+  let matched = cell Nil;
+  for (nm, body) in preFns {
+    if (strContains(nm, fnPat)) matched <- Cons((nm, body), @matched)
+  };
+  let matchedList = listRev(@matched);
+  assertTrue(
+    "trmc_match_" + fnPat,
+    match matchedList { Nil -> false, _ -> true },
+    "missing " + fnPat + " in pre-O2 IR"
+  );
+  for (fnNm, body) in matchedList {
+    let bodyAfter = fnBodyAfterHeader(body);
+    let selfCall = cell false;
+    let callees = cell Nil;
+    for rawLine in strSplitChar(stripCrBytes(bodyAfter), '\n') {
+      match extractIrCallTarget(rawLine) {
+        Some(target) -> {
+          if (target == fnNm) selfCall <- true;
+          if (strStartsWith(target, "__sdr_fn_std.list.") || strStartsWith(target, "__sdr_fn___inst_std$control$")) {
+            callees <- addUniqueStr(@callees, target)
+          }
+        },
+        None -> (),
+      }
+    };
+    assertTrue("trmc_no_self_" + fnNm, !@selfCall, "unexpected self-call in " + fnNm + ":\n" + body);
+    assertTrue("trmc_no_wb_" + fnNm, !fnHasLegacyWb(body), "unexpected legacy WB in " + fnNm + ":\n" + body);
+    let calleeList = listRev(@callees);
+    let hasLoopOrCallee = strContains(body, "joinrec")
+      || strContains(body, "trmc.loop")
+      || match calleeList { Nil -> false, _ -> true };
+    assertTrue(
+      "trmc_shape_" + fnNm,
+      hasLoopOrCallee,
+      fnNm + " neither inlined a loop nor called std.list.*/std.control instance:\n" + body
+    );
+    for c in calleeList {
+      let cb = match findFnBySym(preFns, c) {
+        Some(b) -> b,
+        None -> failTest("missing callee " + c + " in pre-O2 IR"),
+      };
+      assertTrue("trmc_callee_no_wb_" + c, !fnHasLegacyWb(cb), "unexpected legacy WB in " + c + ":\n" + cb);
+      for rawLine in strSplitChar(stripCrBytes(fnBodyAfterHeader(cb)), '\n') {
+        match extractIrCallTarget(rawLine) {
+          Some(target) if (target == c) -> {
+            let rhs = stripIrAssignLhs(strTrim(rawLine));
+            assertTrue("trmc_callee_tail_" + c, isTailCallRhs(rhs), "non-tail self-call in " + c + ": " + rawLine)
+          },
+          _ -> (),
+        }
+      };
+      if (hasFnSym(optFns, c)) {
+        match findCallCycle(optFns, c) {
+          Some(cyc) -> failTest(c + " still has recursive call cycle after -O2: " + std.str.strJoin(cyc, " -> ")),
+          None -> (),
+        }
+      }
+    };
+    if (hasFnSym(optFns, fnNm)) {
+      match findCallCycle(optFns, fnNm) {
+        Some(cyc) -> failTest(fnNm + " still has recursive call cycle after -O2: " + std.str.strJoin(cyc, " -> ")),
+        None -> (),
+      }
+    }
+  }
+}
+
+def wbSuiteSource(): String =
+  "use std.option.{Option, Some, None}\n"
+  + "use std.control.map\n"
+  + "use std.list.listAppend\n"
+  + "use std.vec.{Vec, vecWithCap, vecPush, vecSet, vecGetOr, vecLen}\n"
+  + "use std.str.{intToStr, floatToStr}\n"
+  + "use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesLen}\n"
+  + "use sys.gc.{trim, setThresholds}\n\n"
+  + "extern \"rc_total_alloc_count\" def rcAllocCount(): Int\n\n"
+  + "data ThreeTok {\n"
+  + "    TNone,\n"
+  + "    TOne(String),\n"
+  + "    TTwo(String),\n"
+  + "}\n\n"
+  + "// User-defined function shadowing leaf builtin `bitAnd` that allocates & triggers GC (P1-3).\n"
+  + "def bitAnd(a: Int, b: Int): Int = {\n"
+  + "    let junk = for (junk = (arrayNew(4096, \"ba\")), j = 0) {\n"
+  + "        if (j < 12) {\n"
+  + "            let junk = arrayNew(4096, \"ba-\" + intToStr(j));\n"
+  + "            continue(junk, j + 1)\n"
+  + "        } else junk\n"
+  + "    };\n"
+  + "    let _ = junk;\n"
+  + "    trim();\n"
+  + "    if (a == b) a else (a + b) - a - b + (a % 2)\n"
+  + "}\n\n"
+  + "pub def oldConstWrite(arr: MutArray (Option String), n: Int): Int = {\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(arr, k, if ((k & 1) == 0) None else Some(\"const-val\"));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    n\n"
+  + "}\n\n"
+  + "pub def freshFillCopy(src: MutArray String, n: Int): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(dst, k, arrayGet(src, k));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "pub def freshFillScoped(src: MutArray String, n: Int): Int = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(dst, k, arrayGet(src, k));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    arrayLen(dst)\n"
+  + "}\n\n"
+  + "pub def freshAllocRhs(n: Int): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(dst, k, \"dyn-\" + intToStr(k));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "// P1-1: `gcTrim()` followed by `floatToStr` (allocCopyNulStr) writing into a just-allocated array.\n"
+  + "pub def gcTrimAndFloatToStr(f: Float): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(4);\n"
+  + "    trim();\n"
+  + "    arraySet(dst, 0, floatToStr(f));\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "// Round 2 regression 1: `inlinedFmtOpt` / `tryEmitInlinedIntToStrAlloc` emits `@rc_alloc*` directly.\n"
+  + "pub def inlinedIntToStrFreshWrite(x: Int): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(4);\n"
+  + "    arraySet(dst, 0, intToStr(x));\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "// Round 2 regression 2: `floatedBytesPushOpt` emits `ensureExtra`/`bytesPushStr` directly.\n"
+  + "pub def floatedBytesPushFreshWrite(buf: Bytes, dyn: String): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(4);\n"
+  + "    {\n"
+  + "        let tmp = \"pfx-\" + dyn;\n"
+  + "        bytesPushStr(buf, tmp)\n"
+  + "    };\n"
+  + "    arraySet(dst, 0, dyn);\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "def guardForceGc(x: Int): Bool = {\n"
+  + "    let junk = for (junk = (arrayNew(4096, \"g\")), j = 0) {\n"
+  + "        if (j < 12) {\n"
+  + "            let junk = arrayNew(4096, \"g-\" + intToStr(j));\n"
+  + "            continue(junk, j + 1)\n"
+  + "        } else junk\n"
+  + "    };\n"
+  + "    let _ = junk;\n"
+  + "    trim();\n"
+  + "    x < 0\n"
+  + "}\n\n"
+  + "// P1-2: First arm guard triggers GC and returns false; fallback arm must still preserve value.\n"
+  + "pub def guardFailFreshWrite(x: Int, dyn: String): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(4);\n"
+  + "    match x {\n"
+  + "        v if (guardForceGc(v)) -> arraySet(dst, 0, \"never\"),\n"
+  + "        _ -> arraySet(dst, 0, dyn),\n"
+  + "    };\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "// P1-3: Loop invokes shadowed `bitAnd` after writing `dst`.\n"
+  + "pub def shadowedLeafInLoop(src: MutArray String, n: Int): MutArray String = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(n);\n"
+  + "    let acc = for (i = 0, acc = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            arraySet(dst, k, arrayGet(src, k));\n"
+  + "            let acc = acc + bitAnd(k, 1);\n"
+  + "            continue(k + 1, acc)\n"
+  + "        } else acc\n"
+  + "    };\n"
+  + "    if (acc < 0) panic(\"impossible\");\n"
+  + "    dst\n"
+  + "}\n\n"
+  + "pub def shadowedStaticWrite(arr: MutArray String, opt: Option String): Void = {\n"
+  + "    let s = \"const-outer\";\n"
+  + "    let v = match opt {\n"
+  + "        Some(s) -> s,\n"
+  + "        None -> s,\n"
+  + "    };\n"
+  + "    arraySet(arr, 0, v)\n"
+  + "}\n\n"
+  + "pub def shadowedStaticWrite2(arr: MutArray String, dyn: String): Void = {\n"
+  + "    let s = \"const-outer\";\n"
+  + "    let s = dyn;\n"
+  + "    arraySet(arr, 0, s)\n"
+  + "}\n\n"
+  + "// P1-4a: Nullable niche `Some(s)` arm directly writes shadowed dynamic `s`.\n"
+  + "pub def nullableShadowDirectWrite(arr: MutArray String, opt: Option String): Void = {\n"
+  + "    let s = \"const-outer\";\n"
+  + "    match opt {\n"
+  + "        None -> (),\n"
+  + "        Some(s) -> arraySet(arr, 0, s),\n"
+  + "    }\n"
+  + "}\n\n"
+  + "// P1-4b: ADT switch arms directly write shadowed dynamic `s`.\n"
+  + "pub def switchShadowDirectWrite(arr: MutArray String, tok: ThreeTok): Void = {\n"
+  + "    let s = \"const-outer\";\n"
+  + "    match tok {\n"
+  + "        TNone -> (),\n"
+  + "        TOne(s) -> arraySet(arr, 0, s),\n"
+  + "        TTwo(s) -> arraySet(arr, 1, s),\n"
+  + "    }\n"
+  + "}\n\n"
+  + "pub def freshEscapedInLoop(holder: Cell (MutArray String), src: MutArray String, n: Int): Void = {\n"
+  + "    let dst: MutArray String = arrayNewZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let k = i;\n"
+  + "            if (k == 0) {\n"
+  + "                holder <- dst\n"
+  + "            };\n"
+  + "            arraySet(dst, k, arrayGet(src, k));\n"
+  + "            continue(k + 1)\n"
+  + "        }\n"
+  + "    }\n"
+  + "}\n\n"
+  + "pub def heavyTrmcListMap(xs: List Int): List Int =\n"
+  + "    map(xs, x -> (x + 1) ^ ((x * 3) + 7))\n\n"
+  + "pub def customTrmcMap(xs: List Int): List Int = match xs {\n"
+  + "    Nil -> Nil,\n"
+  + "    Cons(h, t) -> Cons((h + 1) ^ ((h * 3) + 7), customTrmcMap(t)),\n"
+  + "}\n\n"
+  + "pub def dynTailListAppend(xs: List Int, tail: List Int): List Int =\n"
+  + "    listAppend(xs, tail)\n\n"
+  + "pub def parTabulateStrings(n: Int): ImmArray String =\n"
+  + "    parTabulate(n, i -> \"p-\" + intToStr(i))\n\n"
+  + "pub def parTabulateLargeWithGc(n: Int): ImmArray String =\n"
+  + "    parTabulate(n, i -> {\n"
+  + "        let tag = intToStr(i);\n"
+  + "        if ((i % 16) == 0) {\n"
+  + "            let _ = arrayNew(2048, \"pt-\" + tag);\n"
+  + "            ()\n"
+  + "        };\n"
+  + "        \"lp-\" + tag\n"
+  + "    })\n\n"
+  + "def forcePromote(): Void = {\n"
+  + "    let junk = for (junk = (arrayNew(8192, \"j\")), j = 0) {\n"
+  + "        if (j < 80) {\n"
+  + "            let junk = arrayNew(8192, \"j-\" + intToStr(j));\n"
+  + "            continue(junk, j + 1)\n"
+  + "        } else junk\n"
+  + "    };\n"
+  + "    let _ = junk;\n"
+  + "    ()\n"
+  + "}\n\n"
+  + "def listNthOr(xs: List Int, idx: Int, fallback: Int): Int = {\n"
+  + "    let cur = cell xs;\n"
+  + "    let i = cell 0;\n"
+  + "    let out = cell fallback;\n"
+  + "    let running = cell true;\n"
+  + "    for () {\n"
+  + "        if (@running) {\n"
+  + "            match @cur {\n"
+  + "                Nil -> { running <- false },\n"
+  + "                Cons(h, rest) ->\n"
+  + "                    if (@i == idx) {\n"
+  + "                        out <- h;\n"
+  + "                        running <- false\n"
+  + "                    } else {\n"
+  + "                        cur <- rest;\n"
+  + "                        i <- @i + 1\n"
+  + "                    },\n"
+  + "            };\n"
+  + "            continue()\n"
+  + "        }\n"
+  + "    };\n"
+  + "    @out\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let n = 2048;\n"
+  + "    let ptrArr: MutArray (Option String) = arrayNew(n, None);\n"
+  + "    let structArr: MutArray (Int, String) = arrayNew(n, (0, \"\"));\n"
+  + "    let vec: Vec (Option String) = vecWithCap(n);\n"
+  + "    for (i0 = 0) {\n"
+  + "        if (i0 < n) {\n"
+  + "            vecPush(vec, None);\n"
+  + "            continue(i0 + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    forcePromote();\n"
+  + "    for (r = 0) {\n"
+  + "        if (r < 12) {\n"
+  + "            let tag = intToStr(r);\n"
+  + "            for (k = 0) {\n"
+  + "                if (k < n) {\n"
+  + "                    let idx = k;\n"
+  + "                    let s = \"v-\" + tag + \"-\" + intToStr(idx);\n"
+  + "                    arraySet(ptrArr, idx, Some(s));\n"
+  + "                    arraySet(structArr, idx, (idx + r, s));\n"
+  + "                    vecSet(vec, idx, Some(s));\n"
+  + "                    continue(idx + 1)\n"
+  + "                }\n"
+  + "            };\n"
+  + "            let g = for (g = (arrayNew(4096, \"g\")), j = 0) {\n"
+  + "                if (j < 20) {\n"
+  + "                    let g = arrayNew(4096, \"g-\" + tag + \"-\" + intToStr(j));\n"
+  + "                    continue(g, j + 1)\n"
+  + "                } else g\n"
+  + "            };\n"
+  + "            let _ = g;\n"
+  + "            let checkIdx = (r * 97) & (n - 1);\n"
+  + "            let expected = \"v-\" + tag + \"-\" + intToStr(checkIdx);\n"
+  + "            let ok1 = match arrayGet(ptrArr, checkIdx) {\n"
+  + "                Some(s) -> s == expected,\n"
+  + "                None -> false,\n"
+  + "            };\n"
+  + "            let (sv, ss) = arrayGet(structArr, checkIdx);\n"
+  + "            let ok2 = sv == checkIdx + r && ss == expected;\n"
+  + "            let ok3 = match vecGetOr(vec, checkIdx, None) {\n"
+  + "                Some(s) -> s == expected,\n"
+  + "                None -> false,\n"
+  + "            };\n"
+  + "            if (!ok1 || !ok2 || !ok3) panic(\"old large array corruption\");\n"
+  + "            continue(r + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    let _ = oldConstWrite(ptrArr, n);\n"
+  + "    let src: MutArray String = arrayNew(64, \"seed\");\n"
+  + "    let copied = freshFillCopy(src, 64);\n"
+  + "    let scopedLen = freshFillScoped(src, 64);\n"
+  + "    let dynArr = freshAllocRhs(64);\n"
+  + "    forcePromote();\n"
+  + "    let trimArr = gcTrimAndFloatToStr(3.5);\n"
+  + "    let inlIntArr = inlinedIntToStrFreshWrite(123456);\n"
+  + "    let fbuf = bytesNew();\n"
+  + "    let floatPushArr = floatedBytesPushFreshWrite(fbuf, \"fp-\" + intToStr(55));\n"
+  + "    let gDyn = \"gdyn-\" + intToStr(42);\n"
+  + "    let guardArr = guardFailFreshWrite(7, gDyn);\n"
+  + "    let shadowLoopArr = shadowedLeafInLoop(src, 16);\n"
+  + "    shadowedStaticWrite(dynArr, Some(\"dyn-s\"));\n"
+  + "    shadowedStaticWrite2(dynArr, \"dyn-s2\");\n"
+  + "    nullableShadowDirectWrite(dynArr, Some(\"null-dyn-\" + intToStr(9)));\n"
+  + "    let nullRes = arrayGet(dynArr, 0);\n"
+  + "    switchShadowDirectWrite(dynArr, TOne(\"sw1-\" + intToStr(11)));\n"
+  + "    let sw1Res = arrayGet(dynArr, 0);\n"
+  + "    switchShadowDirectWrite(dynArr, TTwo(\"sw2-\" + intToStr(13)));\n"
+  + "    let sw2Res = arrayGet(dynArr, 1);\n"
+  + "    let holder: Cell (MutArray String) = cell dynArr;\n"
+  + "    freshEscapedInLoop(holder, src, 64);\n"
+  + "    let ptab = parTabulateStrings(128);\n"
+  + "    setThresholds(65536, 16777216);\n"
+  + "    let allocBefore = rcAllocCount();\n"
+  + "    let ptabLg = parTabulateLargeWithGc(1024);\n"
+  + "    let allocAfter = rcAllocCount();\n"
+  + "    if (allocAfter <= allocBefore) panic(\"expected RC allocations during large parTabulate\");\n"
+  + "    let okPtabLg = for (okPtabLg = true, pi = 0) {\n"
+  + "        if (pi < 1024) {\n"
+  + "            let idx = pi;\n"
+  + "            let okPtabLg = if (immArrayGet(ptabLg, idx) != \"lp-\" + intToStr(idx)) false else okPtabLg;\n"
+  + "            continue(okPtabLg, idx + 1)\n"
+  + "        } else okPtabLg\n"
+  + "    };\n"
+  + "    let base = [1, 2, 3, 4, 5];\n"
+  + "    let base2 = [10, 20, 30];\n"
+  + "    let mapped = heavyTrmcListMap(base);\n"
+  + "    let mapped2 = heavyTrmcListMap(base2);\n"
+  + "    let trmcCustom = customTrmcMap(base);\n"
+  + "    let app = dynTailListAppend(base, [6, 7]);\n"
+  + "    let okConst = match arrayGet(ptrArr, 0) { None -> true, Some(_) -> false }\n"
+  + "        && match arrayGet(ptrArr, 1) { Some(s) -> s == \"const-val\", None -> false };\n"
+  + "    let okApp = listNthOr(app, 0, -1) == 1\n"
+  + "        && listNthOr(app, 4, -1) == 5\n"
+  + "        && listNthOr(app, 5, -1) == 6\n"
+  + "        && listNthOr(app, 6, -1) == 7\n"
+  + "        && listNthOr(app, 7, -1) == -1;\n"
+  + "    let okRest = arrayGet(copied, 63) == \"seed\"\n"
+  + "        && scopedLen == 64\n"
+  + "        && arrayGet(trimArr, 0) == \"3.5\"\n"
+  + "        && arrayGet(inlIntArr, 0) == \"123456\"\n"
+  + "        && arrayGet(floatPushArr, 0) == \"fp-55\"\n"
+  + "        && bytesLen(fbuf) == 9\n"
+  + "        && arrayGet(guardArr, 0) == gDyn\n"
+  + "        && arrayGet(shadowLoopArr, 15) == \"seed\"\n"
+  + "        && nullRes == \"null-dyn-9\"\n"
+  + "        && sw1Res == \"sw1-11\"\n"
+  + "        && sw2Res == \"sw2-13\"\n"
+  + "        && arrayGet(@holder, 63) == \"seed\"\n"
+  + "        && immArrayGet(ptab, 127) == \"p-127\"\n"
+  + "        && okPtabLg\n"
+  + "        && match mapped { Cons(h, _) -> h == ((1 + 1) ^ ((1 * 3) + 7)), Nil -> false }\n"
+  + "        && match mapped2 { Cons(h, _) -> h == ((10 + 1) ^ ((10 * 3) + 7)), Nil -> false }\n"
+  + "        && match trmcCustom { Cons(h, _) -> h == ((1 + 1) ^ ((1 * 3) + 7)), Nil -> false }\n"
+  + "        && okApp;\n"
+  + "    if (okConst && okRest) printLn(\"WB_TRMC_OK\")\n"
+  + "    else panic(\"helper check failed\")\n"
+  + "}\n"
+
+def test_large_array_wb_trmc(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("large_arr_wb", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let env = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)]);
+    let srcPath = pathJoin(tmp, "wb_suite.sdr");
+    let llPath = pathJoin(tmp, "wb_suite.ll");
+    let optLlPath = pathJoin(tmp, "wb_suite_opt.ll");
+    let binPath = exePath(tmp, "wb_suite");
+    writeFileOrFail(srcPath, wbSuiteSource());
+
+    let _ = runOkStdout("emit_wb_suite_ll", sidra, ["--no-project", "--no-cache", "-O2", "-e", srcPath, "-o", llPath], None, env);
+    let ccArgs = listAppend(
+      hostCcTargetFlags(),
+      ["-O2", "-S", "-emit-llvm", "-Wno-override-module", "-x", "ir", llPath, "-o", optLlPath]
+    );
+    let optRes = runCmd(cc, ccArgs, None, env);
+    assertEqInt("cc_opt_rc", 0, optRes.rc);
+
+    let preIr = readFileOrFail(llPath);
+    let optIr = readFileOrFail(optLlPath);
+
+    // 1. Pure Perceus RC eliminates ALL generational GC write barriers and TLAB symbols
+    assertTrue(
+      "rc_zero_legacy_wb",
+      !moduleHasLegacyWbOrTlab(preIr),
+      "unexpected legacy GC write barrier or TLAB symbol in wb_suite.ll"
+    );
+
+    // 2. Round 2 regression IR shapes: direct @rc_alloc / @rc_alloc_small & floated Bytes push
+    let inlIntIr = requireLlvmFnExact(preIr, "__sdr_fn_inlinedIntToStrFreshWrite");
+    let hasRcAlloc = cell false;
+    for rawLine in strSplitChar(stripCrBytes(fnBodyAfterHeader(inlIntIr)), '\n') {
+      match extractIrCallTarget(rawLine) {
+        Some(t) if (t == "rc_alloc" || t == "rc_alloc_small") -> hasRcAlloc <- true,
+        _ -> (),
+      }
+    };
+    assertTrue(
+      "r2_inlined_int_shape",
+      @hasRcAlloc,
+      "expected direct @rc_alloc or @rc_alloc_small in inlinedIntToStrFreshWrite:\n" + inlIntIr
+    );
+
+    let fltPushIr = requireLlvmFnExact(preIr, "__sdr_fn_floatedBytesPushFreshWrite");
+    let fltBody = fnBodyAfterHeader(fltPushIr);
+    let ensPos = cell -1;
+    let pushCount = cell 0;
+    let push0Pos = cell -1;
+    let push1Pos = cell -1;
+    let lineIdx = cell 0;
+    for rawLine in strSplitChar(stripCrBytes(fltBody), '\n') {
+      let li = @lineIdx;
+      match isFastccVoidCallTo(rawLine, "ensureExtra", "growExtraSlow") {
+        Some(_) -> if (@ensPos < 0) ensPos <- li,
+        None -> (),
+      };
+      match isFastccVoidCallTo(rawLine, "bytesPushStr", "") {
+        Some(_) -> {
+          let c = @pushCount;
+          if (c == 0) push0Pos <- li
+          else if (c == 1) push1Pos <- li;
+          pushCount <- c + 1
+        },
+        None -> (),
+      };
+      lineIdx <- li + 1
+    };
+    assertTrue("r2_floated_ensure_pos", @ensPos >= 0, "missing ensureExtra/growExtraSlow fastcc void call:\n" + fltPushIr);
+    assertEqInt("r2_floated_push_count", 2, @pushCount);
+    assertTrue(
+      "r2_floated_order",
+      @ensPos < @push0Pos && @push0Pos < @push1Pos,
+      "unexpected instruction order in floatedBytesPushFreshWrite:\n" + fltPushIr
+    );
+
+    // 3. TRMC loop & O(1)-stack std.list/std.control cycle freedom after -O2
+    let preFns = extractLlvmFnBlocks(preIr);
+    let optFns = extractLlvmFnBlocks(optIr);
+
+    let customFound = cell None;
+    for (nm, body) in preFns {
+      if (match @customFound { None -> true, Some(_) -> false }) {
+        if (strContains(nm, "customTrmcMap")) customFound <- Some(body)
+      }
+    };
+    let customBody = match @customFound {
+      Some(b) -> b,
+      None -> failTest("missing customTrmcMap in pre-O2 IR"),
+    };
+    assertTrue("custom_trmc_loop", strContains(customBody, "trmc.loop"), "expected TRMC loop in customTrmcMap:\n" + customBody);
+    assertTrue("custom_trmc_no_wb", !fnHasLegacyWb(customBody), "unexpected legacy WB in customTrmcMap:\n" + customBody);
+
+    checkTrmcWrapperAndCallees(preFns, optFns, "heavyTrmcListMap");
+    checkTrmcWrapperAndCallees(preFns, optFns, "dynTailListAppend");
+
+    // 4. Execute end-to-end under pure Perceus RC
+    let _ = runOkStdout("build_wb_suite_exe", sidra, ["--no-project", "--no-cache", "-O2", "--runtime", rt, srcPath, "-o", binPath], None, env);
+    let out = runOkStdout("run_wb_suite_exe", binPath, Nil, None, env);
+    assertEqCmdSubst("wb_suite_exec", "WB_TRMC_OK", out)
+  })
+}

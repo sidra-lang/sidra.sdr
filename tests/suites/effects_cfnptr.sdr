@@ -1,0 +1,225 @@
+// Migrated from tests/effects_cfnptr.sh (Wave 5E).
+// Algebraic effects x C FFI (`fnPtrTyped` / `CFnPtr`) trampoline runtime, zero-evidence LLVM IR
+// check, multi-module `.sdri` cache hit, and `SIDRA_JOBS=1` vs `4` parity.
+
+use std.option.{Option, Some, None}
+use std.path.{pathJoin}
+use std.str.{strContains, strStartsWith, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, withTempDir, writeFileOrFail, readFileOrFail,
+  runCmd, runOkStdout, verifyLlvmIrOrFail, fnHeaderLine, findSubstr,
+  assertEqInt, assertEqLf, assertContains, assertTrue, failTest,
+}
+
+def isSingleI64ParamHeader(hdr: String): Bool = {
+  let op = findSubstr(hdr, "(");
+  let cp = findSubstr(hdr, ")");
+  if (op < 0 || cp <= op) false
+  else {
+    let params = strTrim(strSlice(hdr, op + 1, cp));
+    if (strContains(params, ",") || strLen(params) <= 4) false
+    else {
+      let b0 = strByteAt(params, 0);
+      let b1 = strByteAt(params, 1);
+      let b2 = strByteAt(params, 2);
+      let b3 = strByteAt(params, 3);
+      b0 == 105 && b1 == 54 && b2 == 52 && (b3 == 32 || b3 == 9)
+    }
+  }
+}
+
+def test_effects_cfnptr(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("effects_cfnptr", tmp -> {
+    let baseCache = pathJoin(tmp, "cache_base");
+    let _ = mkdirAll(baseCache);
+    let baseEnv = OverrideEnv([("SIDRA_CACHE_DIR", baseCache)]);
+
+    // 2. Positive: effectful program (`keepEffs == true`) with omitted-effect & explicit KEff
+    //    trampolines, dual specialization, handled-internal callbacks, global init, poly wrapper
+    let p02Src = pathJoin(tmp, "p02_effects_tramp.sdr");
+    let p02Bin = exePath(tmp, "p02_effects_tramp");
+    let p02Ll = pathJoin(tmp, "p02_effects_tramp.ll");
+    writeFileOrFail(
+      p02Src,
+      "use sys.ffi.{fnPtrTyped, fnPtrRaw}\n"
+      + "use sys.gc.{pin, deref, unpin, raw}\n"
+      + "use std.str.intToStr\n\n"
+      + "effect Ask {\n    def ask(): Int\n}\n\n"
+      + "effect Fail {\n    def fail(code: Int): Never\n}\n\n"
+      + "extern ptr def invoke_tramp0_typed(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void\n"
+      + "extern ptr def invoke_expl_typed(fp: CFnPtr (GCHandle (() -> Int) -> Int), h: GCHandle (() -> Int)): Int\n"
+      + "extern ptr def invoke_direct_typed(fp: CFnPtr ((() -> Int) -> Int), f: () -> Int): Int\n"
+      + "extern ptr def invoke_int_cb(fp: CFnPtr (Int -> Int), x: Int): Int\n"
+      + "extern ptr def invoke_raw0(fp: Ptr, h: Int64): Void\n\n"
+      + "def __tramp0(h: GCHandle (() -> Void)): Void = {\n"
+      + "    let f = deref(h);\n"
+      + "    f()\n"
+      + "}\n\n"
+      + "def explTramp(h: GCHandle (() -> Int / e)): Int / e = {\n"
+      + "    let f = deref(h);\n"
+      + "    f()\n"
+      + "}\n\n"
+      + "def explDirect(f: () -> Int / e): Int / e = f()\n\n"
+      + "def handledCb(x: Int): Int =\n"
+      + "    match (Ask.ask() + x) {\n"
+      + "        effect Ask.ask() -> resume(40),\n"
+      + "    }\n\n"
+      + "def handledAbortCb(x: Int): Int =\n"
+      + "    match (if (x < 0) Fail.fail(99) else x * 2) {\n"
+      + "        effect Fail.fail(code) -> code,\n"
+      + "    }\n\n"
+      + "def getTrampInsideEffect(): CFnPtr (GCHandle (() -> Void) -> Void) / Ask = {\n"
+      + "    let _ = Ask.ask();\n"
+      + "    fnPtrTyped(__tramp0)\n"
+      + "}\n\n"
+      + "def gTrampRaw: Ptr = fnPtrRaw(fnPtrTyped(__tramp0))\n\n"
+      + "def wrapPoly(x: a): (a, Ptr) = (x, fnPtrRaw(fnPtrTyped(__tramp0)))\n\n"
+      + "def main(): Void = {\n"
+      + "    let acc = cell 0;\n"
+      + "    let h0 = pin(() -> acc <- @acc + 10);\n"
+      + "    invoke_tramp0_typed(fnPtrTyped(__tramp0), h0);\n"
+      + "    unpin(h0);\n"
+      + "    let h1 = pin(() -> acc <- @acc + 5);\n"
+      + "    invoke_raw0(gTrampRaw, raw(h1));\n"
+      + "    let (_, wp) = wrapPoly(1);\n"
+      + "    invoke_raw0(wp, raw(h1));\n"
+      + "    unpin(h1);\n"
+      + "    let hp = pin(() -> 7);\n"
+      + "    let pureRes = invoke_expl_typed(fnPtrTyped(explTramp), hp);\n"
+      + "    unpin(hp);\n"
+      + "    let directPure = invoke_direct_typed(fnPtrTyped(explDirect), () -> 11);\n"
+      + "    let effRes = match explDirect(() -> Ask.ask() + 3) {\n"
+      + "        effect Ask.ask() -> resume(100),\n"
+      + "    };\n"
+      + "    let hAsk = invoke_int_cb(fnPtrTyped(handledCb), 2);\n"
+      + "    let hFail = invoke_int_cb(fnPtrTyped(handledAbortCb), 0 - 1);\n"
+      + "    let fpInEff = match getTrampInsideEffect() {\n"
+      + "        effect Ask.ask() -> resume(1),\n"
+      + "    };\n"
+      + "    let h2 = pin(() -> acc <- @acc + 1);\n"
+      + "    invoke_tramp0_typed(fpInEff, h2);\n"
+      + "    unpin(h2);\n"
+      + "    printLn(intToStr(@acc + pureRes + directPure + effRes + hAsk + hFail))\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "p02_build",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", p02Src, "-o", p02Bin],
+      None,
+      baseEnv
+    );
+    assertEqLf("p02_effects_tramp", "283", runOkStdout("p02_run", p02Bin, Nil, None, baseEnv));
+
+    let _ = runOkStdout(
+      "p02_emit_ir",
+      sidra,
+      ["build", "--no-project", "--no-cache", "-e", p02Src, "-o", p02Ll],
+      None,
+      baseEnv
+    );
+    verifyLlvmIrOrFail(p02Ll);
+    let irText = readFileOrFail(p02Ll);
+    let trampHdrOpt: Cell (Option String) = cell None;
+    for (sym, body) in extractLlvmFnBlocks(irText) {
+      if (match @trampHdrOpt { None -> true, Some(_) -> false }) {
+        if (strStartsWith(sym, "__sdr_cb_") && strContains(sym, "__tramp0")) {
+          trampHdrOpt <- Some(fnHeaderLine(body))
+        }
+      }
+    };
+    let trampHdr = match @trampHdrOpt {
+      Some(h) -> h,
+      None -> failTest("p02_ir_zero_evidence: expected C callback trampoline for __tramp0 in LLVM IR"),
+    };
+    assertTrue(
+      "p02_ir_zero_evidence",
+      isSingleI64ParamHeader(trampHdr),
+      "expected single i64 param on __tramp0 C callback, got: " + trampHdr
+    );
+
+    // 5. Compiler invariant: multi-module `.sdri` cache & `SIDRA_JOBS=1` vs `SIDRA_JOBS=4`
+    let pkgDir = pathJoin(tmp, "multi_mod_pkg");
+    let pkgCache = pathJoin(tmp, "pkg_cache");
+    let _ = mkdirAll(pathJoin(pkgDir, "src"));
+    let _ = mkdirAll(pkgCache);
+    writeFileOrFail(
+      pathJoin(pkgDir, "sidra.toml"),
+      "[package]\nname = \"eff_cfnptr_pkg\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n"
+    );
+    writeFileOrFail(
+      pathJoin(pkgDir, "src/tramp.sdr"),
+      "use sys.ffi.{fnPtrTyped, fnPtrRaw}\n"
+      + "use sys.gc.{pin, deref, unpin, raw}\n"
+      + "use std.str.intToStr\n\n"
+      + "extern ptr def invoke_raw0(fp: Ptr, h: Int64): Void\n\n"
+      + "pub def __pkgTramp0(h: GCHandle (() -> Void)): Void = {\n"
+      + "    let f = deref(h);\n"
+      + "    f()\n"
+      + "}\n\n"
+      + "pub def callViaTramp(cb: () -> Void): Void = {\n"
+      + "    let h = pin(cb);\n"
+      + "    invoke_raw0(fnPtrRaw(fnPtrTyped(__pkgTramp0)), raw(h));\n"
+      + "    unpin(h)\n"
+      + "}\n"
+    );
+    let mainTpl = (delta: String) ->
+      "use tramp.{__pkgTramp0, callViaTramp}\n"
+      + "use sys.ffi.fnPtrTyped\n"
+      + "use sys.gc.{pin, unpin}\n"
+      + "use std.str.intToStr\n\n"
+      + "effect Ask { def ask(): Int }\n\n"
+      + "extern ptr def invoke_typed0(fp: CFnPtr (GCHandle (() -> Void) -> Void), h: GCHandle (() -> Void)): Void\n\n"
+      + "def main(): Void = {\n"
+      + "    let acc = cell 0;\n"
+      + "    callViaTramp(() -> acc <- @acc + " + delta + ");\n"
+      + "    let h = pin(() -> acc <- @acc + 22);\n"
+      + "    invoke_typed0(fnPtrTyped(__pkgTramp0), h);\n"
+      + "    unpin(h);\n"
+      + "    let k = match Ask.ask() { effect Ask.ask() -> resume(0) };\n"
+      + "    printLn(intToStr(@acc + k))\n"
+      + "}\n";
+    writeFileOrFail(pathJoin(pkgDir, "src/main.sdr"), mainTpl("20"));
+    let _ = runOkStdout(
+      "inv_pkg_cold_check",
+      sidra,
+      ["check"],
+      Some(pkgDir),
+      OverrideEnv([("SIDRA_CACHE_DIR", pkgCache), ("SIDRA_JOBS", "1")])
+    );
+
+    writeFileOrFail(pathJoin(pkgDir, "src/main.sdr"), mainTpl("21"));
+    let warmRes = runCmd(
+      sidra,
+      ["check"],
+      Some(pkgDir),
+      OverrideEnv([("SIDRA_CACHE_DIR", pkgCache), ("SIDRA_CACHE_STATS", "1"), ("SIDRA_JOBS", "4")])
+    );
+    assertEqInt("inv_pkg_warm_rc", 0, warmRes.rc);
+    assertContains("inv_pkg_sdri_hit", warmRes.stderr, "check=sdri_hit");
+
+    let binJ1 = exePath(tmp, "pkg_j1");
+    let binJ4 = exePath(tmp, "pkg_j4");
+    let _ = runOkStdout(
+      "inv_pkg_build_j1",
+      sidra,
+      ["build", "--no-cache", "--runtime", rt, "-O2", "-o", binJ1],
+      Some(pkgDir),
+      OverrideEnv([("SIDRA_CACHE_DIR", pkgCache), ("SIDRA_JOBS", "1")])
+    );
+    let _ = runOkStdout(
+      "inv_pkg_build_j4",
+      sidra,
+      ["build", "--no-cache", "--runtime", rt, "-O2", "-o", binJ4],
+      Some(pkgDir),
+      OverrideEnv([("SIDRA_CACHE_DIR", pkgCache), ("SIDRA_JOBS", "4")])
+    );
+    assertEqLf("inv_pkg_jobs1", "43", runOkStdout("inv_pkg_run_j1", binJ1, Nil, None, baseEnv));
+    assertEqLf("inv_pkg_jobs4", "43", runOkStdout("inv_pkg_run_j4", binJ4, Nil, None, baseEnv))
+  })
+}

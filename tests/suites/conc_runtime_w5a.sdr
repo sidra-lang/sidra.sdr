@@ -1,0 +1,340 @@
+// Migrated from tests/conc_runtime_w5a.sh (Wave 5E).
+// Wave 5A runtime boundary & regression tests for runtime/src/conc.sdr, runtime/src/gc_alloc.sdr,
+// and runtime/sdr_pal.c: actor lifecycle, saturated deadlines, clean stopped-actor aborts,
+// optional direct conc kernel checks (when BUILD_DIR has runtime.o & sdr_pal.o), and POSIX PAL/race tests.
+
+use std.option.{Some, None}
+use std.list.{listAppend}
+use std.path.{pathJoin, pathDirname, isWinHost}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, runCmd, runOkStdout,
+  assertEqInt, assertContains, assertTrue,
+}
+
+def runStoppedAbortCase(
+  sidra: String,
+  rt: String,
+  isoCache: String,
+  tmp: String,
+  name: String,
+  body: String
+): Void / TestFail = {
+  let src = pathJoin(tmp, name + ".sdr");
+  let bin = exePath(tmp, name);
+  writeFileOrFail(
+    src,
+    "use std.conc.{\n"
+    + "    await, awaitCancel,\n"
+    + "    actorSpawn, actorCall, actorAsk, actorStop,\n"
+    + "    cancelSourceNew, cancelToken, cancelClose\n"
+    + "}\n\n"
+    + "def main(): Void = {\n"
+    + "    let a = actorSpawn(() -> 42);\n"
+    + "    let before = actorAsk(a, s -> s + 1);\n"
+    + "    if (before != 43) { panic(\"unexpected pre-stop value\") };\n"
+    + "    actorStop(a);\n"
+    + "    " + body + "\n"
+    + "    printLn(\"UNEXPECTED_SUCCESS\")\n"
+    + "}\n"
+  );
+  let _ = runOkStdout(
+    name + "_build",
+    sidra,
+    ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", bin, src],
+    None,
+    OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+  );
+  let r = runCmd(bin, Nil, None, InheritEnv);
+  assertTrue(
+    name + "_clean_abort",
+    r.rc != 0 && r.rc != 139 && r.rc != 11,
+    f"expected clean non-SIGSEGV abort, got exit={r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
+  );
+  assertContains(name + "_stderr_diag", r.stderr, "actorCall on stopped actor")
+}
+
+def test_conc_runtime_w5a(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let buildDir = match getEnv("BUILD_DIR") {
+    Some(d) if (strLen(d) > 0) -> d,
+    _ -> pathDirname(rt),
+  };
+
+  withTempDir("conc_runtime_w5a", tmp -> {
+    let isoCache = pathJoin(tmp, "cache");
+    let _ = mkdirAll(isoCache);
+
+    // 1. Real std.conc Actor & saturated-deadline regression test
+    let concSrc = pathJoin(tmp, "w5a_conc_test.sdr");
+    let concBin = exePath(tmp, "w5a_conc_test");
+    writeFileOrFail(
+      concSrc,
+      "use std.conc.{\n"
+      + "    spawn, await, awaitCancel,\n"
+      + "    actorSpawn, actorCall, actorAsk, actorSend, actorStop,\n"
+      + "    CancelSource, CancelToken, WaitResult, Completed, Cancelled,\n"
+      + "    cancelSourceNew, cancelSourceWithTimeout, cancelToken, cancel, cancelClose,\n"
+      + "    isCancelled, sleepMsCancel\n"
+      + "}\n"
+      + "use sys.time.sleepMs\n\n"
+      + "def assertTrue(ok: Bool, msg: String): Void =\n"
+      + "    if (!ok) {\n"
+      + "        printLn(\"FAIL: \" + msg);\n"
+      + "        panic(msg)\n"
+      + "    }\n\n"
+      + "def main(): Void = {\n"
+      + "    let maxI64 = 9223372036854775807;\n\n"
+      + "    let a = actorSpawn(() -> 42);\n"
+      + "    let r1 = actorAsk(a, s -> s + 1);\n"
+      + "    assertTrue(r1 == 43, \"live actorAsk failed\");\n"
+      + "    let r2 = await(actorCall(a, s -> s + 2));\n"
+      + "    assertTrue(r2 == 44, \"live actorCall+await failed\");\n"
+      + "    let srcLive = cancelSourceNew();\n"
+      + "    let tokLive = cancelToken(srcLive);\n"
+      + "    let r3 = awaitCancel(actorCall(a, s -> s + 3), tokLive);\n"
+      + "    assertTrue(match r3 { Completed(45) -> true, _ -> false }, \"live awaitCancel(actorCall) failed\");\n"
+      + "    cancelClose(srcLive);\n"
+      + "    actorSend(a, s -> { let _ = s; () });\n"
+      + "    actorStop(a);\n"
+      + "    actorStop(a);\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 64) {\n"
+      + "            actorSend(a, s -> { let _ = s; () });\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n\n"
+      + "    let src = cancelSourceNew();\n"
+      + "    let tok = cancelToken(src);\n"
+      + "    let ok0 = sleepMsCancel(0, tok);\n"
+      + "    assertTrue(match ok0 { Completed(()) -> true, Cancelled -> false }, \"sleepMsCancel(0) should complete\");\n\n"
+      + "    let canceller = spawn(() -> {\n"
+      + "        sleepMs(30);\n"
+      + "        cancel(src)\n"
+      + "    });\n"
+      + "    let resHuge = sleepMsCancel(maxI64, tok);\n"
+      + "    await(canceller);\n"
+      + "    assertTrue(match resHuge { Cancelled -> true, Completed(()) -> false }, \"sleepMsCancel(INT64_MAX) must wait until cancelled\");\n"
+      + "    cancelClose(src);\n\n"
+      + "    let tsrc = cancelSourceWithTimeout(maxI64);\n"
+      + "    let ttok = cancelToken(tsrc);\n"
+      + "    sleepMs(30);\n"
+      + "    assertTrue(!isCancelled(ttok), \"cancelSourceWithTimeout(INT64_MAX) must not fire immediately\");\n"
+      + "    cancelClose(tsrc);\n\n"
+      + "    printLn(\"PASS [w5a_conc_actor_and_sleep]\")\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "w5a_conc_build",
+      sidra,
+      ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", concBin, concSrc],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let concOut = runOkStdout("w5a_conc_run", concBin, Nil, None, InheritEnv);
+    assertContains("w5a_conc_actor_and_sleep", concOut, "PASS [w5a_conc_actor_and_sleep]");
+
+    // 2. Stopped-actor actorCall / actorAsk / awaitCancel(actorCall) must abort cleanly
+    runStoppedAbortCase(sidra, rt, isoCache, tmp, "w5a_stopped_call_int", "let v = await(actorCall(a, s -> s + 1)); let _ = v; ()");
+    runStoppedAbortCase(sidra, rt, isoCache, tmp, "w5a_stopped_ask_void", "actorAsk(a, s -> { let _ = s; () }); ()");
+    runStoppedAbortCase(
+      sidra,
+      rt,
+      isoCache,
+      tmp,
+      "w5a_stopped_await_cancel",
+      "let cs = cancelSourceNew(); let _ = awaitCancel(actorCall(a, s -> s + 1), cancelToken(cs)); cancelClose(cs); ()"
+    );
+
+    // 3. Direct kernel boundary test importing runtime/src/conc.sdr (when BUILD_DIR has runtime.o & sdr_pal.o)
+    let rtObj = pathJoin(buildDir, "runtime.o");
+    let palObj = pathJoin(buildDir, "sdr_pal.o");
+    if (!isWinHost() && fileExists(rtObj) && fileExists(palObj)) {
+      let kernSrc = pathJoin(tmp, "w5a_kernels.sdr");
+      let kernLl = pathJoin(tmp, "w5a_kernels.ll");
+      let kernBin = exePath(tmp, "w5a_kernels");
+      writeFileOrFail(
+        kernSrc,
+        "use conc.{rngToNonNeg, ringSlotIdx, stealStartIdx, stealWorkerIdx, deadlineAddMsSat, deadlineRemMsClamped}\n"
+        + "use rt_externs.*\n\n"
+        + "pub extern \"main\" def w5aKernelsMain(): Int32 = {\n"
+        + "    let minI64 = -9223372036854775807 - 1;\n"
+        + "    let maxI64 = 9223372036854775807;\n\n"
+        + "    if (rngToNonNeg(minI64) != 0) { 1i32 }\n"
+        + "    else if (rngToNonNeg(-1) != maxI64) { 2i32 }\n"
+        + "    else if (rngToNonNeg(-2) != maxI64 - 1) { 3i32 }\n"
+        + "    else if (rngToNonNeg(42) != 42) { 4i32 }\n"
+        + "    else if (stealStartIdx(minI64, 12) != 0) { 5i32 }\n"
+        + "    else if (stealWorkerIdx(minI64, 12, 0) != 0) { 6i32 }\n"
+        + "    else if (stealWorkerIdx(minI64, 12, 11) != 11) { 7i32 }\n"
+        + "    else if (stealWorkerIdx(maxI64, 12, 5) != ((maxI64 % 12) + 5) % 12) { 8i32 }\n"
+        + "    else if (stealWorkerIdx(-1, 12, 5) != ((maxI64 % 12) + 5) % 12) { 9i32 }\n"
+        + "    else if (ringSlotIdx(10, 5, 12) != 3) { 10i32 }\n"
+        + "    else if (ringSlotIdx(0, 12, 12) != 0) { 11i32 }\n"
+        + "    else if (ringSlotIdx(7, 0, 12) != 7) { 12i32 }\n"
+        + "    else if (deadlineAddMsSat(1000, maxI64) != maxI64) { 13i32 }\n"
+        + "    else if (deadlineAddMsSat(1000, 9223372036855) != maxI64) { 14i32 }\n"
+        + "    else if (deadlineAddMsSat(maxI64 - 500, 1) != maxI64) { 15i32 }\n"
+        + "    else if (deadlineAddMsSat(1000, 5) != 5001000) { 16i32 }\n"
+        + "    else if (deadlineAddMsSat(1000, -10) != 1000) { 17i32 }\n"
+        + "    else if (deadlineRemMsClamped(maxI64, 0) != 2147483647i32) { 18i32 }\n"
+        + "    else if (deadlineRemMsClamped(maxI64, 1000) != 2147483647i32) { 19i32 }\n"
+        + "    else if (deadlineRemMsClamped(1000, 1000) != 0i32) { 20i32 }\n"
+        + "    else if (deadlineRemMsClamped(500, 1000) != 0i32) { 21i32 }\n"
+        + "    else if (deadlineRemMsClamped(1001, 1000) != 1i32) { 22i32 }\n"
+        + "    else if (deadlineRemMsClamped(2000000, 1000000) != 1i32) { 23i32 }\n"
+        + "    else if (deadlineRemMsClamped(2000001, 1000000) != 2i32) { 24i32 }\n"
+        + "    else 0i32\n"
+        + "}\n"
+      );
+      let _ = runOkStdout(
+        "w5a_kernels_emit",
+        sidra,
+        ["--freestanding", "--no-project", "--no-cache", "--src-root", "runtime/src", "-e", kernSrc, "-o", kernLl],
+        None,
+        OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+      );
+      let objs = [
+        rtObj,
+        pathJoin(buildDir, "sys_fs.o"),
+        palObj,
+        pathJoin(buildDir, "sdr_os_fs.o"),
+        pathJoin(buildDir, "sdr_os_net.o"),
+        pathJoin(buildDir, "sdr_os_poll.o"),
+        pathJoin(buildDir, "sdr_os_proc.o"),
+      ];
+      let linkArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-O2", "-Wno-override-module", "-x", "ir", kernLl, "-x", "none"],
+          listAppend(objs, listAppend(hostCcPthreadFlags(), ["-o", kernBin]))
+        )
+      );
+      let lr = runCmd(cc, linkArgs, None, InheritEnv);
+      assertEqInt("w5a_kernels_link_rc", 0, lr.rc);
+      let _ = runOkStdout("w5a_kernels_run", kernBin, Nil, None, InheritEnv)
+    };
+
+    // 4. POSIX C tests: PAL bounds + concurrent actor_send x actor_stop stress
+    if (!isWinHost()) {
+      let palC = pathJoin(tmp, "w5a_pal_test.c");
+      let palBin = exePath(tmp, "w5a_pal_test");
+      writeFileOrFail(
+        palC,
+        "#include <assert.h>\n"
+        + "#include <limits.h>\n"
+        + "#include <stdint.h>\n"
+        + "#include <stdio.h>\n"
+        + "#include <stdlib.h>\n\n"
+        + "void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out);\n"
+        + "void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);\n"
+        + "void *sdr_os_mutex_new(void);\n"
+        + "void sdr_os_mutex_free(void *m);\n"
+        + "void sdr_os_mutex_lock(void *m);\n"
+        + "void sdr_os_mutex_unlock(void *m);\n"
+        + "void *sdr_os_cond_new(void);\n"
+        + "void sdr_os_cond_free(void *c);\n"
+        + "int32_t sdr_os_cond_timedwait_ms(void *c, void *m, int32_t ms);\n"
+        + "void *sdr_os_mono_cond_new(void);\n"
+        + "int32_t sdr_os_mono_cond_timedwait_ms(void *mc, void *m, int32_t ms);\n\n"
+        + "int main(void) {\n"
+        + "    void *raw = (void *)0xdeadbeef;\n"
+        + "    assert(sdr_os_vm_alloc_aligned(4096, 4096, NULL) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned(0, 4096, &raw) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned(4096, 0, &raw) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned(4096, 3000, &raw) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned(4096, 8192, &raw) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned(SIZE_MAX, 4096, &raw) == NULL);\n"
+        + "    assert(sdr_os_vm_alloc_aligned((SIZE_MAX / 2u) + 1u, 4096, &raw) == NULL);\n\n"
+        + "    void *p = sdr_os_vm_alloc_aligned(65536, 16384, &raw);\n"
+        + "    assert(p != NULL);\n"
+        + "    assert(((uintptr_t)p & (16384u - 1u)) == 0u);\n"
+        + "    sdr_os_vm_free_aligned(p, raw, 65536);\n\n"
+        + "    void *mu = sdr_os_mutex_new();\n"
+        + "    void *cv = sdr_os_cond_new();\n"
+        + "    void *mc = sdr_os_mono_cond_new();\n"
+        + "    assert(mu && cv && mc);\n"
+        + "    sdr_os_mutex_lock(mu);\n"
+        + "    assert(sdr_os_cond_timedwait_ms(cv, mu, -1) == 1);\n"
+        + "    assert(sdr_os_cond_timedwait_ms(cv, mu, INT32_MIN) == 1);\n"
+        + "    assert(sdr_os_mono_cond_timedwait_ms(mc, mu, -1) == 1);\n"
+        + "    assert(sdr_os_mono_cond_timedwait_ms(mc, mu, INT32_MIN) == 1);\n"
+        + "    sdr_os_mutex_unlock(mu);\n"
+        + "    sdr_os_cond_free(cv);\n"
+        + "    sdr_os_mutex_free(mu);\n\n"
+        + "    printf(\"PASS [w5a_pal_bounds]\\n\");\n"
+        + "    return 0;\n"
+        + "}\n"
+      );
+      let palArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-O2", "-Wall", "-Wextra", "-Iruntime/include", palC, rt],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", palBin]))
+        )
+      );
+      let _ = runOkStdout("w5a_pal_compile", cc, palArgs, None, InheritEnv);
+      let palOut = runOkStdout("w5a_pal_run", palBin, Nil, None, InheritEnv);
+      assertContains("w5a_pal_bounds", palOut, "PASS [w5a_pal_bounds]");
+
+      let stressC = pathJoin(tmp, "w5a_actor_stress.c");
+      let stressBin = exePath(tmp, "w5a_actor_stress");
+      writeFileOrFail(
+        stressC,
+        "#include <assert.h>\n"
+        + "#include <pthread.h>\n"
+        + "#include <stdint.h>\n"
+        + "#include <stdio.h>\n\n"
+        + "extern void *sdr_actor_spawn(void *init_runner, void *init_cls);\n"
+        + "extern void sdr_actor_send(void *actor, void *runner, void *cls);\n"
+        + "extern void sdr_actor_stop(void *actor);\n"
+        + "extern void rc_drop(void *ptr);\n"
+        + "extern void rc_thread_detach(void);\n\n"
+        + "static void *g_actor = NULL;\n\n"
+        + "static void *sender_thread(void *arg) {\n"
+        + "    (void)arg;\n"
+        + "    for (int i = 0; i < 400; i++) {\n"
+        + "        sdr_actor_send(g_actor, NULL, NULL);\n"
+        + "    }\n"
+        + "    rc_thread_detach();\n"
+        + "    return NULL;\n"
+        + "}\n\n"
+        + "int main(void) {\n"
+        + "    for (int round = 0; round < 32; round++) {\n"
+        + "        g_actor = sdr_actor_spawn(NULL, NULL);\n"
+        + "        pthread_t th[4];\n"
+        + "        for (int i = 0; i < 4; i++) {\n"
+        + "            assert(pthread_create(&th[i], NULL, sender_thread, NULL) == 0);\n"
+        + "        }\n"
+        + "        sdr_actor_stop(g_actor);\n"
+        + "        for (int i = 0; i < 4; i++) {\n"
+        + "            assert(pthread_join(th[i], NULL) == 0);\n"
+        + "        }\n"
+        + "        for (int i = 0; i < 16; i++) {\n"
+        + "            sdr_actor_send(g_actor, NULL, NULL);\n"
+        + "        }\n"
+        + "        rc_drop(g_actor);\n"
+        + "    }\n"
+        + "    printf(\"PASS [w5a_actor_send_stop_race]\\n\");\n"
+        + "    return 0;\n"
+        + "}\n"
+      );
+      let stressArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-O2", "-Wall", "-Wextra", stressC, rt],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", stressBin]))
+        )
+      );
+      let _ = runOkStdout("w5a_stress_compile", cc, stressArgs, None, InheritEnv);
+      let stressOut = runOkStdout("w5a_stress_run", stressBin, Nil, None, InheritEnv);
+      assertContains("w5a_actor_send_stop_race", stressOut, "PASS [w5a_actor_send_stop_race]")
+    }
+  })
+}

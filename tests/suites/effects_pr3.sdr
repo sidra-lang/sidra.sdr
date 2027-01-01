@@ -1,0 +1,438 @@
+// Migrated from tests/effects_pr3.sh (Wave 5E).
+// PR 3 Algebraic Effects test suite (Layer 3 Native Fiber Resume a r e + discontinue + $ev$heap$):
+// - Fail-closed runtime panic contracts (one-shot CAS, exited prompt, suspend-during-unwind).
+// - LLVM IR contracts: pure L1/L2 zero @sdr_eff_ pollution + Layer 3 `notail call` enforcement.
+// - Target boundary diagnostics: verify rejects L3 without leaking `at byte `.
+// - Multi-module SIDRA_JOBS=1 (cold) vs SIDRA_JOBS=4 (cached .sdri hit).
+// - `sidra check` agrees cleanly with migrated native cases.
+// - R1 regressions: dropped ScopedPtrArray RSS check & $ev$heap$ promotion inside direct-call args.
+
+use std.option.{Some, None}
+use std.path.{pathJoin, isWinHost}
+use std.str.{strContains, strStartsWith, strSplitChar, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, findTool,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdMerged, runOkStdout,
+  verifyLlvmIrOrFail, requireLlvmFnExact, extractIrCallTarget, isIrCallOrInvokeRhs,
+  stripIrAssignLhs, countIrCallsExact, assertEqInt, assertEqCmdSubst,
+  assertContains, assertNotContains, assertTrue,
+}
+
+def containsAny(hay: String, needles: List String): Bool = match needles {
+  Nil -> false,
+  Cons(n, rest) -> if (strContains(hay, n)) true else containsAny(hay, rest),
+}
+
+def isHws(b: Int): Bool = b == 32 || b == 9
+
+def rhsCallModifier(rawLine: String): String = {
+  let trimmed = strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) ""
+  else {
+    let rhs = stripIrAssignLhs(trimmed);
+    if (!isIrCallOrInvokeRhs(rhs)) ""
+    else {
+      let n = strLen(rhs);
+      let wEnd = for (i = 0) {
+        if (i < n && !isHws(strByteAt(rhs, i))) continue(i + 1) else i
+      };
+      let w1 = strSlice(rhs, 0, wEnd);
+      if (w1 == "notail" || w1 == "tail" || w1 == "musttail") w1 else "plain"
+    }
+  }
+}
+
+def expectRuntimePanic(
+  sidra: String,
+  rt: String,
+  isoCache: String,
+  tmp: String,
+  name: String,
+  srcBody: String,
+  patterns: List String
+): Void / TestFail = {
+  let src = pathJoin(tmp, name + ".sdr");
+  let bin = exePath(tmp, name);
+  writeFileOrFail(src, srcBody);
+  let _ = runOkStdout(
+    name + "_build",
+    sidra,
+    ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", src, "-o", bin],
+    None,
+    OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+  );
+  let r = runCmdMerged(bin, Nil, None, InheritEnv);
+  assertTrue(name + "_nonzero", r.rc != 0, "expected non-zero panic exit, got exit 0 (out=" + r.output + ")");
+  assertTrue(name + "_pattern", containsAny(r.output, patterns), "panic output did not match expected pattern: " + r.output)
+}
+
+def resolvePython(): String / TestFail =
+  match getEnv("PYTHON") {
+    Some(p) if (strLen(p) > 0) -> match findTool(p) {
+      Some(full) -> full,
+      None -> failTest("PYTHON env var set but not executable: " + p),
+    },
+    _ -> match findTool("python3") {
+      Some(p) -> p,
+      None -> match findTool("python") {
+        Some(p) -> p,
+        None -> failTest("missing python3/python for t09c RSS check"),
+      },
+    },
+  }
+
+def test_effects_pr3(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("effects_pr3", tmp -> {
+    let isoCache = pathJoin(tmp, "cache");
+    let _ = mkdirAll(isoCache);
+
+    // 5. Fail-Closed Runtime Panic Contracts
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05a_double_resume",
+      "effect Ask { def ask(): Int }\n"
+      + "def main(): Int = match Ask.ask() {\n"
+      + "    effect Ask.ask(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) },\n"
+      + "}\n",
+      ["continuation already resumed"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05b_double_discontinue",
+      "effect Ask { def ask(): Int }\n"
+      + "def main(): Int = match Ask.ask() {\n"
+      + "    effect Ask.ask(), k -> { discontinue(k); discontinue(k); 0 },\n"
+      + "}\n",
+      ["continuation already resumed"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05c_resume_after_discontinue",
+      "effect Ask { def ask(): Int }\n"
+      + "def main(): Int = match Ask.ask() {\n"
+      + "    effect Ask.ask(), k -> { discontinue(k); resumeWith(k, 1) },\n"
+      + "}\n",
+      ["continuation already resumed"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05d_discontinue_after_resume",
+      "effect Ask { def ask(): Int }\n"
+      + "def main(): Int = match Ask.ask() {\n"
+      + "    effect Ask.ask(), k -> { let v = resumeWith(k, 1); discontinue(k); v },\n"
+      + "}\n",
+      ["continuation already resumed"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05e1_exited_l2_prompt",
+      "use std.option.{Option, Some, None}\n"
+      + "effect Fail { def fail(): Never }\n"
+      + "effect Yield { def yield(): Void }\n"
+      + "def main(): Int = {\n"
+      + "    let saved: Cell (Option (Resume Void Int Fail)) = cell None;\n"
+      + "    let _ = match {\n"
+      + "        match {\n"
+      + "            Yield.yield();\n"
+      + "            Fail.fail()\n"
+      + "        } {\n"
+      + "            effect Yield.yield(), k -> { saved <- Some(k); 0 },\n"
+      + "        }\n"
+      + "    } {\n"
+      + "        effect Fail.fail() -> 1,\n"
+      + "    };\n"
+      + "    match @saved {\n"
+      + "        Some(k) -> match resumeWith(k, ()) {\n"
+      + "            effect Fail.fail() -> 2,\n"
+      + "        },\n"
+      + "        None -> 0,\n"
+      + "    }\n"
+      + "}\n",
+      ["already exited", "exited", "unhandled"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05e2_exited_outer_l3_prompt",
+      "use std.option.{Option, Some, None}\n"
+      + "effect Outer { def out(): Int }\n"
+      + "effect Inner { def inn(): Int }\n"
+      + "def main(): Int = {\n"
+      + "    let saved: Cell (Option (Resume Int Int Outer)) = cell None;\n"
+      + "    let _ = match {\n"
+      + "        match {\n"
+      + "            let a = Inner.inn();\n"
+      + "            let b = Outer.out();\n"
+      + "            a + b\n"
+      + "        } {\n"
+      + "            effect Inner.inn(), k -> { saved <- Some(k); 0 },\n"
+      + "        }\n"
+      + "    } {\n"
+      + "        effect Outer.out(), k -> resumeWith(k, 10),\n"
+      + "    };\n"
+      + "    match @saved {\n"
+      + "        Some(k) -> match resumeWith(k, 1) {\n"
+      + "            effect Outer.out(), k2 -> resumeWith(k2, 2),\n"
+      + "        },\n"
+      + "        None -> 0,\n"
+      + "    }\n"
+      + "}\n",
+      ["already exited"]
+    );
+    expectRuntimePanic(
+      sidra, rt, isoCache, tmp, "t05f_suspend_during_unwind",
+      "effect Ask { def ask(): Int }\n"
+      + "def main(): Int = match {\n"
+      + "    defer { let _ = Ask.ask(); () };\n"
+      + "    Ask.ask()\n"
+      + "} {\n"
+      + "    effect Ask.ask(), k -> { discontinue(k); 0 },\n"
+      + "}\n",
+      ["suspend", "unwind", "discontinue"]
+    );
+
+    // 6. LLVM IR Contracts: Zero @sdr_eff_ Pollution for Pure/L1/L2 + notail Guard
+    let t06aSrc = pathJoin(tmp, "t06a_pure_l1_l2.sdr");
+    let t06aLl = pathJoin(tmp, "t06a.ll");
+    writeFileOrFail(
+      t06aSrc,
+      "effect State { def get(): Int }\n"
+      + "effect Fail { def fail(): Never }\n"
+      + "def main(): Int = match {\n"
+      + "    match (State.get() + 1) {\n"
+      + "        effect State.get() -> resume(41),\n"
+      + "    }\n"
+      + "} {\n"
+      + "    effect Fail.fail() -> 0,\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "t06a_emit",
+      sidra,
+      ["build", "--no-project", "--no-cache", "-e", "-O2", t06aSrc, "-o", t06aLl],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    verifyLlvmIrOrFail(t06aLl);
+    let t06aIr = readFileOrFail(t06aLl);
+    let sdrEffHits = cell 0;
+    for rawLine in strSplitChar(stripCrBytes(t06aIr), '\n') {
+      match extractIrCallTarget(rawLine) {
+        Some(target) if (strStartsWith(target, "sdr_eff_")) -> sdrEffHits <- @sdrEffHits + 1,
+        _ -> (),
+      }
+    };
+    assertEqInt("t06a_pure_l1_l2_zero_sdr_eff", 0, @sdrEffHits);
+    assertNotContains("t06a_pure_l1_l2_zero_ev_heap", t06aIr, "ev$heap");
+
+    let t06bLl = pathJoin(tmp, "t06b.ll");
+    let pr3Mig = "tests/cases/migrated/effects_pr3";
+    let _ = runOkStdout(
+      "t06b_emit",
+      sidra,
+      ["build", "--no-project", "--no-cache", "-e", "-O2", pathJoin(pr3Mig, "t01_core_l3_o2.sdr"), "-o", t06bLl],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    verifyLlvmIrOrFail(t06bLl);
+    let t06bIr = readFileOrFail(t06bLl);
+    let notailRun = cell 0;
+    let notailSuspend = cell 0;
+    let notailResume = cell 0;
+    let notailTryDisc = cell 0;
+    let badTail = cell 0;
+    for rawLine in strSplitChar(stripCrBytes(t06bIr), '\n') {
+      match extractIrCallTarget(rawLine) {
+        Some(target) -> {
+          let m = rhsCallModifier(rawLine);
+          if (strStartsWith(target, "sdr_eff_run") || strStartsWith(target, "sdr_eff_suspend") || strStartsWith(target, "sdr_eff_resume") || strStartsWith(target, "sdr_eff_try_discontinue")) {
+            if (m == "tail" || m == "musttail") badTail <- @badTail + 1
+            else if (m == "notail") {
+              if (target == "sdr_eff_run") notailRun <- @notailRun + 1
+              else if (target == "sdr_eff_suspend") notailSuspend <- @notailSuspend + 1
+              else if (target == "sdr_eff_resume") notailResume <- @notailResume + 1
+              else if (target == "sdr_eff_try_discontinue") notailTryDisc <- @notailTryDisc + 1
+            }
+          }
+        },
+        None -> (),
+      }
+    };
+    assertTrue(
+      "t06b_l3_notail_ir",
+      @notailRun >= 1 && @notailSuspend >= 1 && @notailResume >= 1 && @notailTryDisc >= 1,
+      "expected notail call for all 4 @sdr_eff_* ops"
+    );
+    assertEqInt("t06b_l3_no_tailcall_ir", 0, @badTail);
+
+    // 7. Target Boundary Diagnostics (verify rejects L3)
+    let t07d = pathJoin(tmp, "t07d_verify_l3.sdr");
+    writeFileOrFail(
+      t07d,
+      "effect Yield { def yield(x: Int): Void }\n"
+      + "verified def bad(x: Int): Int\n"
+      + "    requires x >= 0\n"
+      + "= match { Yield.yield(x); x } {\n"
+      + "    effect Yield.yield(_), k -> resumeWith(k, ()),\n"
+      + "}\n"
+    );
+    let r7d = runCmdMerged(
+      sidra,
+      ["verify", "--no-project", "--no-cache", t07d],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    assertTrue("t07d_verify_rc", r7d.rc != 0, "expected verify rejection for L3 effect");
+    assertContains("t07d_verify_rejects_l3", r7d.output, "error[effect]");
+    assertNotContains("t07d_no_raw_byte_offset", r7d.output, "at byte ");
+
+    // 8. Invariant 4: Multi-module SIDRA_JOBS=1 (cold) vs SIDRA_JOBS=4 (cached .sdri hit)
+    let modDir = pathJoin(tmp, "mod_l3");
+    let modSrc = pathJoin(modDir, "src");
+    let _ = mkdirAll(modSrc);
+    writeFileOrFail(pathJoin(modDir, "sidra.toml"), "[package]\nname = \"l3mod\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(
+      pathJoin(modSrc, "effs.sdr"),
+      "pub effect Gen {\n    def emit(x: Int): Int,\n}\n\n"
+      + "pub def runTwice(k: Resume Int Int {}): Int = resumeWith(k, 7)\n\n"
+      + "pub def genProg(): Int / Gen = {\n    let a = Gen.emit(3);\n    let b = Gen.emit(4);\n    a + b\n}\n"
+    );
+    let modMain = pathJoin(modSrc, "main.sdr");
+    writeFileOrFail(
+      modMain,
+      "use std.str.intToStr\n"
+      + "use effs.{Gen, runTwice, genProg}\n\n"
+      + "def main(): Void = {\n"
+      + "    let r = match genProg() {\n"
+      + "        v -> v,\n"
+      + "        effect Gen.emit(x), k -> if (x == 3) runTwice(k) else { discontinue(k); x * 10 },\n"
+      + "    };\n"
+      + "    printLn(intToStr(r))\n"
+      + "}\n"
+    );
+    let binJ1 = exePath(tmp, "t08d_j1");
+    let binJ4a = exePath(tmp, "t08d_j4_a");
+    let binJ4b = exePath(tmp, "t08d_j4_b");
+    let _ = runOkStdout(
+      "t08d_build_j1",
+      sidra,
+      ["build", "--no-cache", "--runtime", rt, "-O2", modMain, "-o", binJ1],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let outJ1 = runOkStdout("t08d_run_j1", binJ1, Nil, None, InheritEnv);
+    assertEqCmdSubst("t08d_multimod_j1_cold", "40", outJ1);
+
+    let _ = runOkStdout(
+      "t08d_build_j4a",
+      sidra,
+      ["build", "--runtime", rt, "-O2", modMain, "-o", binJ4a],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let _ = runOkStdout(
+      "t08d_build_j4b",
+      sidra,
+      ["build", "--runtime", rt, "-O2", modMain, "-o", binJ4b],
+      None,
+      OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let outJ4 = runOkStdout("t08d_run_j4b", binJ4b, Nil, None, InheritEnv);
+    assertEqCmdSubst("t08d_multimod_j4_cached", outJ1, outJ4);
+
+    // Invariant 5: sidra check agrees cleanly with native execution
+    for (label, file) in [
+      ("t08e_check_core_l3", "t01_core_l3_o2.sdr"),
+      ("t08e_check_nested_mixed", "t02_nested_mixed_o2.sdr"),
+      ("t08e_check_heap_ev_gc", "t03_heap_ev_and_gc.sdr"),
+      ("t08e_check_mn_fiber", "t04_l3_in_mn_fiber.sdr"),
+    ] {
+      let _ = runOkStdout(
+        label,
+        sidra,
+        ["check", "--no-project", "--no-cache", pathJoin(pr3Mig, file)],
+        None,
+        OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+      )
+    };
+
+    // 9c. Dropped continuations holding 1 MiB ScopedPtrArray free slabs without leaking
+    let t09cSrc = pathJoin(tmp, "t09c_dropped_scoped_no_leak.sdr");
+    let t09cBin = exePath(tmp, "t09c");
+    writeFileOrFail(
+      t09cSrc,
+      "use std.str.intToStr\n"
+      + "extern \"rc_trim\" def gcCollectMajor(): Void\n"
+      + "effect Yield { def yield(x: Int): Int }\n\n"
+      + "def allocBigScopedAndSuspend(id: Int): Int / Yield = {\n"
+      + "    let arr = arrayNew(131072, \"s\");\n"
+      + "    let y = Yield.yield(id);\n"
+      + "    y + strLen(arrayGet(arr, 0))\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let sum = for (sum = 0, i = 0) {\n"
+      + "        if (i < 200) {\n"
+      + "            let cur = i;\n"
+      + "            let v = match {\n"
+      + "                allocBigScopedAndSuspend(cur)\n"
+      + "            } {\n"
+      + "                v -> v,\n"
+      + "                effect Yield.yield(n), _k -> n,\n"
+      + "            };\n"
+      + "            let sum = sum + v;\n"
+      + "            if (cur % 10 == 9) gcCollectMajor();\n"
+      + "            continue(sum, cur + 1)\n"
+      + "        } else sum\n"
+      + "    };\n"
+      + "    gcCollectMajor();\n"
+      + "    printLn(\"LEAK_TEST_SUM=\" + intToStr(sum))\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "t09c_build",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", t09cSrc, "-o", t09cBin],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let t09cOut = if (!isWinHost()) {
+      let py = resolvePython();
+      runOkStdout(
+        "t09c_rss_run",
+        py,
+        [
+          "-c",
+          "import resource, subprocess, sys\n"
+          + "p = subprocess.run([sys.argv[1]], capture_output=True, text=True, check=True)\n"
+          + "ru = resource.getrusage(resource.RUSAGE_CHILDREN)\n"
+          + "rss = ru.ru_maxrss if sys.platform == 'darwin' else ru.ru_maxrss * 1024\n"
+          + "if rss > 100 * 1024 * 1024:\n"
+          + "    raise SystemExit(f'RSS too high (ScopedPtrArray leaked): {rss} bytes')\n"
+          + "print(p.stdout.strip())\n",
+          t09cBin,
+        ],
+        None,
+        InheritEnv
+      )
+    } else {
+      runOkStdout("t09c_run_win", t09cBin, Nil, None, InheritEnv)
+    };
+    assertEqCmdSubst("t09c_dropped_scoped_no_leak", "LEAK_TEST_SUM=19900", t09cOut);
+
+    // 9e. Option A $ev$heap$ promoted even when Layer 3 handler is nested inside TmApplyDir arguments
+    let t09eLl = pathJoin(tmp, "t09e.ll");
+    let _ = runOkStdout(
+      "t09e_emit",
+      sidra,
+      ["build", "--no-project", "--no-cache", "-e", "-O0", pathJoin(pr3Mig, "t09e_ev_heap_dir_arg.sdr"), "-o", t09eLl],
+      None,
+      OverrideEnv([("SIDRA_CACHE_DIR", isoCache)])
+    );
+    let t09eBody = requireLlvmFnExact(readFileOrFail(t09eLl), "__sdr_fn_captureWith2OpReader");
+    assertNotContains("t09e_no_stack_cls", t09eBody, "alloca { ptr,");
+    assertTrue(
+      "t09e_heap_alloc_closures",
+      countIrCallsExact(t09eBody, "rc_alloc_small") >= 2,
+      "expected >= 2 heap-allocated $ev$heap$ handler closures via @rc_alloc_small"
+    )
+  })
+}

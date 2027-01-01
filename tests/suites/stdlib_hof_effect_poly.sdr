@@ -1,0 +1,366 @@
+// Migrated from tests/stdlib_hof_effect_poly.sh (Wave 5E).
+// Stdlib HOF effect polymorphism (`/ e`) & resource `defer` hardening:
+//   - t06a: `withStack` + single-shot L3-Fiber (`Yield`) on native -O2 & CPS-target rejection (js/wasm-gc);
+//   - t08: `withPoller` deterministic close on L2 abort & L3 discontinue, 200x abort loop, `bytesWithPtr`, GC stress;
+//   - t09: zero-overhead pure `e = {}` LLVM IR (no effect evidence/runtime artifacts outside `declare`);
+//   - t10: declaration/instance order independence, `SIDRA_JOBS=1` vs `4`, and warm `.sdri` cache;
+//   - t13: 100,000-element constant-stack traversal on native `--dev` (`ulimit -s 1024`) and `-O2`;
+//   - t14a: `warning[deprecated]` on legacy `std.option.{unwrapOr, andThenOption}`.
+
+use std.option.{Some, None}
+use std.path.{pathJoin, isWinHost}
+use std.str.{strContains, strStartsWith, strSplitChar}
+use sys.fs.{mkdirAll}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, findTool, withTempDir, writeFileOrFail,
+  readFileOrFail, runCmd, runCmdMerged, runOkStdout, assertEqInt, assertEqCmdSubst,
+  assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def test_stdlib_hof_effect_poly(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("stdlib_hof_eff_poly", tmp -> {
+    let baseCache = pathJoin(tmp, "cache_base");
+    let _ = mkdirAll(baseCache);
+    let baseEnv = OverrideEnv([("SIDRA_CACHE_DIR", baseCache)]);
+
+    // 6. `withStack` (`local stackBytes`) + Layer 3 single-shot fiber (`Yield`)
+    let t06aSrc = pathJoin(tmp, "t06a_withstack_fiber.sdr");
+    let t06aBin = exePath(tmp, "t06a_withstack_fiber");
+    writeFileOrFail(
+      t06aSrc,
+      "use std.eff.{Yield, takeYield}\n"
+      + "use std.control.foldl\n"
+      + "use std.str.intToStr\n"
+      + "use sys.ffi.{withStack, writeI32Le, readI32Le}\n\n"
+      + "def main(): Void = {\n"
+      + "    let xs = takeYield(2, () -> withStack(16, p -> {\n"
+      + "        writeI32Le(p, 0, 17);\n"
+      + "        Yield.yield(readI32Le(p, 0));\n"
+      + "        writeI32Le(p, 0, readI32Le(p, 0) + 25);\n"
+      + "        Yield.yield(readI32Le(p, 0));\n"
+      + "        ()\n"
+      + "    }));\n"
+      + "    printLn(intToStr(foldl(xs, 0, (a, b) -> a + b)))\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "t06a_build_native",
+      sidra,
+      ["--no-project", "--runtime", rt, "-O2", t06aSrc, "-o", t06aBin],
+      None,
+      baseEnv
+    );
+    let t06aOut = runOkStdout("t06a_run_native", t06aBin, Nil, None, baseEnv);
+    assertEqCmdSubst("t06a_withstack_fiber_native", "59", t06aOut);
+
+    match findTool("node") {
+      Some(_) -> {
+        for tgt in ["js", "wasm-gc"] {
+          let r = runCmdMerged(
+            sidra,
+            ["--no-project", "--target", tgt, t06aSrc, "-o", pathJoin(tmp, "t06a_" + tgt + ".out")],
+            None,
+            baseEnv
+          );
+          let okMsg = strContains(r.output, "multi-shot") || strContains(r.output, "defer-backed local stack");
+          assertTrue(
+            "t06a_withstack_fiber_" + tgt + "_reject",
+            r.rc != 0 && okMsg,
+            f"expected CPS stack rejection, rc={r.rc} err={r.output}"
+          )
+        }
+      },
+      None -> (),
+    };
+
+    // 8. Resource `defer` hardening: withPoller close on L2 abort & L3 discontinue, bytesWithPtr
+    let t08Src = pathJoin(tmp, "t08_defer_resources.sdr");
+    let t08Bin = exePath(tmp, "t08_o2");
+    writeFileOrFail(
+      t08Src,
+      "use std.eff.{Fail, runFail, Yield, takeYield}\n"
+      + "use sys.poll.{Poller, withPoller, pollEventsNew, pollWait, NonBlocking}\n"
+      + "use sys.io.{IoError, IoClosed}\n"
+      + "use std.bytes.{bytesFromString, bytesWithPtr}\n"
+      + "use sys.ffi.{byteAt}\n"
+      + "use std.option.{Option, Some, None}\n"
+      + "use std.result.{Result, Ok, Err}\n"
+      + "use std.control.{foldl, len}\n"
+      + "use std.str.intToStr\n\n"
+      + "def main(): Void = {\n"
+      + "    let leakedPoller: Cell (Option Poller) = cell None;\n"
+      + "    let rAbort = runFail(() -> withPoller(p -> {\n"
+      + "        leakedPoller <- Some(p);\n"
+      + "        Fail.fail(\"abort-poller\")\n"
+      + "    }));\n"
+      + "    let abortTag = match rAbort { Err(s) -> s, Ok(_) -> \"ok\" };\n"
+      + "    let evs = pollEventsNew(4);\n"
+      + "    let closedAfterAbort = match @leakedPoller {\n"
+      + "        Some(p) -> match pollWait(p, evs, NonBlocking) {\n"
+      + "            Err(IoClosed) -> \"closed\",\n"
+      + "            _ -> \"still-open\",\n"
+      + "        },\n"
+      + "        None -> \"missing\",\n"
+      + "    };\n"
+      + "    let discPoller: Cell (Option Poller) = cell None;\n"
+      + "    let ys = takeYield(1, () -> {\n"
+      + "        let _ = withPoller(p -> {\n"
+      + "            discPoller <- Some(p);\n"
+      + "            Yield.yield(7);\n"
+      + "            Yield.yield(8);\n"
+      + "            Ok(())\n"
+      + "        });\n"
+      + "        ()\n"
+      + "    });\n"
+      + "    let closedAfterDisc = match @discPoller {\n"
+      + "        Some(p) -> match pollWait(p, evs, NonBlocking) {\n"
+      + "            Err(IoClosed) -> \"closed\",\n"
+      + "            _ -> \"still-open\",\n"
+      + "        },\n"
+      + "        None -> \"missing\",\n"
+      + "    };\n"
+      + "    let loopCount = cell 0;\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < 200) {\n"
+      + "            let rr = runFail(() -> withPoller(_ -> Fail.fail(\"loop-abort\")));\n"
+      + "            match rr { Err(_) -> loopCount <- @loopCount + 1, Ok(_) -> () };\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    let b = bytesFromString(\"ABCD\");\n"
+      + "    let bAbort = runFail(() -> bytesWithPtr(b, (p, n) -> {\n"
+      + "        if (n == 4 && byteAt(p, 0) == 65) Fail.fail(\"bytes-ab\");\n"
+      + "        0\n"
+      + "    }));\n"
+      + "    let bFiber = takeYield(2, () -> bytesWithPtr(b, (p, _) -> {\n"
+      + "        Yield.yield(byteAt(p, 0));\n"
+      + "        Yield.yield(byteAt(p, 1));\n"
+      + "        Yield.yield(byteAt(p, 2));\n"
+      + "        ()\n"
+      + "    }));\n"
+      + "    printLn(\n"
+      + "        abortTag + \":\" + closedAfterAbort + \"|\"\n"
+      + "        + intToStr(len(ys)) + \":\" + closedAfterDisc + \"|\"\n"
+      + "        + intToStr(@loopCount) + \"|\"\n"
+      + "        + (match bAbort { Err(s) -> s, Ok(_) -> \"ok\" }) + \"|\"\n"
+      + "        + intToStr(foldl(bFiber, 0, (a, x) -> a + x))\n"
+      + "    )\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "t08_build_o2",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", t08Src, "-o", t08Bin],
+      None,
+      baseEnv
+    );
+    let exp08 = "abort-poller:closed|1:closed|200|bytes-ab|131";
+    assertEqCmdSubst("t08_defer_resources_o2", exp08, runOkStdout("t08_run_o2", t08Bin, Nil, None, baseEnv));
+    let gcEnv = OverrideEnv([
+      ("SIDRA_CACHE_DIR", baseCache),
+      ("SIDRA_GC_EVAC_ALWAYS", "1"),
+      ("SIDRA_GC_POISON", "1"),
+    ]);
+    assertEqCmdSubst("t08_defer_resources_gc_stress", exp08, runOkStdout("t08_run_gc", t08Bin, Nil, None, gcEnv));
+
+    // 9. Zero-overhead `e = {}` LLVM IR check
+    let t09Src = pathJoin(tmp, "t09_pure_zero_overhead.sdr");
+    let t09Ll = pathJoin(tmp, "t09_pure.ll");
+    writeFileOrFail(
+      t09Src,
+      "use std.control.{Foldable, Mappable, foldl, forEach, map, len}\n"
+      + "use std.vec.{Vec, vecNew, vecPush}\n"
+      + "use std.str.intToStr\n\n"
+      + "pub def pureListMap(xs: List Int): List Int = map(xs, x -> x * 2 + 1)\n"
+      + "pub def pureFoldl(xs: List Int): Int = foldl(xs, 0, (a, x) -> a + x)\n"
+      + "pub def pureForEach(xs: List Int): Int = { let s = cell 0; forEach(xs, x -> s <- @s + x); @s }\n"
+      + "pub def pureMapList(xs: List Int): List Int = map(xs, x -> x + 3)\n"
+      + "pub def pureMapVec(v: Vec Int): Vec Int = map(v, x -> x * 3)\n\n"
+      + "def main(): Void = {\n"
+      + "    let xs = [1, 2, 3, 4];\n"
+      + "    let ys = pureListMap(xs);\n"
+      + "    let zs = pureMapList(ys);\n"
+      + "    let v = vecNew();\n"
+      + "    vecPush(v, 5);\n"
+      + "    vecPush(v, 6);\n"
+      + "    let v2 = pureMapVec(v);\n"
+      + "    printLn(intToStr(pureFoldl(zs) + pureForEach(zs) + foldl(v2, 0, (a, x) -> a + x)))\n"
+      + "}\n"
+    );
+    let _ = runOkStdout(
+      "t09_emit_ir",
+      sidra,
+      ["-O2", "--no-project", "--no-cache", "-e", t09Src, "-o", t09Ll],
+      None,
+      baseEnv
+    );
+    let t09Ir = readFileOrFail(t09Ll);
+    let nonDecl = cell "";
+    let firstLine = cell true;
+    for ln in strSplitChar(stripCrBytes(t09Ir), '\n') {
+      if (!strStartsWith(ln, "declare ")) {
+        if (@firstLine) {
+          nonDecl <- ln;
+          firstLine <- false
+        } else {
+          nonDecl <- @nonDecl + "\n" + ln
+        }
+      }
+    };
+    let nonDeclTxt = @nonDecl;
+    for forbidden in ["$EffRec", "$EffRes", "$EffCpsStep", "$ev$", "@sdr_eff_run", "@sdr_eff_suspend"] {
+      assertNotContains("t09_pure_zero_overhead_ir_" + forbidden, nonDeclTxt, forbidden)
+    };
+
+    // 10. Compiler invariants: declaration/instance order independence + `.sdri` cache (`SIDRA_JOBS=1` vs `4`)
+    let projA = pathJoin(tmp, "t10_proj_a");
+    let projB = pathJoin(tmp, "t10_proj_b");
+    let cache1 = pathJoin(tmp, "t10_cache_1");
+    let cache4 = pathJoin(tmp, "t10_cache_4");
+    let _ = mkdirAll(pathJoin(projA, "src"));
+    let _ = mkdirAll(pathJoin(projB, "src"));
+    let _ = mkdirAll(cache1);
+    let _ = mkdirAll(cache4);
+    let toml10 = "name = \"t10_eff_poly\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n";
+    let main10 =
+      "use std.eff.{State, runState}\n"
+      + "use std.control.{Mappable, Foldable, map, foldl, forEach}\n"
+      + "use std.str.intToStr\n"
+      + "use boxes.{BoxA, BoxB}\n\n"
+      + "def main(): Void = {\n"
+      + "    let (s1, st) = runState(0, () -> {\n"
+      + "        let a = map(BoxA(5), x -> { State.put(State.get() + 1); x * 2 });\n"
+      + "        let b = map(BoxB(3, 4), x -> { State.put(State.get() + 1); x + 10 });\n"
+      + "        foldl(a, 0, (acc, x) -> acc + x) + foldl(b, 0, (acc, x) -> acc + x)\n"
+      + "    });\n"
+      + "    printLn(intToStr(s1) + \"|\" + intToStr(st))\n"
+      + "}\n";
+    writeFileOrFail(pathJoin(projA, "sidra.toml"), toml10);
+    writeFileOrFail(pathJoin(projA, "src/main.sdr"), main10);
+    writeFileOrFail(
+      pathJoin(projA, "src/boxes.sdr"),
+      "use std.control.{Mappable, Foldable, map, foldl}\n\n"
+      + "pub data BoxA a { BoxA(a) }\n"
+      + "pub data BoxB a { BoxB(a, a) }\n\n"
+      + "instance Mappable BoxA {\n    def map(b, g) = match b { BoxA(x) -> BoxA(g(x)) }\n}\n"
+      + "instance Foldable BoxA {\n    def foldl(b, init, step) = match b { BoxA(x) -> step(init, x) }\n}\n"
+      + "instance Mappable BoxB {\n    def map(b, g) = match b { BoxB(x, y) -> { let a = g(x); let c = g(y); BoxB(a, c) } }\n}\n"
+      + "instance Foldable BoxB {\n    def foldl(b, init, step) = match b { BoxB(x, y) -> step(step(init, x), y) }\n}\n"
+    );
+    writeFileOrFail(pathJoin(projB, "sidra.toml"), toml10);
+    writeFileOrFail(pathJoin(projB, "src/main.sdr"), main10);
+    writeFileOrFail(
+      pathJoin(projB, "src/boxes.sdr"),
+      "use std.control.{Mappable, Foldable, map, foldl}\n\n"
+      + "pub data BoxB a { BoxB(a, a) }\n"
+      + "pub data BoxA a { BoxA(a) }\n\n"
+      + "instance Foldable BoxB {\n    def foldl(b, init, step) = match b { BoxB(x, y) -> step(step(init, x), y) }\n}\n"
+      + "instance Mappable BoxB {\n    def map(b, g) = match b { BoxB(x, y) -> { let a = g(x); let c = g(y); BoxB(a, c) } }\n}\n"
+      + "instance Foldable BoxA {\n    def foldl(b, init, step) = match b { BoxA(x) -> step(init, x) }\n}\n"
+      + "instance Mappable BoxA {\n    def map(b, g) = match b { BoxA(x) -> BoxA(g(x)) }\n}\n"
+    );
+    let envJ1 = OverrideEnv([("SIDRA_JOBS", "1"), ("SIDRA_CACHE_DIR", cache1)]);
+    let envJ4 = OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", cache4)]);
+    let binAJ1 = exePath(tmp, "t10_a_j1");
+    let binAJ4 = exePath(tmp, "t10_a_j4");
+    let binB = exePath(tmp, "t10_b");
+    let _ = runOkStdout("t10_check_a_j1", sidra, ["check"], Some(projA), envJ1);
+    let _ = runOkStdout("t10_build_a_j1", sidra, ["build", "--runtime", rt, "-O2", "-o", binAJ1], Some(projA), envJ1);
+    let _ = runOkStdout("t10_check_a_j4", sidra, ["check"], Some(projA), envJ4);
+    let _ = runOkStdout("t10_build_a_j4", sidra, ["build", "--runtime", rt, "-O2", "-o", binAJ4], Some(projA), envJ4);
+    let _ = runOkStdout("t10_check_a_j4_warm", sidra, ["check"], Some(projA), envJ4);
+    let _ = runOkStdout("t10_build_b_j4", sidra, ["build", "--runtime", rt, "-O2", "-o", binB], Some(projB), envJ4);
+    assertEqCmdSubst("t10_jobs1", "37|3", runOkStdout("t10_run_j1", binAJ1, Nil, None, baseEnv));
+    assertEqCmdSubst("t10_jobs4", "37|3", runOkStdout("t10_run_j4", binAJ4, Nil, None, baseEnv));
+    assertEqCmdSubst("t10_order_indep", "37|3", runOkStdout("t10_run_b", binB, Nil, None, baseEnv));
+
+    // 13. Constant-stack O(1) deep traversals (100,000 items on native `--dev` with 1 MiB stack and `-O2`)
+    let t13Src = pathJoin(tmp, "t13_deep_const_stack_100k.sdr");
+    let t13Dev = exePath(tmp, "t13_100k_dev");
+    let t13O2 = exePath(tmp, "t13_100k_o2");
+    writeFileOrFail(
+      t13Src,
+      "use std.control.{Foldable, foldl, forEach, any, all, findMap}\n"
+      + "use std.eff.{Fail, runFail}\n"
+      + "use std.option.{Option, Some, None}\n"
+      + "use std.result.{Result, Ok, Err}\n"
+      + "use std.vec.{Vec, vecWithCap, vecPush}\n"
+      + "use std.str.intToStr\n\n"
+      + "data HoldAcc { HoldAcc(Int) }\n\n"
+      + "def makeVec(n: Int, v: Int): Vec Int = {\n"
+      + "    let out = vecWithCap(n);\n"
+      + "    for (i = 0) { if (i < n) { vecPush(out, v); continue(i + 1) } };\n"
+      + "    out\n"
+      + "}\n\n"
+      + "def (Foldable f) => l2Five(xs: f Int, n: Int): Int = {\n"
+      + "    let r1 = match runFail(() -> foldl(xs, 0, (s, x) -> if (x == 0) Fail.fail(1) else s + x)) { Ok(v) -> v, Err(e) -> -e };\n"
+      + "    let r3 = match runFail(() -> { let c = cell 0; forEach(xs, x -> if (x == 0) Fail.fail(1) else c <- @c + x); @c }) { Ok(v) -> v, Err(e) -> -e };\n"
+      + "    let r4 = match runFail(() -> if (any(xs, x -> if (x == 0) Fail.fail(1) else false)) 0 else n) { Ok(v) -> v, Err(e) -> -e };\n"
+      + "    let r5 = match runFail(() -> if (all(xs, x -> if (x == 0) Fail.fail(1) else true)) n else 0) { Ok(v) -> v, Err(e) -> -e };\n"
+      + "    let r6 = match runFail(() -> match findMap(xs, x -> if (x == 0) Fail.fail(1) else None) { Some(v) -> v, None -> n }) { Ok(v) -> v, Err(e) -> -e };\n"
+      + "    r1 + r3 + r4 + r5 + r6\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let n = 100000;\n"
+      + "    let ma = arrayNew(n, 1);\n"
+      + "    let ia = arrayFreeze(arrayNew(n, 1));\n"
+      + "    let v = makeVec(n, 1);\n"
+      + "    let rPure = foldl(ma, 0, (s, x) -> s + x);\n"
+      + "    let rAcc = match foldl(v, HoldAcc(0), (s, x) -> match s { HoldAcc(k) -> HoldAcc(k + x) }) { HoldAcc(k) -> k };\n"
+      + "    let rL2Ma = l2Five(ma, n);\n"
+      + "    let rL2Ia = l2Five(ia, n);\n"
+      + "    let rL2V = l2Five(v, n);\n"
+      + "    printLn(intToStr(rPure) + \"|\" + intToStr(rAcc) + \"|\" + intToStr(rL2Ma) + \"|\" + intToStr(rL2Ia) + \"|\" + intToStr(rL2V))\n"
+      + "}\n"
+    );
+    let exp13 = "100000|100000|500000|500000|500000";
+    let _ = runOkStdout(
+      "t13_build_dev",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "--dev", t13Src, "-o", t13Dev],
+      None,
+      baseEnv
+    );
+    let devOut = if (isWinHost()) {
+      runOkStdout("t13_run_dev_win", t13Dev, Nil, None, baseEnv)
+    } else {
+      let shBin = match findTool("sh") {
+        Some(p) -> p,
+        None -> failTest("t13_deep_100k_native_dev: missing sh"),
+      };
+      let r = runCmd(shBin, ["-c", "ulimit -s 1024 2>/dev/null || true; exec \"$1\"", "_", t13Dev], None, baseEnv);
+      assertEqInt("t13_deep_100k_native_dev_rc", 0, r.rc);
+      r.stdout
+    };
+    assertEqCmdSubst("t13_deep_100k_native_dev", exp13, devOut);
+
+    let _ = runOkStdout(
+      "t13_build_o2",
+      sidra,
+      ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", t13Src, "-o", t13O2],
+      None,
+      baseEnv
+    );
+    assertEqCmdSubst("t13_deep_100k_native_o2", exp13, runOkStdout("t13_run_o2", t13O2, Nil, None, baseEnv));
+
+    // 14a. `warning[deprecated]` on legacy `std.option` combinators
+    let t14aSrc = pathJoin(tmp, "t14a_dep_warnings.sdr");
+    writeFileOrFail(
+      t14aSrc,
+      "use std.option.{Option, Some, None, unwrapOr, andThenOption}\n\n"
+      + "def main(): Void = {\n"
+      + "    let a = unwrapOr(Some(1), 0);\n"
+      + "    let _ = andThenOption(Some(a), x -> Some(x + 1));\n"
+      + "    ()\n"
+      + "}\n"
+    );
+    let depRes = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", t14aSrc], None, baseEnv);
+    assertEqInt("t14a_dep_warnings_rc", 0, depRes.rc);
+    assertContains("t14a_dep_unwrapOr", depRes.output, "'std.option.unwrapOr' is deprecated");
+    assertContains("t14a_dep_andThenOption", depRes.output, "'std.option.andThenOption' is deprecated")
+  })
+}

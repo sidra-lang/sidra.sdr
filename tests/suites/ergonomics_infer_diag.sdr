@@ -1,0 +1,425 @@
+// Migrated from tests/ergonomics_infer_diag.sh (Wave 5E).
+// Comprehensive regression & diagnostic suite for:
+//   - Wildcard import conflict diagnostics (`use a.*; use b.*`, operator hints, `instance_*` prefix)
+//   - CLI `sidra build file.sdr` inside a project directory (js, macos-app, static archive, owns_main, -c ios/ios-sim)
+//   - Monomorphization recursion depth guard (8- and 9-template mutual recursion rings)
+//   - Linear O(N) parsing for deeply nested paren-if conditions and paren/unary then-branches
+//   - Multi-package `for` iterator vs suffix scope regression (cold & warm cache)
+
+use std.option.{Option, Some, None}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.list.{listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr, strContains, strJoin, strSplitChar}
+use sys.env.{hostOs}
+use sys.fs.{fileExists, fileSize, isDir, mkdirAll}
+use sys.time.{monotonicNanos}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, runCmd, runCmdMerged, runOkStdout, tryRunCmdStdinTimeout,
+  assertEqCmdSubst, assertEqInt, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def pushS(b: std.bytes.Bytes, s: String): Void = {
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      bytesPushByte(b, strByteAt(s, i));
+      continue(i + 1)
+    }
+  }
+}
+
+def pushLn(b: std.bytes.Bytes, s: String): Void = {
+  pushS(b, s);
+  bytesPushByte(b, 10)
+}
+
+def ergEnv(homeDir: String, cacheDir: String): EnvMode =
+  OverrideEnv([("SIDRA_NO_COLOR", "1"), ("SIDRA_HOME", homeDir), ("SIDRA_CACHE_DIR", cacheDir)])
+
+def ergEnvJobs(homeDir: String, cacheDir: String, jobs: String): EnvMode =
+  OverrideEnv([("SIDRA_NO_COLOR", "1"), ("SIDRA_HOME", homeDir), ("SIDRA_CACHE_DIR", cacheDir), ("SIDRA_JOBS", jobs)])
+
+def nonEmptyFile(path: String): Bool = match fileSize(path) {
+  Some(n) -> n > 0,
+  None -> false,
+}
+
+def makeRotRing(n: Int): String = {
+  let lens = [4, 5, 7];
+  let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"];
+  let orderRev: Cell (List Int) = cell Nil;
+  let offset = cell 0;
+  for length in lens {
+    let off = @offset;
+    for (i = 0) {
+      if (i < length) {
+        orderRev <- Cons(off + ((i + 1) % length), @orderRev);
+        continue(i + 1)
+      }
+    };
+    offset <- off + length
+  };
+  let order = std.list.listRev(@orderRev);
+  let total = @offset;
+  let argsRev: Cell (List String) = cell Nil;
+  let consRev: Cell (List String) = cell Nil;
+  for (i = 0, rest = names) {
+    if (i < total) {
+      match rest {
+        Cons(nm, tl) -> {
+          argsRev <- Cons("x" + intToStr(i) + ": " + nm, @argsRev);
+          consRev <- Cons("Eq " + nm, @consRev);
+          continue(i + 1, tl)
+        },
+        Nil -> (),
+      }
+    }
+  };
+  let args = strJoin(std.list.listRev(@argsRev), ", ");
+  let cons = strJoin(std.list.listRev(@consRev), ", ");
+  let seedsRev: Cell (List String) = cell Nil;
+  for length in lens {
+    seedsRev <- Cons("true", @seedsRev);
+    for (k = 1) {
+      if (k < length) {
+        seedsRev <- Cons("1", @seedsRev);
+        continue(k + 1)
+      }
+    }
+  };
+  let seeds = strJoin(std.list.listRev(@seedsRev), ", ");
+  let b = bytesNew();
+  for (j = 0) {
+    if (j < n) {
+      let actualRev: Cell (List String) = cell Nil;
+      if (j == 0) {
+        for idx in order {
+          actualRev <- Cons("x" + intToStr(idx), @actualRev)
+        }
+      } else {
+        for (i = 0) {
+          if (i < total) {
+            actualRev <- Cons("x" + intToStr(i), @actualRev);
+            continue(i + 1)
+          }
+        }
+      };
+      let actual = strJoin(std.list.listRev(@actualRev), ", ");
+      let nxt = intToStr((j + 1) % n);
+      pushLn(b, "def (" + cons + ") => f" + intToStr(j) + "(z: Int, " + args + "): Int = if (z == 0) 0 else 1 + f" + nxt + "(z - 1, " + actual + ")");
+      continue(j + 1)
+    }
+  };
+  pushLn(b, "def main(): Int = f0(2, " + seeds + ")");
+  bytesToString(b)
+}
+
+def extractLcBuildVersionWindow(text: String): String = {
+  let out = bytesNew();
+  let rem = cell 0;
+  for raw in strSplitChar(stripCrBytes(text), '\n') {
+    if (strContains(raw, "LC_BUILD_VERSION")) {
+      rem <- 4
+    };
+    if (@rem > 0) {
+      pushLn(out, raw);
+      rem <- @rem - 1
+    }
+  };
+  bytesToString(out)
+}
+
+def test_ergonomics_infer_diag_part1(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let isDarwin = hostOs() == "macos";
+  let isLinux = hostOs() == "linux";
+  withTempDir("erg_infer_diag_p1", tmp -> {
+    let sh = pathJoin(tmp, "sidra_home");
+    let sc = pathJoin(tmp, "sidra_cache");
+    let _ = mkdirAll(sh);
+    let _ = mkdirAll(sc);
+    let env = ergEnv(sh, sc);
+
+    // 3. Wildcard import conflict diagnostics (`use a.*; use b.*`)
+    let wildDir = pathJoin(tmp, "wild_test");
+    let _ = mkdirAll(wildDir);
+    writeFileOrFail(pathJoin(wildDir, "shared.sdr"), "pub def sameSym(): Int = 100\n");
+    writeFileOrFail(pathJoin(wildDir, "a.sdr"), "pub use shared.sameSym\npub def dup(): Int = 1\npub def onlyA(): Int = 10\n");
+    writeFileOrFail(pathJoin(wildDir, "b.sdr"), "pub use shared.sameSym\npub def dup(): Int = 2\npub def onlyB(): Int = 20\n");
+
+    let conflictSdr = pathJoin(wildDir, "conflict.sdr");
+    writeFileOrFail(conflictSdr, "use a.*\nuse b.*\ndef main(): Int = onlyA() + onlyB()\n");
+    let wildRes = runCmdMerged(sidra, ["check", "--no-cache", "--src-root", wildDir, conflictSdr], None, env);
+    assertTrue("wildcard_conflict_rc", wildRes.rc != 0, "expected ambiguous wildcard import error");
+    assertContains("wildcard_conflict_primary", wildRes.output, "error[import]: ambiguous wildcard import for `dup`: imported from both `a` and `b`");
+    assertContains("wildcard_conflict_note", wildRes.output, "note: first wildcard import of `dup` from `a`");
+    assertContains("wildcard_conflict_hint", wildRes.output, "hint: disambiguate with an explicit import");
+
+    let disExpSdr = pathJoin(wildDir, "disambig_explicit.sdr");
+    writeFileOrFail(disExpSdr, "use std.str.intToStr\nuse a.dup\nuse a.*\nuse b.*\ndef main(): Void = printLn(intToStr(dup() + onlyA() + onlyB() + sameSym()))\n");
+    let _ = runOkStdout("disambig_exp_chk", sidra, ["check", "--no-cache", "--src-root", wildDir, disExpSdr], None, env);
+    let disExpBin = exePath(wildDir, "disambig_explicit");
+    let _ = runOkStdout("disambig_exp_bld", sidra, ["--src-root", wildDir, "--runtime", rt, "-O2", disExpSdr, "-o", disExpBin], None, env);
+    assertEqCmdSubst("wildcard_disambig_explicit", "131", runOkStdout("disambig_exp_run", disExpBin, Nil, None, InheritEnv));
+
+    let disLocSdr = pathJoin(wildDir, "disambig_local.sdr");
+    writeFileOrFail(disLocSdr, "use std.str.intToStr\nuse std.control.*\nuse a.*\nuse b.*\ndef dup(): Int = 7\ndef add1(x: Int): Int = x + 1\ndef main(): Void = printLn(intToStr((dup() + onlyA() + onlyB()) |> add1))\n");
+    let _ = runOkStdout("disambig_loc_chk", sidra, ["check", "--no-cache", "--src-root", wildDir, disLocSdr], None, env);
+    let disLocBin = exePath(wildDir, "disambig_local");
+    let _ = runOkStdout("disambig_loc_bld", sidra, ["--src-root", wildDir, "--runtime", rt, "-O2", disLocSdr, "-o", disLocBin], None, env);
+    assertEqCmdSubst("wildcard_disambig_local", "38", runOkStdout("disambig_loc_run", disLocBin, Nil, None, InheritEnv));
+
+    // 4. CLI `sidra build file.sdr` inside a project directory
+    let cliProj = pathJoin(tmp, "cli_build_proj");
+    let _ = mkdirAll(pathJoin(cliProj, "src"));
+    writeFileOrFail(pathJoin(cliProj, "sidra.toml"), "name = \"cli_build_proj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(cliProj, "src/main.sdr"), "def main(): Void = printLn(\"FROM_PROJECT\")\n");
+    writeFileOrFail(pathJoin(cliProj, "standalone.sdr"), "def main(): Void = printLn(\"FROM_STANDALONE\")\n");
+
+    let outStandalone = exePath(tmp, "out_standalone");
+    let _ = runOkStdout("cli_bld_standalone", sidra, ["build", "standalone.sdr", "--runtime", rt, "-o", outStandalone], Some(cliProj), env);
+    assertEqCmdSubst("cli_build_file_in_project", "FROM_STANDALONE", runOkStdout("cli_run_standalone", outStandalone, Nil, None, InheritEnv));
+
+    let outProject = exePath(tmp, "out_project");
+    let _ = runOkStdout("cli_bld_project", sidra, ["build", "--runtime", rt, "-o", outProject], Some(cliProj), env);
+    assertEqCmdSubst("cli_build_project_default", "FROM_PROJECT", runOkStdout("cli_run_project", outProject, Nil, None, InheritEnv));
+
+    let extraRes = runCmdMerged(sidra, ["build", "standalone.sdr", "extra.sdr"], Some(cliProj), env);
+    assertTrue("cli_build_extra_arg_rc", extraRes.rc != 0, "expected error for extra arg");
+    assertContains("cli_build_extra_arg_msg", extraRes.output, "unexpected argument to 'sidra build'");
+
+    // 7a. Blocker 1: 8- and 9-template mutual recursion rings (per-ring 15s timeout)
+    for n in [8, 9] {
+      let ns = intToStr(n);
+      let sdr = pathJoin(tmp, "rot_" + ns + ".sdr");
+      let ll = pathJoin(tmp, "rot_" + ns + ".ll");
+      writeFileOrFail(sdr, makeRotRing(n));
+      let r = match tryRunCmdStdinTimeout(sidra, ["-e", "--no-project", "--no-cache", sdr, "-o", ll], None, env, "", 15000) {
+        Ok(res) -> res,
+        Err(e) -> failTest("mono_rot_" + ns + " failed or timed out (>15s): " + e),
+      };
+      assertTrue("mono_rot_rc_" + ns, r.rc != 0, "expected recursion limit error for " + ns + "-template ring");
+      assertContains("mono_rot_msg_" + ns, r.stdout + r.stderr, "error[monomorphize]: monomorphization recursion limit (128) exceeded for `f0`")
+    };
+
+    // 7b. Blocker 2: linear O(N) nested paren-condition parsing
+    let condExpr = for (i = 0, acc = "true") {
+      if (i < 12) continue(i + 1, "(if (" + acc + ") -1 else 1) > 0") else acc
+    };
+    let nestedCond = pathJoin(tmp, "nested_cond12.sdr");
+    writeFileOrFail(nestedCond, "def f(): Bool = " + condExpr + "\ndef main(): Void = ()\n");
+    let t0 = monotonicNanos();
+    let rNest = match tryRunCmdStdinTimeout(sidra, ["check", "--no-project", "--no-cache", nestedCond], None, env, "", 5000) {
+      Ok(res) -> res,
+      Err(e) -> failTest("nested_cond12_chk failed or timed out (>5s): " + e),
+    };
+    let dtNs = monotonicNanos() - t0;
+    assertEqInt("nested_cond12_rc", 0, rNest.rc);
+    assertTrue("nested_cond12_linear", dtNs < 1500000000, "12-level nested paren-if took " + intToStr(dtNs) + "ns (>= 1500000000ns)");
+
+    // 7f. Blocker 6: CLI `sidra build file.sdr` with project modules across targets + Apple bundle guard
+    let cliProj2 = pathJoin(tmp, "cli_proj_targets");
+    let _ = mkdirAll(pathJoin(cliProj2, "src"));
+    writeFileOrFail(pathJoin(cliProj2, "sidra.toml"), "name = \"cli_proj_targets\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(cliProj2, "src/helper.sdr"), "pub def msg(): String = \"ALT_HELPER_OK\"\n");
+    writeFileOrFail(pathJoin(cliProj2, "src/main.sdr"), "def main(): Void = printLn(\"DEFAULT_MAIN\")\n");
+    writeFileOrFail(pathJoin(cliProj2, "alt.sdr"), "use helper.msg\ndef main(): Void = printLn(msg())\n");
+
+    let altJs = pathJoin(tmp, "alt_proj.mjs");
+    let _ = runOkStdout("cli_bld_alt_js", sidra, ["build", "--target", "js", "alt.sdr", "--no-cache", "-o", altJs], Some(cliProj2), env);
+    assertTrue("cli_build_file_js_project", nonEmptyFile(altJs), "missing or empty JS output");
+
+    let noProjApp = pathJoin(tmp, "should_not_exist.app");
+    let noProjRes = runCmdMerged(sidra, ["build", "--no-project", "--target", "ios-app", "alt.sdr", "--no-cache", "-o", noProjApp], Some(cliProj2), env);
+    assertTrue("cli_build_noproject_ios_app_rc", noProjRes.rc != 0, "expected project error");
+    assertTrue("cli_build_noproject_ios_app_absent", !fileExists(noProjApp) && !isDir(noProjApp), "should not create .app");
+    assertContains("cli_build_noproject_ios_app_msg", noProjRes.output, "requires a sidra.toml project");
+
+    if (isDarwin) {
+      let altBundle = pathJoin(tmp, "alt_bundle.app");
+      let _ = runOkStdout("cli_bld_macos_app", sidra, ["build", "--target", "macos-app", "alt.sdr", "--runtime", rt, "--no-cache", "-o", altBundle], Some(cliProj2), env);
+      let macosDir = pathJoin(altBundle, "Contents/MacOS");
+      assertTrue("cli_build_macos_app_dir", isDir(macosDir), "expected .app Contents/MacOS dir");
+      assertEqCmdSubst("cli_build_macos_app_file", "ALT_HELPER_OK", runOkStdout("cli_run_macos_app", pathJoin(macosDir, "cli_proj_targets"), Nil, None, InheritEnv))
+    };
+
+    // 7g. Blocker 7: wildcard import preserves user `instance_*`, detects conflicts, fixes op hint
+    let globDir = pathJoin(tmp, "glob_inst");
+    let _ = mkdirAll(globDir);
+    writeFileOrFail(pathJoin(globDir, "lib1.sdr"), "pub data T1 { T1(Int) } : Eq\npub def instance_count(): Int = 7\npub def (|>)(x: Int, y: Int): Int = x + y\n");
+    writeFileOrFail(pathJoin(globDir, "lib2.sdr"), "pub data T2 { T2(Int) } : Eq\npub def instance_count(): Int = 9\npub def (|>)(x: Int, y: Int): Int = x * y\n");
+    writeFileOrFail(pathJoin(globDir, "lib3.sdr"), "pub data T3 { T3(Int) }\ninstance Eq T3 {\n    def (==)(a: T3, b: T3): Bool = match (a, b) { (T3(x), T3(y)) -> x == y }\n}\n");
+
+    let okInstSdr = pathJoin(globDir, "ok_inst_fn.sdr");
+    writeFileOrFail(okInstSdr, "use std.str.intToStr\nuse lib1.*\nuse lib3.*\ndef main(): Void = {\n    let eqOk = T1(1) == T1(1) && T3(2) == T3(2);\n    printLn(intToStr(instance_count()) + \"|\" + (if (eqOk) { \"eq\" } else { \"no\" }))\n}\n");
+    let okInstBin = exePath(tmp, "ok_inst_fn");
+    let _ = runOkStdout("glob_ok_bld", sidra, ["build", "--no-project", "--no-cache", "--src-root", globDir, "--runtime", rt, okInstSdr, "-o", okInstBin], None, env);
+    assertEqCmdSubst("glob_user_instance_prefix", "7|eq", runOkStdout("glob_ok_run", okInstBin, Nil, None, InheritEnv));
+
+    let confInstSdr = pathJoin(globDir, "conflict_inst_fn.sdr");
+    writeFileOrFail(confInstSdr, "use lib1.*\nuse lib2.*\ndef main(): Int = instance_count()\n");
+    let confInstRes = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", "--src-root", globDir, confInstSdr], None, env);
+    assertTrue("glob_inst_conf_rc", confInstRes.rc != 0, "expected conflict for instance_count");
+    assertContains("glob_inst_conf_msg", confInstRes.output, "ambiguous wildcard import for `instance_count`");
+
+    let confOpSdr = pathJoin(globDir, "conflict_op.sdr");
+    writeFileOrFail(confOpSdr, "use lib1.*\nuse lib2.*\nuse lib1.instance_count\ndef main(): Int = 2 |> 3\n");
+    let confOpRes = runCmdMerged(sidra, ["check", "--no-project", "--no-cache", "--src-root", globDir, confOpSdr], None, env);
+    assertTrue("glob_op_conf_rc", confOpRes.rc != 0, "expected operator conflict");
+    assertContains("glob_op_conf_hint1", confOpRes.output, "use lib1.{(|>)}");
+    assertContains("glob_op_conf_hint2", confOpRes.output, "use lib2.{(|>)}");
+
+    let disOpSdr = pathJoin(globDir, "disambig_op.sdr");
+    writeFileOrFail(disOpSdr, "use std.str.intToStr\nuse lib1.*\nuse lib2.*\nuse lib1.instance_count\nuse lib1.{(|>)}\ndef main(): Void = printLn(intToStr(2 |> 3))\n");
+    let disOpBin = exePath(tmp, "disambig_op");
+    let _ = runOkStdout("glob_dis_op_bld", sidra, ["build", "--no-project", "--no-cache", "--src-root", globDir, "--runtime", rt, disOpSdr, "-o", disOpBin], None, env);
+    assertEqCmdSubst("glob_operator_disambig_hint_valid", "5", runOkStdout("glob_dis_op_run", disOpBin, Nil, None, InheritEnv));
+
+    // 8b. Blocker B (P1): O(N) linear parsing for deeply nested parenthesized/unary then-branches
+    for (name, prefix, suffix) in [
+      ("nested_paren_then22", "if (true) (", ") else 0"),
+      ("nested_minus_then22", "if (true) -(", ") else 0"),
+    ] {
+      let expr = for (i = 0, acc = "1") {
+        if (i < 22) continue(i + 1, prefix + acc + suffix) else acc
+      };
+      let fn = pathJoin(tmp, name + ".sdr");
+      writeFileOrFail(fn, "def f(): Int = " + expr + "\ndef main(): Void = ()\n");
+      let start = monotonicNanos();
+      let rThen = match tryRunCmdStdinTimeout(sidra, ["check", "--no-project", "--no-cache", fn], None, env, "", 5000) {
+        Ok(res) -> res,
+        Err(e) -> failTest(name + "_chk failed or timed out (>5s): " + e),
+      };
+      let elapsedNs = monotonicNanos() - start;
+      assertEqInt(name + "_rc", 0, rThen.rc);
+      assertTrue(name + "_linear", elapsedNs < 1500000000, name + " took " + intToStr(elapsedNs) + "ns (>= 1500000000ns)")
+    };
+
+    // 8d. Blocker C (P1): project `--no-main lib.sdr -o lib.a` + `owns_main = true`
+    let arcProj = pathJoin(tmp, "cli_proj_archive");
+    let _ = mkdirAll(pathJoin(arcProj, "src"));
+    writeFileOrFail(pathJoin(arcProj, "sidra.toml"), "name = \"cli_proj_archive\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(arcProj, "src/helper.sdr"), "pub def offset(): Int = 1\n");
+    writeFileOrFail(pathJoin(arcProj, "src/main.sdr"), "def main(): Void = printLn(\"MAIN_BIN\")\n");
+    writeFileOrFail(pathJoin(arcProj, "lib.sdr"), "use helper.offset\nextern \"entry_fn\" def f(n: Int): Int = n + offset()\n");
+
+    let projLib = pathJoin(tmp, "proj_lib.a");
+    let _ = runOkStdout("cli_arc_bld", sidra, ["build", "--no-main", "--no-cache", "--runtime", rt, "lib.sdr", "-o", projLib], Some(arcProj), env);
+    assertTrue("cli_proj_static_archive", nonEmptyFile(projLib), "missing archive output");
+    if (isDarwin || isLinux) {
+      let hostC = pathJoin(tmp, "arc_host.c");
+      writeFileOrFail(
+        hostC,
+        "#include <stdio.h>\n#include <stdint.h>\nextern void __sidra_init(void);\nextern int64_t entry_fn(int64_t);\n"
+        + "int main(void) {\n    __sidra_init();\n    printf(\"ARC_OK=%lld\\n\", (long long)entry_fn(41));\n    return 0;\n}\n"
+      );
+      let cc = resolveCc();
+      let hostBin = exePath(tmp, "arc_host");
+      let ccArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend([hostC, projLib], listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", hostBin])))
+      );
+      let ccEnv = if (isDarwin) OverrideEnv([("MACOSX_DEPLOYMENT_TARGET", "14.0")]) else InheritEnv;
+      let _ = runOkStdout("cli_arc_cc", cc, ccArgs, None, ccEnv);
+      assertEqCmdSubst("cli_proj_static_archive_link", "ARC_OK=42", runOkStdout("cli_arc_run", hostBin, Nil, None, InheritEnv))
+    };
+
+    let ownProj = pathJoin(tmp, "cli_proj_owns_main");
+    let _ = mkdirAll(pathJoin(ownProj, "src"));
+    writeFileOrFail(pathJoin(ownProj, "sidra.toml"), "name = \"cli_proj_owns_main\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n\n[target.native]\nowns_main = true\nc_sources = [\"src/host_main.c\"]\n");
+    writeFileOrFail(pathJoin(ownProj, "src/main.sdr"), "extern \"sidra_val\" def val(): Int = 99\n");
+    writeFileOrFail(
+      pathJoin(ownProj, "src/host_main.c"),
+      "#include <stdio.h>\n#include <stdint.h>\nextern void __sidra_init(void);\nextern int64_t sidra_val(void);\n"
+      + "int main(void) {\n    __sidra_init();\n    printf(\"OWNS_MAIN=%lld\\n\", (long long)sidra_val());\n    return 0;\n}\n"
+    );
+    let ownBin = exePath(tmp, "owns_main_bin");
+    let _ = runOkStdout("cli_owns_main_bld", sidra, ["build", "--no-cache", "--runtime", rt, "-o", ownBin], Some(ownProj), env);
+    assertEqCmdSubst("cli_proj_owns_main_exe", "OWNS_MAIN=99", runOkStdout("cli_owns_main_run", ownBin, Nil, None, InheritEnv));
+
+    // 9c. Blocker 3 (P1): project `-c --target ios/ios-sim` & reject `-c --target js/macos-app`
+    let badJsRes = runCmdMerged(sidra, ["build", "--no-cache", "--target", "js", "-c", "lib.sdr", "-o", pathJoin(tmp, "bad_js.o")], Some(arcProj), env);
+    assertTrue("cli_proj_c_js_rc", badJsRes.rc != 0, "expected -c js rejection");
+    assertContains("cli_proj_c_js_msg", badJsRes.output, "cannot combine '-c' with '--target js'");
+
+    let badAppRes = runCmdMerged(sidra, ["build", "--no-cache", "--target", "macos-app", "-c", "lib.sdr", "-o", pathJoin(tmp, "bad_app.o")], Some(arcProj), env);
+    assertTrue("cli_proj_c_app_rc", badAppRes.rc != 0, "expected -c macos-app rejection");
+    assertContains("cli_proj_c_app_msg", badAppRes.output, "cannot combine '-c' with '--target macos-app'");
+
+    if (isDarwin) {
+      let otool = match findTool("otool") { Some(p) -> p, None -> failTest("missing otool on macOS") };
+      let devObj = pathJoin(tmp, "proj_device.o");
+      let simObj = pathJoin(tmp, "proj_sim.o");
+      let _ = runOkStdout("cli_ios_obj", sidra, ["build", "--no-cache", "--target", "ios", "--no-main", "-c", "lib.sdr", "-o", devObj], Some(arcProj), env);
+      let _ = runOkStdout("cli_iossim_obj", sidra, ["build", "--no-cache", "--target", "ios-sim", "--no-main", "-c", "lib.sdr", "-o", simObj], Some(arcProj), env);
+      let devPlat = extractLcBuildVersionWindow(runOkStdout("otool_dev", otool, ["-l", devObj], None, InheritEnv));
+      let simPlat = extractLcBuildVersionWindow(runOkStdout("otool_sim", otool, ["-l", simObj], None, InheritEnv));
+      assertContains("cli_proj_ios_obj_platform", devPlat, "platform 2");
+      assertContains("cli_proj_iossim_obj_platform", simPlat, "platform 7")
+    }
+  })
+}
+
+def test_ergonomics_infer_diag_part2(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("erg_infer_diag_p2", tmp -> {
+    let sh = pathJoin(tmp, "sidra_home");
+    let _ = mkdirAll(sh);
+
+    // Multi-package `for` iterator vs suffix scope regression (cold & warm build cache)
+    let cases = [
+      (
+        "iter_block",
+        "use std.str.intToStr\ndata Tag { Ready, Done }\ndata Box { value: Int }\ndef (<+>)(x: Box, t: Tag): List Int = { printLn(intToStr(x.value)); [x.value] }\ndef value: Int = 7\npub def test(): Void = for value in (Box { value }) <+> Ready { () }\n",
+        "test()",
+        "7",
+      ),
+      (
+        "iter_proj",
+        "use std.str.intToStr\ndata Rows { value: List Int }\ndef value: List Int = [7]\npub def test(): Void = for value in (Rows { value }).value { printLn(intToStr(value)) }\n",
+        "test()",
+        "7",
+      ),
+      (
+        "suffix",
+        "use std.str.intToStr\ndata Box { value: Int }\ndef (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))\ndef value: Int = 7\npub def test(tick: Void): Void = for value in Nil { tick } <+> Box { value }\n",
+        "test(())",
+        "7",
+      ),
+      (
+        "loop_var_and_outer",
+        "use std.str.intToStr\ndata Box { value: Int }\ndef (<+>)(x: Void, y: Box): Void = printLn(intToStr(y.value))\ndef value: Int = 7\npub def test(): Void = {\n    let seen = cell 0;\n    let body = (v: Int) -> { seen <- v };\n    for value in [99] { body(value) };\n    for value in Nil { () } <+> Box { value };\n    printLn(intToStr(@seen))\n}\n",
+        "test()",
+        "7\n99",
+      ),
+    ];
+    for (layoutName, upSrc, appCall, expected) in cases {
+      let sdir = pathJoin(tmp, "for_pkg_" + layoutName);
+      let up = pathJoin(sdir, "up");
+      let app = pathJoin(sdir, "app");
+      let scache = pathJoin(sdir, "cache");
+      let _ = mkdirAll(pathJoin(up, "src"));
+      let _ = mkdirAll(pathJoin(app, "src"));
+      let _ = mkdirAll(scache);
+      writeFileOrFail(pathJoin(up, "sidra.toml"), "name = \"up\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(app, "sidra.toml"), "name = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n[deps]\nup = { path = \"../up\" }\n");
+      writeFileOrFail(pathJoin(up, "src/lib.sdr"), upSrc);
+      writeFileOrFail(pathJoin(app, "src/main.sdr"), "use up.lib.test\ndef value: Int = 42\ndef main(): Void = " + appCall + "\n");
+      let senv = ergEnvJobs(sh, scache, "1");
+      for (tag, extra) in [("cold", ["--no-cache"]), ("warm", Nil)] {
+        let exe = exePath(sdir, tag + "_exe");
+        let args = listAppend(["build", "--release", "--runtime", rt, "-o", exe], extra);
+        let _ = runOkStdout("for_pkg_" + layoutName + "_" + tag + "_bld", sidra, args, Some(app), senv);
+        let out = runOkStdout("for_pkg_" + layoutName + "_" + tag + "_run", exe, Nil, None, InheritEnv);
+        assertEqCmdSubst("for_pkg_" + layoutName + "_" + tag, expected, out)
+      }
+    }
+  })
+}

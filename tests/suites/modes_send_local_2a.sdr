@@ -1,0 +1,438 @@
+// Migrated from tests/modes_send_local_2a.sh (Wave 5E).
+// Wave 2 PR 2a: unified `Send x local` mode lattice, deterministic LLVM `alloca` / `lifetime` /
+// `stacksave` / `stackrestore` / zero-heap-alloc verification, cross-target parity (Native O2/dev,
+// eval, JS, WasmGC), `sidra verify` erasure parity, multi-module `.sdri` cache consistency,
+// and R1 P1-1 / P1-6 regressions.
+
+use std.option.{Some, None}
+use std.path.{pathJoin}
+use std.str.{strSplitChar, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, findTool, hasTool, withTempDir, writeFileOrFail,
+  readFileOrFail, runCmdStdin, runOkStdout, runWgc, verifyLlvmIrOrFail,
+  requireLlvmFnNamed, fnBodyAfterHeader, stripIrAssignLhs, countIrCallsExact,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def isHws(b: Int): Bool = b == 32 || b == 9
+
+def hasTailCallLine(fnBlock: String): Bool = {
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(fnBodyAfterHeader(fnBlock)), '\n') {
+    if (!@found) {
+      let t = strTrim(rawLine);
+      if (strLen(t) > 0 && strByteAt(t, 0) != 59) {
+        let rhs = stripIrAssignLhs(t);
+        let n = strLen(rhs);
+        if (n >= 10 && strSlice(rhs, 0, 4) == "tail" && isHws(strByteAt(rhs, 4))) {
+          let p = for (j = 4) {
+            if (j < n && isHws(strByteAt(rhs, j))) continue(j + 1) else j
+          };
+          if (p + 5 <= n && strSlice(rhs, p, p + 4) == "call" && isHws(strByteAt(rhs, p + 4))) {
+            found <- true
+          }
+        } else if (n >= 14 && strSlice(rhs, 0, 8) == "musttail" && isHws(strByteAt(rhs, 8))) {
+          let p = for (j = 8) {
+            if (j < n && isHws(strByteAt(rhs, j))) continue(j + 1) else j
+          };
+          if (p + 5 <= n && strSlice(rhs, p, p + 4) == "call" && isHws(strByteAt(rhs, p + 4))) {
+            found <- true
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def test_modes_send_local_2a(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("modes_send_local_2a", tmp -> {
+    let baseCache = pathJoin(tmp, "cache_base");
+    let _ = mkdirAll(baseCache);
+    let baseEnv = OverrideEnv([("SIDRA_CACHE_DIR", baseCache)]);
+    let envJ1 = OverrideEnv([("SIDRA_CACHE_DIR", baseCache), ("SIDRA_JOBS", "1")]);
+    let envJ4 = OverrideEnv([("SIDRA_CACHE_DIR", baseCache), ("SIDRA_JOBS", "4")]);
+
+    // 1. Core positive E2E across Native (O2 & dev), Interp (eval), JS, WasmGC
+    let posSrc = pathJoin(tmp, "pos_e2e.sdr");
+    let posCode =
+      "use sys.ffi.{allocBytes, offset, byteAt, setByte, writeI64Le, readI64Le}\n"
+      + "use std.str.intToStr\n\n"
+      + "data BigRec {\n"
+      + "    a: Int, b: Int, c: Int, d: Int, e: Int,\n"
+      + "    f: Int, g: Int, h: Int, i: Int, tag: String,\n"
+      + "}\n\n"
+      + "data Wrap local { item: local }\n\n"
+      + "effect Counter {\n    def bump(n: Int): Int,\n}\n\n"
+      + "effect Bail {\n    def fail(code: Int): Never,\n}\n\n"
+      + "def applyLocal(f: Int ->[local] Int, x: Int): Int = f(x)\n\n"
+      + "def bumpLocalCell(c: local (Cell Int), delta: Int): Int = {\n"
+      + "    c <- @c + delta;\n"
+      + "    @c\n"
+      + "}\n\n"
+      + "def readLocalByte(p: local Ptr, idx: Int): Int = byteAt(p, idx)\n\n"
+      + "def globalOffset(p: Ptr): Ptr = {\n"
+      + "    let q = offset(p, 8);\n"
+      + "    let c = cell q;\n"
+      + "    @c\n"
+      + "}\n\n"
+      + "def local(x: Int): Int = x + 1\n\n"
+      + "def main(): Void = {\n"
+      + "    let shadowVar = {\n"
+      + "        let local = 40;\n"
+      + "        let w = Wrap { item: local + 2 };\n"
+      + "        w.item\n"
+      + "    };\n"
+      + "    let shadowRes = shadowVar + local(0) - 1;\n"
+      + "    let sbConstRes = {\n"
+      + "        let buf = local stackBytes(64);\n"
+      + "        writeI64Le(buf, 0, 123);\n"
+      + "        let p2 = offset(buf, 8);\n"
+      + "        writeI64Le(p2, 0, 456);\n"
+      + "        readI64Le(buf, 0) + readI64Le(p2, 0) + readLocalByte(p2, 0) - (456 % 256)\n"
+      + "    };\n"
+      + "    let sbDynAcc = local cell 0;\n"
+      + "    let i = local cell 1;\n"
+      + "    for () {\n"
+      + "        if (@i <= 200) {\n"
+      + "            let sz = 16 + (@i % 32);\n"
+      + "            let tmp = local stackBytes(sz);\n"
+      + "            setByte(tmp, 0, @i % 100);\n"
+      + "            sbDynAcc <- @sbDynAcc + byteAt(tmp, 0);\n"
+      + "            i <- @i + 1;\n"
+      + "            continue()\n"
+      + "        }\n"
+      + "    };\n"
+      + "    let sbDynRes = @sbDynAcc;\n"
+      + "    let lc = local cell 10;\n"
+      + "    let lcStr = local cell \"ok\";\n"
+      + "    let lcRes = bumpLocalCell(lc, 32);\n"
+      + "    lcStr <- @lcStr + \"!\";\n"
+      + "    let clsRes = {\n"
+      + "        let buf = local stackBytes(16);\n"
+      + "        setByte(buf, 0, 7);\n"
+      + "        let acc = local cell 5;\n"
+      + "        let f = local (x: Int) -> {\n"
+      + "            acc <- @acc + x + byteAt(buf, 0);\n"
+      + "            @acc\n"
+      + "        };\n"
+      + "        let r1 = applyLocal(f, 3);\n"
+      + "        let r2 = applyLocal(x -> x + byteAt(buf, 0), 10);\n"
+      + "        r1 + r2\n"
+      + "    };\n"
+      + "    let adtRes = {\n"
+      + "        let rec = local BigRec { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, tag: \"hi\" };\n"
+      + "        rec.a + rec.i\n"
+      + "    };\n"
+      + "    let gBuf = allocBytes(32);\n"
+      + "    setByte(gBuf, 8, 99);\n"
+      + "    let gOff = globalOffset(gBuf);\n"
+      + "    let gRes = byteAt(gOff, 0);\n"
+      + "    let effLog = local cell 0;\n"
+      + "    let l1Res = match {\n"
+      + "        let b = local stackBytes(16);\n"
+      + "        setByte(b, 0, 11);\n"
+      + "        let c = local cell 20;\n"
+      + "        let v = Counter.bump(byteAt(b, 0));\n"
+      + "        c <- @c + v;\n"
+      + "        @c\n"
+      + "    } {\n"
+      + "        x -> x,\n"
+      + "        effect Counter.bump(n) -> resume(n * 2),\n"
+      + "    };\n"
+      + "    let l2Res = match {\n"
+      + "        let b = local stackBytes(16);\n"
+      + "        setByte(b, 0, 5);\n"
+      + "        defer { effLog <- @effLog + byteAt(b, 0) };\n"
+      + "        let _ = Bail.fail(77);\n"
+      + "        0\n"
+      + "    } {\n"
+      + "        x -> x,\n"
+      + "        effect Bail.fail(code) -> code,\n"
+      + "    };\n"
+      + "    let bndRes = boundary done {\n"
+      + "        let b = local stackBytes(16);\n"
+      + "        setByte(b, 0, 13);\n"
+      + "        defer { effLog <- @effLog + byteAt(b, 0) };\n"
+      + "        if (byteAt(b, 0) == 13) exit done 88;\n"
+      + "        0\n"
+      + "    };\n"
+      + "    printLn(\n"
+      + "        intToStr(shadowRes) + \"|\" +\n"
+      + "        intToStr(sbConstRes) + \"|\" +\n"
+      + "        intToStr(sbDynRes) + \"|\" +\n"
+      + "        intToStr(lcRes) + \"|\" + @lcStr + \"|\" +\n"
+      + "        intToStr(clsRes) + \"|\" +\n"
+      + "        intToStr(adtRes) + \"|\" +\n"
+      + "        intToStr(gRes) + \"|\" +\n"
+      + "        intToStr(l1Res) + \"|\" +\n"
+      + "        intToStr(l2Res) + \"|\" +\n"
+      + "        intToStr(bndRes) + \"|\" +\n"
+      + "        intToStr(@effLog)\n"
+      + "    )\n"
+      + "}\n";
+    writeFileOrFail(posSrc, posCode);
+    let expE2e = "42|579|9900|42|ok!|32|10|99|42|77|88|18";
+    let _ = runOkStdout("pos_e2e_check_j1", sidra, ["check", "--no-project", "--no-cache", posSrc], None, envJ1);
+    let _ = runOkStdout("pos_e2e_check_j4", sidra, ["check", "--no-project", "--no-cache", posSrc], None, envJ4);
+
+    let posO2 = exePath(tmp, "pos_e2e_o2");
+    let posDev = exePath(tmp, "pos_e2e_dev");
+    let _ = runOkStdout("pos_e2e_build_o2", sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", posO2, posSrc], None, baseEnv);
+    assertEqCmdSubst("pos_e2e_native_o2", expE2e, runOkStdout("pos_e2e_run_o2", posO2, Nil, None, baseEnv));
+    let _ = runOkStdout("pos_e2e_build_dev", sidra, ["build", "--dev", "--no-cache", "--runtime", rt, "-o", posDev, posSrc], None, baseEnv);
+    assertEqCmdSubst("pos_e2e_native_dev", expE2e, runOkStdout("pos_e2e_run_dev", posDev, Nil, None, baseEnv));
+    let evRes = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, baseEnv, posCode);
+    assertEqInt("pos_e2e_interp_rc", 0, evRes.rc);
+    assertEqCmdSubst("pos_e2e_interp", expE2e, evRes.stdout);
+
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jsOut = pathJoin(tmp, "pos_e2e_js.mjs");
+        let _ = runOkStdout("pos_e2e_build_js", sidra, ["build", "--target", "js", "--no-cache", "-o", jsOut, posSrc], None, baseEnv);
+        assertEqCmdSubst("pos_e2e_js", expE2e, runOkStdout("pos_e2e_run_js", nodeBin, [jsOut], None, baseEnv));
+
+        let wgcWasm = pathJoin(tmp, "pos_e2e_wgc.wasm");
+        let wgcMjs = pathJoin(tmp, "pos_e2e_wgc.mjs");
+        let _ = runOkStdout("pos_e2e_build_wgc", sidra, ["build", "--target", "wasm-gc", "--no-cache", "-o", wgcWasm, posSrc], None, baseEnv);
+        let rw = runWgc(nodeBin, wgcWasm, wgcMjs);
+        assertEqInt("pos_e2e_wasmgc_rc", 0, rw.rc);
+        assertEqCmdSubst("pos_e2e_wasmgc", expE2e, rw.stdout)
+      },
+      None -> (),
+    };
+
+    // 2. Deterministic LLVM IR `alloca` assertions & zero `gc_alloc` runtime test
+    let allocaSrc = pathJoin(tmp, "alloca_zero_gc.sdr");
+    let allocaLl = pathJoin(tmp, "alloca_zero_gc.ll");
+    let allocaBin = exePath(tmp, "alloca_zero_gc");
+    writeFileOrFail(
+      allocaSrc,
+      "use sys.ffi.{setByte, byteAt}\n"
+      + "use sys.gc.heapLiveBytes\n"
+      + "use std.str.intToStr\n\n"
+      + "data BigBox {\n"
+      + "    x0: Int, x1: Int, x2: Int, x3: Int, x4: Int,\n"
+      + "    x5: Int, x6: Int, x7: Int, x8: Int, x9: Int,\n"
+      + "}\n\n"
+      + "def callOpaque(f: Int ->[local] Int, x: Int): Int =\n"
+      + "    if (x == -999999) 0 else f(x)\n\n"
+      + "def workIter(k: Int, dynSz: Int): Int = {\n"
+      + "    let c = local cell k;\n"
+      + "    let bConst = local stackBytes(64);\n"
+      + "    setByte(bConst, 0, k % 127);\n"
+      + "    let bDyn = local stackBytes(dynSz);\n"
+      + "    setByte(bDyn, 0, (k + 1) % 127);\n"
+      + "    let box = local BigBox {\n"
+      + "        x0: k, x1: 1, x2: 2, x3: 3, x4: 4,\n"
+      + "        x5: 5, x6: 6, x7: 7, x8: 8, x9: 9,\n"
+      + "    };\n"
+      + "    let cls = local (n: Int) -> {\n"
+      + "        c <- @c + n + byteAt(bConst, 0) + byteAt(bDyn, 0) + box.x0;\n"
+      + "        @c\n"
+      + "    };\n"
+      + "    callOpaque(cls, 1)\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let _ = workIter(1, 32);\n"
+      + "    let before = heapLiveBytes();\n"
+      + "    let acc = local cell 0;\n"
+      + "    let i = local cell 0;\n"
+      + "    for () {\n"
+      + "        if (@i < 5000) {\n"
+      + "            acc <- @acc + workIter(@i, 16 + (@i % 32));\n"
+      + "            i <- @i + 1;\n"
+      + "            continue()\n"
+      + "        }\n"
+      + "    };\n"
+      + "    let after = heapLiveBytes();\n"
+      + "    let delta = after - before;\n"
+      + "    printLn(if (delta == 0 && @acc > 0) \"ZERO_GC_OK\" else \"LEAK:\" + intToStr(delta))\n"
+      + "}\n"
+    );
+    let _ = runOkStdout("alloca_emit_ir", sidra, ["-e", "-O0", "--no-cache", "-o", allocaLl, allocaSrc], None, baseEnv);
+    verifyLlvmIrOrFail(allocaLl);
+    let allocaIr = readFileOrFail(allocaLl);
+    let workBody = requireLlvmFnNamed(allocaIr, "workIter");
+    assertContains("alloca_const_64", workBody, "alloca [64 x i8]");
+    assertContains("alloca_stacksave", workBody, "@llvm.stacksave");
+    assertContains("alloca_stackrestore", workBody, "@llvm.stackrestore");
+    assertContains("alloca_dyn_i8", workBody, "alloca i8, i64");
+    assertContains("alloca_lifetime_start", workBody, "@llvm.lifetime.start.p0");
+    assertContains("alloca_lifetime_end", workBody, "@llvm.lifetime.end.p0");
+    assertNotContains("alloca_no_rc_alloc", workBody, "rc_alloc");
+    assertNotContains("alloca_no_gc_alloc", workBody, "gc_alloc");
+    assertNotContains("alloca_no_sdr_alloc", workBody, "sdr_alloc");
+    assertTrue("alloca_no_tail_call", !hasTailCallLine(workBody), "tail call must be disabled when stack alloca is live:\n" + workBody);
+
+    let _ = runOkStdout("alloca_build_o2", sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", allocaBin, allocaSrc], None, baseEnv);
+    assertEqCmdSubst("alloca_zero_gc_runtime", "ZERO_GC_OK", runOkStdout("alloca_run", allocaBin, Nil, None, baseEnv));
+
+    // 5. `sidra verify` erasure parity (unconditional when `z3` exists; check J=1/J=4 fallback otherwise)
+    let verifyFile = "tests/cases/migrated/modes_send_local_2a/verify_local_ok.sdr";
+    if (hasTool("z3")) {
+      let _ = runOkStdout("verify_local_ok", sidra, ["verify", verifyFile], None, baseEnv)
+    } else {
+      let _ = runOkStdout("verify_local_ok_check_j1", sidra, ["check", "--no-project", "--no-cache", verifyFile], None, envJ1);
+      let _ = runOkStdout("verify_local_ok_check_j4", sidra, ["check", "--no-project", "--no-cache", verifyFile], None, envJ4)
+    };
+
+    // 6. Cross-module `.sdri` cache consistency (J=1 & J=4)
+    let modProj = pathJoin(tmp, "sdri_local_proj");
+    let _ = mkdirAll(pathJoin(modProj, "src"));
+    writeFileOrFail(
+      pathJoin(modProj, "sidra.toml"),
+      "[package]\nname = \"sdri_local_proj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n"
+    );
+    writeFileOrFail(
+      pathJoin(modProj, "src/helper.sdr"),
+      "use sys.ffi.byteAt\n\n"
+      + "pub def withLocalCb(f: Int ->[local] Int, x: Int): Int = f(x)\n"
+      + "pub def readLocal(p: local Ptr, off: Int): Int = byteAt(p, off)\n"
+      + "pub def bumpCell(c: local (Cell Int)): Int = { c <- @c + 1; @c }\n"
+    );
+    writeFileOrFail(
+      pathJoin(modProj, "src/main.sdr"),
+      "use helper.{withLocalCb, readLocal, bumpCell}\n"
+      + "use sys.ffi.setByte\n"
+      + "use std.str.intToStr\n\n"
+      + "def main(): Void = {\n"
+      + "    let b = local stackBytes(16);\n"
+      + "    setByte(b, 0, 20);\n"
+      + "    let c = local cell 21;\n"
+      + "    let r = withLocalCb(x -> x + readLocal(b, 0) + bumpCell(c), 0);\n"
+      + "    printLn(intToStr(r))\n"
+      + "}\n"
+    );
+    let modBin1 = exePath(modProj, "bin1");
+    let modBin4 = exePath(modProj, "bin4");
+    let _ = runOkStdout("sdri_check_j1", sidra, ["check"], Some(modProj), envJ1);
+    let _ = runOkStdout("sdri_check_j4", sidra, ["check"], Some(modProj), envJ4);
+    let _ = runOkStdout("sdri_build_j1", sidra, ["build", "--runtime", rt, "-o", modBin1], Some(modProj), envJ1);
+    let _ = runOkStdout("sdri_build_j4", sidra, ["build", "--runtime", rt, "-o", modBin4], Some(modProj), envJ4);
+    assertEqCmdSubst("sdri_cross_mod_j1", "42", runOkStdout("sdri_run_j1", modBin1, Nil, None, baseEnv));
+    assertEqCmdSubst("sdri_cross_mod_j4", "42", runOkStdout("sdri_run_j4", modBin4, Nil, None, baseEnv));
+
+    // 7. Round 1 P1-1: `local stackBytes(n)` in non-direct-let positions stays live until region exit
+    let r1p11Src = pathJoin(tmp, "r1_p1_1_region_hoist.sdr");
+    let r1p11Code =
+      "use sys.ffi.{offset, byteAt, setByte}\n"
+      + "use std.str.intToStr\n\n"
+      + "data Buf { Buf { p: Ptr, len: Int } }\n\n"
+      + "def clobberStack(k: Int): Int = {\n"
+      + "    let tmp = local stackBytes(k);\n"
+      + "    for (i = 0) {\n"
+      + "        if (i < k) {\n"
+      + "            setByte(tmp, i, 199);\n"
+      + "            continue(i + 1)\n"
+      + "        }\n"
+      + "    };\n"
+      + "    byteAt(tmp, 0)\n"
+      + "}\n\n"
+      + "def testStructBuf(n: Int): Int = {\n"
+      + "    let b = Buf { p: local stackBytes(n), len: n };\n"
+      + "    setByte(b.p, 0, 42);\n"
+      + "    let _ = clobberStack(n + 64);\n"
+      + "    byteAt(b.p, 0)\n"
+      + "}\n\n"
+      + "def testOffsetDirect(n: Int): Int = {\n"
+      + "    let p = offset(local stackBytes(n), 8);\n"
+      + "    setByte(p, 0, 42);\n"
+      + "    let _ = clobberStack(n + 64);\n"
+      + "    byteAt(p, 0)\n"
+      + "}\n\n"
+      + "def testMatchScrut(n: Int): Int = match (local stackBytes(n), 7) {\n"
+      + "    (p, tag) -> {\n"
+      + "        setByte(p, 0, 35);\n"
+      + "        let _ = clobberStack(n + 64);\n"
+      + "        byteAt(p, 0) + tag\n"
+      + "    },\n"
+      + "}\n\n"
+      + "def testDualDynamic(n: Int): Int = {\n"
+      + "    let a = Buf { p: local stackBytes(n), len: n };\n"
+      + "    let b = Buf { p: local stackBytes(n), len: n };\n"
+      + "    setByte(a.p, 0, 19);\n"
+      + "    setByte(b.p, 0, 23);\n"
+      + "    let _ = clobberStack(n + 64);\n"
+      + "    byteAt(a.p, 0) + byteAt(b.p, 0)\n"
+      + "}\n\n"
+      + "def main(): Void = {\n"
+      + "    let n = 32;\n"
+      + "    let r1 = testStructBuf(n);\n"
+      + "    let r2 = testOffsetDirect(n);\n"
+      + "    let r3 = testMatchScrut(n);\n"
+      + "    let r4 = testDualDynamic(n);\n"
+      + "    printLn(intToStr(r1) + \"|\" + intToStr(r2) + \"|\" + intToStr(r3) + \"|\" + intToStr(r4))\n"
+      + "}\n";
+    writeFileOrFail(r1p11Src, r1p11Code);
+    let r1p11Bin = exePath(tmp, "r1_p1_1");
+    let _ = runOkStdout("r1_p1_1_build", sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", r1p11Bin, r1p11Src], None, baseEnv);
+    assertEqCmdSubst("r1_p1_1_native_o2", "42|42|42|42", runOkStdout("r1_p1_1_run", r1p11Bin, Nil, None, baseEnv));
+    let r1Ev = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, baseEnv, r1p11Code);
+    assertEqInt("r1_p1_1_interp_rc", 0, r1Ev.rc);
+    assertEqCmdSubst("r1_p1_1_interp", "42|42|42|42", r1Ev.stdout);
+
+    // 7. Round 1 P1-6: exact `lifetime.start/end` sizes for `local cell` (`i32`->4, `i1`->1) & paired markers
+    let r1p16Src = pathJoin(tmp, "r1_p1_6_local_cell_lt.sdr");
+    let r1p16Ll = pathJoin(tmp, "r1_p1_6.ll");
+    let r1p16Bin = exePath(tmp, "r1_p1_6");
+    writeFileOrFail(
+      r1p16Src,
+      "use std.str.intToStr\n\n"
+      + "pub def bumpLocalCell(c: local (Cell Int), d: Int): Int = {\n"
+      + "    c <- @c + d;\n"
+      + "    @c\n"
+      + "}\n\n"
+      + "pub def testSmallCells(): Int = {\n"
+      + "    let ci = local cell 1i32;\n"
+      + "    let cb = local cell true;\n"
+      + "    ci <- @ci + 40i32;\n"
+      + "    let base = i32ToInt(@ci);\n"
+      + "    if (@cb) base + 1 else base\n"
+      + "}\n\n"
+      + "pub def testArgCell(d: Int): Int = bumpLocalCell(local cell 37, d)\n\n"
+      + "pub def testBoundaryCell(early: Bool): Int = boundary done {\n"
+      + "    let c = local cell 10;\n"
+      + "    c <- @c + 32;\n"
+      + "    if (early) exit done @c;\n"
+      + "    @c + 100\n"
+      + "}\n\n"
+      + "def main(): Void =\n"
+      + "    printLn(intToStr(testSmallCells()) + \"|\" + intToStr(testArgCell(5)) + \"|\" + intToStr(testBoundaryCell(true)))\n"
+    );
+    let _ = runOkStdout("r1_p1_6_emit_ir", sidra, ["-O0", "-e", "--no-cache", "-o", r1p16Ll, r1p16Src], None, baseEnv);
+    verifyLlvmIrOrFail(r1p16Ll);
+    let r1p16Ir = readFileOrFail(r1p16Ll);
+
+    let smallIr = requireLlvmFnNamed(r1p16Ir, "testSmallCells");
+    assertContains("p1_6_alloca_i32", smallIr, "alloca i32");
+    assertContains("p1_6_alloca_i1", smallIr, "alloca i1");
+    assertContains("p1_6_lt_start_4", smallIr, "llvm.lifetime.start.p0(i64 4,");
+    assertContains("p1_6_lt_end_4", smallIr, "llvm.lifetime.end.p0(i64 4,");
+    assertContains("p1_6_lt_start_1", smallIr, "llvm.lifetime.start.p0(i64 1,");
+    assertContains("p1_6_lt_end_1", smallIr, "llvm.lifetime.end.p0(i64 1,");
+    assertNotContains("p1_6_no_lt_start_8", smallIr, "llvm.lifetime.start.p0(i64 8,");
+
+    let argIr = requireLlvmFnNamed(r1p16Ir, "testArgCell");
+    let argStarts = countIrCallsExact(argIr, "llvm.lifetime.start.p0");
+    let argEnds = countIrCallsExact(argIr, "llvm.lifetime.end.p0");
+    assertEqInt("p1_6_arg_lt_paired", argStarts, argEnds);
+
+    let bndIr = requireLlvmFnNamed(r1p16Ir, "testBoundaryCell");
+    let bndStarts = countIrCallsExact(bndIr, "llvm.lifetime.start.p0");
+    let bndEnds = countIrCallsExact(bndIr, "llvm.lifetime.end.p0");
+    assertTrue(
+      "p1_6_bnd_lt_paths",
+      bndStarts >= 1 && bndEnds >= 2,
+      f"expected paired lifetime.end on both normal and early-exit paths: starts={bndStarts} ends={bndEnds}\n{bndIr}"
+    );
+
+    let _ = runOkStdout("r1_p1_6_build", sidra, ["build", "-O2", "--no-cache", "--runtime", rt, "-o", r1p16Bin, r1p16Src], None, baseEnv);
+    assertEqCmdSubst("r1_p1_6_native", "42|42|42", runOkStdout("r1_p1_6_run", r1p16Bin, Nil, None, baseEnv))
+  })
+}

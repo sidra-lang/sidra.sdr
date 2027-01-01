@@ -1,0 +1,576 @@
+// Migrated from tests/wave2b_stdlib_perf.sh (Wave 5E).
+// Wave 2B-1 stdlib/runtime optimizations: std.vec cold OOB helper + !prof branch weights,
+// std.map interleaved MapSlot layout & zero OOB traps in hot paths, std.crc32 hardware dispatch +
+// interpreter parity + OOB trap, and cold Z3 proofs + 14 body-only negative mutants (when verify enabled).
+// Note: Original .sh honors SIDRA_SKIP_VERIFY=1 to skip Z3 verification.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.codec.{Value, VBool, VInt, VStr, VArr}
+use std.str.{strContains, strStartsWith, strEndsWith, strSplitChar, strTrim}
+use std.path.{pathJoin}
+use sys.proc.{OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes, extractLlvmFnBlocks}
+use compiletest.json.{parseJson, jsonObjGet, jsonAsBool, jsonAsInt, jsonAsArr, jsonAsStr}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged, runCmdStdin, runOkStdout,
+  requireLlvmFn, requireLlvmFnExact, fnHeaderLine, fnBodyAfterHeader,
+  countIrCallsExact, extractIrCallTarget, hasLineStartingWith,
+  stripCr, strReplaceAll, findSubstr,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def requireLlvmFnEndsWith(ir: String, suffix: String): String / TestFail = {
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in extractLlvmFnBlocks(ir) {
+    if (match @found { None -> true, Some(_) -> false } && strEndsWith(sym, suffix)) {
+      found <- Some(body)
+    }
+  };
+  match @found {
+    Some(b) -> b,
+    None -> failTest("function ending with '" + suffix + "' not found in IR"),
+  }
+}
+
+def isIrIdentChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+  || b == 95 || b == 46
+
+def hasWordToken(line: String, word: String): Bool = {
+  let ln = strLen(line);
+  let wn = strLen(word);
+  for (i = 0) {
+    if (i + wn > ln) false
+    else if (strSlice(line, i, i + wn) == word) {
+      let leftOk = if (i == 0) true else !isIrIdentChar(strByteAt(line, i - 1));
+      let rightOk = if (i + wn == ln) true else !isIrIdentChar(strByteAt(line, i + wn));
+      if (leftOk && rightOk) true else continue(i + 1)
+    } else continue(i + 1)
+  }
+}
+
+def findOobBlocksCalling(fnBlock: String, targetSym: String): List String = {
+  let body = stripCrBytes(fnBodyAfterHeader(fnBlock));
+  let curLabel = cell "";
+  let prevWasLabel = cell false;
+  let blocks = cell Nil;
+  for rawLine in strSplitChar(body, '\n') {
+    let trimmed = strTrim(rawLine);
+    if (@prevWasLabel) {
+      match extractIrCallTarget(rawLine) {
+        Some(t) if (t == targetSym) -> blocks <- Cons(@curLabel, @blocks),
+        _ -> (),
+      };
+      prevWasLabel <- false
+    };
+    if (strLen(rawLine) > 0) {
+      let b0 = strByteAt(rawLine, 0);
+      if (b0 != 32 && b0 != 9 && strEndsWith(trimmed, ":")) {
+        let lbl = strSlice(trimmed, 0, strLen(trimmed) - 1);
+        let allValid = for (j = 0) {
+          if (j >= strLen(lbl)) true
+          else if (isIrIdentChar(strByteAt(lbl, j))) continue(j + 1)
+          else false
+        };
+        if (allValid && strLen(lbl) > 0) {
+          curLabel <- lbl;
+          prevWasLabel <- true
+        }
+      }
+    }
+  };
+  @blocks
+}
+
+def hasBrToBlockWithProf(fnBlock: String, blk: String): Bool = {
+  let bLen = strLen(blk);
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found) {
+      let line = strTrim(rawLine);
+      if (strStartsWith(line, "br i1 ") || strStartsWith(line, "br\ti1 ")) {
+        let ln = strLen(line);
+        let matchedTarget = cell false;
+        for (i = 0) {
+          if (i + 5 < ln && !@matchedTarget) {
+            if (strSlice(line, i, i + 5) == "label") {
+              let leftLblOk = if (i == 0) false else {
+                let lb = strByteAt(line, i - 1);
+                lb == 44 || lb == 32 || lb == 9
+              };
+              if (leftLblOk) {
+                let j = for (k = i + 5) {
+                  if (k < ln && (strByteAt(line, k) == 32 || strByteAt(line, k) == 9)) continue(k + 1) else k
+                };
+                if (j < ln && strByteAt(line, j) == 37 && j + 1 + bLen <= ln && strSlice(line, j + 1, j + 1 + bLen) == blk) {
+                  let afterIdx = j + 1 + bLen;
+                  let boundaryOk = if (afterIdx >= ln) true
+                  else {
+                    let ab = strByteAt(line, afterIdx);
+                    ab == 44 || ab == 32 || ab == 9
+                  };
+                  if (boundaryOk) matchedTarget <- true
+                }
+              }
+            };
+            continue(i + 1)
+          }
+        };
+        if (@matchedTarget) {
+          // Verify full `!prof` metadata tag boundary (rejects `!prof2`, `!profile`, etc.)
+          let hasProf = cell false;
+          for (p = 0) {
+            if (p + 5 <= ln && !@hasProf) {
+              if (strSlice(line, p, p + 5) == "!prof") {
+                let lOk = if (p == 0) false else {
+                  let lb = strByteAt(line, p - 1);
+                  lb == 44 || lb == 32 || lb == 9
+                };
+                let rOk = if (p + 5 >= ln) false else {
+                  let rb = strByteAt(line, p + 5);
+                  rb == 32 || rb == 9
+                };
+                if (lOk && rOk) hasProf <- true
+              };
+              continue(p + 1)
+            }
+          };
+          if (@hasProf) found <- true
+        }
+      }
+    }
+  };
+  @found
+}
+
+def hasDirectI64CallTo(irText: String, sym: String): Bool = {
+  let found = cell false;
+  for rawLine in strSplitChar(stripCrBytes(irText), '\n') {
+    if (!@found) {
+      match extractIrCallTarget(rawLine) {
+        Some(t) if (t == sym) -> {
+          let line = strTrim(rawLine);
+          if (strContains(line, "call i64 ") || strContains(line, "call\ti64 ")) found <- true
+        },
+        _ -> (),
+      }
+    }
+  };
+  @found
+}
+
+def extractVerifiedDef(path: String, fnName: String): String / TestFail = {
+  let txt = stripCrBytes(readFileOrFail(path));
+  let p1 = "pub verified def " + fnName;
+  let p2 = "verified def " + fnName;
+  let n = strLen(txt);
+  let lineStart = cell 0;
+  let foundStart = cell -1;
+  for (pos = 0) {
+    if (pos <= n && @foundStart < 0) {
+      if (pos == n || strByteAt(txt, pos) == 10) {
+        let ls = @lineStart;
+        let line = strSlice(txt, ls, pos);
+        let matched = (
+          if (strStartsWith(line, p1)) {
+            let k = strLen(p1);
+            k >= strLen(line) || !isIrIdentChar(strByteAt(line, k))
+          } else if (strStartsWith(line, p2)) {
+            let k = strLen(p2);
+            k >= strLen(line) || !isIrIdentChar(strByteAt(line, k))
+          } else false
+        );
+        if (matched) foundStart <- ls;
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  let start = @foundStart;
+  if (start < 0) failTest("Could not extract `verified def " + fnName + "` from " + path);
+  let endOff = for (i = start) {
+    if (i + 1 >= n) n
+    else if (strByteAt(txt, i) == 10 && strByteAt(txt, i + 1) == 10) i
+    else continue(i + 1)
+  };
+  strSlice(txt, start, endOff) + "\n"
+}
+
+def replaceOnce(src: String, old: String, repl: String): Result String String = {
+  let pos = findSubstr(src, old);
+  if (pos < 0) Err("pattern not found: " + old)
+  else Ok(strSlice(src, 0, pos) + repl + strSlice(src, pos + strLen(old), strLen(src)))
+}
+
+def checkMutant(
+  sidra: String,
+  tmp: String,
+  env: sys.proc.EnvMode,
+  name: String,
+  src: String,
+  old: String,
+  repl: String,
+  fnName: String
+): Void / TestFail = {
+  let mutated = match replaceOnce(src, old, repl) {
+    Ok(m) -> m,
+    Err(e) -> failTest("[" + name + "] " + e + "\nsrc:\n" + src),
+  };
+  assertTrue("mut_changed_" + name, mutated != src, "mutation was a no-op");
+  let mfile = pathJoin(tmp, "mut_" + name + ".sdr");
+  writeFileOrFail(mfile, mutated);
+  let r = runCmd(sidra, ["verify", "--no-cache", "--no-project", "--json", "--fn", fnName, mfile], None, env);
+  assertTrue(
+    "mut_fails_" + name,
+    r.rc != 0,
+    "Mutant " + name + " unexpectedly succeeded!\nstdout=" + r.stdout + "\nstderr=" + r.stderr
+  );
+  let jData = match parseJson(r.stdout) {
+    Ok(v) -> v,
+    Err(e) -> failTest("Mutant " + name + " invalid JSON (" + e + "):\n" + r.stdout),
+  };
+  let okVal = match jsonObjGet(jData, "ok") {
+    Some(VBool(b)) -> b,
+    _ -> failTest("Mutant " + name + " missing boolean 'ok' in JSON:\n" + r.stdout),
+  };
+  let provedVal = match jsonObjGet(jData, "proved") {
+    Some(VInt(k)) -> k,
+    _ -> failTest("Mutant " + name + " missing int 'proved' in JSON:\n" + r.stdout),
+  };
+  let unkVal = match jsonObjGet(jData, "unknown") {
+    Some(VInt(k)) -> k,
+    _ -> failTest("Mutant " + name + " missing int 'unknown' in JSON:\n" + r.stdout),
+  };
+  let obs = match jsonObjGet(jData, "obligations") {
+    Some(VArr(xs)) -> xs,
+    _ -> failTest("Mutant " + name + " missing array 'obligations' in JSON:\n" + r.stdout),
+  };
+  let hasRefuted = cell false;
+  for o in obs {
+    match jsonObjGet(o, "verdict") {
+      Some(VStr("refuted")) -> hasRefuted <- true,
+      _ -> (),
+    }
+  };
+  assertTrue(
+    "mut_refuted_" + name,
+    !okVal && provedVal >= 0 && unkVal == 0 && @hasRefuted,
+    "Mutant " + name + " did not produce clean Z3 refutation (unknown must be 0):\n" + r.stdout
+  )
+}
+
+def vecMapSource(): String =
+  "use std.vec.{Vec, vecNew, vecPush, vecPop, vecAt, vecSet, vecGet, vecGetOr, vecLen}\n"
+  + "use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapRemove, mapLen, mapClone, mapMapValues, mapFilter, mapEntries, mapForEach}\n"
+  + "use std.hash.{Hash, hash}\n"
+  + "use std.option.{Option, Some, None}\n"
+  + "use std.str.intToStr\n"
+  + "use sys.proc.exit\n\n"
+  + "def fail(code: Int): Void = exit(code)\n\n"
+  + "data Key { id: Int, label: String }\n"
+  + "instance Eq Key { def (==)(x: Key, y: Key): Bool = x.id == y.id }\n"
+  + "instance Hash Key { def hash(x: Key): Int = x.id }\n\n"
+  + "pub def multiVecRead(v: Vec Int, i: Int, j: Int): Int = {\n"
+  + "    let a = vecAt(v, i);\n"
+  + "    let b = vecAt(v, j);\n"
+  + "    if (a > b) vecAt(v, i) + vecAt(v, j)\n"
+  + "    else vecAt(v, j) - vecAt(v, i)\n"
+  + "}\n\n"
+  + "def checkMapFull(): Void = {\n"
+  + "    let m: Map Int Int = mapNew();\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 1500) { mapInsert(m, i, i * 7 + 3); continue(i + 1) }\n"
+  + "    };\n"
+  + "    if (mapLen(m) != 1500) fail(10);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 500) { mapInsert(m, i, i * 11 + 1); continue(i + 1) }\n"
+  + "    };\n"
+  + "    if (mapLen(m) != 1500) fail(11);\n"
+  + "    match mapGet(m, 123) { Some(v) if (v == 1354) -> (), _ -> fail(12) };\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 750) { if (!mapRemove(m, i * 2)) fail(13); continue(i + 1) }\n"
+  + "    };\n"
+  + "    if (mapLen(m) != 750) fail(14);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 800) { mapInsert(m, 10000 + i, i * 5); continue(i + 1) }\n"
+  + "    };\n"
+  + "    if (mapLen(m) != 1550) fail(15);\n"
+  + "    let mc = mapClone(m);\n"
+  + "    if (mapLen(mc) != 1550) fail(16);\n"
+  + "    let mv = mapMapValues(mc, v -> v + 1);\n"
+  + "    match mapGet(mv, 10010) { Some(v) if (v == 51) -> (), _ -> fail(17) };\n"
+  + "    let mf = mapFilter(mv, (k, _) -> k >= 10000);\n"
+  + "    if (mapLen(mf) != 800) fail(18);\n"
+  + "    if (vecLen(mapEntries(mf)) != 800) fail(19);\n"
+  + "    let mk: Map Key Int = mapNew();\n"
+  + "    mapInsert(mk, Key { id: 1, label: \"first\" }, 10);\n"
+  + "    mapInsert(mk, Key { id: 1, label: \"second\" }, 20);\n"
+  + "    let seen = cell \"\";\n"
+  + "    mapForEach(mk, (k, v) -> seen <- k.label + \":\" + intToStr(v));\n"
+  + "    if (@seen != \"first:20\") fail(24);\n"
+  + "    let ms: Map String (Option String) = mapWithCapacity(16);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 400) {\n"
+  + "            let k = \"key_\" + intToStr(i);\n"
+  + "            let v = if ((i & 1) == 0) Some(\"val_\" + intToStr(i)) else None;\n"
+  + "            mapInsert(ms, k, v);\n"
+  + "            continue(i + 1)\n"
+  + "        }\n"
+  + "    };\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 200) { mapInsert(ms, \"key_\" + intToStr(i), Some(\"upd_\" + intToStr(i))); continue(i + 1) }\n"
+  + "    };\n"
+  + "    match mapGet(ms, \"key_42\") { Some(Some(s)) if (s == \"upd_42\") -> (), _ -> fail(20) };\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < 300) { if (!mapRemove(ms, \"key_\" + intToStr(i))) fail(21); continue(i + 1) }\n"
+  + "    };\n"
+  + "    if (mapLen(ms) != 100) fail(22);\n"
+  + "    let ms2 = mapClone(ms);\n"
+  + "    if (mapLen(ms2) != 100) fail(23)\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let v: Vec Int = vecNew();\n"
+  + "    vecPush(v, 10);\n"
+  + "    vecPush(v, 25);\n"
+  + "    vecPush(v, 40);\n"
+  + "    vecSet(v, 1, 25);\n"
+  + "    if (multiVecRead(v, 0, 2) != 30 || multiVecRead(v, 2, 0) != 50) fail(30);\n"
+  + "    if (vecGetOr(v, -1, 99) != 99 || vecGetOr(v, 3, 99) != 99) fail(31);\n"
+  + "    match vecPop(v) { Some(40) -> (), _ -> fail(32) };\n"
+  + "    checkMapFull();\n"
+  + "    printLn(\"VEC_MAP_OK\")\n"
+  + "}\n"
+
+def crc32TestSource(): String =
+  "use std.crc32.{crc32cString, crc32cBytes, crc32cImmBytes, crc32cUpdateBytes, crc32cUpdateBytesRange}\n"
+  + "use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesSet, bytesPushStr, bytesFreeze}\n"
+  + "use std.str.intToStr\n"
+  + "use sys.proc.exit\n\n"
+  + "def fail(code: Int): Void = exit(code)\n\n"
+  + "def refCrc32cBytes(b: Bytes, n: Int): Int = {\n"
+  + "    let poly = 2197175160;\n"
+  + "    let st = for (crc = 4294967295, i = 0) {\n"
+  + "        if (i < n) {\n"
+  + "            let byteVal = std.bytes.bytesGet(b, i);\n"
+  + "            let nextCrc = for (c = crc ^ byteVal, bit = 0) {\n"
+  + "                if (bit < 8) {\n"
+  + "                    let c2 = if ((c & 1) != 0) (c >>> 1) ^ poly else c >>> 1;\n"
+  + "                    continue(c2, bit + 1)\n"
+  + "                } else c\n"
+  + "            };\n"
+  + "            continue(nextCrc, i + 1)\n"
+  + "        } else crc\n"
+  + "    };\n"
+  + "    (st ^ 4294967295) & 4294967295\n"
+  + "}\n\n"
+  + "def makePattern(n: Int): Bytes = {\n"
+  + "    let b = bytesZeroed(n);\n"
+  + "    for (i = 0) {\n"
+  + "        if (i < n) { bytesSet(b, i, (i * 131 + 17) & 255); continue(i + 1) }\n"
+  + "    };\n"
+  + "    b\n"
+  + "}\n\n"
+  + "def checkLen(n: Int): Void = {\n"
+  + "    let b = makePattern(n);\n"
+  + "    let got = crc32cBytes(b);\n"
+  + "    let expected = refCrc32cBytes(b, n);\n"
+  + "    if (got != expected) fail(40);\n"
+  + "    let imm = bytesFreeze(b);\n"
+  + "    if (crc32cImmBytes(imm) != expected) fail(41)\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let rfcStr = crc32cString(\"123456789\");\n"
+  + "    let rfcBuf = bytesNew();\n"
+  + "    bytesPushStr(rfcBuf, \"123456789\");\n"
+  + "    let rfcB = crc32cBytes(rfcBuf);\n"
+  + "    let rfcImm = crc32cImmBytes(bytesFreeze(rfcBuf));\n"
+  + "    if (rfcStr != 3808858755 || rfcB != 3808858755 || rfcImm != 3808858755) fail(10);\n"
+  + "    if (crc32cString(\"\") != 0) fail(11);\n"
+  + "    checkLen(0); checkLen(1); checkLen(2); checkLen(3); checkLen(4); checkLen(7); checkLen(8);\n"
+  + "    checkLen(15); checkLen(16); checkLen(23); checkLen(24); checkLen(31); checkLen(32); checkLen(63);\n"
+  + "    checkLen(64); checkLen(1023); checkLen(1024); checkLen(1025); checkLen(3071); checkLen(3072);\n"
+  + "    checkLen(3073); checkLen(4096); checkLen(7000);\n"
+  + "    let big = makePattern(5000);\n"
+  + "    let whole = crc32cBytes(big);\n"
+  + "    let s1 = crc32cUpdateBytesRange(0, big, 0, 17);\n"
+  + "    let s2 = crc32cUpdateBytesRange(s1, big, 17, 1024);\n"
+  + "    let s3 = crc32cUpdateBytesRange(s2, big, 1041, 3073);\n"
+  + "    let s4 = crc32cUpdateBytesRange(s3, big, 4114, 886);\n"
+  + "    if (s4 != whole) fail(50);\n"
+  + "    printLn(\"CRC32_OK:\" + intToStr(rfcB) + \":\" + intToStr(whole))\n"
+  + "}\n"
+
+def test_wave2b_stdlib_perf(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("wave2b1", tmp -> {
+    let cacheDir = pathJoin(tmp, "cache");
+    let env = OverrideEnv([("SIDRA_CACHE_DIR", cacheDir)]);
+
+    // 1. std.vec cold OOB branch weights + std.map interleaved MapSlot layout
+    let vmSrc = pathJoin(tmp, "vec_map.sdr");
+    let vmLl = pathJoin(tmp, "vec_map.ll");
+    let vmBin = exePath(tmp, "vec_map");
+    writeFileOrFail(vmSrc, vecMapSource());
+
+    let _ = runOkStdout("vm_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--emit-llvm", "-o", vmLl, vmSrc], None, env);
+    let _ = runOkStdout("vm_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", vmBin, vmSrc], None, env);
+    let vmOut = stripCr(runOkStdout("vm_run", vmBin, Nil, None, env));
+    assertEqCmdSubst("wave2b1_vec_map", "VEC_MAP_OK", vmOut);
+
+    let ir = readFileOrFail(vmLl);
+    let oobFn = requireLlvmFnEndsWith(ir, "std.vec.vecOobFail_Int");
+    let oobHdr = fnHeaderLine(oobFn);
+    for attr in ["cold", "noinline", "noreturn"] {
+      assertTrue("vec_oob_attr_" + attr, hasWordToken(oobHdr, attr), "Expected `" + attr + "` on vecOobFail_Int header: " + oobHdr)
+    };
+
+    let mv = requireLlvmFnExact(ir, "__sdr_fn_multiVecRead");
+    assertTrue(
+      "mv_calls_vec_oob",
+      countIrCallsExact(mv, "__sdr_fn_std.vec.vecOobFail_Int") >= 1,
+      "Expected multiVecRead to call outlined vecOobFail_Int"
+    );
+    assertEqInt("mv_zero_panic_len", 0, countIrCallsExact(mv, "sdr_panic_len"));
+
+    let oobBlocks = findOobBlocksCalling(mv, "__sdr_fn_std.vec.vecOobFail_Int");
+    assertTrue(
+      "mv_oob_blocks_nonempty",
+      match oobBlocks { Nil -> false, _ -> true },
+      "Expected at least one OOB basic block calling vecOobFail_Int"
+    );
+    for blk in oobBlocks {
+      assertTrue(
+        "mv_oob_prof_" + blk,
+        hasBrToBlockWithProf(mv, blk),
+        "Expected !prof branch weight on branch targeting OOB block %" + blk
+      )
+    };
+
+    for pat in ["lookupVal_Int_Int", "putSlot_Int_Int", "mapInsertFast_Int_Int"] {
+      let fnIr = requireLlvmFn(ir, pat);
+      assertNotContains("no_oob_trap_" + pat, fnIr, "arr.oob_trap");
+      assertNotContains("no_bounds_fail_" + pat, fnIr, "sdr_bounds_fail64")
+    };
+
+    // Vec OOB trap test
+    let voobSrc = pathJoin(tmp, "vec_oob.sdr");
+    let voobBin = exePath(tmp, "vec_oob");
+    writeFileOrFail(
+      voobSrc,
+      "use std.vec.{Vec, vecNew, vecPush, vecAt}\n"
+      + "def main(): Void = {\n    let v: Vec Int = vecNew();\n    vecPush(v, 1);\n    let _ = vecAt(v, 5);\n    printLn(\"SHOULD_NOT_REACH\")\n}\n"
+    );
+    let _ = runOkStdout("voob_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", voobBin, voobSrc], None, env);
+    let voobRes = runCmdMerged(voobBin, Nil, None, env);
+    assertTrue("wave2b1_vec_oob_rc", voobRes.rc != 0, "expected non-zero trap on OOB vecAt, got rc=0 out=" + voobRes.output);
+    assertNotContains("wave2b1_vec_oob_no_reach", voobRes.output, "SHOULD_NOT_REACH");
+
+    // 2. std.crc32 hardware-dispatched Castagnoli CRC-32C
+    let crcSrc = pathJoin(tmp, "crc32_test.sdr");
+    let crcLl = pathJoin(tmp, "crc32_test.ll");
+    let crcBin = exePath(tmp, "crc32_test");
+    writeFileOrFail(crcSrc, crc32TestSource());
+    let _ = runOkStdout("crc_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "--emit-llvm", "-o", crcLl, crcSrc], None, env);
+    let _ = runOkStdout("crc_bin", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", crcBin, crcSrc], None, env);
+    let crcNative = stripCr(runOkStdout("crc_run", crcBin, Nil, None, env));
+    assertTrue(
+      "wave2b1_crc32_native",
+      hasLineStartingWith(crcNative, "CRC32_OK:3808858755:"),
+      "unexpected crc32 output: " + crcNative
+    );
+    let crcIr = readFileOrFail(crcLl);
+    assertTrue(
+      "wave2b1_crc32_ir",
+      hasDirectI64CallTo(crcIr, "sdr_crc32c_update"),
+      "expected native hardware dispatch instruction 'call i64 @sdr_crc32c_update(' in LLVM IR"
+    );
+
+    // Interpreter fallback parity
+    let ciSrc = pathJoin(tmp, "crc32_interp.sdr");
+    let ciBin = exePath(tmp, "crc32_interp");
+    let ciCode = "use std.crc32.{crc32cString, crc32cBytes, crc32cUpdateBytesRange}\n"
+      + "use std.bytes.{bytesZeroed, bytesSet}\n"
+      + "use std.str.intToStr\n"
+      + "def main(): Void = {\n"
+      + "    let b = bytesZeroed(300);\n"
+      + "    for (i = 0) { if (i < 300) { bytesSet(b, i, (i * 131 + 17) & 255); continue(i + 1) } };\n"
+      + "    let r1 = crc32cString(\"123456789\");\n"
+      + "    let r2 = crc32cBytes(b);\n"
+      + "    let r3 = crc32cUpdateBytesRange(crc32cUpdateBytesRange(0, b, 0, 127), b, 127, 173);\n"
+      + "    printLn(intToStr(r1) + \":\" + intToStr(r2) + \":\" + intToStr(r3))\n"
+      + "}\n";
+    writeFileOrFail(ciSrc, ciCode);
+    let _ = runOkStdout("ci_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", ciBin, ciSrc], None, env);
+    let crcNatSm = stripCr(runOkStdout("ci_nat", ciBin, Nil, None, env));
+    let ciEval = runCmdStdin(sidra, ["eval", "--no-project", "-"], None, env, ciCode);
+    assertEqInt("ci_eval_rc", 0, ciEval.rc);
+    let crcIntSm = stripCr(ciEval.stdout);
+    assertEqCmdSubst("wave2b1_crc32_parity", crcNatSm, crcIntSm);
+
+    // Negative OOB range trap test
+    let coobSrc = pathJoin(tmp, "crc32_oob.sdr");
+    let coobBin = exePath(tmp, "crc32_oob");
+    writeFileOrFail(
+      coobSrc,
+      "use std.crc32.crc32cUpdateBytesRange\n"
+      + "use std.bytes.bytesZeroed\n"
+      + "def main(): Void = {\n    let b = bytesZeroed(16);\n    let _ = crc32cUpdateBytesRange(0, b, 10, 8);\n    printLn(\"SHOULD_NOT_REACH\")\n}\n"
+    );
+    let _ = runOkStdout("coob_build", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rt, "-o", coobBin, coobSrc], None, env);
+    let coobRes = runCmdMerged(coobBin, Nil, None, env);
+    assertTrue("wave2b1_crc32_oob_rc", coobRes.rc != 0, "expected non-zero trap on OOB range, got rc=0 out=" + coobRes.output);
+    assertNotContains("wave2b1_crc32_oob_no_reach", coobRes.output, "SHOULD_NOT_REACH");
+
+    // 3. Cold Z3 proofs + 14 body-only negative mutants (unless SIDRA_SKIP_VERIFY=1)
+    if (!skipVerify()) {
+      let _ = runOkStdout("verify_std_map", sidra, ["verify", "--no-cache", "std.map"], None, env);
+      let _ = runOkStdout("verify_std_vec", sidra, ["verify", "--no-cache", "std.vec"], None, env);
+      let _ = runOkStdout("verify_std_crc32", sidra, ["verify", "--no-cache", "std.crc32"], None, env);
+
+      let mapSlotSrc = extractVerifiedDef("stdlib/std/map.sdr", "mapSlotMasked");
+      let mapLaneSrc = extractVerifiedDef("stdlib/std/map.sdr", "mapLaneIsOccupied");
+      let mapNextHitSrc = "use std.bits.trailingZeros\n"
+        + extractVerifiedDef("stdlib/std/map.sdr", "ctrlLow7")
+        + "\n"
+        + extractVerifiedDef("stdlib/std/map.sdr", "mapNextHitSlot");
+
+      let crcMaskSrc = extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cMask32");
+      let crcRangeSrc = extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cRangeValid");
+      let crcStepBundleSrc = extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cMask32")
+        + "\n" + extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cBitStep")
+        + "\n" + extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cStepByteRef")
+        + "\n" + extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cTableEntry")
+        + "\n" + extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cTableIndex")
+        + "\n" + extractVerifiedDef("stdlib/std/crc32.sdr", "crc32cApplyTableEntry");
+
+      // 1. std.map mapSlotMasked (2 mutants)
+      checkMutant(sidra, tmp, env, "map_slot_masked_wrong_mask", mapSlotSrc, "= slot & (cap - 1)", "= slot & cap", "mapSlotMasked");
+      checkMutant(sidra, tmp, env, "map_slot_masked_unmasked", mapSlotSrc, "= slot & (cap - 1)", "= slot", "mapSlotMasked");
+
+      // 2. std.map mapLaneIsOccupied (2 mutants)
+      checkMutant(sidra, tmp, env, "map_lane_occupied_match_deleted", mapLaneSrc, "= ((ctrlWord >>> (lane << 3)) & 128) != 0", "= ((ctrlWord >>> (lane << 3)) & 255) != 0", "mapLaneIsOccupied");
+      checkMutant(sidra, tmp, env, "map_lane_occupied_wrong_shift", mapLaneSrc, "= ((ctrlWord >>> (lane << 3)) & 128) != 0", "= ((ctrlWord >>> (lane << 2)) & 128) != 0", "mapLaneIsOccupied");
+
+      // 3. std.map mapNextHitSlot (3 mutants)
+      checkMutant(sidra, tmp, env, "map_next_hit_wrong_tz_shift", mapNextHitSrc, "let lane = trailingZeros(hits) >>> 3;", "let lane = trailingZeros(hits) >>> 4;", "mapNextHitSlot");
+      checkMutant(sidra, tmp, env, "map_next_hit_no_clear_bit", mapNextHitSrc, "((group << 3) | lane, hits & (hits - 1))", "((group << 3) | lane, hits)", "mapNextHitSlot");
+      checkMutant(sidra, tmp, env, "map_next_hit_wrong_group_shift", mapNextHitSrc, "((group << 3) | lane, hits & (hits - 1))", "((group << 2) | lane, hits & (hits - 1))", "mapNextHitSlot");
+
+      // 4. std.crc32 crc32cMask32 (2 mutants)
+      checkMutant(sidra, tmp, env, "crc32_mask31", crcMaskSrc, "= x & 4294967295", "= x & 2147483647", "crc32cMask32");
+      checkMutant(sidra, tmp, env, "crc32_unmasked", crcMaskSrc, "= x & 4294967295", "= x", "crc32cMask32");
+
+      // 5. std.crc32 crc32cRangeValid (2 mutants)
+      checkMutant(sidra, tmp, env, "crc32_range_ignore_neg_off", crcRangeSrc, "= totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count", "= totalLen >= 0 && count >= 0 && off <= totalLen - count", "crc32cRangeValid");
+      checkMutant(sidra, tmp, env, "crc32_range_overflow_add", crcRangeSrc, "= totalLen >= 0 && off >= 0 && count >= 0 && off <= totalLen - count", "= totalLen >= 0 && off >= 0 && count >= 0 && off + count <= totalLen", "crc32cRangeValid");
+
+      // 6. std.crc32 crc32cTableIndex & crc32cApplyTableEntry (3 mutants)
+      checkMutant(sidra, tmp, env, "crc32_table_idx_mask127", crcStepBundleSrc, "= (crc ^ byteVal) & 255", "= (crc ^ byteVal) & 127", "crc32cTableIndex");
+      checkMutant(sidra, tmp, env, "crc32_table_idx_drop_byte", crcStepBundleSrc, "= (crc ^ byteVal) & 255", "= crc & 255", "crc32cTableIndex");
+      checkMutant(sidra, tmp, env, "crc32_apply_wrong_shift", crcStepBundleSrc, "= tableVal ^ (crc >>> 8)", "= tableVal ^ (crc >>> 7)", "crc32cApplyTableEntry")
+    }
+  })
+}

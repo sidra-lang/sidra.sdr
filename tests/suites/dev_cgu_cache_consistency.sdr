@@ -1,0 +1,291 @@
+// Migrated from tests/dev_cgu_cache_consistency.sh (Wave 5E).
+// End-to-end regression suite for incremental --dev (-O0) dev_cgu_cache consistency:
+//   1. Coalesced $small_* bucket sharing a pure edited module with a clean effectful sibling.
+//   2. Clean sibling holding a user ADT whose variant field type is rewritten by Core effect erasure.
+//   3. Editing an effectful module directly fails closed to a full rebuild.
+//   4. Baked constant globals + @export (useGlobalsOnce == false) preserve linkage during warm --dev builds.
+//   5. Clean L3 multi-shot fiber effect outside the dirty bucket preserves usesFibers consistency.
+//   6. SIDRA_JOBS=1 vs SIDRA_JOBS=4 and --no-cache output parity.
+
+use std.option.{Some, None}
+use std.path.{pathJoin}
+use std.str.{intToStr, strStartsWith, strTrim}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  strReplaceAll, parseCacheStatVal, parseCacheStatInt,
+  assertEqInt, assertEqExact, assertNotContains, assertTrue,
+}
+
+def runDevBuild(
+  label: String,
+  sidra: String,
+  rt: String,
+  proj: String,
+  cacheDir: String,
+  outBin: String,
+  useCache: Bool,
+  jobs: Int
+): String / TestFail = {
+  let baseArgs = ["build", "--dev", "--runtime", rt, "-o", outBin];
+  let args = if (useCache) baseArgs else ["build", "--dev", "--runtime", rt, "-o", outBin, "--no-cache"];
+  let r = runCmd(
+    sidra,
+    args,
+    Some(proj),
+    OverrideEnv([
+      ("SIDRA_CACHE_DIR", cacheDir),
+      ("SIDRA_CACHE_STATS", "1"),
+      ("SIDRA_JOBS", intToStr(jobs)),
+    ])
+  );
+  assertEqInt(label + "_rc", 0, r.rc);
+  r.stderr
+}
+
+def runBinTrim(label: String, outBin: String, proj: String): String / TestFail =
+  strTrim(runOkStdout(label, outBin, Nil, Some(proj), InheritEnv))
+
+def test_dev_cgu_cache_consistency(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("dev_cgu_cache_consistency", tmp -> {
+    // ========================================================================
+    // Suite 1-3 & 5-6: 16-module project (coalesceSmallMods = true)
+    // ========================================================================
+    let proj = pathJoin(tmp, "proj");
+    let srcDir = pathJoin(proj, "src");
+    let cacheDir = pathJoin(tmp, "cache");
+    let _ = mkdirAll(srcDir);
+    let _ = mkdirAll(cacheDir);
+
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "[package]\nname = \"devcgucons\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(
+      pathJoin(srcDir, "kit.sdr"),
+      "pub def constSeed(): Int = 42\n"
+      + "pub def constTag(): String = \"ok\"\n\n"
+      + "pub effect Rng {\n"
+      + "  def roll(): Int,\n"
+      + "  def peek(): Int,\n"
+      + "}\n\n"
+      + "pub def nextVal(x: Int): Int = (x * 1664525 + 1013904223) & 4294967295\n\n"
+      + "pub def withRng(seed: Int, body: () -> a / { Rng | e }): a / e = {\n"
+      + "  let state = cell (seed & 4294967295);\n"
+      + "  match body() {\n"
+      + "    effect Rng.roll() -> { let v = nextVal(@state); state <- v; resume(v) },\n"
+      + "    effect Rng.peek() -> resume(@state),\n"
+      + "  }\n"
+      + "}\n\n"
+      + "pub def rollTwice(): Int / Rng = {\n"
+      + "  let a = Rng.roll() & 255;\n"
+      + "  let b = Rng.peek() & 255;\n"
+      + "  a + b\n"
+      + "}\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "eff_holder.sdr"),
+      "use kit.{Rng, withRng, rollTwice, constSeed, constTag}\n\n"
+      + "pub data Runner {\n"
+      + "  Runner(() -> Int / Rng),\n"
+      + "}\n\n"
+      + "def invokeRunner(r: Runner): Int / Rng = match r {\n"
+      + "  Runner(f) -> f(),\n"
+      + "}\n\n"
+      + "pub def runHolder(seed: Int, n: Int): Int = withRng(seed + constSeed(), () -> {\n"
+      + "  let r = Runner(() -> rollTwice() + strLen(constTag()));\n"
+      + "  let acc = cell 0;\n"
+      + "  for i in range(0, n) {\n"
+      + "    acc <- @acc + invokeRunner(r) + (Rng.roll() & 15) + i\n"
+      + "  };\n"
+      + "  @acc\n"
+      + "})\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "eff_user.sdr"),
+      "use kit.{Rng, withRng, rollTwice}\n\n"
+      + "pub def effStep(bias: Int): Int / Rng = rollTwice() + bias + 1\n\n"
+      + "pub def runEffUser(seed: Int): Int = withRng(seed, () -> effStep(7))\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcDir, "l3_choice.sdr"),
+      "pub effect Choice {\n"
+      + "  def flip(): Bool,\n"
+      + "}\n\n"
+      + "pub def runChoice(base: Int): Int =\n"
+      + "  match {\n"
+      + "    let a = if (Choice.flip()) base else base + 10;\n"
+      + "    let b = if (Choice.flip()) 1 else 2;\n"
+      + "    a + b\n"
+      + "  } {\n"
+      + "    effect Choice.flip(), k -> resumeWith(k, true) + 10,\n"
+      + "    v -> v,\n"
+      + "  }\n"
+    );
+
+    for (i = 0) {
+      if (i < 12) {
+        let si = intToStr(i);
+        writeFileOrFail(
+          pathJoin(srcDir, "pure_" + si + ".sdr"),
+          "use kit.{constSeed}\n"
+          + "pub def compute(x: Int): Int = ((x * " + intToStr(i + 3) + " + " + intToStr(i * 7 + 1) + ") ^ constSeed()) & 65535\n"
+        );
+        continue(i + 1)
+      }
+    };
+
+    writeFileOrFail(
+      pathJoin(srcDir, "main.sdr"),
+      "use eff_holder.runHolder\n"
+      + "use eff_user.runEffUser\n"
+      + "use l3_choice.runChoice\n"
+      + "use pure_0\nuse pure_1\nuse pure_2\nuse pure_3\nuse pure_4\nuse pure_5\n"
+      + "use pure_6\nuse pure_7\nuse pure_8\nuse pure_9\nuse pure_10\nuse pure_11\n\n"
+      + "def main(): Void = {\n"
+      + "  let pSum =\n"
+      + "    pure_0.compute(5) + pure_1.compute(6) + pure_2.compute(7) + pure_3.compute(8)\n"
+      + "    + pure_4.compute(9) + pure_5.compute(10) + pure_6.compute(11) + pure_7.compute(12)\n"
+      + "    + pure_8.compute(13) + pure_9.compute(14) + pure_10.compute(15) + pure_11.compute(16);\n"
+      + "  let h = runHolder(19, 6);\n"
+      + "  let u = runEffUser(23);\n"
+      + "  let c = runChoice(3);\n"
+      + "  printLn(f\"{pSum}|{h}|{u}|{c}\")\n"
+      + "}\n"
+    );
+
+    let binDev = exePath(tmp, "app_dev");
+    let binRef = exePath(tmp, "app_ref");
+
+    // 1. Cold build
+    let _ = runDevBuild("cold_dev", sidra, rt, proj, cacheDir, binDev, true, 4);
+    let outCold = cell runBinTrim("cold_run", binDev, proj);
+    let _ = runDevBuild("cold_ref", sidra, rt, proj, cacheDir, binRef, false, 1);
+    assertEqExact("cold_output_match", @outCold, runBinTrim("cold_ref_run", binRef, proj));
+
+    let sawSmallBucket = cell false;
+
+    // 2a. Edit pure_0..pure_5 alternating JOBS=1 and JOBS=4, verifying parity vs --no-cache
+    for (i = 0) {
+      if (i < 6) {
+        let si = intToStr(i);
+        let p = pathJoin(srcDir, "pure_" + si + ".sdr");
+        let src = readFileOrFail(p);
+        writeFileOrFail(p, strReplaceAll(src, "constSeed()) & 65535", "(constSeed() + " + intToStr(101 + i) + ")) & 65535"));
+        let jobs = if (i % 2 == 0) 1 else 4;
+        let errW = runDevBuild("warm_pure_" + si, sidra, rt, proj, cacheDir, binDev, true, jobs);
+        assertTrue(
+          "warm_pure_" + si + "_fast_hit",
+          match parseCacheStatInt(errW, "dev_fast_hit") { Some(1) -> true, _ -> false },
+          "expected dev_fast_hit=1 editing pure_" + si + ".sdr, got:\n" + errW
+        );
+        match parseCacheStatVal(errW, "bucket") {
+          Some(b) if (strStartsWith(b, "$small_")) -> sawSmallBucket <- true,
+          _ -> (),
+        };
+        let outW = runBinTrim("warm_pure_" + si + "_run", binDev, proj);
+        let _ = runDevBuild("warm_pure_" + si + "_ref", sidra, rt, proj, cacheDir, binRef, false, 1);
+        let outRef = runBinTrim("warm_pure_" + si + "_ref_run", binRef, proj);
+        assertEqExact("warm_pure_" + si + "_parity", outRef, outW);
+        assertTrue("warm_pure_" + si + "_changed", outW != @outCold, "warm pure_" + si + " did not reflect edit");
+        outCold <- outW;
+        continue(i + 1)
+      }
+    };
+
+    // 2b. Edit pure_6..pure_11 to sweep remaining $small_0..5 shards
+    for (i = 6) {
+      if (i < 12) {
+        let si = intToStr(i);
+        let p = pathJoin(srcDir, "pure_" + si + ".sdr");
+        let src = readFileOrFail(p);
+        writeFileOrFail(p, strReplaceAll(src, "constSeed()) & 65535", "(constSeed() + " + intToStr(201 + i) + ")) & 65535"));
+        let errW = runDevBuild("warm_pure_" + si, sidra, rt, proj, cacheDir, binDev, true, 4);
+        assertTrue(
+          "warm_pure_" + si + "_fast_hit",
+          match parseCacheStatInt(errW, "dev_fast_hit") { Some(1) -> true, _ -> false },
+          "expected dev_fast_hit=1 editing pure_" + si + ".sdr, got:\n" + errW
+        );
+        match parseCacheStatVal(errW, "bucket") {
+          Some(b) if (strStartsWith(b, "$small_")) -> sawSmallBucket <- true,
+          _ -> (),
+        };
+        let outW = runBinTrim("warm_pure_" + si + "_run", binDev, proj);
+        assertTrue("warm_pure_" + si + "_changed", outW != @outCold, "warm pure_" + si + " did not reflect edit");
+        outCold <- outW;
+        continue(i + 1)
+      }
+    };
+
+    let _ = runDevBuild("post_sweep_ref", sidra, rt, proj, cacheDir, binRef, false, 1);
+    assertEqExact("post_sweep_parity", runBinTrim("post_sweep_ref_run", binRef, proj), @outCold);
+    assertTrue("saw_coalesced_small_bucket", @sawSmallBucket, "expected coalesced $small_* buckets");
+
+    // 3. Repeated edit on pure_0.sdr verifies chained warm snapshot commits
+    let p0 = pathJoin(srcDir, "pure_0.sdr");
+    writeFileOrFail(p0, strReplaceAll(readFileOrFail(p0), "+ 101)) & 65535", "+ 303)) & 65535"));
+    let errW2 = runDevBuild("warm_pure0_chain", sidra, rt, proj, cacheDir, binDev, true, 4);
+    assertTrue(
+      "warm_pure0_chain_fast_hit",
+      match parseCacheStatInt(errW2, "dev_fast_hit") { Some(1) -> true, _ -> false },
+      "expected chained dev_fast_hit=1 on pure_0.sdr, got:\n" + errW2
+    );
+    let outW2 = runBinTrim("warm_pure0_chain_run", binDev, proj);
+    let _ = runDevBuild("warm_pure0_chain_ref", sidra, rt, proj, cacheDir, binRef, false, 1);
+    assertEqExact("warm_pure0_chain_parity", runBinTrim("warm_pure0_chain_ref_run", binRef, proj), outW2);
+
+    // 4. Direct edit inside an effectful module (eff_user.sdr) must fail closed
+    let pe = pathJoin(srcDir, "eff_user.sdr");
+    writeFileOrFail(pe, strReplaceAll(readFileOrFail(pe), "+ bias + 1", "+ bias + 9"));
+    let errEff = runDevBuild("warm_eff_edit", sidra, rt, proj, cacheDir, binDev, true, 4);
+    assertNotContains("eff_edit_no_fast_hit", errEff, "dev_fast_hit=1");
+    let outEff = runBinTrim("warm_eff_edit_run", binDev, proj);
+    let _ = runDevBuild("warm_eff_edit_ref", sidra, rt, proj, cacheDir, binRef, false, 1);
+    let outEffRef = runBinTrim("warm_eff_edit_ref_run", binRef, proj);
+    assertEqExact("eff_edit_parity", outEffRef, outEff);
+    assertTrue("eff_edit_changed", outEff != outW2, "effectful edit did not change output");
+
+    // ========================================================================
+    // Suite 4: Baked constant globals + @export (useGlobalsOnce == false)
+    // ========================================================================
+    let projG = pathJoin(tmp, "proj_baked");
+    let srcG = pathJoin(projG, "src");
+    let cacheG = pathJoin(tmp, "cache_baked");
+    let _ = mkdirAll(srcG);
+    let _ = mkdirAll(cacheG);
+
+    writeFileOrFail(pathJoin(projG, "sidra.toml"), "[package]\nname = \"bakedglob\"\nversion = \"0.1.0\"\n");
+    writeFileOrFail(pathJoin(srcG, "consts.sdr"), "pub def BASE_K: Int = 100\npub def LABEL: String = \"baked\"\n");
+    writeFileOrFail(pathJoin(srcG, "worker.sdr"), "pub def calc(x: Int): Int = x + 100 + 5\n");
+    writeFileOrFail(
+      pathJoin(srcG, "extra.sdr"),
+      "use consts.{BASE_K, LABEL}\nuse worker.calc\n\n"
+      + "pub extern \"baked_exported_entry\" def exportedEntry(x: Int): Int = calc(x) + BASE_K + strLen(LABEL) + 1\n"
+    );
+    writeFileOrFail(
+      pathJoin(srcG, "main.sdr"),
+      "use worker.calc\nuse extra.exportedEntry\n\n"
+      + "def main(): Void = printLn(f\"{calc(7)}|{exportedEntry(7)}\")\n"
+    );
+
+    let bakedBin = exePath(tmp, "baked_app");
+    let _ = runDevBuild("baked_cold", sidra, rt, projG, cacheG, bakedBin, true, 4);
+    assertEqExact("baked_cold_out", "112|218", runBinTrim("baked_cold_run", bakedBin, projG));
+
+    let pw = pathJoin(srcG, "worker.sdr");
+    writeFileOrFail(pw, strReplaceAll(readFileOrFail(pw), "x + 100", "x * 2 + 100"));
+    let errG2 = runDevBuild("baked_warm_worker", sidra, rt, projG, cacheG, bakedBin, true, 4);
+    assertTrue(
+      "baked_warm_worker_fast_hit",
+      match parseCacheStatInt(errG2, "dev_fast_hit") { Some(1) -> true, _ -> false },
+      "expected dev_fast_hit=1 on worker.sdr edit, got:\n" + errG2
+    );
+    assertEqExact("baked_warm_worker_out", "119|225", runBinTrim("baked_warm_worker_run", bakedBin, projG));
+
+    let pg = pathJoin(srcG, "extra.sdr");
+    writeFileOrFail(pg, strReplaceAll(readFileOrFail(pg), "+ 1", "+ 5"));
+    let _ = runDevBuild("baked_warm_export", sidra, rt, projG, cacheG, bakedBin, true, 4);
+    assertEqExact("baked_warm_export_out", "119|229", runBinTrim("baked_warm_export_run", bakedBin, projG))
+  })
+}
