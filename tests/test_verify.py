@@ -21168,7 +21168,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
                 "overlays": [{"path": bp, "content": base_src}],
             })
             for mname, fn_name, old_s, new_s in muts:
-                cnt = base_src.count(old_s)
+                cnt = _anchor_count(base_src, old_s)
                 assert cnt == 1, f"Wave 4 mutant anchor {mname!r} matched {cnt} times in {gname}"
                 mp = str(tmp / f"{gname}_mut_{mname}.sdr")
                 jobs.append({
@@ -21177,7 +21177,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
                     "no_project": True,
                     "no_cache": True,
                     "fn": [fn_name],
-                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
                 })
                 expected_muts.append((f"mut:{gname}:{mname}", fn_name))
 
