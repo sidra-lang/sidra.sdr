@@ -14562,6 +14562,18 @@ def main(): Void = ()
             1,
         )
         assert mut_le_overshoot != auto_infer_src
+        mut_ignore_swap = auto_infer_src.replace(
+            "let normOp = if (varOnLeft) polOp else match polOp {",
+            "let normOp = if (true) polOp else match polOp {",
+            1,
+        )
+        assert mut_ignore_swap != auto_infer_src
+        mut_flip_dir = auto_infer_src.replace(
+            "if (stepDir == 1) match normOp {",
+            "if (stepDir == -1) match normOp {",
+            1,
+        )
+        assert mut_flip_dir != auto_infer_src
         mut_accept_init = auto_infer_src.replace(
             "ProbeInv -> minInitObs > 0 && minPreserveObs > 0 && initObs >= minInitObs && preserveObs >= minPreserveObs,",
             "ProbeInv -> minPreserveObs > 0 && preserveObs >= minPreserveObs,",
@@ -14587,6 +14599,20 @@ def main(): Void = ()
                 "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_le_overshoot}],
             },
             {
+                "id": "mut_ignore_swap",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_ignore_swap}],
+            },
+            {
+                "id": "mut_flip_dir",
+                "file": str(repo_root / "src/verify/auto_infer.sdr"),
+                "no_cache": True,
+                "fn": ["planMonotonicLoopGuard"],
+                "overlays": [{"path": str(repo_root / "src/verify/auto_infer.sdr"), "content": mut_flip_dir}],
+            },
+            {
                 "id": "mut_accept_init",
                 "file": str(repo_root / "src/verify/auto_infer.sdr"),
                 "no_cache": True,
@@ -14596,10 +14622,17 @@ def main(): Void = ()
         ]
         sres = _run_verify_batch(sidra, z3_bin, state_jobs)
         ec_so, d_so = sres["state_ok"]
-        assert ec_so == 0 and d_so["ok"] and d_so["failed"] == 0 and d_so["unknown"] == 0 and d_so["proved"] >= 55, d_so
+        assert ec_so == 0 and d_so["ok"] and d_so["failed"] == 0 and d_so["unknown"] == 0 and d_so["proved"] >= 63, d_so
         for no_dec_fn in ("continueNoStepSafe", "leMaxSafe", "geMinSafe", "unboundedStride2Safe", "shadowBoundParamSafe"):
             assert not any(o["fn"] == no_dec_fn and o["kind"] == "decreases" for o in d_so["obligations"]), (no_dec_fn, d_so)
-        for req_dec_fn in ("sumArr", "countToN", "sumArrRev", "sumEvenIdx", "sumArrInverted", "sumArrEqExit", "countdownEqExit", "sumUpTo", "nestedSum", "sumStrBytes", "sumVecReadOnly", "i32StateLoop", "multiEdgeEntryAgreedOk"):
+        for req_dec_fn in (
+            "sumArr", "countToN", "sumArrRev", "sumEvenIdx", "sumArrInverted",
+            "sumArrEqExit", "countdownEqExit", "sumUpTo", "nestedSum",
+            "sumStrBytes", "sumVecReadOnly", "i32StateLoop", "multiEdgeEntryAgreedOk",
+            "conjOrderNeThenLtStride2", "conjOrderLtThenNeStride2",
+            "conjOrderGeThenLt", "conjOrderLtThenGe",
+            "conjOrderNeNegThenLt", "conjOrderLtThenNeNeg",
+        ):
             assert any(o["fn"] == req_dec_fn and o["kind"] == "decreases" and o["verdict"] == "proved" for o in d_so["obligations"]), (req_dec_fn, d_so)
 
         ec_sf, d_sf = sres["state_fail"]
@@ -14610,9 +14643,18 @@ def main(): Void = ()
         for no_dec_fn in ("wrapLoop", "eqExitStride2Oob", "mutVecLenNotInvariant"):
             assert not any(o["fn"] == no_dec_fn and o["kind"] == "decreases" and o["verdict"] == "proved" for o in d_sf["obligations"]), (no_dec_fn, d_sf)
 
-        for mname in ("mut_ne_stride2", "mut_le_overshoot", "mut_accept_init"):
+        for mname, target_fn in (
+            ("mut_ne_stride2", "planMonotonicLoopGuard"),
+            ("mut_le_overshoot", "planMonotonicLoopGuard"),
+            ("mut_ignore_swap", "planMonotonicLoopGuard"),
+            ("mut_flip_dir", "planMonotonicLoopGuard"),
+            ("mut_accept_init", "acceptAutoProbe"),
+        ):
             ec_m, d_m = sres[mname]
-            assert ec_m == 1 and any(o["verdict"] == "refuted" for o in d_m["obligations"]), (mname, d_m)
+            assert ec_m == 1 and any(
+                o["fn"] == target_fn and o["kind"] == "ensures" and o["verdict"] == "refuted"
+                for o in d_m["obligations"]
+            ), (mname, d_m)
 
         # Cross-concurrency determinism on state-for auto-inference (`SIDRA_JOBS=1` vs `4`)
         state_det = []
