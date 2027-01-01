@@ -11055,6 +11055,7 @@ def main() -> int:
     sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
     sched.submit(test_verify_wave4_cold_perf_kernels, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave4_cold_perf_kernels", weight=6)
     sched.submit(test_verify_native_wave_n3_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n3_kernels", weight=16)
+    sched.submit(test_verify_native_wave_n4_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n4_kernels", weight=16)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -21022,7 +21023,8 @@ def test_verify_native_wave_n2_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("rc_hdr_builtin_cgu", "planNativeRcHeaderMode", "= if (!isMultiCgu || !isUserDesc) NrhmConstHeader", "= if (!isMultiCgu) NrhmConstHeader"),
         ]),
         ("cgu_n2", cgu_n2_src, [
-            ("native_enables_inline_cells", "planCoreOptForBackend", "cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,", "cobEnableInlineCells: doOpt && !isFreestanding,"),
+            ("freestanding_enables_inline_cells", "planCoreOptForBackend", "cobEnableInlineCells: doOpt && !isFreestanding,", "cobEnableInlineCells: doOpt,"),
+            ("scope_regions_dropped", "planCoreOptForBackend", "cobRunScopeRegions: doOpt,", "cobRunScopeRegions: false,"),
             ("native_keeps_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: true,"),
             ("llvm_debug_drops_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: doOpt && !isNativeBackend,"),
             ("native_skips_tailrec", "planCoreOptForBackend", "cobForceAllSelfTailRec: doOpt && isNativeBackend,", "cobForceAllSelfTailRec: false,"),
@@ -21629,7 +21631,7 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
         return prefix + txt[i:j]
 
     opt_types_prefix = (
-        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
         "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
         "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
     )
@@ -21663,7 +21665,7 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
     p_cls_i = rc_layout_txt.index("pub verified def rcCodegenPayloadClass(")
     p_cls_j = rc_layout_txt.index("\n\n", p_cls_i)
     rc_types_prefix = (
-        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
         "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
     )
     rc_n3_src = (
@@ -21795,6 +21797,138 @@ def test_verify_native_wave_n3_kernels(sidra: str, z3_bin: str, repo_root: Path)
         f"verify/roast_wave_n3_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
     print("PASS [verify_roast_wave_n3_theorems]: 5 universal Int32/Int64/ARM64 soundness theorems proved over production kernels")
+
+
+def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N4 kernels:
+      - N4.0 Wave N3 R3 follow-ups (`optPlanMaddFusion`, `optSlideScanStep`)
+      - N4.1 Regalloc & ARM64 kernels (`raIsColdSinkBlock`, `raCallClobbersLiveVReg`,
+        `raCanOmitFrame`, `arm64EncAdr`, `arm64EncBr`, `arm64EncMulHigh`, `arm64PlanSmallMul`,
+        `arm64NeedSext32AfterOp`)
+      - N4.2/N4.4 Roast optimizer passes (`optU64Ge`, `optU64Lt`, `optCanUseSignedConstDiv`,
+        `optCanPromoteStackField`, `optCanDeleteDeadStackStore`, `optCanHoistLoopInst`,
+        `optPlanSwitchTable`, `optCanInheritPredMem`, `optRangeDisjointWide`)
+      - Universal theorems (`verify/roast_wave_n4_theorems.sdr`)
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    opt_types_prefix = (
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
+        "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
+    )
+    opt_n4_src = slice_between(
+        "src/backend/roast/opt.sdr",
+        "/// Verified global SSA copy-propagation soundness gate:",
+        "// ============================================================================\n// 2. Closed Internal IR Analysis ADTs",
+        prefix=opt_types_prefix,
+    )
+    passes_n4_src = slice_between(
+        "src/backend/roast/opt/passes.sdr",
+        "/// Verified unsigned 64-bit",
+        "// ============================================================================\n// 2. Exact 64-bit Signed Constant-Division",
+    )
+    ra_n4_src = slice_between(
+        "src/backend/regalloc.sdr",
+        "/// Verified cold-block sinking gate for RPO layout and interval building:",
+        "// ============================================================================\n// 2. Allocation Result Types",
+    )
+    arm64_n4_src = slice_between(
+        "src/backend/arm64_enc.sdr",
+        "/// Encode `ADR Xd, #imm21`",
+        "// ============================================================================\n// 4. Thin Instruction Emission Helpers",
+    )
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("opt_n4", opt_n4_src, [
+            ("madd_allow_left_sub", "optPlanMaddFusion", "IbSub ->\n    if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(true)\n    else MfpReject,", "IbSub ->\n    if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(true)\n    else if (lHasMul && lMulIs32 == opIs32 && lMulFresh) MfpFuseLeft\n    else MfpReject,"),
+            ("madd_ignore_width_match", "optPlanMaddFusion", "if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(false)", "if (rHasMul && rMulFresh) MfpFuseRight(false)"),
+            ("slide_step_ignore_read_dst", "optSlideScanStep", "} else if (candReadsDst || candWritesDst || candReadsTmp) SsaStop", "} else if (candWritesDst || candReadsTmp) SsaStop"),
+            ("slide_step_rewrite_stale_def", "optSlideScanStep", "if (optCanSlideRetarget(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass, interReadsDst, interWritesDst, interReadsTmp)) SsaRewrite", "if (true) SsaRewrite"),
+        ]),
+        ("passes_n4", passes_n4_src, [
+            ("u64_ge_signed_cmp", "optU64Ge", "= {\n  let signBit = -9223372036854775807 - 1;\n  (a ^ signBit) >= (b ^ signBit)\n}", "= a >= b"),
+            ("u64_lt_inverted", "optU64Lt", "= !optU64Ge(a, b)", "= optU64Ge(a, b)"),
+            ("const_div_allow_pow2", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= !is32 && d >= 3 && d <= 4611686018427387904"),
+            ("const_div_allow_i32", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0"),
+            ("promote_allow_escaped", "optCanPromoteStackField", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry", "= uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry"),
+            ("promote_allow_live_entry", "optCanPromoteStackField", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1"),
+            ("dead_store_allow_escaped", "optCanDeleteDeadStackStore", "= !escaped && loadCount == 0", "= loadCount == 0"),
+            ("hoist_load_across_write", "optCanHoistLoopInst", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || (isLoad && !loopHasMemWrite))", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || isLoad)"),
+            ("hoist_ignore_dom_latches", "optCanHoistLoopInst", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || (isLoad && !loopHasMemWrite))", "= defCount == 1 && allUsesLoopInv && (isPure || (isLoad && !loopHasMemWrite))"),
+            ("switch_allow_3_cases", "optPlanSwitchTable", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2", "= caseCount >= 3 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2"),
+            ("switch_allow_span_256", "optPlanSwitchTable", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 256 && caseCount * 5 >= (maxVal - minVal + 1) * 2"),
+            ("pred_mem_allow_entry", "optCanInheritPredMem", "= bid != 0 && predCount == 1 && predProcessed", "= predCount == 1 && predProcessed"),
+            ("pred_mem_allow_two_preds", "optCanInheritPredMem", "= bid != 0 && predCount == 1 && predProcessed", "= bid != 0 && predCount >= 1 && predProcessed"),
+            ("range_disjoint_off_by_one", "optRangeDisjointWide", "= offA + sizeA <= offB || offB + sizeB <= offA", "= offA + sizeA < offB || offB + sizeB <= offA"),
+        ]),
+        ("regalloc_n4", ra_n4_src, [
+            ("cold_sink_allow_entry", "raIsColdSinkBlock", "= bid != 0 && termIsUnreachable && !hasAnyDef", "= termIsUnreachable && !hasAnyDef"),
+            ("cold_sink_allow_has_def", "raIsColdSinkBlock", "= bid != 0 && termIsUnreachable && !hasAnyDef", "= bid != 0 && termIsUnreachable"),
+            ("call_clobber_def_by_call", "raCallClobbersLiveVReg", "= vIsLiveAfterCall && !vDefinedByCall", "= vIsLiveAfterCall"),
+            ("omit_frame_allow_call", "raCanOmitFrame", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs", "= frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs"),
+            ("omit_frame_allow_stack_args", "raCanOmitFrame", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0"),
+        ]),
+        ("arm64_n4", arm64_n4_src, [
+            ("adr_bad_opc", "arm64EncAdr", "| (16 << 24)", "| (17 << 24)"),
+            ("br_bad_fixed_bits", "arm64EncBr", "3592355840", "3592355841"),
+            ("mulhigh_swap_signed", "arm64EncMulHigh", "= (if (isUnsigned) 2613083136 else 2604694528)", "= (if (isUnsigned) 2604694528 else 2613083136)"),
+            ("small_mul_wrong_7", "arm64PlanSmallMul", "else if (imm == 7) AsmLslSub(3)", "else if (imm == 7) AsmAddLsl(3)"),
+            ("sext32_drop_needed", "arm64NeedSext32AfterOp", "= is32 && dstReadAs64", "= false"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n4_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave N4 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N4 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N4 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n4_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+    r_univ = run([sidra, "verify", "--no-cache", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n4_theorems.sdr")], cwd=str(repo_root))
+    assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
+        f"verify/roast_wave_n4_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
+    )
+    print("PASS [verify_roast_wave_n4_theorems]: 5 universal Wave N4 algebraic/order/decision soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":

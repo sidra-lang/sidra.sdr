@@ -12,6 +12,9 @@ use std.vec.{Vec, vecNew, vecPush as push, vecGet, vecGetOr as getOr, vecSet as 
 use std.map.{mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.bytes.{bytesWithCap, bytesPushByte as pushByte, bytesPushStr as pushStr}
 use std.str.{intToStr}
+use ast.{Type, typesEqual}
+use core.ir.{ScopeRegion}
+use core.facts.{FactFnState, factSnapshotEnv, factRestoreEnv, factEnterNestedScope}
 use fast_hash.{fastHash128Hex}
 use codegen.rc_layout.{rcImmortalHeaderWord}
 use backend.target.{NativeTarget, TargetSpec, targetSpecOf}
@@ -25,7 +28,7 @@ use backend.roast.types.{
   Load, Store, IntBin, IntCmp, CallDir,
   Term, Ret, Unreachable,
   Block, Fn, ConstBlob, DataItem, ZeroData, ZeroGlobal, StaticClosure,
-  LowerModCtx, LowerFnCtx,
+  LowerModCtx, LowerFnCtx, RoastInlineCell,
   sanitizeIdent, pushU64LeBytes
 }
 
@@ -229,10 +232,16 @@ pub def newLowerFnCtxFull(name: String, sidraName: String, isSelfRec: Bool): Low
     lfcLocalBytes: cell 0,
     lfcLocalMaxBytes: cell 0,
     lfcPinnedWater: cell 0,
+    lfcSlotMaxSizes: mapNew(),
     lfcDynAllocaSlot: cell None,
     lfcJoins: mapNew(),
     lfcReuseToks: mapNew(),
     lfcJoinCleanups: cell Nil,
+    lfcRegionScopes: cell Nil,
+    lfcRegions: cell Nil,
+    lfcInlineCells: cell Nil,
+    lfcPendingInlineHost: cell None,
+    lfcFactState: cell None,
     lfcLoopDepth: cell 0,
     lfcIsSelfRec: isSelfRec,
     lfcRcInlineUsed: cell 0,
@@ -416,19 +425,42 @@ pub def allocStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / RoastFn = 
   };
   fc.lfcLocalBytes <- nextCur;
   if (nextCur > @fc.lfcLocalMaxBytes) fc.lfcLocalMaxBytes <- nextCur;
+  let allocSpan = nextCur - off;
+  let prevSpan = fc.lfcSlotMaxSizes.get(off) ?? 0;
+  if (allocSpan > prevSpan) fc.lfcSlotMaxSizes.insert(off, allocSpan);
   off
 }
 
 pub def allocStackSlot(sizeBytes: Int): Int / RoastFn =
   allocStackSlotAligned(sizeBytes, 8)
 
-/// Allocate a pinned (function-lifetime) local stack slot that will never be reclaimed
-/// by scoped branch cursor rewinds.
+/// Allocate a pinned (function-lifetime) local stack slot from the high-water mark
+/// (`planEntryLifetimeStackSlot`) so it is strictly disjoint from all previously-used
+/// (and potentially escaped) temporary stack slots and is never reclaimed by scoped rewinds.
 pub def allocPinnedStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / RoastFn = {
-  let off = allocStackSlotAligned(sizeBytes, alignBytes);
   let fc = curFn();
   let cur = @fc.lfcLocalBytes;
-  if (cur > @fc.lfcPinnedWater) fc.lfcPinnedWater <- cur;
+  let maxB = @fc.lfcLocalMaxBytes;
+  let pinW = @fc.lfcPinnedWater;
+  let aln = if (alignBytes == 16) 16 else 8;
+  let sz = if (sizeBytes < 0) 0 else sizeBytes;
+  let (off, allocSpan) = if (cur >= 0 && cur <= maxB && maxB <= 1048576 && pinW >= 0 && pinW <= cur && sz <= 1048576) {
+    let plan = planEntryLifetimeStackSlot(cur, maxB, pinW, sz, aln);
+    fc.lfcLocalBytes <- plan.essaNextCur;
+    fc.lfcLocalMaxBytes <- plan.essaNextMax;
+    fc.lfcPinnedWater <- plan.essaNextPinned;
+    (plan.essaOff, plan.essaSize)
+  } else {
+    let o = (maxB + aln - 1) & (0 - aln);
+    let aligned = (sz + 7) & (0 - 8);
+    let nextB = o + aligned;
+    fc.lfcLocalBytes <- nextB;
+    fc.lfcLocalMaxBytes <- nextB;
+    fc.lfcPinnedWater <- nextB;
+    (o, aligned)
+  };
+  let prevSpan = fc.lfcSlotMaxSizes.get(off) ?? 0;
+  if (allocSpan > prevSpan) fc.lfcSlotMaxSizes.insert(off, allocSpan);
   off
 }
 
@@ -657,6 +689,7 @@ pub def finishFnCAbi(
     lfNextVReg: fc.lfcVRegClasses.len(),
     lfVRegClasses: fc.lfcVRegClasses,
     lfLocalBytes: @fc.lfcLocalMaxBytes,
+    lfSlotMaxSizes: fc.lfcSlotMaxSizes,
   }
 }
 
@@ -676,3 +709,71 @@ pub def finishFnEx(
 
 pub def finishFn(isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): Fn / { RoastFn, Emit Inst } =
   finishFnEx(isGlobal, mapSidraCallArgs(params), false, retRcOpt)
+
+// ============================================================================
+// 4. ScopeRegion & Core Relational Fact Helpers
+// ============================================================================
+
+pub def roastRegionHandle(regions: List (ScopeRegion, Int), family: Type): Option (ScopeRegion, Int) =
+  match regions {
+    Nil -> None,
+    Cons((scope, handleReg), rest) ->
+      if (typesEqual(scope.srFamily, family)) Some((scope, handleReg))
+      else roastRegionHandle(rest, family),
+  }
+
+pub def roastEnterRegion(scope: ScopeRegion): Int / { RoastFn, Emit Inst } = {
+  let fc = curFn();
+  // Pin the 16-byte `SdrRegion` handle slot `{ ptr head, ptr cur }` so temporary cursor rewinds
+  // inside the region body cannot overwrite the active region frame.
+  let handlePtr = emitPinnedStackSlotAddr(16);
+  emitZeroWords(handlePtr, 2);
+  fc.lfcRegions <- Cons((scope, handlePtr), @fc.lfcRegions);
+  handlePtr
+}
+
+pub def roastInstallRegionPlans(sidraName: String, regionHandleParamOpt: Option Int): Void / { RoastMod, RoastFn } = {
+  let mc = curMod();
+  let fc = curFn();
+  match mc.lmProg.coreEscape.escRegionScopes.get(sidraName) {
+    Some(scopes) -> fc.lfcRegionScopes <- scopes,
+    None -> (),
+  };
+  match (mc.lmProg.coreEscape.escRegionCallees.get(sidraName), regionHandleParamOpt) {
+    (Some(calleePlan), Some(hReg)) -> fc.lfcRegions <- [(calleePlan, hReg)],
+    _ -> (),
+  }
+}
+
+pub def roastWithFactEnvScope(
+  bindFn: FactFnState -> Void,
+  body: () -> a / e
+): a / { RoastFn | e } = {
+  let fc = curFn();
+  match @fc.lfcFactState {
+    Some(st) -> {
+      let savedEnv = factSnapshotEnv(st);
+      factEnterNestedScope(st);
+      bindFn(st);
+      let res = body();
+      factRestoreEnv(st, savedEnv);
+      res
+    },
+    None -> body(),
+  }
+}
+
+pub def lookupRoastInlineCell(entries: List (String, RoastInlineCell), name: String): Option RoastInlineCell =
+  match entries {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == name) Some(v) else lookupRoastInlineCell(rest, name),
+  }
+
+pub def isRoastDeferredInlineCell(varName: String): Bool / { RoastMod, RoastFn } = {
+  let mc = curMod();
+  let fc = curFn();
+  match mc.lmInlineCellPlan.icpDeferredCells.get(fc.lfcSidraName) {
+    Some(m) -> m.has(varName),
+    None -> false,
+  }
+}

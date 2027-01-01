@@ -7,7 +7,7 @@
 
 use std.control.{forEach, len}
 use std.option.{Option, Some, None}
-use std.list.{listRev}
+use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
 use backend.arm64_enc.{arm64Align16}
@@ -29,7 +29,7 @@ use backend.roast.{
   Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
-  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Ret, Unreachable,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
   Block, Fn
 }
 
@@ -848,6 +848,58 @@ pub verified def raCanRematStackAddr(
   && ((slotOff < 0) ==> !ok)
   = defCount == 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576
 
+/// Verified cold-block sinking gate for RPO layout and interval building:
+/// blocks ending in `Unreachable` (bounds/match/div-zero trap stubs) that define zero virtual
+/// registers (`!hasAnyDef`) are sunk after all hot blocks, while entry block `0` is never sunk.
+/// Because `!hasAnyDef` guarantees every value used inside the trap is live-in from its
+/// predecessor(s) (and thus already live at every predecessor's branch terminator) and `Unreachable`
+/// never returns to hot code, sinking such traps keeps hot paths fall-through without stretching
+/// linear-scan live intervals across unrelated hot code.
+pub verified def raIsColdSinkBlock(bid: Int, termIsUnreachable: Bool, hasAnyDef: Bool): Bool
+  requires bid >= 0
+  ensures sink ->
+  (sink <==> (bid != 0 && termIsUnreachable && !hasAnyDef))
+  && ((bid == 0) ==> !sink)
+  && (!termIsUnreachable ==> !sink)
+  && (hasAnyDef ==> !sink)
+  = bid != 0 && termIsUnreachable && !hasAnyDef
+
+/// Verified exact per-instruction call-crossing liveness predicate:
+/// a virtual register `v` must be preserved across a call instruction iff `v` is live
+/// immediately after the call and is not defined by the call itself.
+/// In particular, calls inside `Unreachable`-terminated trap blocks have empty live-out
+/// and never falsely mark hot-loop registers as call-crossing.
+pub verified def raCallClobbersLiveVReg(vIsLiveAfterCall: Bool, vDefinedByCall: Bool): Bool
+  ensures clob ->
+  (clob <==> (vIsLiveAfterCall && !vDefinedByCall))
+  && (!vIsLiveAfterCall ==> !clob)
+  && (vDefinedByCall ==> !clob)
+  = vIsLiveAfterCall && !vDefinedByCall
+
+/// Verified leaf-function frame-pointer omission gate:
+/// a function may elide prologue/epilogue frame setup (`stp x29, x30` / `push rbp`) iff it
+/// makes zero calls, allocates zero frame bytes (locals + spills + saved regs + out-args),
+/// saves zero callee-saved registers, and receives zero incoming stack arguments.
+pub verified def raCanOmitFrame(
+  hasAnyCall: Bool,
+  frameTotalBytes: Int,
+  usedCalleeGpCount: Int,
+  usedCalleeFpCount: Int,
+  hasIncomingStackArgs: Bool
+): Bool
+  requires frameTotalBytes >= 0 && usedCalleeGpCount >= 0 && usedCalleeFpCount >= 0
+  ensures omit ->
+  (omit <==> (
+    !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0
+    && usedCalleeFpCount == 0 && !hasIncomingStackArgs
+  ))
+  && (hasAnyCall ==> !omit)
+  && ((frameTotalBytes > 0) ==> !omit)
+  && ((usedCalleeGpCount > 0 || usedCalleeFpCount > 0) ==> !omit)
+  && (hasIncomingStackArgs ==> !omit)
+  = !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0
+  && usedCalleeFpCount == 0 && !hasIncomingStackArgs
+
 // ============================================================================
 // 2. Allocation Result Types
 // ============================================================================
@@ -865,6 +917,7 @@ pub data RegAllocResult {
   raUsedCalleeGp: List Int,
   raUsedCalleeFp: List Int,
   raFrame: FrameLayout,
+  raOmitFrame: Bool,
 }
 
 // ============================================================================
@@ -888,6 +941,10 @@ def computeRpoBlocks(fn: Fn): List Int = {
         BranchIntCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
         BranchIntCmpImm(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
         BranchFpCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        Switch(_, _, targets, defBid) -> {
+          dfs(defBid);
+          targets.forEach(t -> dfs(t))
+        },
         Ret(_) -> (),
         Unreachable -> (),
       };
@@ -895,7 +952,29 @@ def computeRpoBlocks(fn: Fn): List Int = {
     }
   };
   if (nBlocks > 0) dfs(0);
-  @postRev
+  // Sink `Unreachable`-terminated def-free trap blocks after all hot blocks to keep hot loops
+  // tightly packed in L1 I-cache and make hot bounds-check branches fall through without
+  // stretching live intervals.
+  let hotRev: Cell (List Int) = cell Nil;
+  let coldRev: Cell (List Int) = cell Nil;
+  (@postRev).forEach(bid -> {
+    let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+    let isUnreach = match @blk.lbTerm { Unreachable -> true, _ -> false };
+    let hasDef = cell false;
+    let nI = blk.lbInsts.len();
+    for (k = 0) {
+      if (k < nI && !@hasDef) {
+        match instDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+          Some(_) -> hasDef <- true,
+          None -> (),
+        };
+        continue(k + 1)
+      }
+    };
+    if (bid >= 0 && raIsColdSinkBlock(bid, isUnreach, @hasDef)) coldRev <- Cons(bid, @coldRev)
+    else hotRev <- Cons(bid, @hotRev)
+  });
+  listAppend((@hotRev).listRev(), (@coldRev).listRev())
 }
 
 def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
@@ -987,6 +1066,7 @@ def termForEachUse(term: Term, f: Int -> Void): Void = match term {
   BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
   BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
   BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  Switch(s, _, _, _) -> f(s),
   Ret(Some((v, _))) -> f(v),
   Ret(None) -> (),
   Unreachable -> (),
@@ -1127,7 +1207,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   let rpoIds: Vec Int = vecNew();
   let rpoStartPos: Vec Int = vecNew();
   let rpoEndPos: Vec Int = vecNew();
-  let callPositions: Vec Int = vecNew();
+  let hasAnyCall = cell false;
   let maxOutBytes = cell 0;
 
   let pos = cell 1;
@@ -1142,7 +1222,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       if (k < nInsts) {
         let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
         if (instIsCall(inst)) {
-          callPositions.push(@pos);
+          hasAnyCall <- true;
           let ob = match inst {
             CallDir(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
             CallInd(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
@@ -1216,6 +1296,10 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             BranchIntCmp(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
             BranchIntCmpImm(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
             BranchFpCmp(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
+            Switch(_, _, targets, defBid) -> {
+              mergeSucc(defBid);
+              targets.forEach(t -> mergeSucc(t))
+            },
             Ret(_) -> (),
             Unreachable -> (),
           };
@@ -1264,6 +1348,10 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
         BranchIntCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
         BranchIntCmpImm(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
         BranchFpCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+        Switch(_, _, targets, defBid) -> {
+          markBackEdge(ri, defBid);
+          targets.forEach(t -> markBackEdge(ri, t))
+        },
         Ret(_) -> (),
         Unreachable -> (),
       };
@@ -1333,52 +1421,135 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
 
   for (ri = 0) {
     if (ri < nRpo) {
-      let bStart = rpoStartPos.getOr(ri, 1);
-      let bEnd = rpoEndPos.getOr(ri, 1);
-      let bw = raLoopWeight(blkLoopDepth.getOr(ri, 0));
-      let inBs = blkIn.getOr(ri, newBitset(0));
-      let outBs = blkOut.getOr(ri, newBitset(0));
-      for (v = 0) {
-        if (v < nVRegs) {
-          if (bitsetTest(inBs, v)) extendRange(v, bStart, bStart);
-          if (bitsetTest(outBs, v)) extendRange(v, bStart, bEnd);
-          continue(v + 1)
-        }
-      };
       let bid = rpoIds.getOr(ri, 0);
       let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      let isUnreach = match @blk.lbTerm { Unreachable -> true, _ -> false };
+      let blkHasDef = cell false;
       let nInsts = blk.lbInsts.len();
       for (k = 0) {
-        if (k < nInsts) {
-          let ip = bStart + k;
-          let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
-          instForEachUse(inst, v -> { extendRange(v, ip, ip); addWeight(v, bw) });
-          match instDefOpt(inst) {
-            Some(dv) -> {
-              extendRange(dv, ip, ip);
-              addWeight(dv, bw);
-              if (dv >= 0 && dv < nVRegs) vDefCount.set(dv, vDefCount.getOr(dv, 0) + 1)
-            },
+        if (k < nInsts && !@blkHasDef) {
+          match instDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+            Some(_) -> blkHasDef <- true,
             None -> (),
-          };
-          match inst {
-            StackAddr(d, slotOff) if (d >= 0 && d < nVRegs) -> vStackSlot.set(d, slotOff),
-            Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs && d != s) -> {
-              if (movHintPeer.getOr(d, -1) < 0) movHintPeer.set(d, s);
-              if (movHintPeer.getOr(s, -1) < 0) movHintPeer.set(s, d);
-              if (movDefPos.getOr(d, -1) < 0) {
-                movDefSrc.set(d, s);
-                movDefPos.set(d, ip)
-              } else {
-                movDefSrc.set(d, -2) // multiple defs: disallow boundary coalesce
-              }
-            },
-            _ -> (),
           };
           continue(k + 1)
         }
       };
-      termForEachUse(@blk.lbTerm, v -> { extendRange(v, bEnd, bEnd); addWeight(v, bw) });
+      // Sunk def-free `Unreachable` trap blocks have every live-in already covered at every
+      // predecessor's `blkOut`, and never return to hot code; skipping interval extension at
+      // their sunk RPO position prevents bounds-check temporaries from spanning the function.
+      if (bid >= 0 && raIsColdSinkBlock(bid, isUnreach, @blkHasDef)) {
+        continue(ri + 1)
+      } else {
+        let bStart = rpoStartPos.getOr(ri, 1);
+        let bEnd = rpoEndPos.getOr(ri, 1);
+        let bw = raLoopWeight(blkLoopDepth.getOr(ri, 0));
+        let inBs = blkIn.getOr(ri, newBitset(0));
+        let outBs = blkOut.getOr(ri, newBitset(0));
+        for (v = 0) {
+          if (v < nVRegs) {
+            if (bitsetTest(inBs, v)) extendRange(v, bStart, bStart);
+            if (bitsetTest(outBs, v)) extendRange(v, bStart, bEnd);
+            continue(v + 1)
+          }
+        };
+        for (k = 0) {
+          if (k < nInsts) {
+            let ip = bStart + k;
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            instForEachUse(inst, v -> { extendRange(v, ip, ip); addWeight(v, bw) });
+            match instDefOpt(inst) {
+              Some(dv) -> {
+                extendRange(dv, ip, ip);
+                addWeight(dv, bw);
+                if (dv >= 0 && dv < nVRegs) vDefCount.set(dv, vDefCount.getOr(dv, 0) + 1)
+              },
+              None -> (),
+            };
+            match inst {
+              StackAddr(d, slotOff) if (d >= 0 && d < nVRegs) -> vStackSlot.set(d, slotOff),
+              Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs && d != s) -> {
+                if (movHintPeer.getOr(d, -1) < 0) movHintPeer.set(d, s);
+                if (movHintPeer.getOr(s, -1) < 0) movHintPeer.set(s, d);
+                if (movDefPos.getOr(d, -1) < 0) {
+                  movDefSrc.set(d, s);
+                  movDefPos.set(d, ip)
+                } else {
+                  movDefSrc.set(d, -2) // multiple defs: disallow boundary coalesce
+                }
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        };
+        termForEachUse(@blk.lbTerm, v -> { extendRange(v, bEnd, bEnd); addWeight(v, bw) });
+        continue(ri + 1)
+      }
+    }
+  };
+
+  // Exact per-instruction call-crossing liveness: walk each block backwards from `blkOut`
+  // so only virtual registers genuinely live across a call (and not defined by it) are marked
+  // call-crossing. Calls inside `Unreachable`-terminated trap stubs have empty `blkOut` and
+  // therefore never force hot-loop variables out of caller-saved registers.
+  let vCrossesCall: Vec Bool = vecNew();
+  for (v = 0) {
+    if (v < nVRegs) { vCrossesCall.push(false); continue(v + 1) }
+  };
+  let bitsetClear = (bs: Vec Int, idx: Int) -> {
+    let w = idx >>> 6;
+    let b = idx & 63;
+    bs.set(w, bs.getOr(w, 0) & ~(1 << b))
+  };
+  for (ri = 0) {
+    if (ri < nRpo) {
+      let bid = rpoIds.getOr(ri, 0);
+      let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      let nInsts = blk.lbInsts.len();
+      let blkHasCall = cell false;
+      for (k = 0) {
+        if (k < nInsts && !@blkHasCall) {
+          if (instIsCall(blk.lbInsts.getOr(k, ConstI64(0, 0)))) blkHasCall <- true;
+          continue(k + 1)
+        }
+      };
+      if (@blkHasCall) {
+        let liveBs = newBitset(words);
+        let outBs = blkOut.getOr(ri, newBitset(0));
+        for (w = 0) {
+          if (w < words) { liveBs.set(w, outBs.getOr(w, 0)); continue(w + 1) }
+        };
+        termForEachUse(@blk.lbTerm, v -> if (v >= 0 && v < nVRegs) bitsetSet(liveBs, v));
+        for (k = nInsts - 1) {
+          if (k >= 0) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            let defV = match instDefOpt(inst) { Some(dv) -> dv, None -> -1 };
+            if (instIsCall(inst)) {
+              for (w = 0) {
+                if (w < words) {
+                  let bits = liveBs.getOr(w, 0);
+                  if (bits != 0) {
+                    let baseV = w << 6;
+                    let limV = if (baseV + 64 < nVRegs) baseV + 64 else nVRegs;
+                    for (v = baseV) {
+                      if (v < limV) {
+                        let isLive = ((bits >>> (v - baseV)) & 1) != 0;
+                        if (raCallClobbersLiveVReg(isLive, v == defV)) vCrossesCall.set(v, true);
+                        continue(v + 1)
+                      }
+                    }
+                  };
+                  continue(w + 1)
+                }
+              }
+            };
+            if (defV >= 0 && defV < nVRegs) bitsetClear(liveBs, defV);
+            instForEachUse(inst, v -> if (v >= 0 && v < nVRegs) bitsetSet(liveBs, v));
+            continue(k - 1)
+          }
+        }
+      };
       continue(ri + 1)
     }
   };
@@ -1388,7 +1559,6 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     if (v < nVRegs) { locs.push(LocSpill(0)); continue(v + 1) }
   };
 
-  let nCalls = callPositions.len();
   let gpIvs: Vec LiveInterval = vecNew();
   let fpIvs: Vec LiveInterval = vecNew();
   for (v = 0) {
@@ -1402,17 +1572,9 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
         if (!isFp && raCanRematStackAddr(vDefCount.getOr(v, 0), vIsParam.getOr(v, false), vIsSret.getOr(v, false), sOff)) {
           locs.set(v, LocStackAddr(sOff))
         } else {
-          let crosses = cell false;
-          for (ci = 0) {
-            if (ci < nCalls && !@crosses) {
-              let cp = callPositions.getOr(ci, -1);
-              if (s < cp && e > cp) crosses <- true;
-              continue(ci + 1)
-            }
-          };
           let w = ivWeight.getOr(v, 1);
           let iv = LiveInterval {
-            liVReg: v, liStart: s, liEnd: e, liIsFp: isFp, liCrossesCall: @crosses,
+            liVReg: v, liStart: s, liEnd: e, liIsFp: isFp, liCrossesCall: vCrossesCall.getOr(v, false),
             liWeight: if (w < 1) 1 else if (w > 100000000) 100000000 else w,
           };
           if (isFp) fpIvs.push(iv) else gpIvs.push(iv)
@@ -1612,14 +1774,70 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   let usedGp = (@usedGpRev).listRev();
   let usedFp = (@usedFpRev).listRev();
 
+  let hasIncomingStackArgs = cell false;
+  match spec.tsArch {
+    TaArm64 -> {
+      let packNarrow = fn.lfIsCAbi && spec.tsPackNarrowStackArgs;
+      let gpI = cell 0;
+      let fpI = cell 0;
+      let stOff = cell 0;
+      fn.lfParams.forEach(((_, cak, _)) -> {
+        let pl = placeCallArgKind(@gpI, @fpI, @stOff, cak, packNarrow);
+        gpI <- pl.apNextGp;
+        fpI <- pl.apNextFp;
+        stOff <- pl.apNextStackOff;
+        match pl.apKind {
+          AapStackScalar -> hasIncomingStackArgs <- true,
+          AapStackComposite -> hasIncomingStackArgs <- true,
+          _ -> (),
+        }
+      })
+    },
+    TaX86_64 ->
+      if (spec.tsAbi == TabiWin64) {
+        let entryInit = win64PlanCallInit(match fn.lfSretVReg { Some(_) -> true, None -> false });
+        let slotI = cell entryInit.wcipStartSlotIdx;
+        let stOff = cell entryInit.wcipShadowSpaceBytes;
+        fn.lfParams.forEach(((_, cak, _)) -> {
+          let pl = placeWin64CallArgKind(@slotI, @stOff, cak, fn.lfIsCAbi);
+          slotI <- pl.w64NextSlot;
+          stOff <- pl.w64NextStackOff;
+          match pl.w64Kind {
+            W64pStackGp -> hasIncomingStackArgs <- true,
+            W64pStackFp -> hasIncomingStackArgs <- true,
+            W64pStackStruct -> hasIncomingStackArgs <- true,
+            _ -> (),
+          }
+        })
+      } else {
+        let entryInit = sysvX64PlanCallInit(match fn.lfSretVReg { Some(_) -> true, None -> false });
+        let gpI = cell entryInit.scipStartGpIdx;
+        let fpI = cell entryInit.scipStartFpIdx;
+        let stOff = cell 0;
+        fn.lfParams.forEach(((_, cak, _)) -> {
+          let pl = placeSysVX64CallArgKind(@gpI, @fpI, @stOff, cak);
+          gpI <- pl.sxpNextGp;
+          fpI <- pl.sxpNextFp;
+          stOff <- pl.sxpNextStackOff;
+          match pl.sxpKind {
+            SxpStackSlot -> hasIncomingStackArgs <- true,
+            SxpStackMem -> hasIncomingStackArgs <- true,
+            _ -> (),
+          }
+        })
+      },
+  };
+
   let fpSaveBytesEach = if (spec.tsAbi == TabiWin64) 16 else 8;
   let frame = raPlanFrameLayout(fn.lfLocalBytes, @nextSpill, usedGp.len(), usedFp.len(), fpSaveBytesEach, @maxOutBytes);
+  let omitFrame = raCanOmitFrame(@hasAnyCall, frame.flTotalBytes, usedGp.len(), usedFp.len(), @hasIncomingStackArgs);
   RegAllocResult {
     raRpoBlocks: rpo,
     raLocs: locs,
     raUsedCalleeGp: usedGp,
     raUsedCalleeFp: usedFp,
     raFrame: frame,
+    raOmitFrame: omitFrame,
   }
 }
 
