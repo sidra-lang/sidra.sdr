@@ -20865,7 +20865,8 @@ def test_verify_native_wave_n2_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ]),
         ("cgu_n2", cgu_n2_src, [
             ("native_enables_inline_cells", "planCoreOptForBackend", "cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,", "cobEnableInlineCells: doOpt && !isFreestanding,"),
-            ("native_keeps_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: doOpt && !isNativeBackend,", "cobKeepScopedAllocs: doOpt,"),
+            ("native_keeps_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: true,"),
+            ("llvm_debug_drops_scoped_allocs", "planCoreOptForBackend", "cobKeepScopedAllocs: !isNativeBackend,", "cobKeepScopedAllocs: doOpt && !isNativeBackend,"),
             ("native_skips_tailrec", "planCoreOptForBackend", "cobForceAllSelfTailRec: doOpt && isNativeBackend,", "cobForceAllSelfTailRec: false,"),
             ("native_enables_dev_fast", "planDriverCacheGates", "dcgCanTryDevFast: !useNativeBackend && allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects,", "dcgCanTryDevFast: allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects,"),
             ("skip_whole_ignores_dump", "planDriverCacheGates", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasDumpCore && !hasReportEffects,", "dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasReportEffects,"),
