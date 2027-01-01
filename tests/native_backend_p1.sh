@@ -170,13 +170,11 @@ def main(): Void = {
     printLn(if (isEven(24) && isOdd(25) && !isEven(13)) "mutrec_ok" else "mutrec_bad");
     printLn(intToStr(sum12Int(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)));
     printLn(floatToStr(sum10Float(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)));
-    let w = cell 0;
-    let sum = cell 0;
-    while (@w < 20) {
-        sum <- @sum + @w * @w;
-        w <- @w + 1
+    let sum = for (w = 0, acc = 0) {
+        if (w < 20) continue(w + 1, acc + w * w)
+        else acc
     };
-    printLn(intToStr(@sum))
+    printLn(intToStr(sum))
 }
 EOF
 

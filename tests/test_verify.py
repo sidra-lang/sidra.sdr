@@ -479,16 +479,15 @@ def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         r = run([str(bin_try_chk)])
         assert r.returncode != 0 and "Contract error: ensures violated" in r.stderr, f"`?` early return must trigger ensures check:\n{r.stderr}"
 
-        # While with `decreases` before `invariant` + runtime strict decrease failure
+        # State loop with `decreases` before `invariant` + runtime strict decrease failure
         rt_while_dec = tmp / "rt_while_dec.sdr"
         rt_while_dec.write_text(
             "def stuck(n: Int): Void = {\n"
-            "    let i = cellNew(0);\n"
-            "    while (cellGet(i) < n)\n"
-            "        decreases n - cellGet(i)\n"
-            "        invariant cellGet(i) >= 0\n"
+            "    for (i = 0)\n"
+            "        decreases n - i\n"
+            "        invariant i >= 0\n"
             "    {\n"
-            "        ()\n"
+            "        if (i < n) continue(i)\n"
             "    }\n"
             "}\n"
             "def main() = stuck(1)\n",
@@ -666,13 +665,14 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "\n"
             "def fillArray(arr: MutArray Int): Void = {\n"
             "    let n = arrayLen(arr);\n"
-            "    let i = cellNew(0);\n"
-            "    while (cellGet(i) < n)\n"
-            "        invariant 0 <= cellGet(i) && cellGet(i) <= n\n"
-            "        decreases n - cellGet(i)\n"
+            "    for (i = 0)\n"
+            "        invariant 0 <= i && i <= n\n"
+            "        decreases n - i\n"
             "    {\n"
-            "        arraySet(arr, cellGet(i), 1);\n"
-            "        cellSet(i, cellGet(i) + 1)\n"
+            "        if (i < n) {\n"
+            "            arraySet(arr, i, 1);\n"
+            "            continue(i + 1)\n"
+            "        }\n"
             "    }\n"
             "}\n"
             "\n"
@@ -795,12 +795,13 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "p0_3_while_mutarray_havoc",
                 "def f(): Void = {\n"
                 "    let a = arrayNew(2, 0);\n"
-                "    let i = cellNew(0);\n"
-                "    while (cellGet(i) < 1)\n"
-                "        invariant 0 <= cellGet(i) && cellGet(i) <= 1\n"
+                "    for (i = 0)\n"
+                "        invariant 0 <= i && i <= 1\n"
                 "    {\n"
-                "        arraySet(a, 0, 99);\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        if (i < 1) {\n"
+                "            arraySet(a, 0, 99);\n"
+                "            continue(i + 1)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(arrayGet(a, 0) == 0)\n"
                 "}\n"
@@ -930,13 +931,14 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "s4_while_let_alias_cell_mutation",
                 "def f(): Void = {\n"
                 "    let c = cellNew(0);\n"
-                "    let i = cellNew(0);\n"
-                "    while (cellGet(i) < 1)\n"
-                "        invariant 0 <= cellGet(i) && cellGet(i) <= 1\n"
+                "    for (i = 0)\n"
+                "        invariant 0 <= i && i <= 1\n"
                 "    {\n"
-                "        let alias = c;\n"
-                "        cellSet(alias, 99);\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        if (i < 1) {\n"
+                "            let alias = c;\n"
+                "            cellSet(alias, 99);\n"
+                "            continue(i + 1)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 0)\n"
                 "}\n"
@@ -947,15 +949,16 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "use std.option.{Option, Some, None}\n"
                 "def f(): Void = {\n"
                 "    let c = cellNew(0);\n"
-                "    let i = cellNew(0);\n"
-                "    while (cellGet(i) < 1)\n"
-                "        invariant 0 <= cellGet(i) && cellGet(i) <= 1\n"
+                "    for (i = 0)\n"
+                "        invariant 0 <= i && i <= 1\n"
                 "    {\n"
-                "        match Some(c) {\n"
-                "            Some(alias) -> cellSet(alias, 99),\n"
-                "            None -> (),\n"
-                "        };\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        if (i < 1) {\n"
+                "            match Some(c) {\n"
+                "                Some(alias) -> cellSet(alias, 99),\n"
+                "                None -> (),\n"
+                "            };\n"
+                "            continue(i + 1)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 0)\n"
                 "}\n"
@@ -1029,12 +1032,13 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "use std.result.{Result, Ok, Err}\n"
                 "def step(x: Int): Result Int String = if (x > 0) Ok(x - 1) else Err(\"neg\")\n"
                 "def loopTry(n: Int): Result Int String = {\n"
-                "    let c = cellNew(n);\n"
-                "    while (cellGet(c) > 0) {\n"
-                "        let nxt = step(cellGet(c))?;\n"
-                "        cellSet(c, nxt)\n"
+                "    let c = for (c = n) {\n"
+                "        if (c > 0) {\n"
+                "            let nxt = step(c)?;\n"
+                "            continue(nxt)\n"
+                "        } else c\n"
                 "    };\n"
-                "    Ok(cellGet(c))\n"
+                "    Ok(c)\n"
                 "}\n"
                 "def main() = ()\n",
             ),
@@ -1115,13 +1119,14 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "r3_while_indirect_if_alias",
                 "def indirectAlias(n: Int): Void = {\n"
                 "    let c = cellNew(0);\n"
-                "    let i = cellNew(0);\n"
-                "    while (cellGet(i) < n)\n"
-                "        invariant cellGet(i) >= 0\n"
+                "    for (i = 0)\n"
+                "        invariant i >= 0\n"
                 "    {\n"
-                "        let alias = if (true) c else c;\n"
-                "        cellSet(alias, 99);\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        if (i < n) {\n"
+                "            let alias = if (true) c else c;\n"
+                "            cellSet(alias, 99);\n"
+                "            continue(i + 1)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 0)\n"
                 "}\n"
@@ -1132,15 +1137,16 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
                 "use std.option.{Option, Some, None}\n"
                 "def patAlias(n: Int): Void = {\n"
                 "    let c = cellNew(0);\n"
-                "    let i = cellNew(0);\n"
-                "    while (cellGet(i) < n)\n"
-                "        invariant cellGet(i) >= 0\n"
+                "    for (i = 0)\n"
+                "        invariant i >= 0\n"
                 "    {\n"
-                "        match Some(c) {\n"
-                "            Some(alias) -> cellSet(alias, 99),\n"
-                "            None -> (),\n"
-                "        };\n"
-                "        cellSet(i, cellGet(i) + 1)\n"
+                "        if (i < n) {\n"
+                "            match Some(c) {\n"
+                "                Some(alias) -> cellSet(alias, 99),\n"
+                "                None -> (),\n"
+                "            };\n"
+                "            continue(i + 1)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 0)\n"
                 "}\n"
@@ -1164,15 +1170,16 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
             "def runLoop(n: Int): Result Int String\n"
             "    ensures r -> true\n"
             "= {\n"
-            "    let c = cellNew(n);\n"
-            "    while (cellGet(c) > 0)\n"
-            "        invariant cellGet(c) >= 0\n"
-            "        decreases cellGet(c)\n"
+            "    let c = for (c = n)\n"
+            "        invariant c >= 0\n"
+            "        decreases c\n"
             "    {\n"
-            "        let nxt = maybeStep(cellGet(c))?;\n"
-            "        cellSet(c, nxt)\n"
+            "        if (c > 0) {\n"
+            "            let nxt = maybeStep(c)?;\n"
+            "            continue(nxt)\n"
+            "        } else c\n"
             "    };\n"
-            "    Ok(cellGet(c))\n"
+            "    Ok(c)\n"
             "}\n"
             "def main(): Void = {\n"
             "    // 0 iterations: entry invariant holds, decreases not checked\n"
@@ -1194,7 +1201,7 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         # A5 duplicate `decreases` compile error (def & while)
         for kind, code in [
             ("dup_def_dec", "def f(n: Int): Int\n    decreases n\n    decreases n + 1\n= n\ndef main() = ()\n"),
-            ("dup_while_dec", "def f(n: Int): Void = {\n    let i = cellNew(n);\n    while (cellGet(i) > 0)\n        decreases cellGet(i)\n        decreases cellGet(i) + 1\n    { cellSet(i, cellGet(i) - 1) }\n}\ndef main() = ()\n"),
+            ("dup_while_dec", "def f(n: Int): Void = {\n    for (i = n)\n        decreases i\n        decreases i + 1\n    { if (i > 0) continue(i - 1) }\n}\ndef main() = ()\n"),
         ]:
             df = tmp / f"{kind}.sdr"
             df.write_text(code, encoding="utf-8")
@@ -1235,18 +1242,17 @@ def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_roo
         a6_fmt = tmp / "a6_fmt.sdr"
         a6_fmt.write_text(
             "def f(n: Int): Void = {\n"
-            "    let i = cellNew(0);\n"
-            "    while (cellGet(i) < n)\n"
-            "        invariant cellGet(i) >= 0\n"
+            "    for (i = 0)\n"
+            "        invariant i >= 0\n"
             "    {\n"
-            "        cellSet(i, cellGet(i) + 1)\n"
+            "        if (i < n) continue(i + 1)\n"
             "    }\n"
             "}\n",
             encoding="utf-8",
             newline="\n",
         )
         r_fmt1 = run([sidra, "fmt", "--stdout", str(a6_fmt)])
-        assert r_fmt1.returncode == 0 and "    invariant cellGet(i) >= 0" in r_fmt1.stdout, f"A6 fmt indent wrong:\n{r_fmt1.stdout}\n{r_fmt1.stderr}"
+        assert r_fmt1.returncode == 0 and "    invariant i >= 0" in r_fmt1.stdout, f"A6 fmt indent wrong:\n{r_fmt1.stdout}\n{r_fmt1.stderr}"
         a6_fmt2 = tmp / "a6_fmt2.sdr"
         a6_fmt2.write_text(r_fmt1.stdout, encoding="utf-8", newline="\n")
         r_fmt2 = run([sidra, "fmt", "--stdout", str(a6_fmt2)])
@@ -7367,12 +7373,13 @@ def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
                 "    let c = cellNew(0);\n"
                 "    remember(c);\n"
                 "    cellSet(c, 1);\n"
-                "    let flag = cellNew(true);\n"
-                "    while (cellGet(flag))\n"
+                "    for (flag = true)\n"
                 "        invariant true\n"
                 "    {\n"
-                "        writeSaved(7);\n"
-                "        cellSet(flag, false)\n"
+                "        if (flag) {\n"
+                "            writeSaved(7);\n"
+                "            continue(false)\n"
+                "        }\n"
                 "    };\n"
                 "    assert(cellGet(c) == 1);\n"
                 "    cellGet(c)\n"
@@ -7767,13 +7774,10 @@ def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
             "def runMixed(bias: Int): Int = {\n"
             "    let b = match Some(bias) { Some(v) -> v, None -> 0 };\n"
             "    let cls = (elem: Int) -> verifiedEntry(elem) + b;\n"
-            "    let loopCls = (z: Int) -> {\n"
-            "        let cur = cellNew(0);\n"
-            "        while (cellGet(cur) < z) {\n"
-            "            cellSet(cur, cellGet(cur) + b)\n"
+            "    let loopCls = (z: Int) ->\n"
+            "        for (cur = 0) {\n"
+            "            if (cur < z) continue(cur + b) else cur\n"
             "        };\n"
-            "        cellGet(cur)\n"
-            "    };\n"
             "    foldScaleLoop([1, 2, 3, 4], 0, cls) + loopCls(5)\n"
             "}\n"
             "def main(): Void = printLn(intToStr(runMixed(3)))\n",
@@ -8194,14 +8198,15 @@ def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_
             "    ensures forall (k: Int) -> (0 <= k && k < arrayLen(arr)) ==> arrayGet(arr, k) == 0\n"
             "= {\n"
             "    let n = arrayLen(arr);\n"
-            "    let i = cellNew(0);\n"
-            "    while (cellGet(i) < n)\n"
-            "        invariant 0 <= cellGet(i) && cellGet(i) <= n\n"
-            "        invariant forall (k: Int) -> (0 <= k && k < cellGet(i)) ==> arrayGet(arr, k) == 0\n"
-            "        decreases n - cellGet(i)\n"
+            "    for (i = 0)\n"
+            "        invariant 0 <= i && i <= n\n"
+            "        invariant forall (k: Int) -> (0 <= k && k < i) ==> arrayGet(arr, k) == 0\n"
+            "        decreases n - i\n"
             "    {\n"
-            "        arraySet(arr, cellGet(i), 0);\n"
-            "        cellSet(i, cellGet(i) + 1)\n"
+            "        if (i < n) {\n"
+            "            arraySet(arr, i, 0);\n"
+            "            continue(i + 1)\n"
+            "        }\n"
             "    }\n"
             "}\n"
             "\n"
@@ -9773,11 +9778,8 @@ def _run_d2(sidra: str, runtime: str, repo_root: Path, concurrent_pool: bool = F
             "}\n"
             "def compute(k: Int): Int = {\n"
             "    let bias = match Some(k) { Some(v) -> v, None -> 0 };\n"
-            "    let stepCls = (z: Int) -> {\n"
-            "        let c = cellNew(0);\n"
-            "        while (cellGet(c) < z) { cellSet(c, cellGet(c) + bias) };\n"
-            "        cellGet(c)\n"
-            "    };\n"
+            "    let stepCls = (z: Int) ->\n"
+            "        for (c = 0) { if (c < z) continue(c + bias) else c };\n"
             "    foldLoop([1, 2, 3], 0, (x: Int) -> x * 2 + bias) + stepCls(5)\n"
             "}\n"
             "def main(): Void = printLn(intToStr(compute(4)))\n",
@@ -9946,11 +9948,10 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
                 add_batch(
                     f"loop_{terms}_{step}",
                     [],
-                    "verified def down(): Int = {\n"
-                    "    let i = cell 4;\n"
-                    "    while (@i > 0) invariant @i >= 0\n"
-                    f"        decreases @i{padding}\n"
-                    f"    {{ i <- @i - {step} }}; @i\n}}",
+                    "verified def down(): Int =\n"
+                    "    for (i = 4) invariant i >= 0\n"
+                    f"        decreases i{padding}\n"
+                    f"    {{ if (i > 0) continue(i - {step}) else i }}",
                 )
         add_batch(
             "helper",
@@ -9959,8 +9960,8 @@ def _run_shared_calls(sidra: str, z3_bin: str) -> None:
             "    ensures r -> r == x\n= x\n"
             "verified def down(): Int = {\n"
             "    let i = cell 4;\n"
-            "    while (@i > 0) invariant @i >= 0 decreases measure(@i, i)\n"
-            "    { assert(@i > 0); i <- @i - 1 }; @i\n}",
+            "    for () invariant @i >= 0 decreases measure(@i, i)\n"
+            "    { if (@i > 0) { assert(@i > 0); i <- @i - 1; continue() } }; @i\n}",
         )
         padding = " + 0" * 240
         for fallback in (0, 2):
@@ -10412,15 +10413,11 @@ def _run_stdlib_list_fn_verify(sidra: str, z3_bin: str, repo_root: Path) -> None
             "pub verified def countDown(n: Int): Int\n"
             "    requires n >= 0\n"
             "    ensures r -> r == 0\n"
-            "= {\n"
-            "    let i = cell n;\n"
-            "    while (@i > 0)\n"
-            "        invariant 0 <= @i && @i <= n\n"
-            "        decreases @i\n"
-            "    {\n"
-            "        i <- @i - 1\n"
-            "    };\n"
-            "    @i\n"
+            "= for (i = n)\n"
+            "    invariant 0 <= i && i <= n\n"
+            "    decreases i\n"
+            "{\n"
+            "    if (i > 0) continue(i - 1) else i\n"
             "}\n",
         )
 
@@ -12025,10 +12022,8 @@ def test_verify_v2_phase1_qffp_and_json(sidra: str, runtime: str, z3_bin: str) -
                 "    requires n >= 0\n"
                 "    ensures r -> r == n\n"
                 "= {\n"
-                "    let i = cell 0;\n"
                 "    let step = cell 1;\n"
-                "    while (@i < n) decreases n - @i { i <- @i + @step };\n"
-                "    @i\n"
+                "    for (i = 0) decreases n - i { if (i < n) continue(i + @step) else i }\n"
                 "}\n"
                 "def main(): Void = ()\n",
                 False,
@@ -12873,9 +12868,9 @@ def test_verify_v2_phase2_type_invariants(sidra: str, runtime: str, z3_bin: str)
             "pub def cons(h: Int, t: Option PosList): Option PosList =\n"
             "    if (h > 0) Some(PosList { head: h, tail: t }) else None\n"
             "def main(): Void = {\n"
-            "    let acc: Cell (Option PosList) = cell None;\n"
-            "    let i = cell 1;\n"
-            "    while (@i <= 20000) { acc <- cons(@i, @acc); i <- @i + 1 };\n"
+            "    let _ = for (i = 1, acc: Option PosList = None) {\n"
+            "        if (i <= 20000) continue(i + 1, cons(i, acc)) else acc\n"
+            "    };\n"
             "    printLn(\"built\")\n"
             "}\n",
             encoding="utf-8",
@@ -14136,16 +14131,10 @@ def main(): Void = ()
 verified def sumUpTo(n: Int): Int
     requires n >= 0 && n <= 1000
     ensures res -> res == n * (n + 1) / 2
-= {
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i <= n)
-        invariant @acc == @i * (@i - 1) / 2
-    {
-        acc <- @acc + @i;
-        i <- @i + 1
-    };
-    @acc
+= for (i = 0, acc = 0)
+    invariant acc == i * (i - 1) / 2
+{
+    if (i <= n) continue(i + 1, acc + i) else acc
 }
 def main(): Void = ()
 """
@@ -14155,36 +14144,24 @@ def main(): Void = ()
             ("loop_inc", """
 verified def sumArr(arr: ImmArray Int): Int = {
     let n = immArrayLen(arr);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i + 1
-    };
-    @acc
+    for (i = 0, acc = 0) {
+        if (i < n) continue(i + 1, acc + immArrayGet(arr, i)) else acc
+    }
 }
 verified def countToN(n: Int): Int
     requires n >= 0
     ensures res -> res == n
-= {
-    let i = cell 0;
-    while (@i < n) {
-        i <- @i + 1
-    };
-    @i
+= for (i = 0) {
+    if (i < n) continue(i + 1) else i
 }
 def main(): Void = ()
 """),
             ("loop_dec", """
 verified def sumArrRev(arr: ImmArray Int): Int = {
     let n = immArrayLen(arr);
-    let i = cell (n - 1);
-    let acc = cell 0;
-    while (@i >= 0) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i - 1
-    };
-    @acc
+    for (i = n - 1, acc = 0) {
+        if (i >= 0) continue(i - 1, acc + immArrayGet(arr, i)) else acc
+    }
 }
 def main(): Void = ()
 """),
@@ -14193,35 +14170,22 @@ verified def sumEvenIdx(arr: ImmArray Int): Int
     requires immArrayLen(arr) <= 1000
 = {
     let n = immArrayLen(arr);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i + 2
-    };
-    @acc
+    for (i = 0, acc = 0) {
+        if (i < n) continue(i + 2, acc + immArrayGet(arr, i)) else acc
+    }
 }
 def main(): Void = ()
 """),
             ("loop_shapes", """
 verified def zeroTrip(arr: ImmArray Int, start: Int): Int
     requires start >= 0
-= {
-    let i = cell start;
-    let acc = cell 0;
-    while (@i < immArrayLen(arr)) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i + 1
-    };
-    @acc
+= for (i = start, acc = 0) {
+    if (i < immArrayLen(arr)) continue(i + 1, acc + immArrayGet(arr, i)) else acc
 }
-verified def scanUntilZero(arr: ImmArray Int): Int = {
-    let i = cell 0;
-    while (@i < immArrayLen(arr) && immArrayGet(arr, @i) != 0) {
-        i <- @i + 1
-    };
-    @i
-}
+verified def scanUntilZero(arr: ImmArray Int): Int =
+    for (i = 0) {
+        if (i < immArrayLen(arr) && immArrayGet(arr, i) != 0) continue(i + 1) else i
+    }
 verified def sumPos(arr: ImmArray Int): Int = {
     let i = cell 0;
     let acc = cell 0;
@@ -14235,17 +14199,14 @@ verified def sumPos(arr: ImmArray Int): Int = {
 }
 verified def nestedSum(arr: ImmArray Int): Int = {
     let n = immArrayLen(arr);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i < n) {
-        let j = cell 0;
-        while (@j < n) {
-            acc <- @acc + immArrayGet(arr, @i) + immArrayGet(arr, @j);
-            j <- @j + 1
-        };
-        i <- @i + 1
-    };
-    @acc
+    for (i = 0, acc = 0) {
+        if (i < n) {
+            let acc2 = for (j = 0, inner = acc) {
+                if (j < n) continue(j + 1, inner + immArrayGet(arr, i) + immArrayGet(arr, j)) else inner
+            };
+            continue(i + 1, acc2)
+        } else acc
+    }
 }
 def main(): Void = ()
 """),
@@ -14255,27 +14216,19 @@ verified def sumOob(arr: ImmArray Int): Int
     requires immArrayLen(arr) <= 1000
 = {
     let n = immArrayLen(arr);
-    let i = cell 0;
-    let acc = cell 0;
-    while (@i <= n) {
-        acc <- @acc + immArrayGet(arr, @i);
-        i <- @i + 1
-    };
-    @acc
+    for (i = 0, acc = 0) {
+        if (i <= n) continue(i + 1, acc + immArrayGet(arr, i)) else acc
+    }
 }
 def main(): Void = ()
 """),
             ("loop_wrong_dir", """
 verified def wrongDir(n: Int): Int
     requires n >= 0
-= {
-    let i = cell 0;
-    while (@i < n)
-        decreases n - @i
-    {
-        i <- @i - 1
-    };
-    @i
+= for (i = 0)
+    decreases n - i
+{
+    if (i < n) continue(i - 1) else i
 }
 def main(): Void = ()
 """),
@@ -14302,8 +14255,11 @@ verified def aliasLoop(n: Int): Int
 = {
     let i = cell 0;
     let j = i;
-    while (@i < n) {
-        j <- @j + 1
+    for () {
+        if (@i < n) {
+            j <- @j + 1;
+            continue()
+        }
     };
     @i
 }
@@ -14311,20 +14267,19 @@ verified def mixedStepLoop(n: Int): Int
     requires n >= 0
 = {
     let i = cell 0;
-    while (@i < n) {
-        i <- @i + 2;
-        i <- @i - 1
+    for () {
+        if (@i < n) {
+            i <- @i + 2;
+            i <- @i - 1;
+            continue()
+        }
     };
     @i
 }
 verified def unboundedStride2(n: Int): Int
     requires n >= 0
-= {
-    let i = cell 0;
-    while (@i < n) {
-        i <- @i + 2
-    };
-    @i
+= for (i = 0) {
+    if (i < n) continue(i + 2) else i
 }
 def main(): Void = ()
 """),
@@ -14420,42 +14375,33 @@ def main(): Void = ()
 verified def wrapLoop(n: Int): Int
     requires n >= 0
     ensures r -> r >= 0
-= {
-    let i = cell 0;
-    while (@i < n) {
-        i <- @i + 2;
-        assert(@i >= 0)
-    };
-    @i
+= for (i = 0) {
+    if (i < n) {
+        let next = i + 2;
+        assert(next >= 0);
+        continue(next)
+    } else i
 }
 def main(): Void = ()
 """),
             ("r1_boundaries", """
 verified def leMaxSafe(): Int = {
-    let i = cell 0;
     let maxI = 9223372036854775807;
-    while (@i <= maxI) {
-        i <- @i + 1
-    };
-    @i
+    for (i = 0) {
+        if (i <= maxI) continue(i + 1) else i
+    }
 }
 verified def geMinSafe(): Int = {
-    let i = cell 0;
     let minI = -9223372036854775807 - 1;
-    while (@i >= minI) {
-        i <- @i - 1
-    };
-    @i
+    for (i = 0) {
+        if (i >= minI) continue(i - 1) else i
+    }
 }
 verified def i32Loop(n: Int32): Int32
     requires n >= 0i32 && n <= 100i32
     ensures r -> r == n
-= {
-    let i = cell 0i32;
-    while (@i < n) {
-        i <- @i + 1i32
-    };
-    @i
+= for (i = 0i32) {
+    if (i < n) continue(i + 1i32) else i
 }
 verified def continueNoStep(n: Int, flag: Bool): Int
     requires n >= 0
@@ -14815,7 +14761,9 @@ pub data ImpureT { x: Int }
 instance Eq ImpureT {
     def (==)(a: ImpureT, b: ImpureT): Bool = {
         let c = cell 0;
-        while (@c < 1) { c <- @c + 1 };
+        for () {
+            if (@c < 1) { c <- @c + 1; continue() }
+        };
         a.x == b.x
     }
 }
@@ -17019,15 +16967,11 @@ def main(): Void = ()
         # Fail-closed cases: literal String pattern & unmodeled payload operation stay `unknown`
         unk_src = """data Event { Click(String), Close }
 
-def unmodeledStrOp(s: String): Bool = {
-    let i = cell 0;
-    let found = cell false;
-    while (@i < strLen(s)) {
-        if (strByteAt(s, @i) == 65) { found <- true };
-        i <- @i + 1
-    };
-    @found
-}
+def unmodeledStrOp(s: String): Bool =
+    for (i = 0, found = false) {
+        if (i < strLen(s)) continue(i + 1, found || strByteAt(s, i) == 65)
+        else found
+    }
 
 verified def strLitPat(ev: Event): Int
     ensures r -> r >= 0
@@ -18698,9 +18642,11 @@ def test_verify_wave1_tcb_hardening(sidra: str, runtime: str, z3_bin: str, repo_
             "    ensures r -> r >= 0\n"
             "= {\n"
             "    let i = cell 0;\n"
-            "    while (@i < n) {\n"
-            "        if (flag) { i <- -1; break };\n"
-            "        i <- @i + 1\n"
+            "    for () {\n"
+            "        if (@i < n) {\n"
+            "            if (flag) { i <- -1 }\n"
+            "            else { i <- @i + 1; continue() }\n"
+            "        }\n"
             "    };\n"
             "    @i\n"
             "}\n"
@@ -19097,12 +19043,10 @@ def main(): Void = { let _ = mkPos(); () }
 verified def k(x: Int): Int
     ensures r -> r == x
 = x
-def main(): Void = {
-    let i = cell 0;
-    while (@i < 3)
-        invariant k(@i) >= 0
-    { i <- @i + 1 }
-}
+def main(): Void =
+    for (i = 0)
+        invariant k(i) >= 0
+    { if (i < 3) continue(i + 1) }
 """),
         ]
         for cname, csrc in contract_cases:

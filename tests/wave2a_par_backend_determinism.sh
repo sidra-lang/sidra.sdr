@@ -193,11 +193,12 @@ def main(): Void = {
     parMarkImmortalRaw("hello");
     trim();
     let before = liveBytes();
-    let i = cell 0;
-    while (@i < 1000) {
-        let s = "dyn_user_str_" + intToStr(@i);
-        wrapPrivateBridge(s);
-        i <- @i + 1
+    for (i = 0) {
+        if (i < 1000) {
+            let s = "dyn_user_str_" + intToStr(i);
+            wrapPrivateBridge(s);
+            continue(i + 1)
+        }
     };
     trim();
     let after = liveBytes();
