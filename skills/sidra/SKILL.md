@@ -7,8 +7,6 @@ description: Write, check, verify, test, format, and build Sidra (.sdr) projects
 
 Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-systems language with open Concepts/Instances, ADTs, exhaustive pattern matching, Perceus RC (`local` regions, zero STW pauses), `Send`-checked concurrency, direct-style algebraic effects (L1/L2/L3), `f"..."` string interpolation, and a decentralized Git/MVS package manager (`sidra.toml` + `sidra.lock`).
 
-It compiles via LLVM 20 (default) to native binaries, Apple app bundles (`ios`/`ios-sim`/`macos-app`/`ios-app`/`ios-sim-app`), WebAssembly GC (`wasm-gc`), and zero-dependency ES Module JavaScript (`js`). For `--target native` only, `--backend=native` provides pure-Sidra native codegen (macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF).
-
 ## 1. Core Entrypoints (Run These First)
 
 Because Sidra is not in most LLM pretraining corpora, always inspect the live toolchain docs before writing code:
@@ -64,8 +62,10 @@ Use Sidra's built-in test runners instead of wrapping ordinary tests in ad-hoc `
 - `sidra eval [--native] '<code>' | '-' [args...]` — fast inline/stdin evaluation via the Core IR interpreter (auto-prints final non-`Void` expression; `--native` forces LLVM).
 - `sidra repl` — interactive stateful Core IR REPL (`:type`, `:info`, `:doc`, `:load`, `:reload`, `:env`, `:reset`, `:help`, `:quit`).
 - `sidra build [file.sdr] [options]`:
-  - **Native backends (`--target native` only)**: `--backend=llvm` (default, `-O0`..`-O3`/`-Os`/`-Oz`, `-g`, ThinLTO, `--cpu=native|v3|v2|portable`) and `--backend=native` (pure-Sidra native codegen: macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF; rejected with non-`native` targets).
-  - **Other targets (default LLVM/dedicated codegen)**: `--target ios|ios-sim|macos-app|ios-app|ios-sim-app` (LLVM-based Apple archives/bundles), `--target wasm-gc` (native Wasm GC + `.mjs` + `.d.ts`), and `--target js` (zero-dependency ES Module `.mjs` + `.d.ts`).
+  - **Native binaries (`--target native`)**: `--backend=llvm` (default, `-O0`..`-O3`/`-Os`/`-Oz`, `-g`, ThinLTO, `--cpu=native|v3|v2|portable`) or `--backend=native` (pure-Sidra native codegen: macOS arm64 Mach-O, Linux arm64/x86_64 ELF64, Windows x86_64 PE/COFF; rejected with non-`native` targets).
+  - **Apple static archives (LLVM)**: `--target ios`, `--target ios-sim` (emit `.a` static archives by default).
+  - **Apple app bundles (LLVM)**: `--target macos-app`, `--target ios-app`, `--target ios-sim-app`.
+  - **Direct Core emitters (non-LLVM)**: `--target wasm-gc` (native Wasm GC + `.mjs` + `.d.ts`) and `--target js` (zero-dependency ES Module `.mjs` + `.d.ts`).
   - **Inspection**: `-e`/`--emit-llvm`, `--emit-bc`, `-c`, `--report-effects[=text|json]`, `--strip`, `--no-cache`.
 
 ## 5. Idiomatic Sidra Cheat Sheet

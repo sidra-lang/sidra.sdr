@@ -966,6 +966,7 @@ sh -n "$HOOK_PATH"
 
 (cd "$APP_DIR" && "$SIDRA_ABS" fmt --check)
 (cd "$APP_DIR" && "$SIDRA_ABS" check)
+(cd "$APP_DIR" && "$SIDRA_ABS" test >/dev/null)
 
 # Live hook behavior inside APP_DIR (P1-2 & P1-3):
 git -C "$APP_DIR" config user.email "test@example.com"
