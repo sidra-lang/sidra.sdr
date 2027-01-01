@@ -108,62 +108,7 @@ def main(): Void =
 EOF
 run_all_modes "t04_resume_split" "$TMP_DIR/t04_resume_split.sdr" "31|34|104|42"
 
-check_neg "t04_neg_2arg_resume_in_explicit_k" "undefined name .resume." '
-effect Ask { def ask(): Int }
-def f(): Int = match Ask.ask() { effect Ask.ask(), k -> resume(k, 1) }
-'
-
-check_neg "t04_neg_2arg_resume_top" "undefined name .resume." '
-def f(k: Resume Int Int {}): Int = resume(k, 1)
-'
-
-check_neg "t04_neg_2arg_resume_in_implicit_arm" "argument|arity|expects 1|expected 1" '
-effect Ask { def ask(): Int }
-def f(): Int = match Ask.ask() { effect Ask.ask() -> resume(1, 2) }
-'
-
-# ============================================================================
-# 2. Unified `builtins.primEffectsOf` purity SSOT (contracts & pure LICM)
-# ============================================================================
-check_neg "t05_neg_resumeWith_in_contract" "impure|pure|contract|effect" '
-def bad(k: Resume Int Int {}): Int
-    requires resumeWith(k, 1) > 0
-= 1
-'
-
-check_neg "t05_neg_discontinue_in_contract" "impure|pure|contract|effect" '
-def bad(k: Resume Int Int {}): Int
-    requires { discontinue(k); true }
-= 1
-'
-
-check_neg "t05_neg_print_in_contract" "impure|pure|contract|effect" '
-def bad(x: Int): Int
-    requires { printLn("side"); x > 0 }
-= x
-'
-
-cat > "$TMP_DIR/t05_pure_contract_and_licm.sdr" << 'EOF'
-use std.str.intToStr
-
-def sumScaled(s: String, n: Int): Int
-    requires strLen(s) > 0 && n >= 0
-    ensures r -> r >= 0
-= {
-    let acc = for (i = 0, acc = 0) {
-        if (i < n) {
-            let acc = acc + strLen(s);
-            continue(i + 1, acc)
-        } else acc
-    };
-    acc
-}
-
-def main(): Void = printLn(intToStr(sumScaled("hello", 6)))
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --contracts=check --runtime "$SIDRA_RUNTIME" -O2 "$TMP_DIR/t05_pure_contract_and_licm.sdr" -o "$TMP_DIR/t05_pure_contract_o2$EXE_EXT"
-assert_eq "t05_pure_contract_and_licm" "30" "$("$TMP_DIR/t05_pure_contract_o2$EXE_EXT")"
-echo "PASS [t05_pure_contract_and_licm]"
+# Migrated 7 case(s) to tests/cases/migrated/core_try_purity_resume/ (t04_neg_*, t05_neg_*, t05_pure_contract_and_licm)
 
 # ============================================================================
 # 3. Real multi-module `.sdri` cache hit + edit invalidation + `SIDRA_JOBS` parity

@@ -1106,29 +1106,7 @@ def main(): Void = {
 EOF
 run_all_5_modes "t08c_hof_cps" "$TMP_DIR/t08c_hof_cps.sdr" "10,20,30"
 
-cat > "$TMP_DIR/t08c_not_send_resume.sdr" << 'EOF'
-use std.conc.{spawn, await}
-effect Yield { def y(): Void }
-def main(): Void = {
-    match Yield.y() {
-        () -> (),
-        effect Yield.y(), k -> {
-            let t = spawn(() -> resumeWith(k, ()));
-            await(t)
-        },
-    }
-}
-EOF
-set +e
-ns_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t08c_not_send_resume.sdr" 2>&1)"
-ns_rc=$?
-set -e
-if [ "$ns_rc" -eq 0 ] || ! printf '%s\n' "$ns_out" | grep -Eq "Send|!Send|Resume"; then
-    echo "FAIL [t08c_not_send_resume]: expected !Send rejection for Resume in spawn (rc=$ns_rc, out=$ns_out)" >&2
-    exit 1
-fi
-echo "PASS [t08c_not_send_resume]"
-PASS=$((PASS + 1))
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr4a/ (t08c_not_send_resume)
 
 # Invariant 4: Multi-module SIDRA_JOBS=1 vs 4 + `.sdri` cache consistency across Native/JS/WasmGC
 mkdir -p "$TMP_DIR/inv4/src"
@@ -1234,22 +1212,7 @@ fi
 echo "PASS [t08e_verify_reject]"
 PASS=$((PASS + 1))
 
-if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t08e_verify_pure_ensures.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def clampNonNeg(x: Int): Int
-    ensures r -> r >= 0
-= if (x >= 0) x else 0
-def useEff(): Int = match Ask.ask() { effect Ask.ask(), k -> resumeWith(k, 7) }
-EOF
-    ver_ok_out="$("$ABS_SIDRA_BIN" verify --no-project --no-cache --json "$TMP_DIR/t08e_verify_pure_ensures.sdr" 2>&1)"
-    if ! printf '%s\n' "$ver_ok_out" | grep -Fq '"proved":1' || ! printf '%s\n' "$ver_ok_out" | grep -Fq '"failed":0'; then
-        echo "FAIL [t08e_verify_pure_ensures]: expected pure ensures proved in effectful module (out=$ver_ok_out)" >&2
-        exit 1
-    fi
-    echo "PASS [t08e_verify_pure_ensures]"
-    PASS=$((PASS + 1))
-fi
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr4a/ (t08e_verify_pure_ensures)
 
 # ============================================================================
 # 6. S0 Runtime Parity Tests (S0-4 multi-arm patterns + `, _k` auto-discontinue,

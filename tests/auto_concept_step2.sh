@@ -151,41 +151,7 @@ assert_eq "unary_chain" "ok" "$("$TMP_DIR/unary_chain$EXE_EXT")"
 # ============================================================================
 # 5. Declaration-Order Independence (forward ADT references in both orders)
 # ============================================================================
-for order in fwd rev; do
-    f="$TMP_DIR/decl_order_${order}.sdr"
-    if [ "$order" = "fwd" ]; then
-        cat > "$f" << 'EOF'
-use std.conc.{spawn, await}
-data Outer a { inner: MutWrap a }
-data MutWrap a { c: Cell a }
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let o1 = Outer { inner: MutWrap { c: cell sendFn } };
-    let o2 = Outer { inner: MutWrap { c: cell (() -> @x) } };
-    let o = if (cond) o1 else o2;
-    o.inner.c <- () -> @x;
-    await(spawn(@(o1.inner.c)))
-}
-def main(): Void = ()
-EOF
-    else
-        cat > "$f" << 'EOF'
-use std.conc.{spawn, await}
-data MutWrap a { c: Cell a }
-data Outer a { inner: MutWrap a }
-def bad(cond: Bool, sendFn: () ->[Send] Int): Int = {
-    let x = cell 0;
-    let o1 = Outer { inner: MutWrap { c: cell sendFn } };
-    let o2 = Outer { inner: MutWrap { c: cell (() -> @x) } };
-    let o = if (cond) o1 else o2;
-    o.inner.c <- () -> @x;
-    await(spawn(@(o1.inner.c)))
-}
-def main(): Void = ()
-EOF
-    fi
-    assert_check_err "decl_order_${order}" "$f" "No instance of 'Send'"
-done
+# Migrated 4 case(s) to tests/cases/migrated/auto_concept_step2/ (decl_order_fwd_j1, decl_order_fwd_j4, decl_order_rev_j1, decl_order_rev_j4)
 
 # ============================================================================
 # 6. Cross-Module + `.sdri` Cache + `SIDRA_JOBS=1` vs `SIDRA_JOBS=4` Parity
@@ -350,55 +316,7 @@ done
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_2_contrabox_bad_j1, r1_p1_2_contrabox_bad_j4)
 
 # 7.3 P1-3: Branching recursive `given` auto-concept DAG (exact within budget, fast explicit overflow on 2^24)
-python3 - "$TMP_DIR" << 'PY'
-import sys
-from pathlib import Path
-d = Path(sys.argv[1])
-def make_dag(n):
-    return "".join(
-        f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
-        for i in range(1, n + 1)
-    )
-h24 = make_dag(24)
-(d / "r1_p1_3_dag24_ok.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End }\n" + h24 +
-    "def (Send (Nest24 a)) => demo(x: Nest24 a): Nest24 a = x\n"
-    "def main(): Void = ()\n"
-)
-(d / "r1_p1_3_dag24_overflow.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End, Val(a) }\n" + h24 +
-    "def (Send (Nest24 (() ->[c] Int))) => bad(x: Nest24 (() ->[c] Int)): () ->[c] Int = {\n"
-    "    let k = cell 0;\n"
-    "    () -> @k\n"
-    "}\n"
-    "def main(): Void = ()\n"
-)
-h6 = make_dag(6)
-(d / "r1_p1_3_dag6_forced_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End, Val(a) }\n" + h6 +
-    "def (Send (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = {\n"
-    "    let k = cell 0;\n"
-    "    () -> @k\n"
-    "}\n"
-    "def main(): Void = ()\n"
-)
-(d / "r1_p1_3_dag6_unforced_ok.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "data Nest0 a { End }\n" + h6 +
-    "def (Send (Nest6 (() ->[c] Int))) => ok(x: Nest6 (() ->[c] Int)): () ->[c] Int = {\n"
-    "    let k = cell 0;\n"
-    "    () -> @k\n"
-    "}\n"
-    "def main(): Void = ()\n"
-)
-PY
-assert_check_ok "r1_p1_3_dag24_ok" "$TMP_DIR/r1_p1_3_dag24_ok.sdr"
-assert_check_err "r1_p1_3_dag24_overflow" "$TMP_DIR/r1_p1_3_dag24_overflow.sdr" "exceeded expansion limit"
-assert_check_err "r1_p1_3_dag6_forced_bad" "$TMP_DIR/r1_p1_3_dag6_forced_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r1_p1_3_dag6_unforced_ok" "$TMP_DIR/r1_p1_3_dag6_unforced_ok.sdr"
+# Migrated 8 case(s) to tests/cases/migrated/auto_concept_step2/ (r1_p1_3_dag24_ok, r1_p1_3_dag24_overflow, r1_p1_3_dag6_forced_bad, r1_p1_3_dag6_unforced_ok x J=1,4)
 fi
 
 if _lt_want_part 2; then
@@ -453,77 +371,7 @@ if _lt_want_part 2; then
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_p1_mutual_rec_empty_ok_j1, r2_p1_mutual_rec_empty_ok_j4)
 
 # 8.3 Branching DAGs combining HKT leaves & specialized positive instances (exact at depth 6, explicit overflow at depth 32)
-python3 - "$TMP_DIR" << 'PY'
-import sys
-from pathlib import Path
-d = Path(sys.argv[1])
-def make_dag(n):
-    return "".join(
-        f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n"
-        for i in range(1, n + 1)
-    )
-def make_hdag(n):
-    return "".join(
-        f"data H{i} f a {{ L{i}(H{i-1} f (List a)), R{i}(H{i-1} f (Option a)) }}\n"
-        for i in range(1, n + 1)
-    )
-h6 = make_dag(6)
-hh6 = make_hdag(6)
-(d / "r2_dag6_apply_list_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Apply f a { item: f a }\n"
-    "data Nest0 a { End, V(Apply List a) }\n" + h6 +
-    "pub def (Send (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag6_apply_phantom_ok.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Phantom a { Phantom }\n"
-    "pub data Apply f a { item: f a }\n"
-    "data Nest0 a { End, V(Apply Phantom a) }\n" + h6 +
-    "pub def (Send (Nest6 (() ->[c] Int))) => ok(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag6_inner_spec_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub auto concept Pod a {}\n"
-    "instance !Pod (Cell a)\n"
-    "pub data Inner a { item: a }\n"
-    "instance Pod (Inner Int)\n"
-    "data Nest0 a { End, V(Inner a) }\n" + h6 +
-    "pub def (Pod (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag6_hkt_threaded_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Apply f a { item: f a }\n"
-    "data H0 f a { End, V(Apply f a) }\n" + hh6 +
-    "pub def (Send (H6 List (() ->[c] Int))) => bad(x: H6 List (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-(d / "r2_dag6_hkt_threaded_phantom_ok.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Phantom a { Phantom }\n"
-    "pub data Apply f a { item: f a }\n"
-    "data H0 f a { End, V(Apply f a) }\n" + hh6 +
-    "pub def (Send (H6 Phantom (() ->[c] Int))) => ok(x: H6 Phantom (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-h32 = make_dag(32)
-(d / "r2_dag32_apply_list_overflow.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub data Apply f a { item: f a }\n"
-    "data Nest0 a { End, V(Apply List a) }\n" + h32 +
-    "pub def (Send (Nest32 (() ->[c] Int))) => bad(x: Nest32 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-PY
-assert_check_err "r2_dag6_apply_list_bad" "$TMP_DIR/r2_dag6_apply_list_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r2_dag6_apply_phantom_ok" "$TMP_DIR/r2_dag6_apply_phantom_ok.sdr"
-assert_check_err "r2_dag6_inner_spec_bad" "$TMP_DIR/r2_dag6_inner_spec_bad.sdr" "excluded by 'instance !Pod'"
-assert_check_err "r2_dag6_hkt_threaded_bad" "$TMP_DIR/r2_dag6_hkt_threaded_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r2_dag6_hkt_threaded_phantom_ok" "$TMP_DIR/r2_dag6_hkt_threaded_phantom_ok.sdr"
-assert_check_err "r2_dag32_apply_list_overflow" "$TMP_DIR/r2_dag32_apply_list_overflow.sdr" "exceeded expansion limit"
+# Migrated 12 case(s) to tests/cases/migrated/auto_concept_step2/ (r2_dag6_apply_list_bad, r2_dag6_apply_phantom_ok, r2_dag6_inner_spec_bad, r2_dag6_hkt_threaded_bad, r2_dag6_hkt_threaded_phantom_ok, r2_dag32_apply_list_overflow x J=1,4)
 
 # ---------------------------------------------------------------------------
 # 9. Astra Round 3 regressions (non-linear positive instances, zero cutoffs,
@@ -544,71 +392,7 @@ assert_check_err "r2_dag32_apply_list_overflow" "$TMP_DIR/r2_dag32_apply_list_ov
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_pair_diff_ret_bad_j1, r3_p1_1_nl_pair_diff_ret_bad_j4)
 
 # 9.2 P1-2: Zero depth/state/iteration cutoffs & 100% field-order invariance
-python3 - "$TMP_DIR" << 'PY'
-import sys
-from pathlib import Path
-d = Path(sys.argv[1])
-cap = "(() ->[c] Int)"
-def emit(name, defs, ty):
-    body = (f"pub def (Send ({ty})) => demo(x: {ty}): () ->[c] Int = {{\n"
-            "    let k = cell 0;\n    () -> @k\n}\ndef main(): Void = ()\n")
-    (d / f"{name}.sdr").write_text(defs.strip() + "\n" + body)
-
-for n in (9, 16, 32):
-    emit(f"r3_p1_2_depth{n}_bad", "pub data Apply f a { item: f a }",
-         "Apply " + "(Apply " * n + "List" + ")" * n + " " + cap)
-
-for n in (6, 11, 13):
-    ps = " ".join(f"t{i}" for i in range(n))
-    rest = " ".join(f"t{i}" for i in range(n - 1))
-    defs = f"data D0 a {ps} {{ End }}\n"
-    for i in range(1, n + 1):
-        defs += f"data D{i} a {ps} {{ L{i}(D{i-1} a a {rest}), R{i}(D{i-1} a Int {rest}) }}\n"
-    fs = [f"junk: D{n} a" + " Int" * n, "item: List a"]
-    for j, order in enumerate((fs, fs[::-1])):
-        emit(f"r3_p1_2_limit{n}_{j}_bad", defs + "data Outer a { " + ", ".join(order) + " }", "Outer " + cap)
-    emit(f"r3_p1_2_limit{n}_noitem", defs + f"data Outer a {{ junk: D{n} a" + " Int" * n + " }", "Outer " + cap)
-
-for n in (64,):
-    defs = "data Phantom a { Phantom }\n"
-    for i in range(n):
-        prev = f"B{i-1} a" if i else "a"
-        defs += f"data A{i} a {{ F{i}(B{i} a), E{i}({prev}) }}\ndata B{i} a {{ b: A{i} a }}\n"
-    fs = [f"w{i}: Phantom (A{i} a)" for i in range(n)] + [f"item: B{n-1} a"]
-    for j, order in enumerate((fs, fs[::-1])):
-        emit(f"r3_p1_2_iter{n}_{j}_bad", defs + "data Root a { " + ", ".join(order) + " }", "Root " + cap)
-
-# Non-linear + branching DAG (exact at depth 6, explicit overflow at depth 24)
-h6 = "".join(f"data Nest{i} a {{ L{i}(Nest{i-1} (List a)), R{i}(Nest{i-1} (Option a)) }}\n" for i in range(1, 7))
-(d / "r3_p1_1_nl_nest6_bad.sdr").write_text(
-    "use std.option.{Option, Some, None}\n"
-    "pub auto concept Pod a {}\ninstance !Pod (Cell a)\n"
-    "pub data Pair a b { fst: a, snd: b }\ninstance Pod (Pair a a)\n"
-    "data Nest0 a { V(Pair a Int) }\n" + h6 +
-    "pub def (Pod (Nest6 (() ->[c] Int))) => bad(x: Nest6 (() ->[c] Int)): () ->[c] Int = { let k = cell 0; () -> @k }\n"
-    "def main(): Void = ()\n"
-)
-PY
-assert_check_err "r3_p1_1_nl_nest6_bad" "$TMP_DIR/r3_p1_1_nl_nest6_bad.sdr" "excluded by 'instance !Pod'"
-assert_check_err "r3_p1_2_depth9_bad" "$TMP_DIR/r3_p1_2_depth9_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_depth16_bad" "$TMP_DIR/r3_p1_2_depth16_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_depth32_bad" "$TMP_DIR/r3_p1_2_depth32_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r3_p1_2_limit6_noitem_ok" "$TMP_DIR/r3_p1_2_limit6_noitem.sdr"
-assert_check_err "r3_p1_2_limit11_0_bad" "$TMP_DIR/r3_p1_2_limit11_0_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_limit11_1_bad" "$TMP_DIR/r3_p1_2_limit11_1_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r3_p1_2_limit11_noitem_ok" "$TMP_DIR/r3_p1_2_limit11_noitem.sdr"
-assert_check_err "r3_p1_2_limit13_0_bad" "$TMP_DIR/r3_p1_2_limit13_0_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_limit13_1_bad" "$TMP_DIR/r3_p1_2_limit13_1_bad.sdr" "No instance of 'Send'"
-assert_check_ok "r3_p1_2_limit13_noitem_ok" "$TMP_DIR/r3_p1_2_limit13_noitem.sdr"
-assert_check_err "r3_p1_2_iter64_0_bad" "$TMP_DIR/r3_p1_2_iter64_0_bad.sdr" "No instance of 'Send'"
-assert_check_err "r3_p1_2_iter64_1_bad" "$TMP_DIR/r3_p1_2_iter64_1_bad.sdr" "No instance of 'Send'"
-for rf in r3_p1_2_depth9_bad r3_p1_2_limit11_0_bad r3_p1_2_iter64_0_bad; do
-    if SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -e -o "$TMP_DIR/${rf}.ll" "$TMP_DIR/${rf}.sdr" >/dev/null 2>&1; then
-        echo "FAIL [${rf}_ir]: expected -e to reject" >&2
-        exit 1
-    fi
-    PASS=$((PASS + 1))
-done
+# Migrated 29 case(s) to tests/cases/migrated/auto_concept_step2/ (r3_p1_1_nl_nest6_bad, r3_p1_2_depth{9,16,32}_bad, r3_p1_2_limit{6,11,13}_noitem_ok, r3_p1_2_limit{11,13}_{0,1}_bad, r3_p1_2_iter64_{0,1}_bad x J=1,4 + 3 bfail)
 
 # 9.3 P2-1: Non-regular recursive HKT (`Grow (Comp f f f f) a` + `Flip`) fails fast with explicit overflow or hits shallow Via(f a)
 cat > "$TMP_DIR/r3_p2_1_grow4_overflow.sdr" << 'EOF'
@@ -742,36 +526,13 @@ if _lt_want_part 3; then
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_3_matching_valid_j1, r4_p1_3_matching_valid_j4, r4_p1_3_matching_valid_run)
 
 # 10.4 P1-4: Non-regular infinite HKT growth emits fast explicit overflow diagnostic; shallow Via(f a) in both orders rejects normally
-cat > "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" << 'EOF'
-pub data Apply f a { item: f a }
-pub data Lift h f a { val: h f a }
-pub data Grow h a { Stop, Next(Grow (Lift h) a), Via(h List Int) }
-pub def (Send (Grow Apply (() ->[c] Int))) => demo(x: Grow Apply (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_4_grow_lift_h_overflow" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "exceeded expansion limit"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_overflow_j1, r4_p1_4_grow_lift_h_overflow_j4)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_after_j1, r4_p1_4_grow_lift_h_via_after_j4)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_h_via_before_j1, r4_p1_4_grow_lift_h_via_before_j4)
 
-cat > "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'EOF'
-pub auto concept Pod a {}
-instance !Pod (Cell a)
-pub data Pair a b { fst: a, snd: b }
-instance Pod (Pair a a)
-pub data Lift f a { val: f a }
-pub data Grow f a { Stop, Next(Grow (Lift f) a), Via(f Int) }
-pub def (Pod (Grow List (() ->[c] Int))) => demo(x: Grow List (() ->[c] Int)): () ->[c] Int = {
-    let k = cell 0;
-    () -> @k
-}
-def main(): Void = ()
-EOF
-assert_check_err "r4_p1_4_grow_lift_f_nl_overflow" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" "exceeded expansion limit"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_f_nl_overflow_j1, r4_p1_4_grow_lift_f_nl_overflow_j4)
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step2/ (r4_p1_4_grow_lift_f_inst_overflow_j1, r4_p1_4_grow_lift_f_inst_overflow_j4)
 
@@ -901,7 +662,7 @@ done
 # Migrated 22 case(s) to tests/cases/migrated/auto_concept_step2/ (r5_p1_2_order{31,32}_{0,1}_{pure,cell}_j{1,4}, r5_p1_2_order32_{0,1}_pure_run, r5_p1_2_pad1_32_{0,1}_cell_j{1,4})
 
 # 11.3 P2-1: Overflow diagnostic reports exact budget item/counts and omits illegal positive-instance hint for builtin Send
-python3 - "$SIDRA_BIN" "$TMP_DIR/r4_p1_4_grow_lift_h_overflow.sdr" "$TMP_DIR/r4_p1_4_grow_lift_f_nl_overflow.sdr" << 'PY'
+python3 - "$SIDRA_BIN" "tests/cases/migrated/auto_concept_step2/r4_p1_4_grow_lift_h_overflow_j1.sdr" "tests/cases/migrated/auto_concept_step2/r4_p1_4_grow_lift_f_nl_overflow_j1.sdr" << 'PY'
 import subprocess, sys
 bin_path, send_f, pod_f = sys.argv[1], sys.argv[2], sys.argv[3]
 r_send = subprocess.run([bin_path, "check", "--no-project", "--no-cache", send_f], capture_output=True, text=True)

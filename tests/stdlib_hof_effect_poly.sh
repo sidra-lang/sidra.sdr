@@ -918,33 +918,7 @@ done
 echo "PASS [t14a_dep_warnings]"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t14b_user_shadow_no_warn.sdr" << 'EOF'
-concept Functor f { def fmap(fa: f a, g: a -> b): f b }
-data MyBox a { MyBox(a) }
-instance Functor MyBox { def fmap(b, g) = match b { MyBox(x) -> MyBox(g(x)) } }
-def unwrapOr(x: Int, y: Int): Int = x + y
-def tryForEach(x: Int): Int = x * 2
-def main(): Void = {
-    let _ = unwrapOr(1, tryForEach(2));
-    let _ = fmap(MyBox(1), x -> x + 1);
-    ()
-}
-EOF
-shadow_out="$("$ABS_SIDRA_BIN" check --no-project --no-cache "$TMP_DIR/t14b_user_shadow_no_warn.sdr" 2>&1)"
-if printf '%s\n' "$shadow_out" | grep -q "warning\[deprecated\]\|error\["; then
-    echo "FAIL [t14b_user_shadow_no_warn]: unexpected diagnostic for user shadow:\n$shadow_out" >&2
-    exit 1
-fi
-echo "PASS [t14b_user_shadow_no_warn]"
-PASS=$((PASS + 1))
-
-for retired_sym in Functor Applicative Monad fmap pure ap tryFoldl tryForEach tryMap "(>>=)" "(<\$>)" "(<*>)" "(>>)"; do
-    cat > "$TMP_DIR/t14_retired.sdr" << EOF
-use std.control.{$retired_sym}
-def main(): Void = ()
-EOF
-    expect_check_err "t14_retired_${retired_sym}" "$TMP_DIR/t14_retired.sdr" "not found in module 'std\.control'"
-done
+# Migrated 14 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14b_user_shadow_no_warn, 13 t14_retired_* cases)
 
 # Migrated 1 case(s) to tests/cases/migrated/stdlib_hof_effect_poly/ (t14c_removed_unwrap_res_or)
 

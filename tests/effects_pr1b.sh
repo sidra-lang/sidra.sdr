@@ -330,42 +330,9 @@ PASS=$((PASS + 1))
 # 4. Layer 3 Native Compilation & Non-Native Target Boundary Diagnostics
 # ============================================================================
 
-cat > "$TMP_DIR/t04b_l3_explicit_k.sdr" << 'EOF'
-use std.str.intToStr
-effect Yield { def yield(x: Int): Void }
-def main(): Void = printLn(intToStr(match { Yield.yield(1); 42 } { effect Yield.yield(_), k -> resumeWith(k, ()) }))
-EOF
-run_native_and_check "t04b_l3_explicit_k_native" "$TMP_DIR/t04b_l3_explicit_k.sdr" "42"
+# Migrated 3 case(s) to tests/cases/migrated/effects_pr1b/ (t04b_l3_explicit_k, t04c_l3_nontail, t04d_l3_cond_nontail)
 
-cat > "$TMP_DIR/t04c_l3_nontail.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def nowMs(): Int }
-def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> 1 + resume(10) }))
-EOF
-run_native_and_check "t04c_l3_nontail_native" "$TMP_DIR/t04c_l3_nontail.sdr" "11"
-
-cat > "$TMP_DIR/t04d_l3_cond_nontail.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def nowMs(): Int }
-def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> if (true) 1 + resume(10) else 0 }))
-EOF
-run_native_and_check "t04d_l3_cond_nontail_native" "$TMP_DIR/t04d_l3_cond_nontail.sdr" "11"
-
-cat > "$TMP_DIR/t04e_l3_double_resume.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def nowMs(): Int }
-def main(): Void = printLn(intToStr(match Clock.nowMs() { effect Clock.nowMs() -> { let _ = resume(1); resume(2) } }))
-EOF
-set +e
-dbl_err="$("$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 "$TMP_DIR/t04e_l3_double_resume.sdr" -o "$TMP_DIR/t04e_bin$EXE_EXT" 2>&1)"
-dbl_rc=$?
-set -e
-if [ "$dbl_rc" -eq 0 ] || ! printf '%s\n' "$dbl_err" | grep -q "multi-shot effect continuations are not supported"; then
-    echo "FAIL [t04e_l3_implicit_multishot_rejected]: expected compile-time rejection, rc=$dbl_rc out=$dbl_err" >&2
-    exit 1
-fi
-echo "PASS [t04e_l3_implicit_multishot_rejected]"
-PASS=$((PASS + 1))
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1b/ (t04e_l3_double_resume)
 
 cat > "$TMP_DIR/t04e2_l3_oneshot_double_resume.sdr" << 'EOF'
 effect Clock { def nowMs(): Int }
@@ -384,15 +351,7 @@ fi
 echo "PASS [t04e_l3_double_resume_panic]"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t04f_l3_guard_resume.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def nowMs(): Int }
-def main(): Void = printLn(intToStr(match Clock.nowMs() {
-    effect Clock.nowMs() if (resume(1) > 0) -> 77,
-    effect Clock.nowMs() -> 0,
-}))
-EOF
-run_native_and_check "t04f_l3_guard_resume_native" "$TMP_DIR/t04f_l3_guard_resume.sdr" "77"
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1b/ (t04f_l3_guard_resume)
 
 # ============================================================================
 # 5. Compiler Invariant 1: Order Independence (Decls, Rows, Arms -> Identical Output & IR)
@@ -426,12 +385,7 @@ def main(): Void = {
 }
 EOF
 
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/t05_a$EXE_EXT" "$TMP_DIR/t05_ord_a.sdr"
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/t05_b$EXE_EXT" "$TMP_DIR/t05_ord_b.sdr"
-assert_eq "t05_order_independence_out" "$("$TMP_DIR/t05_a$EXE_EXT")" "$("$TMP_DIR/t05_b$EXE_EXT")"
-assert_eq "t05_order_independence_val" "28" "$("$TMP_DIR/t05_a$EXE_EXT")"
-
-# Also verify identical mangled specialization symbols regardless of `{Alpha, Beta}` vs `{Beta, Alpha}`
+# Native run checks migrated to tests/cases/migrated/effects_pr1b/ (t05_ord_a, t05_ord_b); keep IR main sig comparison here
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/t05_a.ll" "$TMP_DIR/t05_ord_a.sdr"
 "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/t05_b.ll" "$TMP_DIR/t05_ord_b.sdr"
 SYMS_A="$(grep -E '^define .*@main\(' "$TMP_DIR/t05_a.ll" | head -n 1)"
@@ -442,50 +396,7 @@ assert_eq "t05_order_ir_main_sig" "$SYMS_A" "$SYMS_B"
 # 6. Compiler Invariant 2: Diamond DAG Sharing & Non-Regular Mono Budget Guard
 # ============================================================================
 
-cat > "$TMP_DIR/t06_dag.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def nowMs(): Int }
-def d0(f: () -> Int / e): Int / e = f()
-def d1(f: () -> Int / e): Int / e = d0(f) + d0(f)
-def d2(f: () -> Int / e): Int / e = d1(f) + d1(f)
-def d3(f: () -> Int / e): Int / e = d2(f) + d2(f)
-def d4(f: () -> Int / e): Int / e = d3(f) + d3(f)
-def d5(f: () -> Int / e): Int / e = d4(f) + d4(f)
-def d6(f: () -> Int / e): Int / e = d5(f) + d5(f)
-def d7(f: () -> Int / e): Int / e = d6(f) + d6(f)
-def d8(f: () -> Int / e): Int / e = d7(f) + d7(f)
-def main(): Void = {
-    let v = match d8(() -> Clock.nowMs()) { effect Clock.nowMs() -> resume(1) };
-    printLn(intToStr(v))
-}
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/t06_dag$EXE_EXT" "$TMP_DIR/t06_dag.sdr"
-assert_eq "t06_diamond_dag_exec" "256" "$("$TMP_DIR/t06_dag$EXE_EXT")"
-
-cat > "$TMP_DIR/t06_nonreg.sdr" << 'EOF'
-effect Box a { def ping(): a }
-def (Eq a) => grow(n: Int, x: a): Int / Box a =
-    if (n <= 0) 0
-    else match grow(n - 1, Some(x)) {
-        effect Box.ping() -> resume(Some(Box.ping())),
-    }
-def main(): Int = match grow(2, 1) { effect Box.ping() -> resume(1) }
-EOF
-expect_build_err "t06_nonreg_mono_budget" "$TMP_DIR/t06_nonreg.sdr" "error\[monomorphize\]"
-
-# Non-regular recursive ADT subeffect coercion must hit specialization budget cleanly (not hang)
-cat > "$TMP_DIR/t06_nonreg_adt_coerce.sdr" << 'EOF'
-use std.str.intToStr
-effect Clock { def now(): Int }
-data Nest a { Leaf(a), Step(Nest (List a)) }
-def source(): Nest (() -> Int / {}) = Leaf(() -> 8)
-def consume(n: Nest (() -> Int / Clock)): Int = match n {
-    Leaf(f) -> match f() { effect Clock.now() -> resume(99) },
-    Step(_) -> 0,
-}
-def main(): Void = printLn(intToStr(consume(source())))
-EOF
-expect_build_err "t06_nonreg_adt_coerce_budget" "$TMP_DIR/t06_nonreg_adt_coerce.sdr" "error\[monomorphize\].*'Nest'"
+# Migrated 3 case(s) to tests/cases/migrated/effects_pr1b/ (t06_dag, t06_nonreg, t06_nonreg_adt_coerce)
 
 # ============================================================================
 # 7. Compiler Invariant 3 & 4: Cross-Module Shadowing, `.sdri` Cache, SIDRA_JOBS=1 vs 4
@@ -632,61 +543,7 @@ PASS=$((PASS + 1))
 # 9. Round 1 Adversarial Regressions (Opus P1-1/P1-2 + Sol Probes)
 # ============================================================================
 
-cat > "$TMP_DIR/t04g_break_scrut.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Void = {
-    let i = cell 0;
-    for _ in [0, 1, 2, 3, 4] {
-        let _ = match ({ if (@i == 3) break; Ask.ask() }) {
-            effect Ask.ask() -> resume(@i),
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_build_err "t04g_break_scrut_diag" "$TMP_DIR/t04g_break_scrut.sdr" "error\[unsupported\].*effect handler"
-
-cat > "$TMP_DIR/t04h_break_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Void = {
-    let i = cell 0;
-    for _ in [0, 1, 2, 3, 4] {
-        let _ = match Ask.ask() {
-            effect Ask.ask() -> { if (@i == 3) break; resume(@i) },
-        };
-        i <- @i + 1
-    }
-}
-EOF
-expect_build_err "t04h_break_arm_diag" "$TMP_DIR/t04h_break_arm.sdr" "error\[unsupported\].*effect handler"
-
-cat > "$TMP_DIR/t04i_continue_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Void = {
-    let i = cell 0;
-    for _ in [0, 1, 2, 3, 4] {
-        i <- @i + 1;
-        let _ = match Ask.ask() {
-            effect Ask.ask() -> { if (@i == 3) continue; resume(@i) },
-        };
-        ()
-    }
-}
-EOF
-expect_build_err "t04i_continue_arm_diag" "$TMP_DIR/t04i_continue_arm.sdr" "error\[unsupported\].*effect handler"
-
-cat > "$TMP_DIR/t04j_defer_arm.sdr" << 'EOF'
-effect Ask { def ask(): Int }
-def main(): Void = {
-    let _ = match ({ printLn("scrut"); Ask.ask() }) {
-        effect Ask.ask() -> { defer { printLn("late") }; let v = resume(1); printLn("mid"); v },
-    };
-    ()
-}
-EOF
-run_native_and_check "t04j_l3_defer_arm_native" "$TMP_DIR/t04j_defer_arm.sdr" "scrut
-mid
-late"
+# Migrated 4 case(s) to tests/cases/migrated/effects_pr1b/ (t04g_break_scrut, t04h_break_arm, t04i_continue_arm, t04j_defer_arm)
 
 cat > "$TMP_DIR/t04k_shadow_panic.sdr" << 'EOF'
 use std.str.intToStr

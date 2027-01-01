@@ -570,8 +570,7 @@ assert "@.poll()" not in fn, f"fiberL2Loop kept poll:\n{fn}"
 assert "@rc_alloc" not in fn, f"fiberL2Loop kept alloc:\n{fn}"
 assert not re.findall(r'call [^\n]* %[\w.]+\(', fn), f"fiberL2Loop kept indirect call:\n{fn}"
 PYEOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_fiber$EXE_EXT" "$TMP_DIR/e1_fiber.sdr"
-assert_eq "e1_fiber_native_o2" "4933" "$("$TMP_DIR/e1_fiber$EXE_EXT")"
+# Native run migrated to tests/cases/migrated/wave_e1_l2_zero_cost/e1_fiber.sdr; keep verify_ir.sh + per-fn IR assertions here
 
 # ============================================================================
 # 3. Cross-Module L2 Calls (`SIDRA_JOBS=1` vs `SIDRA_JOBS=4`, `.sdri` Cache)
@@ -677,48 +676,7 @@ assert_eq "e1_budget_exec" "192" "$("$TMP_DIR/e1_budget$EXE_EXT")"
 # 5. Declaration / Arm Order Independence
 # ============================================================================
 
-cat > "$TMP_DIR/e1_order_a.sdr" << 'EOF'
-use std.str.intToStr
-effect Err2 {
-    def errA(x: Int): Never,
-    def errB(y: Int): Never,
-}
-def run(k: Int): Int =
-    match {
-        if (k == 1) Err2.errA(10);
-        if (k == 2) Err2.errB(20);
-        k
-    } {
-        v -> v,
-        effect Err2.errA(x) -> x + 1,
-        effect Err2.errB(y) -> y + 2,
-    }
-def main(): Void = printLn(intToStr(run(0)) + ":" + intToStr(run(1)) + ":" + intToStr(run(2)))
-EOF
-
-cat > "$TMP_DIR/e1_order_b.sdr" << 'EOF'
-use std.str.intToStr
-effect Err2 {
-    def errB(y: Int): Never,
-    def errA(x: Int): Never,
-}
-def run(k: Int): Int =
-    match {
-        if (k == 1) Err2.errA(10);
-        if (k == 2) Err2.errB(20);
-        k
-    } {
-        v -> v,
-        effect Err2.errB(y) -> y + 2,
-        effect Err2.errA(x) -> x + 1,
-    }
-def main(): Void = printLn(intToStr(run(0)) + ":" + intToStr(run(1)) + ":" + intToStr(run(2)))
-EOF
-
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_order_a$EXE_EXT" "$TMP_DIR/e1_order_a.sdr"
-"$ABS_SIDRA_BIN" build --no-project --no-cache --runtime "$ABS_RUNTIME" -O2 -o "$TMP_DIR/e1_order_b$EXE_EXT" "$TMP_DIR/e1_order_b.sdr"
-assert_eq "e1_order_a" "0:11:22" "$("$TMP_DIR/e1_order_a$EXE_EXT")"
-assert_eq "e1_order_b" "0:11:22" "$("$TMP_DIR/e1_order_b$EXE_EXT")"
+# Migrated 2 case(s) to tests/cases/migrated/wave_e1_l2_zero_cost/ (e1_order_a, e1_order_b)
 
 # ============================================================================
 # 6. L2 + L3 `$ev$heap$` GC-Verify Stress Test (No Stack UAF across Resume)

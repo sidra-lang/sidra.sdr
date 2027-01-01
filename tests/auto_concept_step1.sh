@@ -559,19 +559,7 @@ run_sdri_parity_case "two_cb_noscoped_first" \
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_deep16)
 
 # Alias chain exceeding expansion limit (65 steps) must report deterministic depth-limit error, never silently accept
-{
-    echo "data Local(Int)"
-    i=0
-    while [ "$i" -lt 66 ]; do
-        nxt=$((i + 1))
-        echo "type A${i} a = A${nxt} a"
-        i=$nxt
-    done
-    echo "type A66 a = Int"
-    echo "instance !Send (A0 Local)"
-    echo "def main(): Void = ()"
-} > "$TMP_DIR/r2_p1_5_alias_overflow.sdr"
-assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" "exceeded depth limit"
+# Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_p1_5_alias_overflow)
 
 # Ecosystem regression (`web.sdr`): generic concept method whose signature involves a ModeAdt (`Response`)
 # must erase dead local mode vars inside `$builtin.InstCap` / `$builtin.InstAuto` args cleanly.
@@ -579,27 +567,7 @@ assert_check_err "r2_p1_5_alias_overflow" "$TMP_DIR/r2_p1_5_alias_overflow.sdr" 
 
 # Stdlib Send regression (`std.sha256.kTable` frozen to `ImmArray Int32`):
 # calling `sha256Hex` inside `spawn` (both directly and through a generic concept) must be Send-safe.
-cat > "$TMP_DIR/r2_eco_sha256_send.sdr" << 'EOF'
-use std.conc.{spawn, await}
-use std.sha256.{sha256Hex}
-concept Hasher h {
-    def hashMsg(h: h, s: String): String
-}
-data ShaHasher { ShaHasher }
-instance Hasher ShaHasher {
-    def hashMsg(h: ShaHasher, s: String): String = sha256Hex(s)
-}
-def (Hasher h, Send h) => runHash(h: h, s: String): String =
-    await(spawn(() -> hashMsg(h, s)))
-def main(): Void = {
-    let d = runHash(ShaHasher, "sidra");
-    if (strLen(d) != 64) panic("bad sha256 len") else printLn(d)
-}
-EOF
-assert_check_ok "r2_eco_sha256_send_check" "$TMP_DIR/r2_eco_sha256_send.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r2_eco_sha256_send$EXE_EXT" "$TMP_DIR/r2_eco_sha256_send.sdr"
-sha_out="$("$TMP_DIR/r2_eco_sha256_send$EXE_EXT")"
-assert_eq "r2_eco_sha256_send_run" "64" "${#sha_out}"
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r2_eco_sha256_send_check, r2_eco_sha256_send_run)
 
 # ============================================================================
 # 11. Astra R3 regression suite (P0-1, P0-2, P1-1, P1-2, P1-3)
@@ -647,19 +615,7 @@ run_sdri_parity_case "inst_chain_exported_fn" \
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p0_2_mut_rec_insts_j1, r3_p0_2_mut_rec_insts_j4)
 
 # R3 P1-1: ModeAdt pruning must preserve mode vars on declared fields covered by explicit positive auto-concept instances
-cat > "$TMP_DIR/r3_p1_1_wrapFn.sdr" << 'EOF'
-auto concept Pod a {}
-instance !Pod String
-instance Pod (() -> String)
-data Box { f: () -> String }
-def (Pod a) => need(x: a): Int = 1
-def make(s: String): Box = Box { f: () -> s }
-def main(): Void = { let _ = need(make("hi")); () }
-EOF
-assert_check_ok "r3_p1_1_wrapFn" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r3_p1_1_wrapFn$EXE_EXT" "$TMP_DIR/r3_p1_1_wrapFn.sdr"
-"$TMP_DIR/r3_p1_1_wrapFn$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_wrapFn_check, r3_p1_1_wrapFn_run)
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_1_nested_rec)
 
@@ -677,22 +633,7 @@ PASS=$((PASS + 1))
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_2_id_id_foreign)
 
 # R3 P1-3: Unannotated top-level block returning closure preserves value restriction while keeping closure `Cap`s
-cat > "$TMP_DIR/r3_p1_3_top_block_pure.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def stateFn = {
-    let v = 1;
-    () -> v
-}
-def main(): Void = {
-    let a = stateFn();
-    let b = await(spawn(stateFn));
-    if (a + b != 2) panic("bad") else ()
-}
-EOF
-assert_check_ok "r3_p1_3_top_block_pure" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r3_p1_3_top_block_pure$EXE_EXT" "$TMP_DIR/r3_p1_3_top_block_pure.sdr"
-"$TMP_DIR/r3_p1_3_top_block_pure$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_pure_check, r3_p1_3_top_block_pure_run)
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r3_p1_3_top_block_cell_local)
 
@@ -747,37 +688,7 @@ run_sdri_parity_case "top_block_closure" \
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_self_rec_local_cell_spawn_ok_j1, r4_self_rec_local_cell_spawn_ok_j4)
 
 # 12.2 All 12 Asetter / Usetter forward-declaration permutations (NoScoped escape via setter)
-for kind in A U; do
-    for ord in SMF SFM MSF MFS FSM FMS; do
-        f="$TMP_DIR/r4_${kind}setter_${ord}.sdr"
-        {
-            echo 'use sys.ffi.{withStack, readI64Le}'
-            for ch in $(printf '%s\n' "$ord" | sed 's/./& /g'); do
-                case "$ch" in
-                    S)
-                        if [ "$kind" = "A" ]; then
-                            echo 'def setter(f: () -> Int): Void = { let c = cell f; () }'
-                        else
-                            echo 'def setter(f) = { let c = cell f; () }'
-                        fi
-                        ;;
-                    M)
-                        echo 'def main(): Void = { let _ = withStack(8, p -> fwd(p)); () }'
-                        ;;
-                    F)
-                        if [ "$kind" = "A" ]; then
-                            echo 'def fwd(p: local Ptr): Void = setter(() -> readI64Le(p, 0))'
-                        else
-                            echo 'def fwd(p) = setter(() -> readI64Le(p, 0))'
-                        fi
-                        ;;
-                esac
-            done
-        } > "$f"
-        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "local" 1
-        assert_check_err_jobs "r4_${kind}setter_${ord}" "$f" "local" 4
-    done
-done
+# Migrated 24 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_{A,U}setter_{SMF,SFM,MSF,MFS,FSM,FMS} x J=1,4)
 
 # 12.3 Mutable-container capability sealing & invariance (Cell, Vec, ADT wrapper, type alias)
 # Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_slotwrite_j1, r4_slotwrite_j4, r4_slotwrite_j1_2)
@@ -788,20 +699,7 @@ done
 
 # Migrated 2 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_write_bad_j1, r4_send_slot_write_bad_j4)
 
-cat > "$TMP_DIR/r4_send_slot_spawn_ok.sdr" << 'EOF'
-use std.conc.{spawn, await}
-def slot: Cell (() ->[Send] Int) = cell (() -> 1)
-def main(): Void = {
-    slot <- (() -> 42);
-    let r = await(spawn(@slot));
-    if (r != 42) panic("bad") else ()
-}
-EOF
-assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr" 1
-assert_check_ok_jobs "r4_send_slot_spawn_ok" "$TMP_DIR/r4_send_slot_spawn_ok.sdr" 4
-"$SIDRA_BIN" --no-project --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r4_send_slot_spawn_ok$EXE_EXT" "$TMP_DIR/r4_send_slot_spawn_ok.sdr"
-"$TMP_DIR/r4_send_slot_spawn_ok$EXE_EXT"
-PASS=$((PASS + 1))
+# Migrated 3 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_spawn_ok_j1, r4_send_slot_spawn_ok_j4, r4_send_slot_spawn_ok_run)
 
 # Migrated 1 case(s) to tests/cases/migrated/auto_concept_step1/ (r4_send_slot_pod_bad_j1)
 

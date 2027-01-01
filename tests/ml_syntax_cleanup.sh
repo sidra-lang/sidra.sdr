@@ -292,19 +292,7 @@ PASS=$((PASS + 1))
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_infix_at_use)
 
-cat > "$TMP_DIR/neg_init_prio_msg.sdr" << 'EOF'
-extern init(9999999999) def boot(): Void = ()
-def main(): Void = ()
-EOF
-set +e
-PRIO_ERR="$("$SIDRA_BIN" check "$TMP_DIR/neg_init_prio_msg.sdr" 2>&1)"
-PRIO_RC=$?
-set -e
-if [ "$PRIO_RC" -eq 0 ] || ! printf '%s' "$PRIO_ERR" | grep -q "extern init priority" || printf '%s' "$PRIO_ERR" | grep -q "32-bit Int\|append 'i64'"; then
-    echo "FAIL [neg_init_prio_msg]: unexpected error message (rc=$PRIO_RC): $PRIO_ERR" >&2
-    exit 1
-fi
-PASS=$((PASS + 1))
+# Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_init_prio_msg)
 
 # Migrated 1 case(s) to tests/cases/migrated/ml_syntax_cleanup/ (neg_for_dup_decreases)
 
