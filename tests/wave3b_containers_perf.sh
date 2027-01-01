@@ -469,27 +469,30 @@ def main(): Void = {
     });
     if (isSorted) panic("vecIsSortedBy reentrant vecPop must return false");
 
-    // 10. Zero-length fused `bytesPushStr(buf, f"{a}{b}")` & `bytesReserve(buf, 0)` on
-    //     `arrayNewZeroed` `BdkZeroNull` `Bytes`: must perform zero destination reads
-    //     (matching unfused `bytesPushStr(buf, "")`).
+    // 10. Zero-length fused `bytesPushStr(buf, f"{a}{b}")`, `bytesPushStr(buf, a + b)`,
+    //     and `bytesReserve(buf, 0)` on `arrayNewZeroed` `BdkZeroNull` `Bytes`:
+    //     must perform zero destination reads (matching unfused `bytesPushStr(buf, "")`).
     let zeroBytesArr: MutArray Bytes = arrayNewZeroed(1);
     let zb = arrayGet(zeroBytesArr, 0);
-    let emptyA = "";
-    let emptyB = "";
+    let emptyA = bytesToString(bytesNew());
+    let emptyB = bytesToString(bytesNew());
     bytesReserve(zb, 0);
     bytesPushStr(zb, f"{emptyA}{emptyB}");
+    bytesPushStr(zb, emptyA + emptyB);
     let emptyRef = f"{emptyA}{emptyB}";
     bytesPushStr(zb, emptyRef);
     let bn = bytesNew();
     bytesPushStr(bn, f"{emptyA}{"ok"}");
+    let nonEmptyDyn = bytesToString(bn);
+    bytesPushStr(bn, emptyA + nonEmptyDyn);
     bytesPushLine(bn, f"{emptyA}{emptyB}");
-    if (bytesToString(bn) != "ok\n") panic("zero-len guarded non-empty mismatch");
+    if (bytesToString(bn) != "okok\n") panic("zero-len guarded non-empty mismatch");
 
     printLn(bytesToString(b1) + "|" + bytesToString(b2) + "|" + bytesToString(gLogBuf) + "|" + shadowRes + "|" + bytesToString(b5) + "|" + bytesToString(effAbort) + "|" + bytesToString(effOut) + "|" + bytesToString(bf1) + "," + bytesToString(bf2) + "," + bytesToString(bf3) + "|" + intToStr(oldB0) + ":" + bytesToString(bwHex) + ":" + (if (isSorted) "T" else "F") + "|" + intToStr(bytesLen(bn)))
 }
 EOF
 
-EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456|0:002a:F|3"
+EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456|0:002a:F|5"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/w3b_sem_o2$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
 assert_eq "w3b_sem_o2" "$EXPECTED_SEM" "$("$TMP_DIR/w3b_sem_o2$EXE_EXT")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev --no-cache -o "$TMP_DIR/w3b_sem_dev$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
