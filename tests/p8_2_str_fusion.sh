@@ -259,25 +259,26 @@ assert "@std.str.intToStr" not in bp_builder_ir and "@std.str.i32ToStr" not in b
 assert "@__sdr_fmt_i64_tail" in bp_builder_ir, f"hotBytesPushBuilder should format ints via @__sdr_fmt_i64_tail:\n{bp_builder_ir}"
 assert "bytesPushInt" not in bp_builder_ir, f"hotBytesPushBuilder must not call bytesPushInt:\n{bp_builder_ir}"
 assert "std.bytes.bytesPushStr" in bp_builder_ir, f"hotBytesPushBuilder should directly call bytesPushStr:\n{bp_builder_ir}"
-assert "std.bytes.ensureExtra" in bp_builder_ir, f"hotBytesPushBuilder should pre-reserve via ensureExtra:\n{bp_builder_ir}"
-ensure_idx = bp_builder_ir.index("std.bytes.ensureExtra")
+m_bp_res = re.search(r'std\.bytes\.(?:ensureExtra|growExtraSlow)', bp_builder_ir)
+assert m_bp_res is not None, f"hotBytesPushBuilder should pre-reserve via ensureExtra/growExtraSlow:\n{bp_builder_ir}"
+ensure_idx = m_bp_res.start()
 first_push_idx = bp_builder_ir.index("std.bytes.bytesPushStr")
-assert ensure_idx < first_push_idx, f"hotBytesPushBuilder must call ensureExtra before pushes:\n{bp_builder_ir}"
+assert ensure_idx < first_push_idx, f"hotBytesPushBuilder must call pre-reserve before pushes:\n{bp_builder_ir}"
 assert "@rc_alloc" not in bp_builder_ir, f"hotBytesPushBuilder must have ZERO heap String allocations:\n{bp_builder_ir}"
 
 res_ir = fn_body("hotBytesPushReserve")
-ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*ensureExtra"?\(', res_ir)]
+ensure_calls = [m.start() for m in re.finditer(r'call\b[^\n]*(?:ensureExtra|growExtraSlow)"?\(', res_ir)]
 push_calls = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', res_ir)]
-assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve expected 1 pre-reserve ensureExtra + 4 pushes:\n{res_ir}"
-assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"ensureExtra must execute strictly before the 3 fused segment pushes:\n{res_ir}"
+assert len(ensure_calls) == 1 and len(push_calls) == 4, f"hotBytesPushReserve expected 1 pre-reserve ensureExtra/growExtraSlow + 4 pushes:\n{res_ir}"
+assert push_calls[0] < ensure_calls[0] < push_calls[1] < push_calls[2] < push_calls[3], f"pre-reserve must execute strictly before the 3 fused segment pushes:\n{res_ir}"
 assert "bytesToString" not in res_ir or len(re.findall(r'@rc_alloc(?:_small|_large)?\(', res_ir)) <= 2, f"Unexpected temporary concat allocations in hotBytesPushReserve:\n{res_ir}"
 
 exact_int_ir = fn_body("hotBytesPushExactIntReserve")
 assert "@__sdr_fmt_i64_tail" in exact_int_ir and "bytesPushInt" not in exact_int_ir, f"hotBytesPushExactIntReserve should format int via @__sdr_fmt_i64_tail:\n{exact_int_ir}"
-m_ext = re.search(r'call\b[^\n]*ensureExtra"?\([^\n]+,\s*i64\s*(%\w+)\)', exact_int_ir)
-assert m_ext, f"hotBytesPushExactIntReserve must pass dynamic exact length reg (not 21) to ensureExtra:\n{exact_int_ir}"
+m_ext = re.search(r'call\b[^\n]*(?:ensureExtra|growExtraSlow)"?\([^\n]+,\s*i64\s*(%\w+)\)', exact_int_ir)
+assert m_ext, f"hotBytesPushExactIntReserve must pass dynamic exact length reg (not 21) to ensureExtra/growExtraSlow:\n{exact_int_ir}"
 exact_pushes = [m.start() for m in re.finditer(r'call\b[^\n]*bytesPushStr"?\(', exact_int_ir)]
-assert len(exact_pushes) == 3 and exact_pushes[0] < m_ext.start() < exact_pushes[1] < exact_pushes[2], f"ensureExtra must precede the 2 fused pushes in hotBytesPushExactIntReserve:\n{exact_int_ir}"
+assert len(exact_pushes) == 3 and exact_pushes[0] < m_ext.start() < exact_pushes[1] < exact_pushes[2], f"pre-reserve must precede the 2 fused pushes in hotBytesPushExactIntReserve:\n{exact_int_ir}"
 
 single_int_ir = fn_body("hotBytesPushSingleIntExact")
 assert "@__sdr_fmt_i64_tail" in single_int_ir and "bytesPushInt" not in single_int_ir, f"hotBytesPushSingleIntExact must use @__sdr_fmt_i64_tail without bytesPushInt:\n{single_int_ir}"

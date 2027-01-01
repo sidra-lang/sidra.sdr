@@ -21,6 +21,7 @@ use std.list.{listRev, listAppend}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapLen, mapForEach, mapClone}
 use std.vec.{vecToList, vecLen, vecAt}
 use std.str.{intToStr, strStartsWith, strEndsWith}
+use diag.{diagGetFile}
 use ast.{
   Span, Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
   Scheme, ScmMono, schemeBody, sortUniqueStrings, listContainsStr,
@@ -58,7 +59,8 @@ use core.rc.kernel.{
   BorrowCellWinStep, BcwsStopOk, BcwsFailWrite, BcwsAdvanceTrack, BcwsAdvanceSkip, rcBorrowCellWindowStep,
   CellWriteOpKind, CwoNone, CwoDirectCellSet, CwoDirectCall, CwoIndirectOrExtern, CwoJoinJump,
   rcCellBorrowInvalidatedByOp, rcCellBorrowArgSafe, rcLiveRefCountStep,
-  ScopedConcatPlan, ScpScopedCopy, ScpBorrowExisting, ScpTransferTempOwner, rcScopedConcatResultPlan
+  ScopedConcatPlan, ScpScopedCopy, ScpBorrowExisting, ScpTransferTempOwner, rcScopedConcatResultPlan,
+  rcBytesPushStrFusionAllowed
 }
 use core.escape.inline_cell.{InlineCellAdtSpec}
 use core.rc.classify.{
@@ -74,7 +76,8 @@ use core.rc.borrow.{
   RcBorrowTable, lookupCalleeParamModes, collectJoinJumpOrigins,
   collectPatBinderTypes, isPureScalarNoRcTermCtx, matchPureFieldProjRoot,
   matchBorrowedArrayGetExpr, classifyDirectBorrowArg,
-  scanNonRecJoinParamUsedOwnedCtx, checkNonRecJoinEntryJumpsCtx, walkPatNames
+  scanNonRecJoinParamUsedOwnedCtx, checkNonRecJoinEntryJumpsCtx, walkPatNames,
+  isIndirectOrExternCellWriteCallee
 }
 use core.rc.reuse.{ArmReusePlan, planArmReuse, isReuseEligibleMatchForParam}
 
@@ -2466,12 +2469,72 @@ def isRcBuiltinStrConcatFn(pc: PerceusCtx, fnName: String): Bool =
   && !mapContains(pc.pcCls.rccProg.coreExterns, "strConcat")
   && !mapContains(pc.pcCls.rccFnNameSet, "strConcat")
 
-def isRcFusibleBytesPushStrFn(pc: PerceusCtx, fnName: String): Bool =
-  (fnName == "std.bytes.bytesPushStr"
-    || fnName == "$gs$borrow$0$std.bytes.bytesPushStr"
-    || (strStartsWith(fnName, "$gs$owned$") && strEndsWith(fnName, "$0$std.bytes.bytesPushStr")))
-  && !mapContains(pc.pcCls.rccProg.coreExterns, fnName)
+def isRcBuiltinBytesStdlibFn(pc: PerceusCtx, fnName: String): Bool =
+  !mapContains(pc.pcCls.rccProg.coreExterns, fnName)
   && mapContains(pc.pcCls.rccFnNameSet, fnName)
+  && match mapGet(pc.pcCls.rccProg.coreFns, fnName) {
+    Some(fd) -> match diagGetFile(fd.fnSpan.fileId) {
+      Some(sf) -> sf.sfIsBuiltinStdlib && sf.sfPath == "<builtin>/std.bytes",
+      None -> false,
+    },
+    None -> false,
+  }
+
+def resolveRcBuiltinBytesReserveHelper(pc: PerceusCtx, prefix: String): Option String = {
+  let ensureName = prefix + "std.bytes.ensureExtra";
+  if (isRcBuiltinBytesStdlibFn(pc, ensureName)) Some(ensureName)
+  else {
+    let growName = prefix + "std.bytes.growExtraSlow";
+    if (isRcBuiltinBytesStdlibFn(pc, growName)) Some(growName)
+    else None
+  }
+}
+
+def countRcFusibleStrNonEmptyParts(pc: PerceusCtx, tm: TaggedTerm): Int = match tm.tnode {
+  TmLit(LitStr(s)) -> if (strLen(s) > 0) 1 else 0,
+  TmBin(OpAdd, lhs, rhs) if (isRcStringTerm(lhs)) ->
+    countRcFusibleStrNonEmptyParts(pc, lhs) + countRcFusibleStrNonEmptyParts(pc, rhs),
+  TmApplyDir(vd, Cons(lhs, Cons(rhs, Nil))) if (isRcBuiltinStrConcatFn(pc, vd.vname) && isRcStringTerm(lhs) && isRcStringTerm(rhs)) ->
+    countRcFusibleStrNonEmptyParts(pc, lhs) + countRcFusibleStrNonEmptyParts(pc, rhs),
+  TmApplyDir(vd, Cons(_, Nil)) if (isRcFusibleStrFmtFn(pc, vd.vname)) -> 1,
+  _ -> match matchRcInlinedBoolToStr(tm) { Some(_) -> 1, None -> 1 },
+}
+
+def isRcFusibleBytesPushStrCall(
+  pc: PerceusCtx,
+  fnName: String,
+  bArg: TaggedTerm,
+  strArg: TaggedTerm,
+  pModes: List BorrowMode
+): Bool = {
+  let bIsBytes = match schemeBody(bArg.tscm) {
+    TyCon(bn) -> bn == "std.bytes.Bytes" || bn == "Bytes",
+    _ -> false,
+  };
+  if (!bIsBytes || !isRcStringTerm(strArg) || !isRcFusibleStrRoot(pc, strArg)) false
+  else {
+    let variantPrefixOpt =
+      if (!isRcBuiltinBytesStdlibFn(pc, fnName)) None
+      else if (fnName == "std.bytes.bytesPushStr") Some("")
+      else if (fnName == "$gs$borrow$0$std.bytes.bytesPushStr") Some("$gs$borrow$0$")
+      else if (strStartsWith(fnName, "$gs$owned$") && strEndsWith(fnName, "$0$std.bytes.bytesPushStr"))
+        Some(strSlice(fnName, 0, strLen(fnName) - strLen("std.bytes.bytesPushStr")))
+      else None;
+    match variantPrefixOpt {
+      None -> false,
+      Some(prefix) -> {
+        let pushHasOwned = any(pModes, m -> m == BmOwned);
+        let reserveOpt = resolveRcBuiltinBytesReserveHelper(pc, prefix);
+        let (hasReserve, reserveHasOwned) = match reserveOpt {
+          Some(rf) -> (true, any(lookupCalleeParamModes(pc.pcCls, pc.pcBorrows, rf, 2), m -> m == BmOwned)),
+          None -> (false, false),
+        };
+        let nonEmptyCount = countRcFusibleStrNonEmptyParts(pc, strArg);
+        rcBytesPushStrFusionAllowed(true, pushHasOwned, hasReserve, reserveHasOwned, nonEmptyCount)
+      },
+    }
+  }
+}
 
 def isRcFusibleStrRoot(pc: PerceusCtx, tm: TaggedTerm): Bool = match tm.tnode {
   TmBin(OpAdd, lhs, _) if (isRcStringTerm(lhs)) -> true,
@@ -2616,18 +2679,14 @@ def isDirectLocalCellVar(pc: PerceusCtx, directCellVar: String): Bool =
 
 def calleeCellWriteOpKind(pc: PerceusCtx, callee: String): CellWriteOpKind =
   if (callee == "cellSet" || callee == "$gs$cellSet") CwoDirectCellSet
-  else if (mapContains(pc.pcCls.rccProg.coreExterns, callee)
-    || strStartsWith(callee, "__conc")
-    || strStartsWith(callee, "__eff")) CwoIndirectOrExtern
+  else if (isIndirectOrExternCellWriteCallee(pc.pcCls.rccProg.coreExterns, callee)) CwoIndirectOrExtern
   else CwoDirectCall
 
 def calleeCanWriteRcCell(pc: PerceusCtx, callee: String): Bool =
   callee == "cellSet"
   || callee == "$gs$cellSet"
   || mapContains(pc.pcBorrows.rbtFnWritesRcCell, callee)
-  || mapContains(pc.pcCls.rccProg.coreExterns, callee)
-  || strStartsWith(callee, "__conc")
-  || strStartsWith(callee, "__eff")
+  || isIndirectOrExternCellWriteCallee(pc.pcCls.rccProg.coreExterns, callee)
 
 def termCanWriteRcCellForTarget(
   pc: PerceusCtx,
@@ -3577,7 +3636,7 @@ def perceusTerm(
             }
           } else if (isRcBuiltinStrConcatFn(pc, vd.vname) && match args { Cons(a0, Cons(a1, Nil)) -> isRcStringTerm(a0) && isRcStringTerm(a1), _ -> false }) {
             perceusFusedStrConcatTerm(pc, sp, tm, env, joins, liveAfter, pinnedOuter)
-          } else if (isRcFusibleBytesPushStrFn(pc, vd.vname) && listNthBorrowModeP(pModes, 1) == BmBorrowed && match args { Cons(_, Cons(strArg, Nil)) -> isRcFusibleStrRoot(pc, strArg), _ -> false }) {
+          } else if (match args { Cons(bArg, Cons(strArg, Nil)) -> isRcFusibleBytesPushStrCall(pc, vd.vname, bArg, strArg, pModes), _ -> false }) {
             match args {
               Cons(bArg, Cons(strArg, Nil)) -> {
                 let bMode = listNthBorrowModeP(pModes, 0);

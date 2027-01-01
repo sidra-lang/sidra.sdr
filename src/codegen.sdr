@@ -50,7 +50,7 @@ use core.{
   isStackAlloc, fnHasStackAlloc, isRecursiveAdt, isColdPanicLeafBody
 }
 use core.rc.classify.{RcTypeKind, RtkNone}
-use core.rc.kernel.{RcBiasedMt, BorrowMode, BytesFfiMetaAccess, BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell, rcExternIsForeignBoxLink, rcBytesFfiMetaPlan, rcBytesMetaBorrowMask, rcBytesMetaGenMask, rcLocalBindingStorageClass, rcStackAllocHeaderPolicy}
+use core.rc.kernel.{RcBiasedMt, BorrowMode, BytesFfiMetaAccess, BfMetaNone, BfMetaExtractCell, BfMetaInlineSlot, BfMetaBoxedCell, rcExternIsForeignBoxLink, rcBytesFfiMetaPlan, rcBytesMetaBorrowMask, rcBytesMetaGenMask, rcLocalBindingStorageClass, rcStackAllocHeaderPolicy, rcBytesPushStrFusionAllowed}
 use codegen.purity_kernel.{
   llvmMemEffectIsPure, llvmMemEffectWillReturn, llvmMemEffectReadsMem,
   llvmMemEffectJoin, llvmMemEffectMarkMayLoop,
@@ -500,10 +500,12 @@ def emitBytesPushStrFusedParts(
   inTail: Bool
 ): Option String = {
   let nonEmptyCount = countNonEmptyPushParts(parts);
-  let canFuse = !mapContains(mctx.mcOpts.coRcOwnedParamFns, pushStrFn) && match ensureExtraFnOpt {
-    Some(_) -> true,
-    None -> nonEmptyCount <= 1,
+  let pushHasOwned = calleeHasOwnedRcParam(mctx, pushStrFn);
+  let (hasReserveHelper, reserveHasOwned) = match ensureExtraFnOpt {
+    Some(ef) -> (true, calleeHasOwnedRcParam(mctx, ef)),
+    None -> (false, false),
   };
+  let canFuse = rcBytesPushStrFusionAllowed(true, pushHasOwned, hasReserveHelper, reserveHasOwned, nonEmptyCount);
   if (!canFuse) None
   else {
     let bLlvmTy = getValLlvmType(mctx.mcLayout, schemeBody(bArg.tscm));
@@ -544,31 +546,50 @@ def emitBytesPushStrFusedParts(
     });
     let staged = listRev(@stagedRev);
     let total = len(staged);
+    let emitPushes = (allowTailLast: Bool) ->
+      eachListIndexed(staged, (idx: Int, sp: StagedPushPart) -> {
+        let isLast = (idx + 1 == total);
+        let allowTail = allowTailLast && isLast && inTail && pushStrFn == "std.bytes.bytesPushStr";
+        match sp {
+          PushStrLit(sPtr, _) ->
+            emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
+          PushStrDyn(sPtr) ->
+            emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
+          PushBoolStr(_, sPtr) ->
+            emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
+          PushStackFmt(sPtr, _) -> {
+            emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, false);
+            emitLifetimeEnd(fctx, 32, sPtr)
+          },
+        }
+      });
+    let allDyn = all(staged, sp -> match sp { PushStrDyn(_) -> true, _ -> false });
     if (total >= 2) {
       match ensureExtraFnOpt {
         Some(ensureExtraFn) -> {
           let totalAddedLen = emitSafeBytesAddedTotal(mctx, fctx, staged);
-          emitDirectVoidCall2(mctx, fctx, ensureExtraFn, bLlvmTy, bVal, "i64", totalAddedLen, false)
+          if (allDyn) {
+            // Skip pre-reserve and pushes when all dynamic parts sum to 0 (matching unfused
+            // `bytesPushStr(b, "")`), while keeping `-1` overflow routed to `ensureExtraFn`.
+            let writeBlk = appendBlock(fctx, "bytes_push_fused.write");
+            let doneBlk = appendBlock(fctx, "bytes_push_fused.done");
+            let nonZero = emitAssign3(fctx, "icmp ne i64 ", totalAddedLen, ", 0");
+            emitCondBr(fctx, nonZero, writeBlk, doneBlk);
+            setInsertBlock(fctx, writeBlk);
+            emitDirectVoidCall2(mctx, fctx, ensureExtraFn, bLlvmTy, bVal, "i64", totalAddedLen, false);
+            emitPushes(false);
+            emitBr(fctx, doneBlk);
+            setInsertBlock(fctx, doneBlk)
+          } else {
+            emitDirectVoidCall2(mctx, fctx, ensureExtraFn, bLlvmTy, bVal, "i64", totalAddedLen, false);
+            emitPushes(true)
+          }
         },
-        None -> (),
+        None -> emitPushes(true),
       }
+    } else {
+      emitPushes(true)
     };
-    eachListIndexed(staged, (idx: Int, sp: StagedPushPart) -> {
-      let isLast = (idx + 1 == total);
-      let allowTail = isLast && inTail && pushStrFn == "std.bytes.bytesPushStr";
-      match sp {
-        PushStrLit(sPtr, _) ->
-          emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
-        PushStrDyn(sPtr) ->
-          emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
-        PushBoolStr(_, sPtr) ->
-          emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, allowTail),
-        PushStackFmt(sPtr, _) -> {
-          emitDirectVoidCall2(mctx, fctx, pushStrFn, bLlvmTy, bVal, "ptr", sPtr, false);
-          emitLifetimeEnd(fctx, 32, sPtr)
-        },
-      }
-    });
     factOnContainerMutationOpt(@fctx.fcRefState);
     Some("0")
   }
@@ -695,9 +716,7 @@ def tryEmitBuiltinDirectOverride(
   if (match schemeBody(bArg.tscm) { TyCon(bn) -> bn == "std.bytes.Bytes" || bn == "Bytes", _ -> false }
     && isStringTerm(sArg)) ->
     match matchBuiltinBytesPushStrVariant(mctx, calleeName) {
-      Some((pushStrFn, ensureExtraFnOpt))
-      if (!calleeHasOwnedRcParam(mctx, pushStrFn)
-        && (match ensureExtraFnOpt { Some(ef) -> !calleeHasOwnedRcParam(mctx, ef), None -> true })) ->
+      Some((pushStrFn, ensureExtraFnOpt)) ->
         match flattenSingleStrTermPartsCounting(mctx, sArg) {
           None -> None,
           Some(parts) -> emitBytesPushStrFusedParts(mctx, fctx, pushStrFn, ensureExtraFnOpt, bArg, parts, locals, inTail),
@@ -3159,9 +3178,7 @@ def genExprCore(
                 && match schemeBody(bArg.tscm) { TyCon(bn) -> bn == "std.bytes.Bytes" || bn == "Bytes", _ -> false }
                 && isStringTerm(val)) ->
                 match matchBuiltinBytesPushStrVariant(mctx, pvd.vname) {
-                  Some((pushStrFn, ensureExtraFnOpt))
-                  if (!calleeHasOwnedRcParam(mctx, pushStrFn)
-                    && (match ensureExtraFnOpt { Some(ef) -> !calleeHasOwnedRcParam(mctx, ef), None -> true })) ->
+                  Some((pushStrFn, ensureExtraFnOpt)) ->
                     match flattenSingleStrTermPartsCounting(mctx, val) {
                       Some(parts) -> emitBytesPushStrFusedParts(mctx, fctx, pushStrFn, ensureExtraFnOpt, bArg, parts, locals, effInTail),
                       None -> None,
@@ -4529,7 +4546,14 @@ def genExprCore(
                               let rawStack =
                                 if (needsImmortalHdr) emitEntryAllocaWithStRcHeader(fctx, adtStorageTy, false)
                                 else emitEntryAllocaAlign8(fctx, adtStorageTy);
-                              let p = emitLaunderInvariantGroup(fctx, rawStack);
+                              // All-inline-cell ADTs (`Vec`, `Bytes`, `Map`) emit zero `!invariant.group`
+                              // metadata on any field (`FskMutableCell`); skipping `launder.invariant.group`
+                              // lets LLVM SROA/mem2reg promote local stack-confined containers to SSA registers.
+                              let hasImmutableField = any(spec.icaFieldElems, opt -> match opt {
+                                None -> true,
+                                Some(_) -> false,
+                              });
+                              let p = if (hasImmutableField) emitLaunderInvariantGroup(fctx, rawStack) else rawStack;
                               fctx.fcPendingStackAdt <- Some((p, resTy));
                               p
                             } else emitRcAllocAdt(mctx, fctx, resTy, adtName, typeArgs, adtByteSz),
