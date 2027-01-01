@@ -20331,7 +20331,7 @@ def test_verify_native_wave_n0_kernels(sidra: str, z3_bin: str, repo_root: Path)
     macho_bv_src = slice_between("src/backend/macho.sdr", "/// Verified Mach-O `LC_BUILD_VERSION` platform", "// 3. Little-Endian", prefix=plat_decl)
     cli_apple_src = slice_between("src/sidra.sdr", "/// Verified target compatibility predicate", "def cliTargetToCode", prefix=plat_decl)
     x64_simd_src = slice_between("src/backend/x86_64_enc.sdr", "/// Hardware x86_64 128-bit binary SIMD", "/// Emit unaligned 128-bit load")
-    rewind_src = slice_between("src/backend/lir/emit.sdr", "/// Verified scoped local-stack cursor rewind", "pub def allocStackSlotAligned")
+    rewind_src = slice_between("src/backend/lir/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
 
     groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
         ("macho_bv", macho_bv_src, [
@@ -20353,9 +20353,15 @@ def test_verify_native_wave_n0_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("cmp_unsigned_noflip", "selectX64SimdCmpPlan", "let op2 = if (elemBytes == 1) 100 else if (elemBytes == 2) 101 else 102; // PCMPGTB/W/D\n    let flip = if (isUnsigned) elemBytes else 0;", "let op2 = if (elemBytes == 1) 100 else if (elemBytes == 2) 101 else 102; // PCMPGTB/W/D\n    let flip = 0;"),
             ("shift_ashr64_hw", "selectX64SimdShiftPlan", "else if (elemBytes == 4) XspSse2(226) // PSRAD\n    else XspScalar", "else if (elemBytes == 4) XspSse2(226) // PSRAD\n    else XspSse2(227)"),
             ("sign_flip_u8", "x64SimdUnsignedSignFlipWord", "= if (elemBytes == 1) -9187201950435737472", "= if (elemBytes == 1) -9223231297218904064"),
+            ("bitmask_i16_hw", "selectX64SimdBitmaskPlan", "else if (elemBytes == 8) XbmpHw(102, 80, 2)\n  else XbmpScalar", "else if (elemBytes == 8) XbmpHw(102, 80, 2)\n  else XbmpHw(102, 215, 8)"),
+            ("bitmask_chunk_shift0", "x64SimdBitmaskChunkShift", "= chunkIdx * lanesPerChunk", "= 0"),
+            ("swizzle_bias_0x60", "x64Swizzle16BiasWord", "= 8102099357864587376", "= 6944656592455360608"),
+            ("swizzle_bias_0x71", "x64Swizzle16BiasWord", "= 8102099357864587376", "= 8174439530702664049"),
         ]),
         ("stack_rewind", rewind_src, [
             ("rewind_ignore_pin", "rewindLocalStackCursor", "= (if (pinnedWater > savedCursor) pinnedWater else savedCursor, maxLocalBytes)", "= (savedCursor, maxLocalBytes)"),
+            ("entry_alloc_from_cur", "planEntryLifetimeStackSlot", "let st = planLocalStackSlot(maxLocalBytes, reqBytes, alignBytes);", "let st = planLocalStackSlot(curLocalBytes, reqBytes, alignBytes);"),
+            ("entry_alloc_no_pin", "planEntryLifetimeStackSlot", "essaNextPinned: st.ssaNextLocalBytes,", "essaNextPinned: pinnedWater,"),
         ]),
     ]
 

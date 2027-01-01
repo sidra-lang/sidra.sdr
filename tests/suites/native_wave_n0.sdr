@@ -188,6 +188,26 @@ def test_macho_lc_build_version_targets(): Void = {
   checkObj("ios", "ios.o", 2, 1048576);
   checkObj("ios-sim", "ios_sim.o", 7, 1048576);
 
+  // Explicit `--target ios-sim -c` must ignore `SIDRA_NATIVE_TARGET=linux-x86_64` and still emit ARM64 Mach-O
+  let outIosOverride = pathJoin(dir, "ios_sim_env.o");
+  let (rcEnv, _, errEnv) = runCmd(
+    sidra,
+    ["build", "--no-project", "--no-cache", "--backend=native", "--target", "ios-sim", "-c", "-o", outIosOverride, src],
+    OverrideEnv([("SIDRA_NATIVE_TARGET", "linux-x86_64")]),
+    None
+  );
+  if (rcEnv != 0) panic(f"ios-sim with SIDRA_NATIVE_TARGET env failed (rc={rcEnv}): {errEnv}");
+  match readFileBytes(outIosOverride) {
+    Err(e) -> panic("readFileBytes ios_sim_env failed: " + e),
+    Ok(b) -> match parseMachOBuildVersion(b) {
+      None -> panic("ios-sim with SIDRA_NATIVE_TARGET env did not emit Mach-O with LC_BUILD_VERSION"),
+      Some((cpu, plat, minos, _)) ->
+        if (cpu != 16777228 || plat != 7 || minos != 1048576) {
+          panic(f"ios-sim env override mismatch: cpu={cpu} plat={plat} minos={minos}")
+        },
+    },
+  };
+
   // On macOS arm64, also verify native host Mach-O (PLATFORM_MACOS = 1, 14.0 = 917504)
   if (hostOs() == "macos" && hostArch() == "arm64") {
     checkObj("native", "macos.o", 1, 917504)
@@ -310,27 +330,47 @@ def test_x86_64_simd_elf_encoding(): Void = {
       let textSz = readU64Le(b, textSh + 32);
       if (textSz < 64) panic(f".text unexpectedly small: {textSz}");
 
-      // Verify exact SSE2 / SSSE3 / SSE4.1 opcode sequences emitted in .text:
-      // - MOVDQU load (`0F 6F`) & store (`0F 7F`)
-      // - PMULLD (`0F 38 40`), PABSD (`0F 38 1E`), PMINSB (`0F 38 38`), PMAXUD (`0F 38 3F`)
-      // - PSHUFB (`0F 38 00`), ROUNDPS (`0F 3A 08`), ROUNDPD (`0F 3A 09`)
-      // - PCMPEQQ (`0F 38 29`), PTEST (`0F 38 17`), PMOVMSKB (`0F D7`)
+      // Verify COMPLETE SSE2 / SSSE3 / SSE4.1 machine-code encodings (prefix + REX + 0F-map + opcode + ModRM [+ imm8])
+      // on SysV AMD64 (`fpScratch0 = xmm14`, `fpScratch1 = xmm15`, `xmm0` temp):
       let requireSeq = (name: String, seq: List Int) ->
         if (!bytesContainsSubseq(b, textOff, textSz, seq)) {
-          panic(f"x86_64 .text missing expected SIMD opcode sequence for {name}")
+          panic(f"x86_64 .text missing expected full instruction encoding for {name}")
         };
-      requireSeq("MOVDQU load", [15, 111]);
-      requireSeq("MOVDQU store", [15, 127]);
-      requireSeq("PMULLD (SSE4.1)", [15, 56, 64]);
-      requireSeq("PABSD (SSSE3)", [15, 56, 30]);
-      requireSeq("PMINSB (SSE4.1)", [15, 56, 56]);
-      requireSeq("PMAXUD (SSE4.1)", [15, 56, 63]);
-      requireSeq("PSHUFB (SSSE3)", [15, 56, 0]);
-      requireSeq("ROUNDPS (SSE4.1)", [15, 58, 8]);
-      requireSeq("ROUNDPD (SSE4.1)", [15, 58, 9]);
-      requireSeq("PCMPEQQ (SSE4.1)", [15, 56, 41]);
-      requireSeq("PTEST (SSE4.1)", [15, 56, 23]);
-      requireSeq("PMOVMSKB (SSE2)", [15, 215])
+      // pmulld %xmm15, %xmm14  -> 66 45 0F 38 40 F7
+      requireSeq("PMULLD xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 64, 247]);
+      // pabsd %xmm14, %xmm14   -> 66 45 0F 38 1E F6
+      requireSeq("PABSD xmm14, xmm14 (SSSE3)", [102, 69, 15, 56, 30, 246]);
+      // pminsb %xmm15, %xmm14  -> 66 45 0F 38 38 F7
+      requireSeq("PMINSB xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 56, 247]);
+      // pmaxud %xmm15, %xmm14  -> 66 45 0F 38 3F F7
+      requireSeq("PMAXUD xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 63, 247]);
+      // paddusb %xmm0, %xmm15  -> 66 44 0F DC F8 (swizzleZero 0x70 saturation bias)
+      requireSeq("PADDUSB xmm15, xmm0 (SSE2)", [102, 68, 15, 220, 248]);
+      // pshufb %xmm15, %xmm14  -> 66 45 0F 38 00 F7
+      requireSeq("PSHUFB xmm14, xmm15 (SSSE3)", [102, 69, 15, 56, 0, 247]);
+      // roundps $8, %xmm14, %xmm14 -> 66 45 0F 3A 08 F6 08
+      requireSeq("ROUNDPS xmm14, xmm14, 8 (SSE4.1)", [102, 69, 15, 58, 8, 246, 8]);
+      // roundpd $9, %xmm14, %xmm14 -> 66 45 0F 3A 09 F6 09
+      requireSeq("ROUNDPD xmm14, xmm14, 9 (SSE4.1)", [102, 69, 15, 58, 9, 246, 9]);
+      // pcmpeqq %xmm15, %xmm14 -> 66 45 0F 38 29 F7
+      requireSeq("PCMPEQQ xmm14, xmm15 (SSE4.1)", [102, 69, 15, 56, 41, 247]);
+      // ptest %xmm14, %xmm14   -> 66 45 0F 38 17 F6
+      requireSeq("PTEST xmm14, xmm14 (SSE4.1)", [102, 69, 15, 56, 23, 246]);
+      // psrldq $8, %xmm15      -> 66 41 0F 73 DF 08
+      requireSeq("PSRLDQ xmm15, 8 (SSE2)", [102, 65, 15, 115, 223, 8]);
+      // paddd %xmm15, %xmm14   -> 66 45 0F FE F7
+      requireSeq("PADDD xmm14, xmm15 (SSE2)", [102, 69, 15, 254, 247]);
+      // movdqu load/store with REX.R (xmm14/xmm15): F3 45 0F 6F / F3 45 0F 7F (or F3 44 when base < r8)
+      if (!(bytesContainsSubseq(b, textOff, textSz, [243, 69, 15, 111]) || bytesContainsSubseq(b, textOff, textSz, [243, 68, 15, 111]))) {
+        panic("x86_64 .text missing full MOVDQU load prefix+REX+opcode")
+      };
+      if (!(bytesContainsSubseq(b, textOff, textSz, [243, 69, 15, 127]) || bytesContainsSubseq(b, textOff, textSz, [243, 68, 15, 127]))) {
+        panic("x86_64 .text missing full MOVDQU store prefix+REX+opcode")
+      };
+      // pmovmskb %xmm14, r32 -> 66 41 0F D7 (r0..r7) or 66 45 0F D7 (r8..r15)
+      if (!(bytesContainsSubseq(b, textOff, textSz, [102, 65, 15, 215]) || bytesContainsSubseq(b, textOff, textSz, [102, 69, 15, 215]))) {
+        panic("x86_64 .text missing full PMOVMSKB prefix+REX+opcode")
+      }
     },
   };
 
