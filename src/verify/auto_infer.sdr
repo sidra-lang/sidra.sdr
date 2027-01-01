@@ -2,10 +2,11 @@
 //
 // Two strictly sound, zero-regression analyses:
 //   1. Monotonic loop `invariant` / `decreases` inference:
-//      Detects single/multi-bound monotonic `Cell` induction variables in `while`
-//      loops, synthesizes candidate bounds + termination measures, and checks
-//      every candidate with the SMT solver before accepting it. Any candidate
-//      that cannot be proved is silently discarded so existing proofs never regress.
+//      Detects single/multi-bound monotonic `Cell` and state-`for` parameter
+//      induction variables in `while` and `for (...)` loops, synthesizes
+//      candidate bounds + termination measures, and checks every candidate
+//      with the SMT solver before accepting it. Any candidate that cannot be
+//      proved is silently discarded so existing proofs never regress.
 //   2. Internal private (`non-pub`) function interval/relational summary inference:
 //      For non-recursive, pure, `assume`-free, non-`pub` functions without manual
 //      `ensures`, runs lightweight interval + relational analysis in topological
@@ -25,7 +26,7 @@ use ast.{
   Span, Type, TyCon, schemeBody,
   LitInt, LitInt32,
   BinOp, OpAdd, OpSub, OpMul, OpRem, OpBitAnd,
-  OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd,
+  OpLt, OpLe, OpGt, OpGe, OpEq, OpNe, OpAnd, OpOr,
   UnNeg, UnNot,
   VarDecl, Pattern, patBoundNames, assocLookup, listContainsStr,
   Plate, eachChild, anyChild
@@ -38,17 +39,17 @@ use core.{
   FunDef, CoreProgram
 }
 use diag.diagGetFile
-use smt.{CellVal, CellKnown, SymModeled, SymUnmodeled, SmtSymKind, SmtDeclConst, SmtBv}
+use smt.{CellVal, CellKnown, SymModeled, SymUnmodeled, SmtSymKind, SmtDecl, SmtDeclConst, SmtBv}
 use verify.solver.{
   FnSpec, ObResult, ObProved,
-  AutoCmpKind, AcGe, AcLe, AutoLoopInv, AutoLoopDec,
+  AutoCmpKind, AcGe, AcLe, AutoLoopTarget, AltCell, AltParam, AutoLoopInv, AutoLoopDec,
   AutoSummaryCond, AscConstGe, AscConstLe, AscParamGe, AscParamLe, AscOneOfParams,
   AutoFnSummary,
-  SymState, JoinVerifyEntry, JoinVerifyKind, JvkForward, JvkLoopRec,
+  SymState, JoinIncoming, JoinVerifyEntry, JoinVerifyKind, JvkForward, JvkLoopRec,
   VerifyCtx,
   assocSet, addUnique, assocKeysUnique,
   bvLitForBits, typeBitWidth, typeToSmtSort,
-  stWithDeclsAndPath, stWithPath, stWithVars,
+  stWithDeclsAndPath, stWithPath, stWithVars, stWithHeapFrom,
   havocLocs, flushPendingObligations, dischargeObligation,
   freshSym
 }
@@ -114,9 +115,21 @@ def makeAutoProbeCtx(ctx: VerifyCtx, checkImplicit: Bool): VerifyCtx = VerifyCtx
   vcSolverErr: cell None,
 }
 
+def evalAutoLoopTargetSmt(st: SymState, target: AutoLoopTarget): Option String =
+  match target {
+    AltCell(loc) -> match assocLookup(st.stCells, loc) {
+      Some(CellKnown(curSym)) -> Some(curSym),
+      _ -> None,
+    },
+    AltParam(name) -> match assocLookup(st.stVars, name) {
+      Some(SymModeled(curSym)) -> Some(curSym),
+      _ -> None,
+    },
+  }
+
 pub def evalAutoLoopInvSmt(st: SymState, inv: AutoLoopInv): Option String =
-  match assocLookup(st.stCells, inv.aliLoc) {
-    Some(CellKnown(curSym)) -> {
+  match evalAutoLoopTargetSmt(st, inv.aliTarget) {
+    Some(curSym) -> {
       let cmpOp = match inv.aliCmp { AcGe -> "bvsge", AcLe -> "bvsle" };
       let core = "(" + cmpOp + " " + curSym + " " + inv.aliBoundSmt + ")";
       match inv.aliOrEqSmt {
@@ -124,15 +137,15 @@ pub def evalAutoLoopInvSmt(st: SymState, inv: AutoLoopInv): Option String =
         None -> Some(core),
       }
     },
-    _ -> None,
+    None -> None,
   }
 
 pub def evalAutoLoopDecSmt(st: SymState, dec: AutoLoopDec): Option String =
-  match assocLookup(st.stCells, dec.aldLoc) {
-    Some(CellKnown(curSym)) ->
+  match evalAutoLoopTargetSmt(st, dec.aldTarget) {
+    Some(curSym) ->
       if (dec.aldIncreasing) Some("(bvsub " + dec.aldBoundSmt + " " + curSym + ")")
       else Some("(bvsub " + curSym + " " + dec.aldBoundSmt + ")"),
-    _ -> None,
+    None -> None,
   }
 
 pub def checkAutoLoopInvs(
@@ -151,7 +164,12 @@ pub def checkAutoLoopInvs(
         dischargeObligation(ctx, cur, kind, sp, msg, expr, None);
         stWithPath(cur, expr)
       },
-      None -> cur,
+      None -> {
+        if (ctx.vcInAutoProbe) {
+          dischargeObligation(ctx, cur, kind, sp, msg, "false", Some("auto loop invariant target unmodeled"))
+        };
+        cur
+      },
     }
   )
 
@@ -203,25 +221,26 @@ def matchPosConstInt(t: TaggedTerm): Option Int = match t.tnode {
 def isPureInvBoundTerm(
   ctx: VerifyCtx,
   st: SymState,
+  loopParamNames: List String,
   modCells: List String,
   modArrs: List String,
   t: TaggedTerm
 ): Bool = match t.tnode {
   TmLit(LitInt(_)) -> true,
   TmLit(LitInt32(_)) -> true,
-  TmVar(_) -> true,
-  TmUn(UnNeg, e) -> isPureInvBoundTerm(ctx, st, modCells, modArrs, e),
+  TmVar(vn) -> !listContainsStr(loopParamNames, vn),
+  TmUn(UnNeg, e) -> isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, e),
   TmBin(OpAdd, l, r) ->
-    isPureInvBoundTerm(ctx, st, modCells, modArrs, l)
-    && isPureInvBoundTerm(ctx, st, modCells, modArrs, r),
+    isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, l)
+    && isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, r),
   TmBin(OpSub, l, r) ->
-    isPureInvBoundTerm(ctx, st, modCells, modArrs, l)
-    && isPureInvBoundTerm(ctx, st, modCells, modArrs, r),
+    isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, l)
+    && isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, r),
   TmApplyDir(vd, Cons(arg0, Nil)) -> {
     let nm = vd.vname;
     if (isUnshadowedBuiltin(ctx, nm, BiCellGet)) {
       match arg0.tnode {
-        TmVar(cn) -> match assocLookup(st.stVars, cn) {
+        TmVar(cn) if (!listContainsStr(loopParamNames, cn)) -> match assocLookup(st.stVars, cn) {
           Some(SymModeled(loc)) ->
             match assocLookup(st.stCells, loc) {
               Some(CellKnown(_)) -> !listContainsStr(modCells, loc),
@@ -234,10 +253,10 @@ def isPureInvBoundTerm(
     } else if (isUnshadowedBuiltin(ctx, nm, BiArrayLen)
       || isUnshadowedBuiltin(ctx, nm, BiImmArrayLen)
       || isUnshadowedBuiltin(ctx, nm, BiStrLen)) {
-      match arg0.tnode { TmVar(_) -> true, _ -> false }
+      match arg0.tnode { TmVar(an) -> !listContainsStr(loopParamNames, an), _ -> false }
     } else match canonStdlibVecMapOp(ctx.vcSpecs, ctx.vcFnModOwner, ctx.vcOrigFnNames, nm) {
       Some("std.vec.vecLen") -> match arg0.tnode {
-        TmVar(vn) -> match assocLookup(st.stVars, vn) {
+        TmVar(vn) if (!listContainsStr(loopParamNames, vn)) -> match assocLookup(st.stVars, vn) {
           Some(SymModeled(loc)) -> !listContainsStr(modArrs, loc),
           _ -> false,
         },
@@ -249,44 +268,181 @@ def isPureInvBoundTerm(
   _ -> false,
 }
 
-def flipCmpOp(op: BinOp): BinOp = match op {
-  OpLt -> OpGt,
-  OpLe -> OpGe,
-  OpGt -> OpLt,
-  OpGe -> OpLe,
-  other -> other,
+pub data AutoCmpInput {
+  AciLt,
+  AciLe,
+  AciGt,
+  AciGe,
+  AciEq,
+  AciNe,
+  AciOther,
+} : Eq
+
+pub data MonotonicBoundPlan {
+  MbpReject,
+  MbpAccept {
+    mbpIncreasing: Bool,
+    mbpExtra: Int,
+  },
+} : Eq
+
+def binOpToAutoCmpInput(op: BinOp): AutoCmpInput = match op {
+  OpLt -> AciLt,
+  OpLe -> AciLe,
+  OpGt -> AciGt,
+  OpGe -> AciGe,
+  OpEq -> AciEq,
+  OpNe -> AciNe,
+  _ -> AciOther,
 }
 
-def isCmpBoundOp(op: BinOp): Bool = match op {
-  OpLt -> true,
-  OpLe -> true,
-  OpGt -> true,
-  OpGe -> true,
-  _ -> false,
+/// Single source of truth for normalizing a guard comparison (`rawOp`,
+/// `guardPositive`, `varOnLeft`) and planning the monotonic bound overshoot
+/// offset for step `(stepDir, stepK)` on a 32- or 64-bit signed integer.
+///
+/// - Negating `guardPositive` applies De Morgan comparison negation (`<`<->`>=`,
+///   `<=`<->`>`, `==`<->`!=`); swapping `varOnLeft` flips `<`<->`>`, `<=`<->`>=`
+///   and commutes with negation.
+/// - Equality guard (`v == B` after normalization) always rejects; inequality
+///   guard (`v != B`, e.g. from `if (i == n) exit else continue(i + 1)`) is
+///   accepted only for unit stride (`stepK == 1`) with `mbpExtra == 0`.
+/// - Strict bounds (`<` / `>`) overshoot by `stepK - 1`; non-strict (`<=` / `>=`)
+///   overshoot by `stepK`.
+pub verified def planMonotonicLoopGuard(
+  rawOp: AutoCmpInput,
+  guardPositive: Bool,
+  varOnLeft: Bool,
+  stepDir: Int,
+  stepK: Int,
+  bits: Int
+): MonotonicBoundPlan
+  ensures r -> (
+    (stepDir != 1 && stepDir != -1)
+    || stepK <= 0
+    || stepK >= 1000000000
+    || (bits != 32 && bits != 64)
+    || rawOp == AciOther
+  ) ==> r == MbpReject
+  ensures r -> (
+    (rawOp == AciEq && guardPositive)
+    || (rawOp == AciNe && !guardPositive)
+  ) ==> r == MbpReject
+  ensures r -> (
+    ((rawOp == AciNe && guardPositive) || (rawOp == AciEq && !guardPositive))
+    && stepK != 1
+  ) ==> r == MbpReject
+  ensures r -> (match r {
+    MbpReject -> true,
+    MbpAccept { mbpIncreasing, mbpExtra } ->
+      mbpExtra >= 0
+      && mbpExtra <= stepK
+      && (mbpIncreasing == (stepDir == 1))
+      && (bits == 32 || bits == 64)
+      && (
+        if ((rawOp == AciNe && guardPositive) || (rawOp == AciEq && !guardPositive))
+          (stepK == 1 && mbpExtra == 0)
+        else if (
+          (guardPositive && (rawOp == AciLt || rawOp == AciGt))
+          || (!guardPositive && (rawOp == AciLe || rawOp == AciGe))
+        )
+          mbpExtra == stepK - 1
+        else
+          mbpExtra == stepK
+      ),
+  })
+= if ((stepDir != 1 && stepDir != -1) || stepK <= 0 || stepK >= 1000000000 || (bits != 32 && bits != 64))
+  MbpReject
+else {
+  let polOp = if (guardPositive) rawOp else match rawOp {
+    AciLt -> AciGe,
+    AciLe -> AciGt,
+    AciGt -> AciLe,
+    AciGe -> AciLt,
+    AciEq -> AciNe,
+    AciNe -> AciEq,
+    AciOther -> AciOther,
+  };
+  let normOp = if (varOnLeft) polOp else match polOp {
+    AciLt -> AciGt,
+    AciLe -> AciGe,
+    AciGt -> AciLt,
+    AciGe -> AciLe,
+    AciEq -> AciEq,
+    AciNe -> AciNe,
+    AciOther -> AciOther,
+  };
+  if (stepDir == 1) match normOp {
+    AciLt -> MbpAccept { mbpIncreasing: true, mbpExtra: stepK - 1 },
+    AciLe -> MbpAccept { mbpIncreasing: true, mbpExtra: stepK },
+    AciNe if (stepK == 1) -> MbpAccept { mbpIncreasing: true, mbpExtra: 0 },
+    _ -> MbpReject,
+  } else match normOp {
+    AciGt -> MbpAccept { mbpIncreasing: false, mbpExtra: stepK - 1 },
+    AciGe -> MbpAccept { mbpIncreasing: false, mbpExtra: stepK },
+    AciNe if (stepK == 1) -> MbpAccept { mbpIncreasing: false, mbpExtra: 0 },
+    _ -> MbpReject,
+  }
 }
 
-def splitConjuncts(cond: TaggedTerm, accRev: Cell (List TaggedTerm)): Void = match cond.tnode {
-  TmBin(OpAnd, l, r) -> { splitConjuncts(l, accRev); splitConjuncts(r, accRev) },
-  _ -> accRev <- Cons(cond, @accRev),
+def splitGuardConjuncts(cond: TaggedTerm, polarity: Bool, accRev: Cell (List (TaggedTerm, Bool))): Void =
+  match cond.tnode {
+    TmUn(UnNot, inner) -> splitGuardConjuncts(inner, !polarity, accRev),
+    TmBin(OpAnd, l, r) if (polarity) -> {
+      splitGuardConjuncts(l, true, accRev);
+      splitGuardConjuncts(r, true, accRev)
+    },
+    TmBin(OpOr, l, r) if (!polarity) -> {
+      splitGuardConjuncts(l, false, accRev);
+      splitGuardConjuncts(r, false, accRev)
+    },
+    _ -> accRev <- Cons((cond, polarity), @accRev),
+  }
+
+data BoundIndVar {
+  BivCell(String),
+  BivParam(String, Int),
 }
+
+def matchIndVarTerm(
+  ctx: VerifyCtx,
+  loopParamMap: Map String Int,
+  t: TaggedTerm
+): Option BoundIndVar =
+  if (!isSignedIntTy(schemeBody(t.tscm))) None
+  else match t.tnode {
+    TmVar(vn) -> match mapGet(loopParamMap, vn) {
+      Some(idx) -> Some(BivParam(vn, idx)),
+      None -> None,
+    },
+    _ -> match matchCellGetVar(ctx, t) {
+      Some(cv) if (!mapContains(loopParamMap, cv)) -> Some(BivCell(cv)),
+      _ -> None,
+    },
+  }
 
 def matchBoundConjunct(
   ctx: VerifyCtx,
   st: SymState,
+  loopParamNames: List String,
+  loopParamMap: Map String Int,
   modCells: List String,
   modArrs: List String,
-  c: TaggedTerm
-): Option (String, BinOp, TaggedTerm) = match c.tnode {
-  TmBin(op, lhs, rhs) if (isCmpBoundOp(op)) ->
-    match matchCellGetVar(ctx, lhs) {
-      Some(iVar) if (isSignedIntTy(schemeBody(lhs.tscm)) && isPureInvBoundTerm(ctx, st, modCells, modArrs, rhs)) ->
-        Some((iVar, op, rhs)),
-      _ -> match matchCellGetVar(ctx, rhs) {
-        Some(iVar) if (isSignedIntTy(schemeBody(rhs.tscm)) && isPureInvBoundTerm(ctx, st, modCells, modArrs, lhs)) ->
-          Some((iVar, flipCmpOp(op), lhs)),
+  c: TaggedTerm,
+  polarity: Bool
+): Option (BoundIndVar, AutoCmpInput, Bool, Bool, TaggedTerm, Int) = match c.tnode {
+  TmBin(op, lhs, rhs) -> {
+    let rawOp = binOpToAutoCmpInput(op);
+    if (rawOp == AciOther) None
+    else match matchIndVarTerm(ctx, loopParamMap, lhs) {
+      Some(biv) if (isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, rhs)) ->
+        Some((biv, rawOp, polarity, true, rhs, typeBitWidth(schemeBody(lhs.tscm)))),
+      _ -> match matchIndVarTerm(ctx, loopParamMap, rhs) {
+        Some(biv) if (isPureInvBoundTerm(ctx, st, loopParamNames, modCells, modArrs, lhs)) ->
+          Some((biv, rawOp, polarity, false, lhs, typeBitWidth(schemeBody(rhs.tscm)))),
         _ -> None,
       },
-    },
+    }
+  },
   _ -> None,
 }
 
@@ -411,12 +567,140 @@ def extractMonotonicStep(ctx: VerifyCtx, targetVar: String, body: TaggedTerm): O
   if (@bad) None else @found
 }
 
-def extractLoopCondAndBody(isJoin: Bool, condOpt: Option TaggedTerm, body: TaggedTerm): Option (TaggedTerm, TaggedTerm) =
-  if (!isJoin) match condOpt { Some(c) -> Some((c, body)), None -> None }
-  else match body.tnode {
-    TmIf(c, thenTm, _) -> Some((c, thenTm)),
+def listNthOptTerm(xs: List TaggedTerm, idx: Int): Option TaggedTerm = match xs {
+  Nil -> None,
+  Cons(x, rest) -> if (idx == 0) Some(x) else listNthOptTerm(rest, idx - 1),
+}
+
+def isZeroStepVar(stepEnv: List (String, Option (Int, Int)), t: TaggedTerm): Bool = match t.tnode {
+  TmVar(v) -> match assocLookup(stepEnv, v) {
+    Some(Some((0, 0))) -> true,
+    _ -> false,
+  },
+  _ -> false,
+}
+
+def matchParamStepExpr(stepEnv: List (String, Option (Int, Int)), t: TaggedTerm): Option (Int, Int) = match t.tnode {
+  TmVar(v) -> match assocLookup(stepEnv, v) {
+    Some(st) -> st,
+    None -> None,
+  },
+  TmBin(OpAdd, l, r) ->
+    match (isZeroStepVar(stepEnv, l), matchPosConstInt(r)) {
+      (true, Some(k)) -> Some((1, k)),
+      _ -> match (matchPosConstInt(l), isZeroStepVar(stepEnv, r)) {
+        (Some(k), true) -> Some((1, k)),
+        _ -> None,
+      },
+    },
+  TmBin(OpSub, l, r) ->
+    match (isZeroStepVar(stepEnv, l), matchPosConstInt(r)) {
+      (true, Some(k)) -> Some((-1, k)),
+      _ -> None,
+    },
+  _ -> None,
+}
+
+def scanParamMonotonicStep(
+  loopName: String,
+  paramIdx: Int,
+  stepEnv: List (String, Option (Int, Int)),
+  t: TaggedTerm,
+  found: Cell (Option (Int, Int)),
+  bad: Cell Bool
+): Void =
+  if (@bad) ()
+  else match t.tnode {
+    TmJump(jnm, args) -> {
+      forEach(args, a -> scanParamMonotonicStep(loopName, paramIdx, stepEnv, a, found, bad));
+      if (!@bad && jnm == loopName) {
+        match listNthOptTerm(args, paramIdx) {
+          None -> bad <- true,
+          Some(argExpr) -> match matchParamStepExpr(stepEnv, argExpr) {
+            Some((0, 0)) -> (),
+            Some((d, k)) -> match @found {
+              None -> found <- Some((d, k)),
+              Some((d0, k0)) if (d == d0 && k == k0) -> (),
+              _ -> bad <- true,
+            },
+            None -> bad <- true,
+          },
+        }
+      }
+    },
+    TmLet(vd, rhs, body) -> {
+      scanParamMonotonicStep(loopName, paramIdx, stepEnv, rhs, found, bad);
+      let nextVal = matchParamStepExpr(stepEnv, rhs);
+      scanParamMonotonicStep(loopName, paramIdx, assocSet(stepEnv, vd.vname, nextVal), body, found, bad)
+    },
+    TmMatch(scrut, arms) -> {
+      scanParamMonotonicStep(loopName, paramIdx, stepEnv, scrut, found, bad);
+      forEach(arms, (a: CoreArm) -> {
+        let armEnv = foldl(patBoundNames(a.caPat, Nil), stepEnv, (acc, pn) -> assocSet(acc, pn, None));
+        forEach(a.caGuard, g -> scanParamMonotonicStep(loopName, paramIdx, armEnv, g, found, bad));
+        scanParamMonotonicStep(loopName, paramIdx, armEnv, a.caBody, found, bad)
+      })
+    },
+    TmJoin(js, entry) -> {
+      scanParamMonotonicStep(loopName, paramIdx, stepEnv, entry, found, bad);
+      if (js.jsName != loopName) {
+        let joinEnv = foldl(js.jsParams, stepEnv, (acc, vd: VarDecl) -> assocSet(acc, vd.vname, None));
+        scanParamMonotonicStep(loopName, paramIdx, joinEnv, js.jsBody, found, bad)
+      }
+    },
+    _ -> eachChild(t, c -> scanParamMonotonicStep(loopName, paramIdx, stepEnv, c, found, bad)),
+  }
+
+def extractParamMonotonicStep(loopName: String, paramName: String, paramIdx: Int, body: TaggedTerm): Option (Int, Int) = {
+  let found: Cell (Option (Int, Int)) = cell None;
+  let bad = cell false;
+  scanParamMonotonicStep(loopName, paramIdx, [(paramName, Some((0, 0)))], body, found, bad);
+  if (@bad) None else @found
+}
+
+def termHasJumpTo(loopName: String, t: TaggedTerm): Bool = match t.tnode {
+  TmJump(jnm, args) -> jnm == loopName || any(args, a -> termHasJumpTo(loopName, a)),
+  TmJoin(js, entry) ->
+    termHasJumpTo(loopName, entry)
+    || (js.jsName != loopName && termHasJumpTo(loopName, js.jsBody)),
+  _ -> anyChild(t, c -> termHasJumpTo(loopName, c)),
+}
+
+def unwrapSingleBlock(t: TaggedTerm): TaggedTerm = match t.tnode {
+  TmBlock(Cons(single, Nil)) -> unwrapSingleBlock(single),
+  _ -> t,
+}
+
+def extractLoopCondAndBody(
+  isJoin: Bool,
+  loopName: String,
+  condOpt: Option TaggedTerm,
+  body: TaggedTerm
+): Option (TaggedTerm, Bool, TaggedTerm) =
+  if (!isJoin) match condOpt { Some(c) -> Some((c, true, body)), None -> None }
+  else match unwrapSingleBlock(body).tnode {
+    TmIf(c, thenTm, elseTm) -> {
+      let thenHas = termHasJumpTo(loopName, thenTm);
+      let elseHas = termHasJumpTo(loopName, elseTm);
+      if (thenHas && !elseHas) Some((c, true, thenTm))
+      else if (!thenHas && elseHas) Some((c, false, elseTm))
+      else None
+    },
     _ -> None,
   }
+
+def extractParamInitSmt(entryIncoming: List JoinIncoming, paramIdx: Int): Option String = match entryIncoming {
+  Nil -> None,
+  Cons(first, rest) -> match listNthOptStrOpt(first.jiArgs, paramIdx) {
+    Some(Some(v0)) ->
+      if (all(rest, (ji: JoinIncoming) -> match listNthOptStrOpt(ji.jiArgs, paramIdx) {
+        Some(Some(v)) -> v == v0,
+        _ -> false,
+      })) Some(v0)
+      else None,
+    _ -> None,
+  },
+}
 
 pub data AutoProbeKind {
   ProbeInv,
@@ -424,25 +708,29 @@ pub data AutoProbeKind {
 } : Eq
 
 /// Single source of truth for accepting an auto-inferred loop contract probe.
-/// Prevents vacuous acceptance when no inductive preservation (`invariant_preserve`)
-/// or termination (`decreases`) obligation was actually emitted and proved.
+/// Prevents vacuous acceptance when no entry check, no inductive preservation
+/// (`invariant_preserve`), or no termination (`decreases`) obligation was
+/// actually emitted and proved.
 pub verified def acceptAutoProbe(
   kind: AutoProbeKind,
   solverErr: Bool,
   allProved: Bool,
   initObs: Int,
+  minInitObs: Int,
   preserveObs: Int,
+  minPreserveObs: Int,
   decreasesObs: Int
 ): Bool
-  requires initObs >= 0 && preserveObs >= 0 && decreasesObs >= 0
+  requires initObs >= 0 && minInitObs >= 0 && preserveObs >= 0 && minPreserveObs >= 0 && decreasesObs >= 0
   ensures r -> (solverErr ==> !r)
   ensures r -> (!allProved ==> !r)
-  ensures r -> ((kind == ProbeInv && (initObs == 0 || preserveObs == 0)) ==> !r)
+  ensures r -> ((kind == ProbeInv && (minInitObs == 0 || minPreserveObs == 0 || initObs < minInitObs || preserveObs < minPreserveObs)) ==> !r)
   ensures r -> ((kind == ProbeDec && decreasesObs == 0) ==> !r)
   ensures r -> (r ==> !solverErr && allProved
-    && (if (kind == ProbeInv) (initObs > 0 && preserveObs > 0) else (decreasesObs > 0)))
+    && (if (kind == ProbeInv) (minInitObs > 0 && minPreserveObs > 0 && initObs >= minInitObs && preserveObs >= minPreserveObs)
+      else (decreasesObs > 0)))
 = !solverErr && allProved && match kind {
-  ProbeInv -> initObs > 0 && preserveObs > 0,
+  ProbeInv -> minInitObs > 0 && minPreserveObs > 0 && initObs >= minInitObs && preserveObs >= minPreserveObs,
   ProbeDec -> decreasesObs > 0,
 }
 
@@ -463,6 +751,7 @@ def summarizeAutoProbeResults(res: List ObResult): (Bool, Int, Int, Int) = {
 def probeAutoInvSet(
   ctx: VerifyCtx,
   entrySt: SymState,
+  entryIncoming: List JoinIncoming,
   sp: Span,
   modCells: List String,
   modArrs: List String,
@@ -474,14 +763,42 @@ def probeAutoInvSet(
   brkJoinOpt: Option String,
   afterJoinOpt: Option String,
   cands: List AutoLoopInv,
-  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String)
+  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+  bindEntryParamsFn: (VerifyCtx, SymState, List VarDecl, List (Option String)) -> Option SymState,
+  bindFreshParamsFn: (VerifyCtx, SymState, List VarDecl) -> SymState
 ): Bool = {
+  let candCount = len(cands);
   let probeCtx = makeAutoProbeCtx(ctx, false);
-  // 1. Entry check (`invariant_init`)
-  let stInit = checkAutoLoopInvs(probeCtx, entrySt, sp, cands, "invariant_init", "auto loop invariant init probe", true);
+  // 1. Entry check (`invariant_init`) across every arriving entry edge
+  let initDecls = cell entrySt.stDecls;
+  let initOk = cell true;
+  let entryEdgeCnt = cell 0;
+  if (isJoin) {
+    match entryIncoming {
+      Nil -> initOk <- false,
+      edges -> forEach(edges, (ji: JoinIncoming) -> {
+        entryEdgeCnt <- @entryEdgeCnt + 1;
+        let edgeSt = stWithHeapFrom(ji.jiSt, ji.jiSt, entrySt.stVars, @initDecls, ji.jiSt.stPath);
+        match bindEntryParamsFn(probeCtx, edgeSt, loopParams, ji.jiArgs) {
+          Some(stBound) -> {
+            let stChecked = checkAutoLoopInvs(
+              probeCtx, stBound, sp, cands, "invariant_init", "auto loop invariant init probe", true
+            );
+            initDecls <- stChecked.stDecls
+          },
+          None -> initOk <- false,
+        }
+      }),
+    }
+  } else {
+    entryEdgeCnt <- 1;
+    let stInit = checkAutoLoopInvs(probeCtx, entrySt, sp, cands, "invariant_init", "auto loop invariant init probe", true);
+    initDecls <- stInit.stDecls
+  };
   // 2. Inductive check (`invariant_preserve`)
-  let stStep0 = havocLocs(probeCtx, stWithDeclsAndPath(entrySt, stInit.stDecls, entrySt.stPath), modCells, modArrs, "alinv");
-  let stStep1 = assumeAutoLoopInvs(stStep0, cands);
+  let stStep0 = havocLocs(probeCtx, stWithDeclsAndPath(entrySt, @initDecls, entrySt.stPath), modCells, modArrs, "alinv");
+  let stStepWithParams = if (isJoin) bindFreshParamsFn(probeCtx, stStep0, loopParams) else stStep0;
+  let stStep1 = assumeAutoLoopInvs(stStepWithParams, cands);
   if (isJoin) {
     let joinsRev: Cell (List JoinVerifyEntry) = cell Nil;
     forEach(afterJoinOpt, an ->
@@ -524,9 +841,10 @@ def probeAutoInvSet(
     }
   };
   flushPendingObligations(probeCtx);
-  let hasErr = match @probeCtx.vcSolverErr { Some(_) -> true, None -> false };
+  let hasErr = !@initOk || match @probeCtx.vcSolverErr { Some(_) -> true, None -> false };
   let (allOk, initCnt, presCnt, decCnt) = summarizeAutoProbeResults(@probeCtx.vcResultsRev);
-  acceptAutoProbe(ProbeInv, hasErr, allOk, initCnt, presCnt, decCnt)
+  let minInitObs = @entryEdgeCnt * candCount;
+  acceptAutoProbe(ProbeInv, hasErr, allOk, initCnt, minInitObs, presCnt, candCount, decCnt)
 }
 
 def probeAutoDec(
@@ -544,11 +862,13 @@ def probeAutoDec(
   afterJoinOpt: Option String,
   autoInvs: List AutoLoopInv,
   dec: AutoLoopDec,
-  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String)
+  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+  bindFreshParamsFn: (VerifyCtx, SymState, List VarDecl) -> SymState
 ): Option (AutoLoopDec, String) = {
   let probeCtx = makeAutoProbeCtx(ctx, false);
   let stStep0 = havocLocs(probeCtx, entrySt, modCells, modArrs, "aldec");
-  let stStep1 = assumeAutoLoopInvs(stStep0, autoInvs);
+  let stStepWithParams = if (isJoin) bindFreshParamsFn(probeCtx, stStep0, loopParams) else stStep0;
+  let stStep1 = assumeAutoLoopInvs(stStepWithParams, autoInvs);
   let decHdrOpt = evalAutoLoopDecSmt(stStep1, dec);
   match decHdrOpt {
     None -> None,
@@ -603,7 +923,7 @@ def probeAutoDec(
       flushPendingObligations(probeCtx);
       let hasErr = match @probeCtx.vcSolverErr { Some(_) -> true, None -> false };
       let (allOk, initCnt, presCnt, decCnt) = summarizeAutoProbeResults(@probeCtx.vcResultsRev);
-      if (acceptAutoProbe(ProbeDec, hasErr, allOk, initCnt, presCnt, decCnt)) {
+      if (acceptAutoProbe(ProbeDec, hasErr, allOk, initCnt, 0, presCnt, 0, decCnt)) {
         Some((dec, decHdr))
       } else None
     },
@@ -611,10 +931,13 @@ def probeAutoDec(
 }
 
 /// Infer Z3-proved monotonic loop invariants and (when `needDec` is true) a
-/// Z3-proved termination measure. Never fails or alters existing user contracts.
+/// Z3-proved termination measure for both `Cell`-driven (`while`/`for ()`)
+/// and state-parameter (`for (x = init, ...)`) loops. Never fails or alters
+/// existing user contracts.
 pub def inferAutoLoopContracts(
   ctx: VerifyCtx,
   entrySt: SymState,
+  entryIncoming: List JoinIncoming,
   sp: Span,
   modCells: List String,
   modArrs: List String,
@@ -627,101 +950,134 @@ pub def inferAutoLoopContracts(
   brkJoinOpt: Option String,
   afterJoinOpt: Option String,
   needDec: Bool,
-  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String)
-): (List AutoLoopInv, Option AutoLoopDec) = {
-  if (ctx.vcInAutoProbe || hasOpaque || match loopParams { Nil -> false, _ -> true }) (Nil, None)
-  else match extractLoopCondAndBody(isJoin, condOpt, body) {
-    None -> (Nil, None),
-    Some((condTerm, actualBody)) -> {
-      let conjsRev: Cell (List TaggedTerm) = cell Nil;
-      splitConjuncts(condTerm, conjsRev);
+  evalTermFn: (VerifyCtx, SymState, TaggedTerm, Bool) -> (SymState, Option String),
+  bindEntryParamsFn: (VerifyCtx, SymState, List VarDecl, List (Option String)) -> Option SymState,
+  bindFreshParamsFn: (VerifyCtx, SymState, List VarDecl) -> SymState
+): (List AutoLoopInv, Option AutoLoopDec, List SmtDecl) = {
+  if (ctx.vcInAutoProbe || hasOpaque) (Nil, None, entrySt.stDecls)
+  else match extractLoopCondAndBody(isJoin, loopName, condOpt, body) {
+    None -> (Nil, None, entrySt.stDecls),
+    Some((condTerm, guardPositive, actualBody)) -> {
+      let loopParamNames = map(loopParams, (vd: VarDecl) -> vd.vname);
+      let loopParamMap: Map String Int = mapNew();
+      let pIdxAcc = cell 0;
+      forEach(loopParams, (vd: VarDecl) -> {
+        mapInsert(loopParamMap, vd.vname, @pIdxAcc);
+        pIdxAcc <- @pIdxAcc + 1
+      });
+      let conjsRev: Cell (List (TaggedTerm, Bool)) = cell Nil;
+      splitGuardConjuncts(condTerm, guardPositive, conjsRev);
       let conjs = listRev(@conjsRev);
       let acceptedInvsRev: Cell (List AutoLoopInv) = cell Nil;
       let acceptedDec: Cell (Option AutoLoopDec) = cell None;
+      let declsAcc: Cell (List SmtDecl) = cell entrySt.stDecls;
       let seenVars: Map String Bool = mapNew();
       let triedCnt = cell 0;
-      forEach(conjs, (cj: TaggedTerm) -> {
+      forEach(conjs, ((cj, cjPol)) -> {
         if (@triedCnt < 3) {
-          match matchBoundConjunct(ctx, entrySt, modCells, modArrs, cj) {
+          let curEntrySt = stWithDeclsAndPath(entrySt, @declsAcc, entrySt.stPath);
+          match matchBoundConjunct(ctx, curEntrySt, loopParamNames, loopParamMap, modCells, modArrs, cj, cjPol) {
             None -> (),
-            Some((iVar, normOp, boundTerm)) -> {
-              if (!mapContains(seenVars, iVar)) {
-                mapInsert(seenVars, iVar, true);
-                match assocLookup(entrySt.stVars, iVar) {
-                  Some(SymModeled(loc)) if (listContainsStr(modCells, loc)
-                    && !locHasAlias(entrySt.stVars, entrySt.stCells, iVar, loc)
-                    && varOnlyUsedInCellOps(ctx, iVar, condTerm)
-                    && varOnlyUsedInCellOps(ctx, iVar, actualBody)) -> {
-                    match (assocLookup(entrySt.stCells, loc), extractMonotonicStep(ctx, iVar, actualBody)) {
-                      (Some(CellKnown(initSym)), Some((dir, stepK))) -> {
-                        let dirOk =
-                          if (dir > 0) (match normOp { OpLt -> true, OpLe -> true, _ -> false })
-                          else (match normOp { OpGt -> true, OpGe -> true, _ -> false });
-                        let bits = typeBitWidth(schemeBody(boundTerm.tscm));
-                        if (dirOk && (bits == 64 || bits == 32)) {
-                          triedCnt <- @triedCnt + 1;
-                          let bProbeCtx = makeAutoProbeCtx(ctx, false);
-                          let (stB0, boundSmtOpt) = evalTermFn(bProbeCtx, entrySt, boundTerm, false);
-                          if (@bProbeCtx.vcNextSym != @ctx.vcNextSym) {
-                            ctx.vcNextSym <- @bProbeCtx.vcNextSym
-                          };
-                          let stB = stWithDeclsAndPath(entrySt, stB0.stDecls, entrySt.stPath);
-                          match boundSmtOpt {
-                            None -> (),
-                            Some(boundSmt) -> {
-                              let candSets: List (List AutoLoopInv) =
-                                if (dir > 0) {
-                                  let lb = AutoLoopInv { aliLoc: loc, aliCmp: AcGe, aliBoundSmt: initSym, aliOrEqSmt: None, aliBits: bits };
-                                  let extra = match normOp { OpLt -> stepK - 1, _ -> stepK };
-                                  let ubExpr = if (extra == 0) boundSmt else "(bvadd " + boundSmt + " " + bvLitForBits(extra, bits) + ")";
-                                  let ubTight = AutoLoopInv { aliLoc: loc, aliCmp: AcLe, aliBoundSmt: ubExpr, aliOrEqSmt: None, aliBits: bits };
-                                  let ubGen = AutoLoopInv { aliLoc: loc, aliCmp: AcLe, aliBoundSmt: ubExpr, aliOrEqSmt: Some(initSym), aliBits: bits };
-                                  [[lb, ubTight], [lb, ubGen], [lb], [ubTight], [ubGen]]
-                                } else {
-                                  let ub = AutoLoopInv { aliLoc: loc, aliCmp: AcLe, aliBoundSmt: initSym, aliOrEqSmt: None, aliBits: bits };
-                                  let extra = match normOp { OpGt -> stepK - 1, _ -> stepK };
-                                  let lbExpr = if (extra == 0) boundSmt else "(bvsub " + boundSmt + " " + bvLitForBits(extra, bits) + ")";
-                                  let lbTight = AutoLoopInv { aliLoc: loc, aliCmp: AcGe, aliBoundSmt: lbExpr, aliOrEqSmt: None, aliBits: bits };
-                                  let lbGen = AutoLoopInv { aliLoc: loc, aliCmp: AcGe, aliBoundSmt: lbExpr, aliOrEqSmt: Some(initSym), aliBits: bits };
-                                  [[ub, lbTight], [ub, lbGen], [ub], [lbTight], [lbGen]]
-                                };
-                              let pickedInvs: Cell (List AutoLoopInv) = cell Nil;
-                              let foundInv = cell false;
-                              forEach(candSets, (cs: List AutoLoopInv) -> {
-                                if (!@foundInv && probeAutoInvSet(
-                                  ctx, stB, sp, modCells, modArrs, isJoin, loopName, loopParams,
-                                  condOpt, body, brkJoinOpt, afterJoinOpt, cs, evalTermFn
-                                )) {
-                                  foundInv <- true;
-                                  pickedInvs <- cs
-                                }
-                              });
-                              forEach(@pickedInvs, inv -> acceptedInvsRev <- Cons(inv, @acceptedInvsRev));
-                              if (needDec && match @acceptedDec { None -> true, Some(_) -> false }) {
-                                let decCand = AutoLoopDec { aldLoc: loc, aldBoundSmt: boundSmt, aldIncreasing: (dir > 0), aldBits: bits };
-                                match probeAutoDec(
-                                  ctx, stB, sp, modCells, modArrs, isJoin, loopName, loopParams,
-                                  condOpt, body, brkJoinOpt, afterJoinOpt, @pickedInvs, decCand, evalTermFn
-                                ) {
-                                  Some(_) -> acceptedDec <- Some(decCand),
-                                  None -> (),
-                                }
+            Some((biv, rawOp, pol, varOnLeft, boundTerm, indBits)) -> {
+              let seenKey = match biv {
+                BivCell(cv) -> "c:" + cv,
+                BivParam(pv, _) -> "p:" + pv,
+              };
+              if (!mapContains(seenVars, seenKey)) {
+                mapInsert(seenVars, seenKey, true);
+                let resolvedOpt: Option (AutoLoopTarget, String, Int, Int) = match biv {
+                  BivCell(iVar) -> match assocLookup(curEntrySt.stVars, iVar) {
+                    Some(SymModeled(loc)) if (listContainsStr(modCells, loc)
+                      && !locHasAlias(curEntrySt.stVars, curEntrySt.stCells, iVar, loc)
+                      && varOnlyUsedInCellOps(ctx, iVar, condTerm)
+                      && varOnlyUsedInCellOps(ctx, iVar, actualBody)) ->
+                      match (assocLookup(curEntrySt.stCells, loc), extractMonotonicStep(ctx, iVar, actualBody)) {
+                        (Some(CellKnown(initSym)), Some((dir, stepK))) -> Some((AltCell(loc), initSym, dir, stepK)),
+                        _ -> None,
+                      },
+                    _ -> None,
+                  },
+                  BivParam(pName, pIdx) ->
+                    if (!isJoin) None
+                    else match (extractParamInitSmt(entryIncoming, pIdx), extractParamMonotonicStep(loopName, pName, pIdx, body)) {
+                      (Some(initSym), Some((dir, stepK))) -> Some((AltParam(pName), initSym, dir, stepK)),
+                      _ -> None,
+                    },
+                };
+                match resolvedOpt {
+                  None -> (),
+                  Some((target, initSym, dir, stepK)) -> {
+                    let boundBits = typeBitWidth(schemeBody(boundTerm.tscm));
+                    let bits = if (boundBits == indBits) boundBits else 0;
+                    match planMonotonicLoopGuard(rawOp, pol, varOnLeft, dir, stepK, bits) {
+                      MbpReject -> (),
+                      MbpAccept { mbpIncreasing, mbpExtra } -> {
+                        triedCnt <- @triedCnt + 1;
+                        let bProbeCtx = makeAutoProbeCtx(ctx, false);
+                        let (stB0, boundSmtOpt) = evalTermFn(bProbeCtx, curEntrySt, boundTerm, false);
+                        if (@bProbeCtx.vcNextSym != @ctx.vcNextSym) {
+                          ctx.vcNextSym <- @bProbeCtx.vcNextSym
+                        };
+                        let stB = stWithDeclsAndPath(curEntrySt, stB0.stDecls, curEntrySt.stPath);
+                        match boundSmtOpt {
+                          None -> (),
+                          Some(boundSmt) -> {
+                            let candSets: List (List AutoLoopInv) =
+                              if (mbpIncreasing) {
+                                let lb = AutoLoopInv { aliTarget: target, aliCmp: AcGe, aliBoundSmt: initSym, aliOrEqSmt: None, aliBits: bits };
+                                let ubExpr = if (mbpExtra == 0) boundSmt else "(bvadd " + boundSmt + " " + bvLitForBits(mbpExtra, bits) + ")";
+                                let ubTight = AutoLoopInv { aliTarget: target, aliCmp: AcLe, aliBoundSmt: ubExpr, aliOrEqSmt: None, aliBits: bits };
+                                let ubGen = AutoLoopInv { aliTarget: target, aliCmp: AcLe, aliBoundSmt: ubExpr, aliOrEqSmt: Some(initSym), aliBits: bits };
+                                [[lb, ubTight], [lb, ubGen], [lb], [ubTight], [ubGen]]
+                              } else {
+                                let ub = AutoLoopInv { aliTarget: target, aliCmp: AcLe, aliBoundSmt: initSym, aliOrEqSmt: None, aliBits: bits };
+                                let lbExpr = if (mbpExtra == 0) boundSmt else "(bvsub " + boundSmt + " " + bvLitForBits(mbpExtra, bits) + ")";
+                                let lbTight = AutoLoopInv { aliTarget: target, aliCmp: AcGe, aliBoundSmt: lbExpr, aliOrEqSmt: None, aliBits: bits };
+                                let lbGen = AutoLoopInv { aliTarget: target, aliCmp: AcGe, aliBoundSmt: lbExpr, aliOrEqSmt: Some(initSym), aliBits: bits };
+                                [[ub, lbTight], [ub, lbGen], [ub], [lbTight], [lbGen]]
+                              };
+                            let pickedInvs: Cell (List AutoLoopInv) = cell Nil;
+                            let foundInv = cell false;
+                            forEach(candSets, (cs: List AutoLoopInv) -> {
+                              if (!@foundInv && probeAutoInvSet(
+                                ctx, stB, entryIncoming, sp, modCells, modArrs, isJoin, loopName, loopParams,
+                                condOpt, body, brkJoinOpt, afterJoinOpt, cs, evalTermFn,
+                                bindEntryParamsFn, bindFreshParamsFn
+                              )) {
+                                foundInv <- true;
+                                pickedInvs <- cs
                               }
-                            },
-                          }
+                            });
+                            if (@foundInv) {
+                              declsAcc <- stB.stDecls;
+                              forEach(@pickedInvs, inv -> acceptedInvsRev <- Cons(inv, @acceptedInvsRev))
+                            };
+                            if (needDec && match @acceptedDec { None -> true, Some(_) -> false }) {
+                              let decCand = AutoLoopDec { aldTarget: target, aldBoundSmt: boundSmt, aldIncreasing: mbpIncreasing, aldBits: bits };
+                              match probeAutoDec(
+                                ctx, stB, sp, modCells, modArrs, isJoin, loopName, loopParams,
+                                condOpt, body, brkJoinOpt, afterJoinOpt, @pickedInvs, decCand, evalTermFn,
+                                bindFreshParamsFn
+                              ) {
+                                Some(_) -> {
+                                  declsAcc <- stB.stDecls;
+                                  acceptedDec <- Some(decCand)
+                                },
+                                None -> (),
+                              }
+                            }
+                          },
                         }
                       },
-                      _ -> (),
                     }
                   },
-                  _ -> (),
                 }
               }
             },
           }
         }
       });
-      (listRev(@acceptedInvsRev), @acceptedDec)
+      (listRev(@acceptedInvsRev), @acceptedDec, @declsAcc)
     },
   }
 }
