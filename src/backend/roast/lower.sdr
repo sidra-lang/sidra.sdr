@@ -66,7 +66,7 @@ use backend.roast.types.{
   Fn, ZeroData, RcDescTable, Module,
   NativeDescEntry, LowerModCtx, InlineCellBinding, RicDeferred, RicActive, NjcDropCell, NjcDropStackAdt, NjcRegion, JoinTarget,
   NarZst, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged,
-  lookupLocal
+  globalInitScopeKey, lookupLocal
 }
 use backend.roast.emit.{
   Ask, Emit, RoastMod, RoastFn, withRoastMod, withRoastFn, curMod, curFn,
@@ -144,6 +144,48 @@ pub verified def roastPlanMatchGuardFailFacts(
   else MffaKeepEntry
 }
 
+/// Verified two-arm control-flow exit divergence merge:
+/// a two-way split (`TmIf` or short-circuit `&&`/`||` joining the skipped-RHS normal edge
+/// with the evaluated-RHS edge) diverges at its merge block iff either control had already
+/// diverged before the split (`entryDiverged`) OR BOTH outgoing arms diverge.
+/// When the short-circuit skip edge reaches the merge block (`armADiverged == false`), a
+/// terminating RHS never marks the whole expression as diverged.
+pub verified def roastMergeTwoWayDivergence(
+  entryDiverged: Bool,
+  armADiverged: Bool,
+  armBDiverged: Bool
+): Bool
+  ensures div ->
+  (div <==> (entryDiverged || (armADiverged && armBDiverged)))
+  && (entryDiverged ==> div)
+  && ((!entryDiverged && !armADiverged) ==> !div)
+  && ((!entryDiverged && !armBDiverged) ==> !div)
+  && ((armADiverged && armBDiverged) ==> div)
+  = entryDiverged || (armADiverged && armBDiverged)
+
+/// Verified `cellNew` lowering classification ensuring deferred inline-cell bindings and
+/// standalone (stack/heap) `Cell` allocations are strictly mutually exclusive:
+/// a deferred inline binding (`isDeferredInline == true`) NEVER allocates a standalone `Cell`
+/// (its payload is written directly into the flattened host ADT slot, matching Perceus RC omission).
+pub data CellNewBindingMode {
+  CnbDeferredInline,
+  CnbStackShell,
+  CnbHeapRc,
+} : Eq
+
+pub verified def roastPlanCellNewBinding(
+  isDeferredInline: Bool,
+  isLocalOrStack: Bool
+): CellNewBindingMode
+  ensures m ->
+  ((m == CnbDeferredInline) <==> isDeferredInline)
+  && ((m == CnbStackShell) <==> (!isDeferredInline && isLocalOrStack))
+  && ((m == CnbHeapRc) <==> (!isDeferredInline && !isLocalOrStack))
+  && (isDeferredInline ==> (m != CnbStackShell && m != CnbHeapRc))
+  = if (isDeferredInline) CnbDeferredInline
+  else if (isLocalOrStack) CnbStackShell
+  else CnbHeapRc
+
 /// Conservative syntactic check for small noreturn trap helpers (e.g. `std.vec.vecOobFail`)
 /// whose body unconditionally invokes `panic` / contract failure.
 def termAlwaysPanics(tm: TaggedTerm, depth: Int): Bool =
@@ -163,7 +205,24 @@ def termAlwaysPanics(tm: TaggedTerm, depth: Int): Bool =
       };
       rec(items)
     },
-    _ -> false,
+    TmLit(_) -> false,
+    TmVar(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmTuple(_) -> false,
+    TmMakeCls(_, _, _) -> false,
+    TmApplyCls(_, _) -> false,
+    TmBin(_, _, _) -> false,
+    TmUn(_, _) -> false,
+    TmIf(_, _, _) -> false,
+    TmJoin(_, _) -> false,
+    TmJump(_, _) -> false,
+    TmMatch(_, _) -> false,
+    TmMakeData(_, _, _, _, _) -> false,
+    TmGetTag(_) -> false,
+    TmRcDup(_, _) -> false,
+    TmRcDrop(_, _) -> false,
+    TmRcReset(_, _, _, _, _, _) -> false,
+    TmRcReuse(_, _, _, _, _, _, _) -> false,
   }
 
 /// Compute the immutable program-wide noreturn function summary ONCE before any CGU
@@ -342,34 +401,36 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       };
       let factLogBeforeVal = factMarkWritesOpt(@fc.lfcFactState);
       let vTy = schemeBody(vd.vscm);
-      let isStackVar = isNativeStackAlloc(mc.lmProg.coreEscape, fc.lfcSidraName, vd.vname);
+      let isStackVar = isNativeStackAlloc(mc.lmProg.coreEscape, @fc.lfcSidraName, vd.vname);
       fc.lfcPendingInlineHost <- None;
       let (vReg, cleanupOpt, shadowEvalTm, isDeferredInline, deferredPayloadAgg) = match valTm.tnode {
         TmApplyDir(avd, Cons(initTm, Nil)) if (
-          (avd.vname == "cellNew" || avd.vname == "$gs$cellNew")
-          && isRoastDeferredInlineCell(vd.vname)
+          (avd.vname == "$gs$localCellNew" || avd.vname == "cellNew" || avd.vname == "$gs$cellNew")
           && !mc.lmProg.coreFns.has(avd.vname) && !mc.lmProg.coreExterns.has(avd.vname)
         ) -> {
-          let initV = lowerTerm(initTm, locals);
-          let elemTy = schemeBody(initTm.tscm);
-          fc.lfcInlineCells <- Cons((vd.vname, RicDeferred(initV, elemTy)), @fc.lfcInlineCells);
-          (initV, None, valTm, true, isStackAggTy(elemTy))
-        },
-        TmApplyDir(avd, Cons(initTm, Nil)) if (
-          avd.vname == "$gs$localCellNew"
-          || (isStackVar && (avd.vname == "cellNew" || avd.vname == "$gs$cellNew")
-            && !mc.lmProg.coreFns.has(avd.vname) && !mc.lmProg.coreExterns.has(avd.vname))
-        ) -> {
-          let initV = lowerTerm(initTm, locals);
-          let elemTy = schemeBody(initTm.tscm);
-          let cellPlan = cellStoragePlanOf(elemTy);
-          let cellPtr = emitStackShellWithImmortalHeader(cellPlan.cspAllocBytes);
-          if (cellPlan.cspZeroInit) {
-            emitZeroWords(cellPtr, cellPlan.cspAllocBytes >>> 3)
-          };
-          emitStoreCellPayload(initV, elemTy, cellPtr);
-          let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(elemTy) != RtkNone);
-          (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None, valTm, false, false)
+          let isDefCell = (avd.vname == "cellNew" || avd.vname == "$gs$cellNew") && isRoastDeferredInlineCell(vd.vname);
+          let isLocalOrStack = avd.vname == "$gs$localCellNew" || isStackVar;
+          match roastPlanCellNewBinding(isDefCell, isLocalOrStack) {
+            CnbDeferredInline -> {
+              let initV = lowerTerm(initTm, locals);
+              let elemTy = schemeBody(initTm.tscm);
+              fc.lfcInlineCells <- Cons((vd.vname, RicDeferred(initV, elemTy)), @fc.lfcInlineCells);
+              (initV, None, valTm, true, isStackAggTy(elemTy))
+            },
+            CnbStackShell -> {
+              let initV = lowerTerm(initTm, locals);
+              let elemTy = schemeBody(initTm.tscm);
+              let cellPlan = cellStoragePlanOf(elemTy);
+              let cellPtr = emitStackShellWithImmortalHeader(cellPlan.cspAllocBytes);
+              if (cellPlan.cspZeroInit) {
+                emitZeroWords(cellPtr, cellPlan.cspAllocBytes >>> 3)
+              };
+              emitStoreCellPayload(initV, elemTy, cellPtr);
+              let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(elemTy) != RtkNone);
+              (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None, valTm, false, false)
+            },
+            CnbHeapRc -> (lowerTerm(valTm, locals), None, valTm, false, false),
+          }
         },
         TmApplyDir(avd, Cons(innerVal, Nil)) if (avd.vname == "$gs$localData" && isNativeLocalDataStackAllocable(innerVal)) ->
           match innerVal.tnode {
@@ -467,27 +528,37 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
         None -> {
           let logLhs = factMarkWritesOpt(@fc.lfcFactState);
           let lv = lowerTerm(lhs, locals);
-          let dirtyLhs = factWritesSinceOpt(@fc.lfcFactState, logLhs);
-          let rhsBlk = newBlock();
-          let falseBlk = newBlock();
-          let mergeBlk = newBlock();
-          let res = freshVReg(RcGp);
-          emitTerm(Branch(lv, rhsBlk, falseBlk));
-          setBlock(falseBlk);
-          emit(ConstI64(res, 0));
-          emitTerm(Jump(mergeBlk));
-          setBlock(rhsBlk);
-          let factSnap = factSnapshotBranchOpt(@fc.lfcFactState);
-          match @fc.lfcFactState {
-            Some(st) -> factApplyCondGuard(st, lhs, true, dirtyLhs),
-            None -> (),
-          };
-          let rv = lowerTerm(rhs, locals);
-          factFinishBranchOpt(factSnap, curTerminated());
-          emit(Mov(res, rv, RcGp));
-          emitTerm(Jump(mergeBlk));
-          setBlock(mergeBlk);
-          res
+          if (curTerminated()) {
+            emitConstI64(0)
+          } else {
+            let dirtyLhs = factWritesSinceOpt(@fc.lfcFactState, logLhs);
+            let rhsBlk = newBlock();
+            let falseBlk = newBlock();
+            let mergeBlk = newBlock();
+            let res = freshVReg(RcGp);
+            emitTerm(Branch(lv, rhsBlk, falseBlk));
+            setBlock(falseBlk);
+            emit(ConstI64(res, 0));
+            emitTerm(Jump(mergeBlk));
+            setBlock(rhsBlk);
+            let factSnap = factSnapshotBranchOpt(@fc.lfcFactState);
+            let entryDiv = match @fc.lfcFactState { Some(st) -> factGetDiverged(st), None -> false };
+            match @fc.lfcFactState {
+              Some(st) -> factApplyCondGuard(st, lhs, true, dirtyLhs),
+              None -> (),
+            };
+            let rv = lowerTerm(rhs, locals);
+            let rhsTerm = curTerminated();
+            let rhsDiv = rhsTerm || match @fc.lfcFactState { Some(st) -> factGetDiverged(st), None -> false };
+            let mergedDiv = roastMergeTwoWayDivergence(entryDiv, false, rhsDiv);
+            factFinishBranchOpt(factSnap, mergedDiv);
+            if (!rhsTerm) {
+              emit(Mov(res, rv, RcGp));
+              emitTerm(Jump(mergeBlk))
+            };
+            setBlock(mergeBlk);
+            res
+          }
         },
       },
 
@@ -498,27 +569,37 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
         None -> {
           let logLhs = factMarkWritesOpt(@fc.lfcFactState);
           let lv = lowerTerm(lhs, locals);
-          let dirtyLhs = factWritesSinceOpt(@fc.lfcFactState, logLhs);
-          let trueBlk = newBlock();
-          let rhsBlk = newBlock();
-          let mergeBlk = newBlock();
-          let res = freshVReg(RcGp);
-          emitTerm(Branch(lv, trueBlk, rhsBlk));
-          setBlock(trueBlk);
-          emit(ConstI64(res, 1));
-          emitTerm(Jump(mergeBlk));
-          setBlock(rhsBlk);
-          let factSnap = factSnapshotBranchOpt(@fc.lfcFactState);
-          match @fc.lfcFactState {
-            Some(st) -> factApplyCondGuard(st, lhs, false, dirtyLhs),
-            None -> (),
-          };
-          let rv = lowerTerm(rhs, locals);
-          factFinishBranchOpt(factSnap, curTerminated());
-          emit(Mov(res, rv, RcGp));
-          emitTerm(Jump(mergeBlk));
-          setBlock(mergeBlk);
-          res
+          if (curTerminated()) {
+            emitConstI64(1)
+          } else {
+            let dirtyLhs = factWritesSinceOpt(@fc.lfcFactState, logLhs);
+            let trueBlk = newBlock();
+            let rhsBlk = newBlock();
+            let mergeBlk = newBlock();
+            let res = freshVReg(RcGp);
+            emitTerm(Branch(lv, trueBlk, rhsBlk));
+            setBlock(trueBlk);
+            emit(ConstI64(res, 1));
+            emitTerm(Jump(mergeBlk));
+            setBlock(rhsBlk);
+            let factSnap = factSnapshotBranchOpt(@fc.lfcFactState);
+            let entryDiv = match @fc.lfcFactState { Some(st) -> factGetDiverged(st), None -> false };
+            match @fc.lfcFactState {
+              Some(st) -> factApplyCondGuard(st, lhs, false, dirtyLhs),
+              None -> (),
+            };
+            let rv = lowerTerm(rhs, locals);
+            let rhsTerm = curTerminated();
+            let rhsDiv = rhsTerm || match @fc.lfcFactState { Some(st) -> factGetDiverged(st), None -> false };
+            let mergedDiv = roastMergeTwoWayDivergence(entryDiv, false, rhsDiv);
+            factFinishBranchOpt(factSnap, mergedDiv);
+            if (!rhsTerm) {
+              emit(Mov(res, rv, RcGp));
+              emitTerm(Jump(mergeBlk))
+            };
+            setBlock(mergeBlk);
+            res
+          }
         },
       },
 
@@ -730,7 +811,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
             (Some((st, envC, cellsC, contC, _, baseDiv)), Some((envT, cellsT, contT, writesT, divT0)), Some((envE, cellsE, contE, writesE, divE0))) -> {
               let tDiv = thenTerm || divT0;
               let eDiv = elseTerm || divE0;
-              factSetDiverged(st, baseDiv || (tDiv && eDiv));
+              factSetDiverged(st, roastMergeTwoWayDivergence(baseDiv, tDiv, eDiv));
               factMergeContainersAfterBranch(st, contC, contT, contE, tDiv, eDiv);
               if (tDiv && !eDiv) {
                 factRestoreEnv(st, envE);
@@ -1040,13 +1121,13 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       let clsPtr = match cls.clsFvs {
         Nil -> emitStaticClosureAddr(fnSym),
         fvs -> {
-          let stackAlloc = cls.clsLocalAlloc || isNativeStackAlloc(mc.lmProg.coreEscape, fc.lfcSidraName, vd.vname);
+          let stackAlloc = cls.clsLocalAlloc || isNativeStackAlloc(mc.lmProg.coreEscape, @fc.lfcSidraName, vd.vname);
           let fvTysRev: Cell (List Type) = cell Nil;
           let selfFlagsRev: Cell (List Bool) = cell Nil;
           let fvRegsRev: Cell (List (Int, Type, Bool)) = cell Nil;
           fvs.forEach(fvName -> {
             let isSelf = fvName == vd.vname;
-            let skipRc = isSelf || mc.lmRcSkipClsFvs.has(fc.lfcSidraName + "\n" + vd.vname + "\n" + fvName);
+            let skipRc = isSelf || mc.lmRcSkipClsFvs.has(@fc.lfcSidraName + "\n" + vd.vname + "\n" + fvName);
             selfFlagsRev <- Cons(skipRc, @selfFlagsRev);
             if (isSelf) {
               fvTysRev <- Cons(clsTy, @fvTysRev);
@@ -1352,16 +1433,35 @@ def lowerGlobalsInitFn(): Option Fn / { RoastMod, Ask TargetSpec } =
   match curMod().lmProg.coreGlobals {
     Nil -> None,
     globs -> {
+      let mc = curMod();
       let fc = newLowerFnCtx("__sdr_ninit_globals");
       Some(withRoastFn(fc, () -> {
         globs.forEach((gv: GlobalValDef) -> {
+          let gScope = globalInitScopeKey(gv.gvName);
+          fc.lfcSidraName <- gScope;
+          fc.lfcInlineCells <- Nil;
+          fc.lfcPendingInlineHost <- None;
+          fc.lfcRegionScopes <- match mc.lmProg.coreEscape.escRegionScopes.get(gScope) {
+            Some(scopes) -> scopes,
+            None -> Nil,
+          };
+          fc.lfcRegions <- Nil;
+          fc.lfcJoinCleanups <- Nil;
           let gsym = allocGlobalSlot(gv.gvName, aggWordCount(gv.gvTy) * 8);
           let initV = lowerTerm(gv.gvInit, Nil);
-          let addr = emitSymAddr(gsym);
-          emitStoreFieldInline(initV, gv.gvTy, addr, 0);
-          emitRcMarkShellImmortalVal(initV, gv.gvTy)
+          if (!curTerminated()) {
+            let addr = emitSymAddr(gsym);
+            emitStoreFieldInline(initV, gv.gvTy, addr, 0);
+            emitRcMarkShellImmortalVal(initV, gv.gvTy)
+          };
+          fc.lfcInlineCells <- Nil;
+          fc.lfcPendingInlineHost <- None;
+          fc.lfcRegionScopes <- Nil;
+          fc.lfcRegions <- Nil;
+          fc.lfcJoinCleanups <- Nil;
+          fc.lfcSidraName <- ""
         });
-        emitTerm(Ret(None));
+        if (!curTerminated()) emitTerm(Ret(None));
         finishFn(false, Nil, None)
       }))
     },

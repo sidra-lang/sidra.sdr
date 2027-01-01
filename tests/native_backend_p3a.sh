@@ -1053,7 +1053,7 @@ else
 fi
 
 # ── Test 13: Cross-module noreturn summary cache invalidation & SIDRA_JOBS=1/4 parity ──
-if python3 - "$SIDRA" "$RUNTIME" "$TMPDIR" <<'PY'
+if python3 - "$SIDRA" "$RUNTIME" "$TMPDIR_P3A" <<'PY'
 import hashlib, os, subprocess, sys
 sidra, rt, root = sys.argv[1], sys.argv[2], sys.argv[3]
 proj = os.path.join(root, "r1_noreturn_proj")
@@ -1083,7 +1083,19 @@ build_bin(bin_j4, 4, True)
 d1 = subprocess.check_output(["objdump", "-d", bin_j1], text=True).splitlines()[2:]
 d4 = subprocess.check_output(["objdump", "-d", bin_j4], text=True).splitlines()[2:]
 assert d1 == d4, "SIDRA_JOBS=1 vs 4 disassembly mismatch on block-end panic"
-assert any("brk" in ln or "ud2" in ln for ln in d1), "expected noreturn trap instruction in caller disassembly"
+# Verify the instruction immediately after the call to `maybeStop` inside the Sidra `main`
+# function (not anywhere else in the binary) is a noreturn trap (`brk` on ARM64, `ud2` on x86_64).
+in_main = False
+saw_call_then_trap = False
+for i, ln in enumerate(d1):
+    if ln.endswith(">:"):
+        in_main = ("_sdr_nf_main" in ln)
+    elif in_main and "maybeStop" in ln and i + 1 < len(d1):
+        nxt = d1[i + 1]
+        if "brk" in nxt or "ud2" in nxt:
+            saw_call_then_trap = True
+            break
+assert saw_call_then_trap, "expected brk/ud2 immediately after maybeStop call inside _sdr_nf_main"
 
 # Step B: warm cached build with panic -> then flip helper to normal printLn (same signature!).
 # Caller CGU cache key MUST invalidate so warm binary prints SAFE + AFTER (never stale trap).
