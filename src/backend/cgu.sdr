@@ -11,14 +11,19 @@ use std.control.{forEach, any, len, map, filter}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev}
-use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecToList}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet as get, mapInsert as insert, mapContains as has, mapRemove as remove, mapKeys, mapEntries, mapLen}
 use std.str.{intToStr, strStartsWith}
 use std.bytes.{Bytes}
 use sys.fs.{fileExists, mkdirAll, writeFileBytes, renameFile, removeFile}
 use std.path.{pathJoin, pathDirname}
-use ast.{sortUniqueStrings}
+use par_pool.{parMapChunksWithInit, immortalizeParReadOnly}
+use host_ffi.{resolveWorkerMaxJobs}
+use ast.{TyVoid, ScmMono, LitUnit, emptySpan, sortUniqueStrings}
 use infer.{AdtInfo, VariantInfo}
-use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef}
+use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, TaggedTerm, TmLit}
+use core.layout.{LayoutEnv, newLayoutEnvFromCoreProgram}
+use core.rc.kernel.{BorrowMode, borrowModeRank}
 use fast_hash.{
   FastHash, fhNew, fhUpdateByte, fhUpdateBool, fhUpdateInt, fhUpdateStr, fhFinishHex
 }
@@ -31,11 +36,12 @@ use build_cache.{
 }
 use codegen.shared.{cguHashStr, cguUserModKey, estimateTermWeight}
 use backend.target.{
+  NativeTarget, MachOBuildVersion,
   TaArm64, TaX86_64, OfMachO64, OfElf64, OfCoff64,
   targetSpecOf, nativeTargetKey, machOBuildVersionKey
 }
 use backend.roast.{
-  Module, NativeCguUnit, NativeEmitOpts, NativeBootDepSummary,
+  Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary,
   collectNativeCallbackTargets, buildNativeBootDepSummary,
   nativeBootKeyDepsWord, planNativeModInitVisibility, planCallbackTrampolineEmission,
   lowerCoreToRoastEx
@@ -135,6 +141,112 @@ pub verified def nativeCguKeyDomainId(
   | (if (noMain) 4 else 0)
   | (if (hasBootSym) 8 else 0)
 
+/// Verified Core-optimization and escape-capability boundary between `lowerInferOutToOptCore`
+/// and the active backend (`llvm` vs `native` Roast).
+pub data CoreOptBackendPlan {
+  cobRunCoreOpt: Bool,
+  cobRunUniqueContainers: Bool,
+  cobRunScopeRegions: Bool,
+  cobKeepScopedAllocs: Bool,
+  cobEnableInlineCells: Bool,
+  cobForceAllSelfTailRec: Bool,
+} : Eq
+
+/// Verified planner ensuring both backends run Core optimization, dead-function pruning,
+/// Perceus borrow analysis, and stack closures/cells/ADTs whenever `doOpt` is enabled,
+/// while gating LLVM-only allocation/layout plans (`unique_container`, `scope_regions`,
+/// `escFnScopedAllocs`, `InlineCellPlan`) strictly off for `native` so Perceus never omits
+/// `TmRcDrop` for an allocation plan Roast does not lower, and forcing all self-tail-rec
+/// functions to `TmJoin`/`TmJump` loops on `native` `-O1`/`-O2` (where LLVM relies on TCO).
+pub verified def planCoreOptForBackend(
+  isNativeBackend: Bool,
+  doOpt: Bool,
+  isFreestanding: Bool
+): CoreOptBackendPlan
+  ensures p ->
+  (p.cobRunCoreOpt <==> doOpt)
+  && (p.cobRunUniqueContainers <==> (doOpt && !isNativeBackend))
+  && (p.cobRunScopeRegions <==> (doOpt && !isNativeBackend))
+  && (p.cobKeepScopedAllocs <==> (doOpt && !isNativeBackend))
+  && (p.cobEnableInlineCells <==> (doOpt && !isNativeBackend && !isFreestanding))
+  && (p.cobForceAllSelfTailRec <==> (doOpt && isNativeBackend))
+  && (isNativeBackend ==> (!p.cobRunUniqueContainers && !p.cobRunScopeRegions && !p.cobKeepScopedAllocs && !p.cobEnableInlineCells))
+  = CoreOptBackendPlan {
+    cobRunCoreOpt: doOpt,
+    cobRunUniqueContainers: doOpt && !isNativeBackend,
+    cobRunScopeRegions: doOpt && !isNativeBackend,
+    cobKeepScopedAllocs: doOpt && !isNativeBackend,
+    cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,
+    cobForceAllSelfTailRec: doOpt && isNativeBackend,
+  }
+
+/// Verified driver whole-project skip and dev-fast cache-gate decisions.
+pub data DriverCacheGates {
+  dcgCanSkipWhole: Bool,
+  dcgCanTryDevFast: Bool,
+} : Eq
+
+/// Verified whole-project & dev-fast cache gate planner:
+/// - Whole-project skip (`dcgCanSkipWhole`) is enabled for both `llvm` and `native` backends
+///   (the project key isolates backend, opt level, target arch, single-CGU mode, and contracts).
+/// - Incremental LLVM dev-fast dirty-bucket emit (`dcgCanTryDevFast`) is enabled ONLY for
+///   LLVM `-O0` multi-CGU builds so LLVM `.o` artifacts can never enter a `native` link.
+pub verified def planDriverCacheGates(
+  useNativeBackend: Bool,
+  allowWholeProjCache: Bool,
+  hasPublishCacheBin: Bool,
+  rspUnverified: Bool,
+  hasDumpCore: Bool,
+  hasReportEffects: Bool,
+  isOptZero: Bool,
+  singleCgu: Bool,
+  isFreestanding: Bool,
+  hasOverlays: Bool
+): DriverCacheGates
+  ensures g ->
+  (g.dcgCanSkipWhole <==> (allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasDumpCore && !hasReportEffects))
+  && (g.dcgCanTryDevFast <==> (!useNativeBackend && allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects))
+  && (useNativeBackend ==> !g.dcgCanTryDevFast)
+  && (!allowWholeProjCache ==> (!g.dcgCanSkipWhole && !g.dcgCanTryDevFast))
+  = DriverCacheGates {
+    dcgCanSkipWhole: allowWholeProjCache && !hasPublishCacheBin && !rspUnverified && !hasDumpCore && !hasReportEffects,
+    dcgCanTryDevFast: !useNativeBackend && allowWholeProjCache && isOptZero && !singleCgu && !isFreestanding && !hasOverlays && !hasDumpCore && !hasReportEffects,
+  }
+
+/// Verified parallel CGU compilation worker count planner:
+/// - Stays strictly sequential (`1`) when `dirtyCount <= 1` or `maxJobs <= 1`.
+/// - Otherwise clamps worker count to `min(dirtyCount, min(maxJobs, 8))`.
+pub verified def planNativeCguWorkers(dirtyCount: Int, maxJobs: Int): Int
+  requires dirtyCount >= 0 && maxJobs >= 1
+  ensures w ->
+  w >= 1
+  && w <= 8
+  && w <= maxJobs
+  && ((dirtyCount <= 1 || maxJobs <= 1) <==> (w == 1))
+  && ((dirtyCount >= 2 && maxJobs >= 2) ==> (w >= 2 && w <= dirtyCount))
+  = if (dirtyCount <= 1 || maxJobs <= 1) 1
+  else {
+    let cap = if (maxJobs > 8) 8 else maxJobs;
+    if (dirtyCount < cap) dirtyCount else cap
+  }
+
+/// Verified deterministic per-module CGU shard count for large user modules:
+/// keeps small/medium modules unsharded (`1`) and splits giant modules (e.g. `infer`,
+/// `codegen`, `sidra`) into `2`, `4`, or `8` balanced buckets so multi-core CGU compilation
+/// is not straggler-bound by a single monolithic module.
+pub verified def nativeModShardCount(modWeight: Int): Int
+  requires modWeight >= 0
+  ensures s ->
+  (s == 1 || s == 2 || s == 4 || s == 8)
+  && ((modWeight <= 25000) <==> (s == 1))
+  && ((modWeight > 25000 && modWeight <= 60000) <==> (s == 2))
+  && ((modWeight > 60000 && modWeight <= 140000) <==> (s == 4))
+  && ((modWeight > 140000) <==> (s == 8))
+  = if (modWeight <= 25000) 1
+  else if (modWeight <= 60000) 2
+  else if (modWeight <= 140000) 4
+  else 8
+
 // ============================================================================
 // 2. Program Partitioning (`partitionProgramForNativeCgus`)
 // ============================================================================
@@ -187,11 +299,16 @@ pub def partitionProgramForNativeCgus(
     prog.coreFnNames.forEach((fnm: String) ->
       if (!isMainEntryFnName(fnm)) {
         let bName = match cguUserModKey(fnm, prog.coreLiftedFns) {
-          Some(m) ->
-            if (plan.ncpCoalesceSmall) {
-              let mw = userModWeights.get(m) ?? 0;
-              if (mw < 8000) "$small_" + intToStr(cguHashStr(m) % 6) else m
-            } else m,
+          Some(m) -> {
+            let mw = userModWeights.get(m) ?? 0;
+            let effMw = if (mw < 0) 0 else mw;
+            if (plan.ncpCoalesceSmall && effMw < 8000) {
+              "$small_" + intToStr(cguHashStr(m) % 6)
+            } else {
+              let mShards = nativeModShardCount(effMw);
+              if (mShards > 1) m + "#" + intToStr(cguHashStr(fnm) % mShards) else m
+            }
+          },
           None -> syntheticBucketForFn(fnm, plan.ncpShardCount),
         };
         match bucketFnsRev.get(bName) {
@@ -209,11 +326,11 @@ pub def partitionProgramForNativeCgus(
       let bootUnit = NativeCguUnit {
         ncuName: "__boot",
         ncuIsBoot: true,
-        ncuFns: (@bootFnsRev).listRev(),
+        ncuFns: sortUniqueStrings(@bootFnsRev),
       };
       let workerUnits = sortedNames.map((bName: String) -> {
         let fns = match bucketFnsRev.get(bName) {
-          Some(xs) -> xs.listRev(),
+          Some(xs) -> sortUniqueStrings(xs),
           None -> Nil,
         };
         NativeCguUnit { ncuName: bName, ncuIsBoot: false, ncuFns: fns }
@@ -235,7 +352,9 @@ def computeNativeCguBucketKey(
   globalByName: Map String GlobalValDef,
   cbTargetSet: Map String Bool,
   bootDep: NativeBootDepSummary,
-  workerCanRefInitOnce: Bool
+  workerCanRefInitOnce: Bool,
+  hasEarlyModInit: Bool,
+  skipClsFvsByFn: Map String (List String)
 ): String = {
   let b = fhNew();
   let usedFids: Map Int Bool = mapNew();
@@ -251,21 +370,36 @@ def computeNativeCguBucketKey(
   };
   let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
 
-  fhUpdateStr(b, "ncgu-v4");
+  fhUpdateStr(b, "ncgu-v5");
   fhUpdateStr(b, nativeTargetKey(opts.neoTarget));
   fhUpdateStr(b, machOBuildVersionKey(opts.neoMachOBuildVer));
   fhUpdateInt(b, domId);
   fhUpdateStr(b, envKeyPrefix);
   fhUpdateStr(b, unit.ncuName);
   fhUpdateBool(b, unit.ncuIsBoot);
+  fhUpdateBool(b, hasEarlyModInit);
 
-  // 1. Local function bodies, signatures, and canonical callback trampolines owned by this CGU
+  // 1. Local function bodies, signatures, stack-alloc/skip-fv metadata, and owned callback trampolines
   let ownedCbDefsRev: Cell (List String) = cell Nil;
   hashList(b, unit.ncuFns, (fnm: String) -> {
     localDefined.insert(fnm, true);
     let cbPlan = planCallbackTrampolineEmission(bootDep.nbdsIsMultiCgu, true, cbTargetSet.has(fnm));
     if (cbPlan.ctpEmitDef) ownedCbDefsRev <- Cons(fnm, @ownedCbDefsRev);
     fhUpdateStr(b, fnm);
+    match prog.coreEscape.escFnStackVars.get(fnm) {
+      Some(sm) if (mapLen(sm) > 0) -> {
+        fhUpdateByte(b, 1);
+        hashStrList(b, sortedMapKeys(sm))
+      },
+      _ -> fhUpdateByte(b, 0),
+    };
+    match skipClsFvsByFn.get(fnm) {
+      Some(sks) -> {
+        fhUpdateByte(b, 1);
+        hashStrList(b, sks)
+      },
+      None -> fhUpdateByte(b, 0),
+    };
     match prog.coreFns.get(fnm) {
       Some(fd) -> {
         hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
@@ -305,22 +439,38 @@ def computeNativeCguBucketKey(
     });
     let expSet: Map String Bool = mapNew();
     opts.neoExports.forEach(e -> expSet.insert(e, true));
+    let matchedExportsRev: Cell (List String) = cell Nil;
     prog.coreFnNames.forEach((fnm: String) -> {
       let pubNm = if (fnm.strStartsWith("$root.")) strSlice(fnm, 6, strLen(fnm)) else fnm;
       if (!isMainEntryFnName(fnm) && (expSet.has(fnm) || expSet.has(pubNm))) {
-        fhUpdateStr(b, fnm);
+        matchedExportsRev <- Cons(fnm, @matchedExportsRev);
         if (!usedFns.has(fnm)) usedFns.insert(fnm, true)
       }
-    })
+    });
+    hashStrList(b, sortUniqueStrings(@matchedExportsRev))
   };
 
-  // 3. External callee signatures referenced by this bucket
+  // 3. External callee signatures & borrow modes referenced by this bucket
   let extFns = filter(sortedMapKeys(usedFns), (fnm: String) -> !localDefined.has(fnm));
   hashList(b, extFns, (fnm: String) ->
     match prog.coreFns.get(fnm) {
       Some(fd) -> {
         fhUpdateStr(b, fd.fnName);
-        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts)
+        hashFnSigCollecting(b, fd, prog.coreAdtReg, usedAdts);
+        match opts.neoRcFnParamModesOpt {
+          Some(pmMap) -> match pmMap.get(fnm) {
+            Some(ms) -> {
+              fhUpdateByte(b, 1);
+              hashList(b, ms, (m: BorrowMode) -> fhUpdateByte(b, borrowModeRank(m)))
+            },
+            None -> fhUpdateByte(b, 0),
+          },
+          None -> fhUpdateByte(b, 0),
+        };
+        match opts.neoRcOwnedParamFnsOpt {
+          Some(om) -> fhUpdateBool(b, om.has(fnm)),
+          None -> fhUpdateBool(b, false),
+        }
       },
       None -> (),
     }
@@ -392,8 +542,201 @@ def computeNativeCguBucketKey(
 }
 
 // ============================================================================
-// 4. Cached Native Multi-CGU Compilation Driver (`compileNativeCgusCached`)
+// 4. Parallel & Cached Native Multi-CGU Compilation Driver
 // ============================================================================
+
+def stripNativeFunBody(fd: FunDef): FunDef =
+  FunDef {
+    fnName: fd.fnName,
+    fnSpan: fd.fnSpan,
+    fnScm: fd.fnScm,
+    fnParams: fd.fnParams,
+    fnFvs: fd.fnFvs,
+    fnBody: TaggedTerm { tnode: TmLit(LitUnit), tscm: ScmMono(TyVoid), tspan: emptySpan() },
+  }
+
+def indexSkipClsFvsByFn(skipMapOpt: Option (Map String Bool)): Map String (List String) = {
+  let out: Map String (List String) = mapNew();
+  match skipMapOpt {
+    None -> out,
+    Some(m) -> {
+      let revMap: Map String (List String) = mapNew();
+      sortedMapKeys(m).forEach((k: String) -> {
+        let n = strLen(k);
+        let nlIdx = for (i = 0) {
+          if (i < n) {
+            if (strByteAt(k, i) == 10) i else continue(i + 1)
+          } else -1
+        };
+        if (nlIdx > 0) {
+          let fnm = strSlice(k, 0, nlIdx);
+          match revMap.get(fnm) {
+            Some(xs) -> revMap.insert(fnm, Cons(k, xs)),
+            None -> revMap.insert(fnm, [k]),
+          }
+        }
+      });
+      vecToList(mapEntries(revMap)).forEach(((fnm, xs)) -> out.insert(fnm, xs.listRev()));
+      out
+    },
+  }
+}
+
+data ParNativeCguSnapshot {
+  pnsTarget: NativeTarget,
+  pnsMachOBuildVer: MachOBuildVersion,
+  pnsExports: List String,
+  pnsNoMain: Bool,
+  pnsBootSymOpt: Option String,
+  pnsFnNames: List String,
+  pnsFnStubs: List (String, FunDef),
+  pnsGlobals: List GlobalValDef,
+  pnsExterns: List (String, ExternDef),
+  pnsExternNames: List String,
+  pnsCExports: List (String, String),
+  pnsCtors: List (String, Int),
+  pnsAdtReg: List (String, AdtInfo),
+  pnsAdtNames: List String,
+  pnsRecAdts: List String,
+  pnsInlineCycleAdts: List String,
+  pnsCbTargets: List String,
+  pnsHasAnyCallback: Bool,
+  pnsRcOwnedParamFns: List String,
+  pnsRcFnParamModes: List (String, List BorrowMode),
+}
+
+data ParNativeCguTask {
+  pnctIdx: Int,
+  pnctUnit: NativeCguUnit,
+  pnctDstPath: String,
+  pnctIsTemp: Bool,
+  pnctPidStr: String,
+  pnctUnitFns: List (String, FunDef),
+  pnctUnitStackVars: List (String, List String),
+  pnctUnitSkipClsFvs: List String,
+}
+
+data ParNativeCguResult {
+  pncrIdx: Int,
+  pncrObjPath: String,
+  pncrIsTemp: Bool,
+  pncrErr: Option String,
+}
+
+data ParNativeCguWorkerEnv {
+  pnwSnap: ParNativeCguSnapshot,
+  pnwProg: CoreProgram,
+  pnwFnStubs: Map String FunDef,
+  pnwLayout: LayoutEnv,
+  pnwCbTargetSet: Map String Bool,
+  pnwRcOwnedParamFns: Map String Bool,
+  pnwRcFnParamModes: Map String (List BorrowMode),
+}
+
+def buildParNativeCguSnapshot(
+  prog: CoreProgram,
+  opts: NativeEmitOpts,
+  cbTargets: List String,
+  hasAnyCb: Bool
+): ParNativeCguSnapshot = {
+  let stubsRev: Cell (List (String, FunDef)) = cell Nil;
+  prog.coreFnNames.forEach((fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> stubsRev <- Cons((fnm, stripNativeFunBody(fd)), @stubsRev),
+      None -> (),
+    }
+  );
+  ParNativeCguSnapshot {
+    pnsTarget: opts.neoTarget,
+    pnsMachOBuildVer: opts.neoMachOBuildVer,
+    pnsExports: opts.neoExports,
+    pnsNoMain: opts.neoNoMain,
+    pnsBootSymOpt: opts.neoBootSymOpt,
+    pnsFnNames: prog.coreFnNames,
+    pnsFnStubs: (@stubsRev).listRev(),
+    pnsGlobals: prog.coreGlobals,
+    pnsExterns: vecToList(mapEntries(prog.coreExterns)),
+    pnsExternNames: prog.coreExternNames,
+    pnsCExports: prog.coreCExports,
+    pnsCtors: prog.coreCtors,
+    pnsAdtReg: vecToList(mapEntries(prog.coreAdtReg)),
+    pnsAdtNames: prog.coreAdtNames,
+    pnsRecAdts: vecToList(mapKeys(prog.coreEscape.escRecAdts)),
+    pnsInlineCycleAdts: vecToList(mapKeys(prog.coreEscape.escInlineCycleAdts)),
+    pnsCbTargets: cbTargets,
+    pnsHasAnyCallback: hasAnyCb,
+    pnsRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> vecToList(mapKeys(m)), None -> Nil },
+    pnsRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> vecToList(mapEntries(m)), None -> Nil },
+  }
+}
+
+def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = {
+  let wFns: Map String FunDef = mapWithCapacity(len(snap.pnsFnStubs) + 16);
+  let wStubs: Map String FunDef = mapWithCapacity(len(snap.pnsFnStubs) + 16);
+  snap.pnsFnStubs.forEach(((fnm, stub)) -> {
+    wFns.insert(fnm, stub);
+    wStubs.insert(fnm, stub)
+  });
+  let wExterns: Map String ExternDef = mapWithCapacity(len(snap.pnsExterns) + 8);
+  snap.pnsExterns.forEach(((k, v)) -> wExterns.insert(k, v));
+  let wAdtReg: Map String AdtInfo = mapWithCapacity(len(snap.pnsAdtReg) + 16);
+  snap.pnsAdtReg.forEach(((k, v)) -> wAdtReg.insert(k, v));
+  let wRecAdts: Map String Bool = mapWithCapacity(len(snap.pnsRecAdts) + 8);
+  snap.pnsRecAdts.forEach(k -> wRecAdts.insert(k, true));
+  let wInlineCycle: Map String Bool = mapWithCapacity(len(snap.pnsInlineCycleAdts) + 8);
+  snap.pnsInlineCycleAdts.forEach(k -> wInlineCycle.insert(k, true));
+  let wCbTargetSet: Map String Bool = mapWithCapacity(len(snap.pnsCbTargets) + 4);
+  snap.pnsCbTargets.forEach(k -> wCbTargetSet.insert(k, true));
+  let wOwnedParamFns: Map String Bool = mapWithCapacity(len(snap.pnsRcOwnedParamFns) + 16);
+  snap.pnsRcOwnedParamFns.forEach(k -> wOwnedParamFns.insert(k, true));
+  let wFnParamModes: Map String (List BorrowMode) = mapWithCapacity(len(snap.pnsRcFnParamModes) + 16);
+  snap.pnsRcFnParamModes.forEach(((k, v)) -> wFnParamModes.insert(k, v));
+
+  let wProg = CoreProgram {
+    coreFns: wFns,
+    coreFnNames: snap.pnsFnNames,
+    coreGlobals: snap.pnsGlobals,
+    coreExterns: wExterns,
+    coreExternNames: snap.pnsExternNames,
+    coreCExports: snap.pnsCExports,
+    coreCtors: snap.pnsCtors,
+    coreAdtReg: wAdtReg,
+    coreAdtNames: snap.pnsAdtNames,
+    coreAdtInvs: mapNew(),
+    coreTrustedSendAdts: mapNew(),
+    corePubFns: mapNew(),
+    coreFnModOwner: mapNew(),
+    coreFnModifies: mapNew(),
+    coreEscape: EscapeInfo {
+      escRecAdts: wRecAdts,
+      escInlineCycleAdts: wInlineCycle,
+      escFnStackVars: mapNew(),
+      escFnHasStack: mapNew(),
+      escFnScopedAllocs: mapNew(),
+      escContainerPlans: mapNew(),
+      escRegionScopes: mapNew(),
+      escRegionCallees: mapNew(),
+    },
+    coreVerifiedFns: mapNew(),
+    coreOrigFnNames: mapNew(),
+    coreLiftedFns: mapNew(),
+    coreMonoClsOwner: mapNew(),
+    coreUnseededPolyFns: Nil,
+    coreAliasTys: Nil,
+    coreCtfeFolded: 0,
+    corePrunedGlobDeps: Nil,
+  };
+  let wLayout = newLayoutEnvFromCoreProgram(wProg, false);
+  ParNativeCguWorkerEnv {
+    pnwSnap: snap,
+    pnwProg: wProg,
+    pnwFnStubs: wStubs,
+    pnwLayout: wLayout,
+    pnwCbTargetSet: wCbTargetSet,
+    pnwRcOwnedParamFns: wOwnedParamFns,
+    pnwRcFnParamModes: wFnParamModes,
+  }
+}
 
 def writeNativeObjAtomic(dstPath: String, pidStr: String, seq: Int, objBytes: Bytes): Result Void String = {
   let parentDir = pathDirname(dstPath);
@@ -413,8 +756,66 @@ def writeNativeObjAtomic(dstPath: String, pidStr: String, seq: Int, objBytes: By
   }
 }
 
-/// Compile `prog` into one or more native ARM64 Mach-O `.o` objects under `cguDir/native/`
-/// (strictly isolated from LLVM's `cgu_<h>.o` cache).
+def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): ParNativeCguResult = {
+  let wFns = wenv.pnwProg.coreFns;
+  let wStackMap = wenv.pnwProg.coreEscape.escFnStackVars;
+  task.pnctUnitFns.forEach(((fnm, fd)) -> wFns.insert(fnm, fd));
+  task.pnctUnitStackVars.forEach(((fnm, vars)) -> {
+    let vm: Map String Bool = mapWithCapacity(len(vars) + 4);
+    vars.forEach(v -> vm.insert(v, true));
+    wStackMap.insert(fnm, vm)
+  });
+  let skipMap: Map String Bool = mapWithCapacity(len(task.pnctUnitSkipClsFvs) + 4);
+  task.pnctUnitSkipClsFvs.forEach(k -> skipMap.insert(k, true));
+
+  let pre = NativePrecomputed {
+    npLayout: wenv.pnwLayout,
+    npCbTargetSet: wenv.pnwCbTargetSet,
+    npHasAnyCallback: wenv.pnwSnap.pnsHasAnyCallback,
+  };
+  let unitOpts = NativeEmitOpts {
+    neoTarget: wenv.pnwSnap.pnsTarget,
+    neoMachOBuildVer: wenv.pnwSnap.pnsMachOBuildVer,
+    neoExports: wenv.pnwSnap.pnsExports,
+    neoNoMain: wenv.pnwSnap.pnsNoMain,
+    neoBootSymOpt: wenv.pnwSnap.pnsBootSymOpt,
+    neoCguUnitOpt: Some(task.pnctUnit),
+    neoRcSkipClsFvsOpt: Some(skipMap),
+    neoRcOwnedParamFnsOpt: Some(wenv.pnwRcOwnedParamFns),
+    neoRcFnParamModesOpt: Some(wenv.pnwRcFnParamModes),
+    neoPrecomputedOpt: Some(pre),
+  };
+
+  let res = match lowerCoreToRoastEx(wenv.pnwProg, unitOpts) {
+    Err(e) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: Some(e) },
+    Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
+      Err(e) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: Some(e) },
+      Ok(objBytes) -> {
+        let writeRes =
+          if (task.pnctIsTemp) writeFileBytes(task.pnctDstPath, objBytes)
+          else writeNativeObjAtomic(task.pnctDstPath, task.pnctPidStr, task.pnctIdx, objBytes);
+        match writeRes {
+          Err(e) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: Some(e) },
+          Ok(()) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: None },
+        }
+      },
+    },
+  };
+
+  // Restore body-stripped stubs and clear per-unit stack-var entries to keep worker memory low.
+  task.pnctUnitFns.forEach(((fnm, _)) ->
+    match wenv.pnwFnStubs.get(fnm) {
+      Some(stub) -> wFns.insert(fnm, stub),
+      None -> { let _ = wFns.remove(fnm); () },
+    }
+  );
+  task.pnctUnitStackVars.forEach(((fnm, _)) -> { let _ = wStackMap.remove(fnm); () });
+  res
+}
+
+/// Compile `prog` into one or more native `.o` objects under `cguDir/native/`
+/// (strictly isolated from LLVM's `cgu_<h>.o` cache), hoisting whole-program
+/// layout/callback analysis once and compiling dirty CGUs in parallel via `par_pool`.
 /// Returns `Ok((objPaths, cguHit, cguMiss, cguTotal, tempObjsToClean))`.
 pub def compileNativeCgusCached(
   prog: CoreProgram,
@@ -446,14 +847,24 @@ pub def compileNativeCgusCached(
         let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
         let bootDep = buildNativeBootDepSummary(prog, opts, false, hasAnyCb);
         let bootPlan = planNativeModInitVisibility(bootDep, false);
-        let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: prog.coreFnNames };
-        let h = computeNativeCguBucketKey(prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, bootDep, bootPlan.nmipWorkerCanRefInitOnce);
+        let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
+        let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: sortUniqueStrings(prog.coreFnNames) };
+        let h = computeNativeCguBucketKey(
+          prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+          bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
+        );
         let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
         if (fileExists(objPath)) {
           lazyTouchCacheFile(objPath);
           Ok(([objPath], 1, 0, 1, Nil))
         } else {
-          let roastMod = lowerCoreToRoastEx(prog, opts)?;
+          let pre = NativePrecomputed {
+            npLayout: newLayoutEnvFromCoreProgram(prog, false),
+            npCbTargetSet: cbTargetSet,
+            npHasAnyCallback: hasAnyCb,
+          };
+          let singleOpts = NativeEmitOpts { ..opts, neoPrecomputedOpt: Some(pre) };
+          let roastMod = lowerCoreToRoastEx(prog, singleOpts)?;
           let objBytes = emitRoastModuleToObjBytes(roastMod)?;
           writeNativeObjAtomic(objPath, pidStr, 0, objBytes)?;
           Ok(([objPath], 0, 1, 1, Nil))
@@ -461,6 +872,7 @@ pub def compileNativeCgusCached(
       }
     },
     Some(units) -> {
+      let nUnits = units.len();
       let globalByName: Map String GlobalValDef = mapNew();
       prog.coreGlobals.forEach((g: GlobalValDef) -> globalByName.insert(g.gvName, g));
       let cbTargets = collectNativeCallbackTargets(prog);
@@ -469,74 +881,167 @@ pub def compileNativeCgusCached(
       let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
       let bootDep = buildNativeBootDepSummary(prog, opts, true, hasAnyCb);
       let bootPlan = planNativeModInitVisibility(bootDep, false);
+      let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
 
-      let objsRev: Cell (List String) = cell Nil;
-      let tempsRev: Cell (List String) = cell Nil;
+      // Phase 1: Resolve cache hits and collect dirty CGU slots in deterministic order.
+      let slotPaths: MutArray String = arrayNew(nUnits, "");
+      let slotIsTemp: MutArray Bool = arrayNew(nUnits, false);
+      let dirtyListRev: Cell (List (Int, NativeCguUnit, String, Bool)) = cell Nil;
       let hitCnt = cell 0;
-      let missCnt = cell 0;
       let seq = cell 0;
-      let errCell: Cell (Option String) = cell None;
 
       units.forEach((unit: NativeCguUnit) -> {
-        if (match @errCell { None -> true, Some(_) -> false }) {
-          let idx = @seq;
-          seq <- idx + 1;
-          let unitOpts = NativeEmitOpts {
-            neoTarget: opts.neoTarget,
-            neoMachOBuildVer: opts.neoMachOBuildVer,
-            neoExports: opts.neoExports,
-            neoNoMain: opts.neoNoMain,
-            neoBootSymOpt: opts.neoBootSymOpt,
-            neoCguUnitOpt: Some(unit),
-          };
-          if (noCache) {
-            let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_" + pidStr + "_" + intToStr(idx) + ".o");
-            match lowerCoreToRoastEx(prog, unitOpts) {
-              Err(e) -> errCell <- Some(e),
-              Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
-                Err(e) -> errCell <- Some(e),
-                Ok(objBytes) -> match writeFileBytes(tmpObj, objBytes) {
-                  Err(e) -> errCell <- Some(e),
-                  Ok(()) -> {
-                    missCnt <- @missCnt + 1;
-                    objsRev <- Cons(tmpObj, @objsRev);
-                    tempsRev <- Cons(tmpObj, @tempsRev)
-                  },
-                },
-              },
-            }
+        let idx = @seq;
+        seq <- idx + 1;
+        if (noCache) {
+          let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_" + pidStr + "_" + intToStr(idx) + ".o");
+          arraySet(slotPaths, idx, tmpObj);
+          arraySet(slotIsTemp, idx, true);
+          dirtyListRev <- Cons((idx, unit, tmpObj, true), @dirtyListRev)
+        } else {
+          let unitOpts = NativeEmitOpts { ..opts, neoCguUnitOpt: Some(unit) };
+          let h = computeNativeCguBucketKey(
+            prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+            bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
+          );
+          let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
+          arraySet(slotPaths, idx, objPath);
+          if (fileExists(objPath)) {
+            lazyTouchCacheFile(objPath);
+            hitCnt <- @hitCnt + 1
           } else {
-            let h = computeNativeCguBucketKey(prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, bootDep, bootPlan.nmipWorkerCanRefInitOnce);
-            let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
-            if (fileExists(objPath)) {
-              lazyTouchCacheFile(objPath);
-              hitCnt <- @hitCnt + 1;
-              objsRev <- Cons(objPath, @objsRev)
-            } else {
-              match lowerCoreToRoastEx(prog, unitOpts) {
-                Err(e) -> errCell <- Some(e),
-                Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
-                  Err(e) -> errCell <- Some(e),
-                  Ok(objBytes) -> match writeNativeObjAtomic(objPath, pidStr, idx, objBytes) {
-                    Err(e) -> errCell <- Some(e),
-                    Ok(()) -> {
-                      missCnt <- @missCnt + 1;
-                      objsRev <- Cons(objPath, @objsRev)
-                    },
-                  },
-                },
-              }
-            }
+            dirtyListRev <- Cons((idx, unit, objPath, false), @dirtyListRev)
           }
         }
       });
 
+      let dirtyList = (@dirtyListRev).listRev();
+      let dirtyCount = dirtyList.len();
+      let workers = planNativeCguWorkers(dirtyCount, resolveWorkerMaxJobs());
+      let errCell: Cell (Option String) = cell None;
+
+      // Phase 2: Compile dirty CGUs (hoisting LayoutEnv + callback set once; parallel via par_pool when workers >= 2).
+      if (dirtyCount == 0) ()
+      else if (workers <= 1) {
+        let pre = NativePrecomputed {
+          npLayout: newLayoutEnvFromCoreProgram(prog, false),
+          npCbTargetSet: cbTargetSet,
+          npHasAnyCallback: hasAnyCb,
+        };
+        dirtyList.forEach(((idx, unit, dstPath, isTemp)) -> {
+          if (match @errCell { None -> true, Some(_) -> false }) {
+            let unitOpts = NativeEmitOpts {
+              ..opts,
+              neoCguUnitOpt: Some(unit),
+              neoPrecomputedOpt: Some(pre),
+            };
+            match lowerCoreToRoastEx(prog, unitOpts) {
+              Err(e) -> errCell <- Some(e),
+              Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
+                Err(e) -> errCell <- Some(e),
+                Ok(objBytes) -> {
+                  let writeRes =
+                    if (isTemp) writeFileBytes(dstPath, objBytes)
+                    else writeNativeObjAtomic(dstPath, pidStr, idx, objBytes);
+                  match writeRes {
+                    Err(e) -> errCell <- Some(e),
+                    Ok(()) -> (),
+                  }
+                },
+              },
+            }
+          }
+        })
+      } else {
+        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb);
+        immortalizeParReadOnly(snap);
+        let parTasks = dirtyList.map(((idx, unit, dstPath, isTemp)) -> {
+          let fnsRev: Cell (List (String, FunDef)) = cell Nil;
+          let stksRev: Cell (List (String, List String)) = cell Nil;
+          let skipsRev: Cell (List String) = cell Nil;
+          unit.ncuFns.forEach((fnm: String) -> {
+            match prog.coreFns.get(fnm) {
+              Some(fd) -> fnsRev <- Cons((fnm, fd), @fnsRev),
+              None -> (),
+            };
+            match prog.coreEscape.escFnStackVars.get(fnm) {
+              Some(sm) if (mapLen(sm) > 0) -> stksRev <- Cons((fnm, vecToList(mapKeys(sm))), @stksRev),
+              _ -> (),
+            };
+            match skipClsFvsByFn.get(fnm) {
+              Some(sks) -> sks.forEach(k -> skipsRev <- Cons(k, @skipsRev)),
+              None -> (),
+            }
+          });
+          ParNativeCguTask {
+            pnctIdx: idx,
+            pnctUnit: unit,
+            pnctDstPath: dstPath,
+            pnctIsTemp: isTemp,
+            pnctPidStr: pidStr,
+            pnctUnitFns: (@fnsRev).listRev(),
+            pnctUnitStackVars: (@stksRev).listRev(),
+            pnctUnitSkipClsFvs: (@skipsRev).listRev(),
+          }
+        });
+        // LPT (Longest-Processing-Time-First) scheduling: dispatch largest CGUs first
+        // to eliminate tail stragglers; Phase 3 reassembles `slotPaths[0..nUnits-1]` in exact unit order.
+        let taskVec: Vec (Int, ParNativeCguTask) = vecNew();
+        parTasks.forEach((t: ParNativeCguTask) -> vecPush(taskVec, (t.pnctUnit.ncuFns.len(), t)));
+        let nTv = vecLen(taskVec);
+        let dummyTask = match parTasks { Cons(h, _) -> h, Nil -> ParNativeCguTask { pnctIdx: 0, pnctUnit: NativeCguUnit { ncuName: "", ncuIsBoot: false, ncuFns: Nil }, pnctDstPath: "", pnctIsTemp: false, pnctPidStr: "", pnctUnitFns: Nil, pnctUnitStackVars: Nil, pnctUnitSkipClsFvs: Nil } };
+        for (i = 1) {
+          if (i < nTv) {
+            let key = vecGetOr(taskVec, i, (0, dummyTask));
+            let (kw, _) = key;
+            let j = cell (i - 1);
+            for () {
+              if (@j >= 0) {
+                let cur = vecGetOr(taskVec, @j, (0, dummyTask));
+                let (cw, _) = cur;
+                if (cw < kw) {
+                  vecSet(taskVec, @j + 1, cur);
+                  j <- @j - 1;
+                  continue()
+                }
+              }
+            };
+            vecSet(taskVec, @j + 1, key);
+            continue(i + 1)
+          }
+        };
+        let orderedTasks = vecToList(taskVec).map(((_, t)) -> t);
+        parMapChunksWithInit(
+          orderedTasks,
+          workers,
+          1,
+          _ -> initParNativeCguWorker(snap),
+          runParNativeCguTask,
+          (_, _) -> (),
+          (r: ParNativeCguResult) -> match r.pncrErr {
+            Some(e) -> if (match @errCell { None -> true, Some(_) -> false }) { errCell <- Some(e) },
+            None -> (),
+          }
+        )
+      };
+
+      // Phase 3: Reassemble deterministic object list (and clean up temps on error).
+      let objsRev: Cell (List String) = cell Nil;
+      let tempsRev: Cell (List String) = cell Nil;
+      for (i = 0) {
+        if (i < nUnits) {
+          let p = arrayGet(slotPaths, i);
+          objsRev <- Cons(p, @objsRev);
+          if (arrayGet(slotIsTemp, i)) tempsRev <- Cons(p, @tempsRev);
+          continue(i + 1)
+        }
+      };
       match @errCell {
         Some(e) -> {
           (@tempsRev).forEach(p -> { let _ = removeFile(p); () });
           Err(e)
         },
-        None -> Ok(((@objsRev).listRev(), @hitCnt, @missCnt, units.len(), (@tempsRev).listRev())),
+        None -> Ok(((@objsRev).listRev(), @hitCnt, dirtyCount, nUnits, (@tempsRev).listRev())),
       }
     },
   }

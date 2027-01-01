@@ -9,7 +9,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
 use std.vec.vecToList
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapEntries, mapLen}
 use std.sha256.sha256Hex
 use std.bytes.{bytesNew, bytesWithCap, bytesPushStr, bytesPushByte, bytesToString}
 use std.str.{isDigitByte, isIdentContByte, isSpaceByte}
@@ -80,8 +80,9 @@ use pkg.test_runner_kernel.{
 }
 use unique_container.optimizeUniqueContainers
 use core.CoreProgram
+use core.ir.EscapeInfo
 use core.escape.{ParamEscapeSeed, InlineCellPlan}
-use core.pipeline.{lowerToNativeCorePrunedWithPco, lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck}
+use core.pipeline.{lowerToNativeCorePrunedWithPco, lowerToNativeCorePrunedWithPcoEx, lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck}
 use core.effects.plan.{EffPlanReport, EffInstanceReport, EffPromotedHandlerReport, effReportSetEnabled, effReportReset, effReportTake}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use core.join_lint.lintJoinProgram
@@ -98,7 +99,8 @@ use backend.{
   MachOPlatform, MpMacOs, MpIos, MpIosSim, MachOBuildVersion,
   defaultMachOBuildVersion, machOBuildVersionKey,
   targetSpecOf, resolveNativeTarget, nativeTargetKey,
-  NativeEmitOpts, emitProgramNativeObjEx, compileNativeCgusCached
+  NativeEmitOpts, planCoreOptForBackend, planDriverCacheGates,
+  emitProgramNativeObjEx, compileNativeCgusCached
 }
 use doc.{cmdDoc, lstatKind}
 use doctest.cmdDocTest
@@ -1585,27 +1587,46 @@ def lowerInferOutToOptCore(
   let earlyRootsOpt: Option (List String) =
     if (closed) Some(listAppend(exports, collectRootPubDefNames(rawDefs)))
     else None;
+  let optPlan = planCoreOptForBackend(@gBackend == "native", doOpt, isFreestandingMode());
   let (lowered, seed, verRetSummaries) =
-    if (doOpt || isFreestandingMode()) lowerToNativeCorePrunedWithPco(inf, @gContractMode, earlyRootsOpt)?
+    if (optPlan.cobRunCoreOpt || isFreestandingMode()) lowerToNativeCorePrunedWithPcoEx(inf, @gContractMode, earlyRootsOpt, optPlan.cobForceAllSelfTailRec)?
     else if (layoutOnlyEscape) (lowerToCoreNativeDevModePruned(inf, @gContractMode, earlyRootsOpt)?, None, mapNew())
     else (lowerToCoreOptModePruned(inf, true, false, @gContractMode, earlyRootsOpt)?, None, mapNew());
   let verSafeFns: Map String Bool = mapNew();
-  let optimized = if (doOpt) optimizeNativeScopeRegions(optimizeUniqueContainers(lowered)) else lowered;
+  let afterUc = if (optPlan.cobRunUniqueContainers) optimizeUniqueContainers(lowered) else lowered;
+  let optimized = if (optPlan.cobRunScopeRegions) optimizeNativeScopeRegions(afterUc) else afterUc;
   // Container/region specialization redirects calls and can orphan the
   // original bodies. Trace the final Core graph before partitioning it,
   // never an individual CGU or a partial incremental snapshot.
-  let coreProg =
-    if (closed && doOpt) {
+  let prunedProg =
+    if (closed && optPlan.cobRunCoreOpt) {
       // Use source declarations: synthesized instance methods also
       // carry VisPublic after inference but are not entry-module APIs.
       let roots = listAppend(exports, collectRootPubFnNames(rawDefs, optimized));
       pruneNativeExecutable(optimized, roots)
     } else optimized;
+  let coreProg =
+    if (optPlan.cobKeepScopedAllocs) prunedProg
+    else {
+      let esc = prunedProg.coreEscape;
+      let syncedHasStack: Map String Bool = mapNew();
+      forEach(vecToList(mapEntries(esc.escFnStackVars)), ((fnm, sm)) ->
+        if (mapLen(sm) > 0) mapInsert(syncedHasStack, fnm, true)
+      );
+      CoreProgram {
+        ..prunedProg,
+        coreEscape: EscapeInfo {
+          ..esc,
+          escFnHasStack: syncedHasStack,
+          escFnScopedAllocs: mapNew(),
+        },
+      }
+    };
   maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
   if (@gContractMode == "check") { lintJoinProgram(coreProg)? };
   maybePrintEffectReport();
   let hasExternalExports = noMain || (match exports { Nil -> false, _ -> true });
-  let (rcProg, inlineCellPlan, rcMeta) = runCoreRcPassWithExports(coreProg, doOpt && !isFreestandingMode(), !doOpt, isIncrementalDev, hasExternalExports, exports);
+  let (rcProg, inlineCellPlan, rcMeta) = runCoreRcPassWithExports(coreProg, optPlan.cobEnableInlineCells, !optPlan.cobRunCoreOpt, isIncrementalDev, hasExternalExports, exports);
   Ok(LoweredCore {
     lcProg: rcProg,
     lcSeed: seed,
@@ -5315,7 +5336,8 @@ def emitAppleBundleFromCoreProg(
         if (!noCache) ensureActiveBuildCacheGen(cacheDir);
         let cguDir = if (noCache) pathJoin(work, "cgu") else genCguDir(cacheDir, activeGenId());
         let nativeEnvKey =
-          "native-env-v3|" + nativeTargetKey(natTarget) + "|" + machOBuildVersionKey(bv)
+          "native-env-v4|" + nativeTargetKey(natTarget) + "|" + machOBuildVersionKey(bv)
+          + "|O" + optLevel
           + "|contracts:" + @gContractMode
           + "|" + scriptCompilerFingerprint(lay.ablRtArchive);
         let nOpts = NativeEmitOpts {
@@ -5325,6 +5347,10 @@ def emitAppleBundleFromCoreProg(
           neoNoMain: noMain,
           neoBootSymOpt: bootSymOpt,
           neoCguUnitOpt: None,
+          neoRcSkipClsFvsOpt: Some(lowered.lcRcMeta.rcmSkipClsFvs),
+          neoRcOwnedParamFnsOpt: Some(lowered.lcRcMeta.rcmOwnedParamFns),
+          neoRcFnParamModesOpt: Some(lowered.lcRcMeta.rcmFnParamModes),
+          neoPrecomputedOpt: None,
         };
         compileNativeCgusCached(
           lowered.lcProg, nOpts, singleCgu, noCache, cguDir, nativeEnvKey, intToStr(currentPid())
@@ -5818,12 +5844,20 @@ def makeCompileCallbacksEx(
           fileExists(outBin + ".dSYM/Contents/Resources/DWARF/" + pathBasename(outBin))
         } else true;
       let useNativeBackend = @gBackend == "native";
+      let cacheGates = planDriverCacheGates(
+        useNativeBackend,
+        allowWholeProjCache,
+        match publishCacheBinOpt { None -> false, Some(_) -> true },
+        tc.tcRspUnverified,
+        match dumpCoreOpt { None -> false, Some(_) -> true },
+        match @gReportEffects { None -> false, Some(_) -> true },
+        effOpt == "0",
+        singleCgu,
+        isFreestandingMode(),
+        loaderHasOverlays()
+      );
       let canSkipWhole =
-        !useNativeBackend
-        && match publishCacheBinOpt { None -> true, Some(_) -> false }
-        && allowWholeProjCache && !tc.tcRspUnverified
-        && match dumpCoreOpt { None -> true, Some(_) -> false }
-        && match @gReportEffects { None -> true, Some(_) -> false }
+        cacheGates.dcgCanSkipWhole
         && fileExists(outBin) && dsymReady
         && verifyProjectDeps(projDepsPath, projKey, outBin, buildCanonSrcRootSet(rootSpec, extSpecs, libPaths));
       if (canSkipWhole) {
@@ -5833,12 +5867,7 @@ def makeCompileCallbacksEx(
       } else {
         let targetArch = resolveNativeTargetArch();
         let store = openDriverQueryStore(cacheDir, !noCache);
-        let canTryDevFast =
-          !useNativeBackend
-          && allowWholeProjCache && effOpt == "0" && !singleCgu && !isFreestandingMode()
-          && !loaderHasOverlays()
-          && match dumpCoreOpt { None -> true, Some(_) -> false }
-          && match @gReportEffects { None -> true, Some(_) -> false };
+        let canTryDevFast = cacheGates.dcgCanTryDevFast;
         let devKey0 = if (canTryDevFast) computeDriverDevCguKey(entryFile, rootSpec, extSpecs, tc, targetArch, effOpt, debugInfo) else "";
         // For intra-file `test_*` dispatch, bind `devKey` to the entry file's content hash so
         // library edits hit `dev_fast_hit=1` while edits to the test file itself always re-inject
@@ -5936,7 +5965,7 @@ def makeCompileCallbacksEx(
             let t0 = if (wantTimings) monotonicNanos() else 0;
             let (lowered, rawDefs, buildSnapOpt) = lowerWithPkgSpecsAndTestFnsToOptCoreCached(
               entryFile, testFnNames, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt,
-              tc.tcExports, tc.tcOwnsMain, debugInfo, if (useNativeBackend) false else effOpt != "0",
+              tc.tcExports, tc.tcOwnsMain, debugInfo, effOpt != "0",
               !noCache, cacheDir, canTryDevFast
             )?;
             let t1 = if (wantTimings) monotonicNanos() else 0;
@@ -5945,7 +5974,8 @@ def makeCompileCallbacksEx(
               if (!noCache) ensureActiveBuildCacheGen(cacheDir);
               let cguDir = if (noCache) pathJoin(cacheDir, "cgu") else genCguDir(cacheDir, activeGenId());
               let nativeEnvKey =
-                "native-env-v3|" + nativeTargetKey(natTarget)
+                "native-env-v4|" + nativeTargetKey(natTarget)
+                + "|O" + effOpt
                 + "|contracts:" + @gContractMode
                 + "|" + scriptCompilerFingerprint(rtArchive);
               let nOpts = NativeEmitOpts {
@@ -5955,6 +5985,10 @@ def makeCompileCallbacksEx(
                 neoNoMain: tc.tcOwnsMain,
                 neoBootSymOpt: tc.tcBootSymbol,
                 neoCguUnitOpt: None,
+                neoRcSkipClsFvsOpt: Some(lowered.lcRcMeta.rcmSkipClsFvs),
+                neoRcOwnedParamFnsOpt: Some(lowered.lcRcMeta.rcmOwnedParamFns),
+                neoRcFnParamModesOpt: Some(lowered.lcRcMeta.rcmFnParamModes),
+                neoPrecomputedOpt: None,
               };
               let (cguObjs, cguHit, cguMiss, cguTotal, tempObjs) = compileNativeCgusCached(
                 lowered.lcProg, nOpts, singleCgu, noCache, cguDir, nativeEnvKey, intToStr(currentPid())
@@ -6039,7 +6073,7 @@ def makeCompileCallbacksEx(
               let bv = machoBuildVersionForTarget(target, minOsStr);
               let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
                 entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt,
-                tc.tcExports, tc.tcOwnsMain, debugInfo, false,
+                tc.tcExports, tc.tcOwnsMain, debugInfo, effLvl != "0",
                 !noCache, cacheDir, false
               )?;
               let nOpts = NativeEmitOpts {
@@ -6049,6 +6083,10 @@ def makeCompileCallbacksEx(
                 neoNoMain: tc.tcOwnsMain,
                 neoBootSymOpt: tc.tcBootSymbol,
                 neoCguUnitOpt: None,
+                neoRcSkipClsFvsOpt: Some(lowered.lcRcMeta.rcmSkipClsFvs),
+                neoRcOwnedParamFnsOpt: Some(lowered.lcRcMeta.rcmOwnedParamFns),
+                neoRcFnParamModesOpt: Some(lowered.lcRcMeta.rcmFnParamModes),
+                neoPrecomputedOpt: None,
               };
               emitProgramNativeObjEx(lowered.lcProg, nOpts, outObj)
             }
@@ -6101,7 +6139,7 @@ def makeCompileCallbacksEx(
           let build = () -> {
             let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
               entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt,
-              tc.tcExports, noMainFlag, debugInfo, if (@gBackend == "native") false else effOpt != "0",
+              tc.tcExports, noMainFlag, debugInfo, effOpt != "0",
               !noCache, effCache, false
             )?;
             let snapshot: Cell (Option (String, String)) = cell None;
@@ -6176,7 +6214,7 @@ def makeCompileCallbacksEx(
             let useNativeBackend = @gBackend == "native";
             let (lowered, _, _) = lowerWithPkgSpecsToOptCoreCached(
               entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt,
-              tc.tcExports, true, debugInfo, if (useNativeBackend) false else effLvl != "0",
+              tc.tcExports, true, debugInfo, effLvl != "0",
               !noCache, cacheDir, false
             )?;
             if (useNativeBackend) {
@@ -6186,7 +6224,8 @@ def makeCompileCallbacksEx(
               if (!noCache) ensureActiveBuildCacheGen(cacheDir);
               let cguDir = if (noCache) pathJoin(cacheDir, "cgu") else genCguDir(cacheDir, activeGenId());
               let nativeEnvKey =
-                "native-env-v3|" + nativeTargetKey(natTarget) + "|" + machOBuildVersionKey(bv)
+                "native-env-v4|" + nativeTargetKey(natTarget) + "|" + machOBuildVersionKey(bv)
+                + "|O" + effLvl
                 + "|contracts:" + @gContractMode
                 + "|" + scriptCompilerFingerprint(rtArchive);
               let nOpts = NativeEmitOpts {
@@ -6196,6 +6235,10 @@ def makeCompileCallbacksEx(
                 neoNoMain: true,
                 neoBootSymOpt: tc.tcBootSymbol,
                 neoCguUnitOpt: None,
+                neoRcSkipClsFvsOpt: Some(lowered.lcRcMeta.rcmSkipClsFvs),
+                neoRcOwnedParamFnsOpt: Some(lowered.lcRcMeta.rcmOwnedParamFns),
+                neoRcFnParamModesOpt: Some(lowered.lcRcMeta.rcmFnParamModes),
+                neoPrecomputedOpt: None,
               };
               let (cguObjs, cguHit, cguMiss, cguTotal, tempObjs) = compileNativeCgusCached(
                 lowered.lcProg, nOpts, singleCgu, noCache, cguDir, nativeEnvKey, intToStr(currentPid())

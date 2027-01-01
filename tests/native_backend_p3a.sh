@@ -910,13 +910,13 @@ EOF
 MCGU_OK=0
 if (
     cd "$PROJ_DIR" \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >"$TMPDIR_P3A/mcgu_b1.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app1" >"$TMPDIR_P3A/mcgu_b1.log" 2>&1 \
     && O1="$("$PROJ_DIR/app1")" && [ "$O1" = "83" ] \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >"$TMPDIR_P3A/mcgu_b2.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app2" >"$TMPDIR_P3A/mcgu_b2.log" 2>&1 \
     && O2="$("$PROJ_DIR/app2")" && [ "$O2" = "83" ] \
     && grep -qE "project_hit=1|cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b2.log" \
     && printf 'pub def valA(x: Int): Int = x * 4 + 1\n' > "$PROJ_DIR/src/mod_a.sdr" \
-    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >"$TMPDIR_P3A/mcgu_b3.log" 2>&1 \
+    && SIDRA_CACHE_DIR="$CACHE_DIR" SIDRA_CACHE_STATS=1 "$SIDRA" build --backend=native -O0 --runtime "$RUNTIME" -o "$PROJ_DIR/app3" >"$TMPDIR_P3A/mcgu_b3.log" 2>&1 \
     && O3="$("$PROJ_DIR/app3")" && [ "$O3" = "93" ] \
     && grep -qE "cgu_hit=[1-9]" "$TMPDIR_P3A/mcgu_b3.log"
 ); then

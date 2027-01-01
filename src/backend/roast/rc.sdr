@@ -5,7 +5,9 @@
 
 use std.control.{forEach, any, len}
 use std.option.{Option, Some, None}
+use std.list.{listRev}
 use std.map.{mapGet as get, mapInsert as insert, mapContains as has}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.str.{intToStr}
 use ast.{Type, TyTuple, schemeBody}
 use infer.{VariantInfo, buildPairMap}
@@ -30,7 +32,7 @@ use backend.roast.types.{
 }
 use backend.roast.emit.{
   Emit, RoastMod, RoastFn, withRoastFn, curMod, curFn,
-  setLowerErr, internNullaryTagConst, newLowerFnCtx,
+  setLowerErr, emitNullaryTagAddr, newLowerFnCtx,
   freshVReg, newBlock, setBlock, emit, emitTerm,
   emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitZeroWords, finishFn
@@ -296,8 +298,55 @@ pub def emitRcMarkShellImmortalFields(baseReg: Int, baseOff: Int, ftys: List Typ
 }
 
 // ============================================================================
-// 2. Custom RcTypeDesc Descriptor Registration (`RoastMod`)
+// 2. Verified RC Descriptor Deduplication & Header Mode Kernels + Registration
 // ============================================================================
+
+/// Structural classification of a flat heap object's RC pointer offset list.
+pub data NativeFlatRcDescKind {
+  NfrdNoscan,
+  NfrdPtrCell,
+  NfrdCustomFlat,
+} : Eq
+
+/// Verified structural classification of a flat heap object's RC pointer offsets:
+/// - `nOffsets == 0` -> built-in `rcDescNoscan` (`0`), emitting zero descriptor functions.
+/// - `nOffsets == 1 && firstOff == 0` -> built-in `rcDescPtrCell` (`2`), emitting zero descriptor functions.
+/// - Otherwise -> structurally deduplicated custom flat descriptor (`NfrdCustomFlat`).
+pub verified def classifyNativeFlatRcDesc(nOffsets: Int, firstOff: Int): NativeFlatRcDescKind
+  requires nOffsets >= 0 && firstOff >= 0
+  ensures k ->
+  ((nOffsets == 0) <==> (k == NfrdNoscan))
+  && ((nOffsets == 1 && firstOff == 0) <==> (k == NfrdPtrCell))
+  && (((nOffsets == 1 && firstOff > 0) || nOffsets >= 2) <==> (k == NfrdCustomFlat))
+  = if (nOffsets == 0) NfrdNoscan
+  else if (nOffsets == 1 && firstOff == 0) NfrdPtrCell
+  else NfrdCustomFlat
+
+/// Multi-CGU custom RC descriptor header lookup & initialization guard mode.
+pub data NativeRcHeaderMode {
+  NrhmConstHeader,
+  NrhmCguDirectSlot,
+  NrhmCguGuardedSlot,
+} : Eq
+
+/// Verified decision kernel for multi-CGU custom RC descriptor header emission:
+/// - Single-CGU or built-in descriptors (`!isUserDesc`) pack a compile-time constant header.
+/// - Multi-CGU user descriptors without pre-`main` user code (`!hasEarlyModInit`) load the
+///   module-constructor-initialized `L$sdr_rc_desc_id_*` slot directly with zero hot-path guard.
+/// - Multi-CGU user descriptors with pre-`main` user entry (`hasEarlyModInit`) keep the
+///   `LoadAcquire + __sdr_ncgu_rc_init_once` guard against cross-CGU constructor ordering.
+pub verified def planNativeRcHeaderMode(
+  isMultiCgu: Bool,
+  isUserDesc: Bool,
+  hasEarlyModInit: Bool
+): NativeRcHeaderMode
+  ensures m ->
+  ((!isMultiCgu || !isUserDesc) <==> (m == NrhmConstHeader))
+  && ((isMultiCgu && isUserDesc && !hasEarlyModInit) <==> (m == NrhmCguDirectSlot))
+  && ((isMultiCgu && isUserDesc && hasEarlyModInit) <==> (m == NrhmCguGuardedSlot))
+  = if (!isMultiCgu || !isUserDesc) NrhmConstHeader
+  else if (hasEarlyModInit) NrhmCguGuardedSlot
+  else NrhmCguDirectSlot
 
 /// Register a user `RcTypeDesc` (`drop_children(p, tls)` & `visit_children(p, cb, ctx)`)
 /// and return its static descId (`16 + idx`).
@@ -350,27 +399,217 @@ pub def registerCustomRcDesc(
   }
 }
 
+def tryCollectFlatPtrTypeOffsets(
+  ty: Type,
+  baseOff: Int,
+  offsRev: Cell (List Int),
+  remBudget: Cell Int
+): Bool / RoastMod = {
+  let rem = @remBudget;
+  if (rem <= 0) false
+  else {
+    remBudget <- rem - 1;
+    match rcKindOf(ty) {
+      RtkNone -> true,
+      RtkHeapPtr(_, _) -> {
+        offsRev <- Cons(baseOff, @offsRev);
+        true
+      },
+      RtkAggregate -> match unwrapTy(ty) {
+        TyTuple(es) -> tryCollectFlatPtrFieldsOffsets(es, None, baseOff, offsRev, remBudget),
+        u -> match resolveAdtRepr(u) {
+          Some(NarZst) -> true,
+          Some(NarEnum) -> true,
+          Some(NarTransparent(inner)) -> tryCollectFlatPtrTypeOffsets(inner, baseOff, offsRev, remBudget),
+          Some(NarNullNiche(spec, payTy)) ->
+            match (spec.uaNullSentinels, rcKindOf(payTy)) {
+              (Cons((_, 0), Nil), RtkHeapPtr(_, _)) -> {
+                offsRev <- Cons(baseOff, @offsRev);
+                true
+              },
+              _ -> false,
+            },
+          Some(NarNullableBoxed(_)) -> {
+            offsRev <- Cons(baseOff, @offsRev);
+            true
+          },
+          Some(NarSingleStruct(_, true)) -> {
+            offsRev <- Cons(baseOff, @offsRev);
+            true
+          },
+          Some(NarTagged(_, _, true)) -> {
+            offsRev <- Cons(baseOff, @offsRev);
+            true
+          },
+          Some(NarSingleStruct(ftys, false)) ->
+            tryCollectFlatPtrFieldsOffsets(ftys, None, baseOff, offsRev, remBudget),
+          Some(NarTagged(_, _, false)) -> false,
+          None -> false,
+        },
+      },
+    }
+  }
+}
+
+def tryCollectFlatPtrFieldsOffsets(
+  ftys: List Type,
+  skipFlagsOpt: Option (List Bool),
+  baseOff: Int,
+  offsRev: Cell (List Int),
+  remBudget: Cell Int
+): Bool / RoastMod = {
+  let curOff = cell baseOff;
+  let curSkip = cell skipFlagsOpt;
+  let ok = cell true;
+  ftys.forEach((ft: Type) -> {
+    if (@ok) {
+      let off = @curOff;
+      let skip = match @curSkip {
+        Some(Cons(sf, rs)) -> { curSkip <- Some(rs); sf },
+        _ -> false,
+      };
+      if (!skip) {
+        if (!tryCollectFlatPtrTypeOffsets(ft, off, offsRev, remBudget)) {
+          ok <- false
+        }
+      };
+      curOff <- off + aggWordCount(ft) * 8
+    }
+  });
+  @ok
+}
+
+def pushIntListCsv(kb: std.bytes.Bytes, offs: List Int): Void = {
+  let first = cell true;
+  offs.forEach((off: Int) -> {
+    if (!@first) bytesPushByte(kb, 44);
+    first <- false;
+    bytesPushStr(kb, intToStr(off))
+  })
+}
+
+def emitFlatPtrDropOffsets(p: Int, offs: List Int): Void / { RoastFn, Emit Inst } =
+  offs.forEach((off: Int) -> {
+    let fv = freshVReg(RcGp);
+    emit(Load(fv, p, off, Lw64));
+    emitVoidCall("rc_drop", [(fv, RcGp)])
+  })
+
+def emitFlatPtrVisitOffsets(p: Int, offs: List Int, cb: Int, ctx: Int): Void / { RoastFn, Emit Inst } =
+  offs.forEach((off: Int) -> {
+    let fv = freshVReg(RcGp);
+    emit(Load(fv, p, off, Lw64));
+    emit(CallInd(None, cb, [(fv, CakArgGp64), (ctx, CakArgGp64)], RetVoid, None, false))
+  })
+
+def registerFlatPtrDesc(ptrOffsets: List Int): Int / RoastMod = {
+  let nOffsets = ptrOffsets.len();
+  let firstOff = match ptrOffsets { Cons(o, _) -> if (o >= 0) o else 0, Nil -> 0 };
+  match classifyNativeFlatRcDesc(nOffsets, firstOff) {
+    NfrdNoscan -> rcDescNoscan(),
+    NfrdPtrCell -> rcDescPtrCell(),
+    NfrdCustomFlat -> {
+      let kb = bytesNew();
+      bytesPushStr(kb, "flat:");
+      pushIntListCsv(kb, ptrOffsets);
+      let key = bytesToString(kb);
+      registerCustomRcDesc(
+        key, 0,
+        (p, _tls) -> emitFlatPtrDropOffsets(p, ptrOffsets),
+        (p, cb, ctx) -> emitFlatPtrVisitOffsets(p, ptrOffsets, cb, ctx)
+      )
+    },
+  }
+}
+
+def registerTaggedFlatDesc(variantOffs: List (Int, List Int)): Int / RoastMod =
+  match variantOffs {
+    Nil -> rcDescNoscan(),
+    _ -> {
+      let kb = bytesNew();
+      bytesPushStr(kb, "tagflat:");
+      let first = cell true;
+      variantOffs.forEach(((tag, offs)) -> {
+        if (!@first) bytesPushByte(kb, 59);
+        first <- false;
+        bytesPushStr(kb, intToStr(tag));
+        bytesPushByte(kb, 61);
+        pushIntListCsv(kb, offs)
+      });
+      let key = bytesToString(kb);
+      registerCustomRcDesc(
+        key, 0,
+        (p, _tls) -> {
+          let tagReg = freshVReg(RcGp);
+          emit(Load(tagReg, p, 0, Lw64));
+          let doneBlk = newBlock();
+          variantOffs.forEach(((tag, offs)) -> {
+            let eq = emitIntCmp(IcEq, tagReg, emitConstI64(tag), false);
+            let hitBlk = newBlock();
+            let nextBlk = newBlock();
+            emitTerm(Branch(eq, hitBlk, nextBlk));
+            setBlock(hitBlk);
+            emitFlatPtrDropOffsets(p, offs);
+            emitTerm(Jump(doneBlk));
+            setBlock(nextBlk)
+          });
+          emitTerm(Jump(doneBlk));
+          setBlock(doneBlk)
+        },
+        (p, cb, ctx) -> {
+          let tagReg = freshVReg(RcGp);
+          emit(Load(tagReg, p, 0, Lw64));
+          let doneBlk = newBlock();
+          variantOffs.forEach(((tag, offs)) -> {
+            let eq = emitIntCmp(IcEq, tagReg, emitConstI64(tag), false);
+            let hitBlk = newBlock();
+            let nextBlk = newBlock();
+            emitTerm(Branch(eq, hitBlk, nextBlk));
+            setBlock(hitBlk);
+            emitFlatPtrVisitOffsets(p, offs, cb, ctx);
+            emitTerm(Jump(doneBlk));
+            setBlock(nextBlk)
+          });
+          emitTerm(Jump(doneBlk));
+          setBlock(doneBlk)
+        }
+      )
+    },
+  }
+
 pub def ensureBoxedAdtDesc(adtTy: Type, byteSz: Int): Int / RoastMod =
   match resolveAdtRepr(adtTy) {
     Some(NarNullableBoxed(nb)) ->
       if (!nb.nbPayloadFields.any(ft -> rcKindOf(ft) != RtkNone)) rcDescNoscan()
       else {
-        let key = "adt_nb:" + adtInstKey(adtTy);
-        registerCustomRcDesc(
-          key, byteSz,
-          (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, nb.nbPayloadFields, true),
-          (p, cb, ctx) -> emitVisitFields(p, 0, nb.nbPayloadFields, cb, ctx)
-        )
+        let offsRev: Cell (List Int) = cell Nil;
+        let rem = cell 64;
+        if (tryCollectFlatPtrFieldsOffsets(nb.nbPayloadFields, None, 0, offsRev, rem)) {
+          registerFlatPtrDesc((@offsRev).listRev())
+        } else {
+          let key = "adt_nb:" + adtInstKey(adtTy);
+          registerCustomRcDesc(
+            key, byteSz,
+            (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, nb.nbPayloadFields, true),
+            (p, cb, ctx) -> emitVisitFields(p, 0, nb.nbPayloadFields, cb, ctx)
+          )
+        }
       },
     Some(NarSingleStruct(ftys, true)) ->
       if (!ftys.any(ft -> rcKindOf(ft) != RtkNone)) rcDescNoscan()
       else {
-        let key = "adt_s:" + adtInstKey(adtTy);
-        registerCustomRcDesc(
-          key, byteSz,
-          (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, ftys, true),
-          (p, cb, ctx) -> emitVisitFields(p, 0, ftys, cb, ctx)
-        )
+        let offsRev: Cell (List Int) = cell Nil;
+        let rem = cell 64;
+        if (tryCollectFlatPtrFieldsOffsets(ftys, None, 0, offsRev, rem)) {
+          registerFlatPtrDesc((@offsRev).listRev())
+        } else {
+          let key = "adt_s:" + adtInstKey(adtTy);
+          registerCustomRcDesc(
+            key, byteSz,
+            (p, _tls) -> emitRcFieldsDupOrDrop(p, 0, ftys, true),
+            (p, cb, ctx) -> emitVisitFields(p, 0, ftys, cb, ctx)
+          )
+        }
       },
     Some(NarTagged(ai, targs, true)) -> {
       let sub = buildPairMap(ai.typeParams, targs);
@@ -379,52 +618,76 @@ pub def ensureBoxedAdtDesc(adtTy: Type, byteSz: Int): Int / RoastMod =
       );
       if (!anyRc) rcDescNoscan()
       else {
-        let key = "adt_t:" + adtInstKey(adtTy);
-        registerCustomRcDesc(
-          key, byteSz,
-          (p, _tls) -> {
-            let tagReg = freshVReg(RcGp);
-            emit(Load(tagReg, p, 0, Lw64));
-            let doneBlk = newBlock();
-            ai.variants.forEach((vi: VariantInfo) -> {
-              let ftys = substTypeList(vi.fieldTypes, sub);
-              if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
-                let tv = emitConstI64(vi.tag);
-                let eq = emitIntCmp(IcEq, tagReg, tv, false);
-                let hitBlk = newBlock();
-                let nextBlk = newBlock();
-                emitTerm(Branch(eq, hitBlk, nextBlk));
-                setBlock(hitBlk);
-                emitRcFieldsDupOrDrop(p, 8, ftys, true);
-                emitTerm(Jump(doneBlk));
-                setBlock(nextBlk)
+        let allFlat = cell true;
+        let varFlatRev: Cell (List (Int, List Int)) = cell Nil;
+        let rem = cell 128;
+        ai.variants.forEach((vi: VariantInfo) -> {
+          if (@allFlat) {
+            let ftys = substTypeList(vi.fieldTypes, sub);
+            if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+              let offsRev: Cell (List Int) = cell Nil;
+              if (tryCollectFlatPtrFieldsOffsets(ftys, None, 8, offsRev, rem)) {
+                let offs = (@offsRev).listRev();
+                match offs {
+                  Nil -> (),
+                  _ -> varFlatRev <- Cons((vi.tag, offs), @varFlatRev),
+                }
+              } else {
+                allFlat <- false
               }
-            });
-            emitTerm(Jump(doneBlk));
-            setBlock(doneBlk)
-          },
-          (p, cb, ctx) -> {
-            let tagReg = freshVReg(RcGp);
-            emit(Load(tagReg, p, 0, Lw64));
-            let doneBlk = newBlock();
-            ai.variants.forEach((vi: VariantInfo) -> {
-              let ftys = substTypeList(vi.fieldTypes, sub);
-              if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
-                let tv = emitConstI64(vi.tag);
-                let eq = emitIntCmp(IcEq, tagReg, tv, false);
-                let hitBlk = newBlock();
-                let nextBlk = newBlock();
-                emitTerm(Branch(eq, hitBlk, nextBlk));
-                setBlock(hitBlk);
-                emitVisitFields(p, 8, ftys, cb, ctx);
-                emitTerm(Jump(doneBlk));
-                setBlock(nextBlk)
-              }
-            });
-            emitTerm(Jump(doneBlk));
-            setBlock(doneBlk)
+            }
           }
-        )
+        });
+        if (@allFlat) {
+          registerTaggedFlatDesc((@varFlatRev).listRev())
+        } else {
+          let key = "adt_t:" + adtInstKey(adtTy);
+          registerCustomRcDesc(
+            key, byteSz,
+            (p, _tls) -> {
+              let tagReg = freshVReg(RcGp);
+              emit(Load(tagReg, p, 0, Lw64));
+              let doneBlk = newBlock();
+              ai.variants.forEach((vi: VariantInfo) -> {
+                let ftys = substTypeList(vi.fieldTypes, sub);
+                if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+                  let tv = emitConstI64(vi.tag);
+                  let eq = emitIntCmp(IcEq, tagReg, tv, false);
+                  let hitBlk = newBlock();
+                  let nextBlk = newBlock();
+                  emitTerm(Branch(eq, hitBlk, nextBlk));
+                  setBlock(hitBlk);
+                  emitRcFieldsDupOrDrop(p, 8, ftys, true);
+                  emitTerm(Jump(doneBlk));
+                  setBlock(nextBlk)
+                }
+              });
+              emitTerm(Jump(doneBlk));
+              setBlock(doneBlk)
+            },
+            (p, cb, ctx) -> {
+              let tagReg = freshVReg(RcGp);
+              emit(Load(tagReg, p, 0, Lw64));
+              let doneBlk = newBlock();
+              ai.variants.forEach((vi: VariantInfo) -> {
+                let ftys = substTypeList(vi.fieldTypes, sub);
+                if (ftys.any(ft -> rcKindOf(ft) != RtkNone)) {
+                  let tv = emitConstI64(vi.tag);
+                  let eq = emitIntCmp(IcEq, tagReg, tv, false);
+                  let hitBlk = newBlock();
+                  let nextBlk = newBlock();
+                  emitTerm(Branch(eq, hitBlk, nextBlk));
+                  setBlock(hitBlk);
+                  emitVisitFields(p, 8, ftys, cb, ctx);
+                  emitTerm(Jump(doneBlk));
+                  setBlock(nextBlk)
+                }
+              });
+              emitTerm(Jump(doneBlk));
+              setBlock(doneBlk)
+            }
+          )
+        }
       }
     },
     _ -> rcDescNoscan(),
@@ -437,46 +700,52 @@ pub def ensureClosureDesc(entryName: String, fvTys: List Type, selfFlags: List B
   );
   if (!@anyRc) rcDescNoscan()
   else {
-    let key = "cls:" + entryName;
-    registerCustomRcDesc(
-      key, byteSz,
-      (p, _tls) -> {
-        let curOff = cell 8;
-        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
-          let off = @curOff;
-          let w = aggWordCount(ft);
-          if (!isSelf && rcKindOf(ft) != RtkNone) {
-            if (isStackAggTy(ft)) {
-              let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
-              emitRcDupOrDropVal(fAddr, ft, true)
-            } else {
-              let fv = freshVReg(RcGp);
-              emit(Load(fv, p, off, Lw64));
-              emitRcDupOrDropVal(fv, ft, true)
-            }
-          };
-          curOff <- off + w * 8
-        })
-      },
-      (p, cb, ctx) -> {
-        let curOff = cell 8;
-        eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
-          let off = @curOff;
-          let w = aggWordCount(ft);
-          if (!isSelf && rcKindOf(ft) != RtkNone) {
-            if (isStackAggTy(ft)) {
-              let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
-              emitVisitChildVal(fAddr, ft, cb, ctx)
-            } else {
-              let fv = freshVReg(RcGp);
-              emit(Load(fv, p, off, Lw64));
-              emitVisitChildVal(fv, ft, cb, ctx)
-            }
-          };
-          curOff <- off + w * 8
-        })
-      }
-    )
+    let offsRev: Cell (List Int) = cell Nil;
+    let rem = cell 64;
+    if (tryCollectFlatPtrFieldsOffsets(fvTys, Some(selfFlags), 8, offsRev, rem)) {
+      registerFlatPtrDesc((@offsRev).listRev())
+    } else {
+      let key = "cls:" + entryName;
+      registerCustomRcDesc(
+        key, byteSz,
+        (p, _tls) -> {
+          let curOff = cell 8;
+          eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+            let off = @curOff;
+            let w = aggWordCount(ft);
+            if (!isSelf && rcKindOf(ft) != RtkNone) {
+              if (isStackAggTy(ft)) {
+                let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
+                emitRcDupOrDropVal(fAddr, ft, true)
+              } else {
+                let fv = freshVReg(RcGp);
+                emit(Load(fv, p, off, Lw64));
+                emitRcDupOrDropVal(fv, ft, true)
+              }
+            };
+            curOff <- off + w * 8
+          })
+        },
+        (p, cb, ctx) -> {
+          let curOff = cell 8;
+          eachZippedIndexed(fvTys, selfFlags, (_i: Int, ft: Type, isSelf: Bool) -> {
+            let off = @curOff;
+            let w = aggWordCount(ft);
+            if (!isSelf && rcKindOf(ft) != RtkNone) {
+              if (isStackAggTy(ft)) {
+                let fAddr = emitIntBin(IbAdd, p, emitConstI64(off), false);
+                emitVisitChildVal(fAddr, ft, cb, ctx)
+              } else {
+                let fv = freshVReg(RcGp);
+                emit(Load(fv, p, off, Lw64));
+                emitVisitChildVal(fv, ft, cb, ctx)
+              }
+            };
+            curOff <- off + w * 8
+          })
+        }
+      )
+    }
   }
 }
 
@@ -555,26 +824,32 @@ pub def ensureCellDesc(elemTy: Type): Int / RoastMod =
     RtkNone -> rcDescNoscan(),
     RtkHeapPtr(_, _) -> rcDescPtrCell(),
     RtkAggregate -> {
-      let elemBytes = aggWordCount(elemTy) * 8;
-      let isAgg = isStackAggTy(elemTy);
-      let key = "cell_agg:" + adtInstKey(elemTy);
-      registerCustomRcDesc(
-        key, elemBytes,
-        (p, _tls) ->
-          if (isAgg) emitRcDupOrDropVal(p, elemTy, true)
-          else {
-            let v = freshVReg(RcGp);
-            emit(Load(v, p, 0, Lw64));
-            emitRcDupOrDropVal(v, elemTy, true)
-          },
-        (p, cb, ctx) ->
-          if (isAgg) emitVisitChildVal(p, elemTy, cb, ctx)
-          else {
-            let v = freshVReg(RcGp);
-            emit(Load(v, p, 0, Lw64));
-            emitVisitChildVal(v, elemTy, cb, ctx)
-          }
-      )
+      let offsRev: Cell (List Int) = cell Nil;
+      let rem = cell 64;
+      if (tryCollectFlatPtrTypeOffsets(elemTy, 0, offsRev, rem)) {
+        registerFlatPtrDesc((@offsRev).listRev())
+      } else {
+        let elemBytes = aggWordCount(elemTy) * 8;
+        let isAgg = isStackAggTy(elemTy);
+        let key = "cell_agg:" + adtInstKey(elemTy);
+        registerCustomRcDesc(
+          key, elemBytes,
+          (p, _tls) ->
+            if (isAgg) emitRcDupOrDropVal(p, elemTy, true)
+            else {
+              let v = freshVReg(RcGp);
+              emit(Load(v, p, 0, Lw64));
+              emitRcDupOrDropVal(v, elemTy, true)
+            },
+          (p, cb, ctx) ->
+            if (isAgg) emitVisitChildVal(p, elemTy, cb, ctx)
+            else {
+              let v = freshVReg(RcGp);
+              emit(Load(v, p, 0, Lw64));
+              emitVisitChildVal(v, elemTy, cb, ctx)
+            }
+        )
+      }
     },
   }
 
@@ -584,28 +859,40 @@ pub def ensureCellDesc(elemTy: Type): Int / RoastMod =
 
 def emitRcHeaderWord(descId: Int, mayCycle: Bool): Int / { RoastMod, RoastFn, Emit Inst } = {
   let mc = curMod();
-  if (!mc.lmIsMultiCgu || descId < rcDescFirstUser()) {
-    emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, descId))
-  } else {
-    let idx = descId - rcDescFirstUser();
-    let statePtr = emitSymAddr("L$sdr_cgu_rc_state");
-    let st = freshVReg(RcGp);
-    emit(LoadAcquire(st, statePtr, false));
-    let isReady = emitIntCmp(IcEq, st, emitConstI64(2), true);
-    let readyBlk = newBlock();
-    let slowBlk = newBlock();
-    emitTerm(Branch(isReady, readyBlk, slowBlk));
-    setBlock(slowBlk);
-    emitVoidCall("__sdr_ncgu_rc_init_once", Nil);
-    emitTerm(Jump(readyBlk));
-    setBlock(readyBlk);
-    let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
-    let idReg = freshVReg(RcGp);
-    emit(Load(idReg, slotPtr, 0, Lw64));
-    let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
-    let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
-    let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
-    emitIntBin(IbOr, baseHdr, shifted, false)
+  match planNativeRcHeaderMode(mc.lmIsMultiCgu, descId >= rcDescFirstUser(), mc.lmModInitPlan.nmipRegisterModInit) {
+    NrhmConstHeader ->
+      emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, descId)),
+    NrhmCguDirectSlot -> {
+      let idx = descId - rcDescFirstUser();
+      let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
+      let idReg = freshVReg(RcGp);
+      emit(Load(idReg, slotPtr, 0, Lw64));
+      let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
+      let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
+      let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
+      emitIntBin(IbOr, baseHdr, shifted, false)
+    },
+    NrhmCguGuardedSlot -> {
+      let idx = descId - rcDescFirstUser();
+      let statePtr = emitSymAddr("L$sdr_cgu_rc_state");
+      let st = freshVReg(RcGp);
+      emit(LoadAcquire(st, statePtr, false));
+      let isReady = emitIntCmp(IcEq, st, emitConstI64(2), true);
+      let readyBlk = newBlock();
+      let slowBlk = newBlock();
+      emitTerm(Branch(isReady, readyBlk, slowBlk));
+      setBlock(slowBlk);
+      emitVoidCall("__sdr_ncgu_rc_init_once", Nil);
+      emitTerm(Jump(readyBlk));
+      setBlock(readyBlk);
+      let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
+      let idReg = freshVReg(RcGp);
+      emit(Load(idReg, slotPtr, 0, Lw64));
+      let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
+      let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
+      let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
+      emitIntBin(IbOr, baseHdr, shifted, false)
+    },
   }
 }
 
@@ -661,7 +948,7 @@ pub def emitMakeDataRoast(
     },
     Some(NarSingleStruct(_, true)) -> {
       let totalWords = fieldListTotalWords(fieldTys);
-      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      if (totalWords == 0) emitNullaryTagAddr(tag)
       else {
         let byteSz = totalWords * 8;
         let descId = ensureBoxedAdtDesc(resTy, byteSz);
@@ -681,7 +968,7 @@ pub def emitMakeDataRoast(
     },
     Some(NarTagged(_, _, true)) -> {
       let totalWords = fieldListTotalWords(fieldTys);
-      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      if (totalWords == 0) emitNullaryTagAddr(tag)
       else {
         let byteSz = 8 + totalWords * 8;
         let descId = ensureBoxedAdtDesc(resTy, byteSz);
@@ -797,7 +1084,7 @@ pub def emitStackMakeDataRoast(
       },
     Some(NarTagged(_, _, true)) -> {
       let totalWords = fieldListTotalWords(fieldTys);
-      if (totalWords == 0) emitSymAddr(internNullaryTagConst(tag))
+      if (totalWords == 0) emitNullaryTagAddr(tag)
       else {
         let ptr = emitStackShellWithImmortalHeader(8 + totalWords * 8);
         emit(Store(emitConstI64(tag), ptr, 0, Lw64));
