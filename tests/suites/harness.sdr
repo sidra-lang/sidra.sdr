@@ -212,12 +212,37 @@ pub def readFileOrFail(path: String): String / TestFail =
     Err(e) -> failTest("readFile failed for " + path + ": " + e),
   }
 
-def candidatePathsForDir(dir: String, name: String): List String = {
-  let base = pathJoin(dir, name);
-  if (isWinHost() && !strEndsWith(name, ".exe") && !strEndsWith(name, ".cmd") && !strEndsWith(name, ".bat") && !strEndsWith(name, ".com"))
-    [base, base + ".exe", base + ".cmd", base + ".bat", base + ".com"]
-  else [base]
+def asciiLower(s: String): String = {
+  let b = bytesNew();
+  let n = strLen(s);
+  for (i = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      bytesPushByte(b, if (c >= 65 && c <= 90) c + 32 else c);
+      continue(i + 1)
+    }
+  };
+  bytesToString(b)
 }
+
+pub def isWinBatchPath(path: String): Bool = {
+  let lo = asciiLower(path);
+  strEndsWith(lo, ".cmd") || strEndsWith(lo, ".bat")
+}
+
+/// Windows executable candidate ordering: prefers directly launchable binaries (`.exe`/`.com`)
+/// then batch shims (`.cmd`/`.bat`), skipping extensionless plain text files because
+/// `runtime/sdr_os_fs.c` treats any ordinary file on Windows as executable.
+pub def winCandidatePaths(dir: String, name: String): List String = {
+  let base = pathJoin(dir, name);
+  let lo = asciiLower(name);
+  if (strEndsWith(lo, ".exe") || strEndsWith(lo, ".com") || strEndsWith(lo, ".cmd") || strEndsWith(lo, ".bat"))
+    [base]
+  else [base + ".exe", base + ".com", base + ".cmd", base + ".bat"]
+}
+
+def candidatePathsForDir(dir: String, name: String): List String =
+  if (isWinHost()) winCandidatePaths(dir, name) else [pathJoin(dir, name)]
 
 def firstExecutableFile(paths: List String): Option String = match paths {
   Nil -> None,
@@ -425,7 +450,15 @@ pub def tryRunCmdMerged(
   match shProgOpt {
     Some(shBin) -> {
       let shArgs = Cons("-c", Cons("exec \"$@\" 2>&1", Cons("_", Cons(prog, args))));
-      match tryRunCmd(shBin, shArgs, cwdOpt, envMode) {
+      let runRes = if (isWinHost() && isWinBatchPath(shBin)) {
+        match winBuildCmdCallArgs(shBin, shArgs) {
+          Err(e) -> Err(e),
+          Ok(cmdArgs) -> tryRunCmd("cmd.exe", cmdArgs, cwdOpt, envMode),
+        }
+      } else {
+        tryRunCmd(shBin, shArgs, cwdOpt, envMode)
+      };
+      match runRes {
         Ok(res) -> Ok(MergedOut { rc: res.rc, output: res.stdout + res.stderr }),
         Err(e) -> Err(e),
       }
@@ -615,6 +648,29 @@ pub def findLlvmFnNamed(irText: String, exactName: String): Option String = {
   @found
 }
 
+def strInList(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, rest) -> if (x == target) true else strInList(rest, target),
+}
+
+/// Match an LLVM IR function strictly against an explicit allow-list of exact symbols.
+pub def findLlvmFnOneOf(irText: String, exactSyms: List String): Option String = {
+  let blocks = extractLlvmFnBlocks(irText);
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in blocks {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (strInList(exactSyms, sym)) found <- Some(body)
+    }
+  };
+  @found
+}
+
+pub def requireLlvmFnOneOf(irText: String, exactSyms: List String): String / TestFail =
+  match findLlvmFnOneOf(irText, exactSyms) {
+    Some(b) -> b,
+    None -> failTest("LLVM IR missing function matching allow-list [" + strJoin(exactSyms, ", ") + "]"),
+  }
+
 pub def requireLlvmFn(irText: String, needle: String): String / TestFail =
   match findLlvmFn(irText, needle) {
     Some(b) -> b,
@@ -654,16 +710,100 @@ pub def countSubstr(hay: String, needle: String): Int = {
   }
 }
 
-/// Count LLVM IR `call` / `invoke` lines (after header) invoking exact symbol `@sym(` or `@"sym"(`.
+def isIrSymChar(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+  || b == 95 || b == 36 || b == 46 || b == 45
+
+/// Parse the callee symbol from an LLVM IR `call`/`invoke` instruction line.
+/// Matches `@"quoted_sym"(` or `@bare_sym(` strictly on non-comment call/invoke instructions.
+pub def extractIrCallTarget(rawLine: String): Option String = {
+  let trimmed = strTrim(rawLine);
+  if (strStartsWith(trimmed, ";")) None
+  else {
+    // Handle both spaced (`%x = call ...`) and compact (`%x=call ...`) LLVM IR assignment syntax.
+    let rhs = if (strStartsWith(trimmed, "%")) {
+      let eqPos = findSubstr(trimmed, "=");
+      if (eqPos >= 0) strTrim(strSlice(trimmed, eqPos + 1, strLen(trimmed))) else trimmed
+    } else trimmed;
+    let isCall = strStartsWith(rhs, "call ") || strStartsWith(rhs, "tail call ")
+      || strStartsWith(rhs, "musttail call ") || strStartsWith(rhs, "notail call ")
+      || strStartsWith(rhs, "invoke ");
+    if (!isCall) None
+    else {
+      let n = strLen(rhs);
+      let found: Cell (Option String) = cell None;
+      for (i = 0) {
+        if (i < n && match @found { None -> true, Some(_) -> false }) {
+          let ch = strByteAt(rhs, i);
+          if (ch == 59) {
+            // Stop at trailing inline comment `;`.
+            continue(n)
+          } else if (ch == 64 && i + 1 < n) {
+            if (strByteAt(rhs, i + 1) == 34) {
+              let start = i + 2;
+              let endQ = for (j = start) {
+                if (j >= n) -1
+                else if (strByteAt(rhs, j) == 34) j
+                else continue(j + 1)
+              };
+              if (endQ > start && endQ + 1 < n && strByteAt(rhs, endQ + 1) == 40) {
+                found <- Some(strSlice(rhs, start, endQ))
+              };
+              continue(if (endQ >= 0) endQ + 1 else i + 1)
+            } else {
+              let start = i + 1;
+              let endSym = for (j = start) {
+                if (j < n && isIrSymChar(strByteAt(rhs, j))) continue(j + 1) else j
+              };
+              if (endSym > start && endSym < n && strByteAt(rhs, endSym) == 40) {
+                found <- Some(strSlice(rhs, start, endSym))
+              };
+              continue(if (endSym > start) endSym else i + 1)
+            }
+          } else {
+            continue(i + 1)
+          }
+        }
+      };
+      @found
+    }
+  }
+}
+
+/// Count LLVM IR `call` / `invoke` instructions (after header) invoking exact symbol `sym`.
 pub def countIrCallsExact(fnBlock: String, sym: String): Int = {
   let body = fnBodyAfterHeader(fnBlock);
-  let plain = "@" + sym + "(";
-  let quoted = "@\"" + sym + "\"(";
   let c = cell 0;
   for rawLine in strSplitChar(stripCrBytes(body), '\n') {
-    let line = strTrim(rawLine);
-    if (!strStartsWith(line, ";") && (strContains(line, "call ") || strContains(line, "invoke "))) {
-      if (strContains(line, plain) || strContains(line, quoted)) c <- @c + 1
+    match extractIrCallTarget(rawLine) {
+      Some(target) if (target == sym) -> c <- @c + 1,
+      _ -> (),
+    }
+  };
+  @c
+}
+
+/// Count LLVM IR `call` / `invoke` instructions whose parsed callee symbol ends with `suffix`.
+pub def countIrCallsSuffix(fnBlock: String, suffix: String): Int = {
+  let body = fnBodyAfterHeader(fnBlock);
+  let c = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
+    match extractIrCallTarget(rawLine) {
+      Some(target) if (strEndsWith(target, suffix)) -> c <- @c + 1,
+      _ -> (),
+    }
+  };
+  @c
+}
+
+/// Count LLVM IR `call` / `invoke` instructions whose parsed callee symbol is in `syms`.
+pub def countIrCallsOneOf(fnBlock: String, syms: List String): Int = {
+  let body = fnBodyAfterHeader(fnBlock);
+  let c = cell 0;
+  for rawLine in strSplitChar(stripCrBytes(body), '\n') {
+    match extractIrCallTarget(rawLine) {
+      Some(target) if (strInList(syms, target)) -> c <- @c + 1,
+      _ -> (),
     }
   };
   @c
@@ -680,6 +820,52 @@ pub def countIrCallsContaining(fnBlock: String, calleeNeedle: String): Int = {
     }
   };
   @c
+}
+
+/// Return byte offset of the first `call`/`invoke` line after header whose parsed callee symbol ends with `suffix` (`-1` if absent).
+pub def findIrCallSuffixPos(fnBlock: String, suffix: String): Int = {
+  let nl = findSubstr(fnBlock, "\n");
+  let startOff = if (nl >= 0) nl + 1 else strLen(fnBlock);
+  let n = strLen(fnBlock);
+  let lineStart = cell startOff;
+  let found = cell -1;
+  for (pos = startOff) {
+    if (pos <= n && @found < 0) {
+      if (pos == n || strByteAt(fnBlock, pos) == 10) {
+        let ls = @lineStart;
+        match extractIrCallTarget(strSlice(fnBlock, ls, pos)) {
+          Some(target) if (strEndsWith(target, suffix)) -> found <- ls,
+          _ -> (),
+        };
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  @found
+}
+
+/// Return byte offset of the first `call`/`invoke` line after header whose parsed callee symbol is in `syms` (`-1` if absent).
+pub def findIrCallOneOfPos(fnBlock: String, syms: List String): Int = {
+  let nl = findSubstr(fnBlock, "\n");
+  let startOff = if (nl >= 0) nl + 1 else strLen(fnBlock);
+  let n = strLen(fnBlock);
+  let lineStart = cell startOff;
+  let found = cell -1;
+  for (pos = startOff) {
+    if (pos <= n && @found < 0) {
+      if (pos == n || strByteAt(fnBlock, pos) == 10) {
+        let ls = @lineStart;
+        match extractIrCallTarget(strSlice(fnBlock, ls, pos)) {
+          Some(target) if (strInList(syms, target)) -> found <- ls,
+          _ -> (),
+        };
+        lineStart <- pos + 1
+      };
+      continue(pos + 1)
+    }
+  };
+  @found
 }
 
 /// Return byte offset of the first `call`/`invoke` line after header containing `calleeNeedle` (`-1` if absent).
@@ -746,8 +932,17 @@ pub def stripCrLfOnly(s: String): String = {
   }
 }
 
+/// Strip ALL trailing LF (`\n`) bytes only, preserving leading spaces and ALL CR (`\r`) bytes verbatim.
+/// Matches POSIX shell command substitution `$(...)` semantics exactly.
+pub def stripAllTrailingLf(s: String): String = {
+  let endIdx = for (i = strLen(s)) {
+    if (i > 0 && strByteAt(s, i - 1) == 10) continue(i - 1) else i
+  };
+  if (endIdx == strLen(s)) s else strSlice(s, 0, endIdx)
+}
+
 /// Normalize CRLF to LF and strip trailing LF bytes only (preserves leading spaces and inline CR).
-pub def stripTrailingEol(s: String): String = stripTrailingLf(stripCrLfOnly(s))
+pub def stripTrailingEol(s: String): String = stripAllTrailingLf(stripCrLfOnly(s))
 
 pub def assertEqExact(label: String, expected: String, actual: String): Void / TestFail =
   if (expected != actual) failTest(f"FAIL [{label}]: expected '{expected}', got '{actual}'")
@@ -759,8 +954,16 @@ pub def assertEqCmpOut(label: String, expected: String, actual: String): Void / 
   if (expected != act) failTest(f"FAIL [{label}]: expected '{expected}', got '{act}'")
 }
 
-/// Command-substitution comparison helper: normalizes CRLF to LF (preserving inline CR)
-/// and strips trailing LF bytes only (preserves leading spaces and internal blank lines).
+/// POSIX shell command-substitution comparison helper (`assert_eq "$expected" "$(cmd)"`):
+/// strips ALL trailing LF bytes on both sides while preserving leading spaces and ALL CR bytes.
+pub def assertEqCmdSubst(label: String, expected: String, actual: String): Void / TestFail = {
+  let exp = stripAllTrailingLf(expected);
+  let act = stripAllTrailingLf(actual);
+  if (exp != act) failTest(f"FAIL [{label}]: expected '{exp}', got '{act}'")
+}
+
+/// Explicit CRLF-normalizing comparison helper (normalizes `\r\n` to `\n`, preserves inline `\r`,
+/// strips all trailing `\n` on both sides).
 pub def assertEqLf(label: String, expected: String, actual: String): Void / TestFail = {
   let exp = stripTrailingEol(expected);
   let act = stripTrailingEol(actual);
@@ -799,8 +1002,64 @@ pub def parseCacheStatInt(output: String, key: String): Option Int = match parse
   Some(raw) -> match parseInt(raw) { Ok(v) -> Some(v), Err(_) -> None },
 }
 
+/// Parse `key=int` fields strictly after the FIRST occurrence of `tag` on the first matching line.
+/// Matches Python `dict(item.split("=", 1) for item in m.group(1).split())` (last-value-wins),
+/// and fails closed on missing tag, malformed `=` pairs, or non-integer values.
+pub def parseStatsLastWinsAfterTag(text: String, tag: String): Result (List (String, Int)) String = {
+  let tl = strLen(tag);
+  let restOpt: Cell (Option String) = cell None;
+  for rawLine in strSplitChar(stripCrBytes(text), '\n') {
+    if (match @restOpt { None -> true, Some(_) -> false }) {
+      let pos = findSubstr(rawLine, tag);
+      if (pos >= 0) {
+        let after = strSlice(rawLine, pos + tl, strLen(rawLine));
+        let firstByteOk = if (strLen(after) == 0) false
+        else {
+          let b = strByteAt(after, 0);
+          b == 32 || b == 9
+        };
+        if (firstByteOk) restOpt <- Some(strTrim(after))
+      }
+    }
+  };
+  match @restOpt {
+    None -> Err("missing stats tag '" + tag + "' followed by whitespace"),
+    Some(rest) -> {
+      let kvsRev: Cell (List (String, Int)) = cell Nil;
+      let errOpt: Cell (Option String) = cell None;
+      for tok in splitWs(rest) {
+        if (match @errOpt { None -> true, Some(_) -> false }) {
+          let eqPos = findSubstr(tok, "=");
+          if (eqPos <= 0) {
+            errOpt <- Some("malformed stats token (missing '='): " + tok)
+          } else {
+            let k = strSlice(tok, 0, eqPos);
+            let vs = strSlice(tok, eqPos + 1, strLen(tok));
+            match parseInt(vs) {
+              Ok(v) -> kvsRev <- Cons((k, v), @kvsRev),
+              Err(_) -> errOpt <- Some("non-integer stats value for '" + k + "': " + vs),
+            }
+          }
+        }
+      };
+      match @errOpt {
+        Some(e) -> Err(e),
+        // Head-first list of reversed insertions yields last-value-wins on lookup.
+        None -> Ok(@kvsRev),
+      }
+    },
+  }
+}
+
+/// Lookup key in a last-value-wins stats list returned by `parseStatsLastWinsAfterTag`.
+pub def statsLookupLast(kvs: List (String, Int), key: String): Option Int = match kvs {
+  Nil -> None,
+  Cons((k, v), rest) -> if (k == key) Some(v) else statsLookupLast(rest, key),
+}
+
 /// Resolve a locked package's `src` directory via `<PKG>_PKG_SRC` / `<PKG>_SRC` or `sidra.lock`.
-pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
+/// Raises `TestFail` instead of panicking so enclosing `withTempDir` cleans up temp dirs cleanly.
+pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String / TestFail = {
   let byPkg = match getEnv(envPrefix + "_PKG_SRC") {
     Some(d) if (strLen(d) > 0 && isDir(d)) -> Some(absPath(d)),
     _ -> match getEnv(envPrefix + "_SRC") {
@@ -813,7 +1072,7 @@ pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
     None -> {
       let lockText = match readFile("sidra.lock") {
         Ok(s) -> s,
-        Err(e) -> panic("resolveLockedPkgSrc: failed to read sidra.lock: " + e),
+        Err(e) -> failTest("resolveLockedPkgSrc: failed to read sidra.lock: " + e),
       };
       let curName = cell "";
       let hash12 = cell "";
@@ -827,7 +1086,7 @@ pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
           if (strLen(h) >= 12) hash12 <- strSlice(h, 0, 12)
         }
       };
-      if (@hash12 == "") panic("resolveLockedPkgSrc: package '" + pkgName + "' not found in sidra.lock");
+      if (@hash12 == "") failTest("resolveLockedPkgSrc: package '" + pkgName + "' not found in sidra.lock");
       let sidraHome = match getEnv("SIDRA_HOME") {
         Some(h) if (strLen(h) > 0) -> h,
         _ -> match getEnv("HOME") {
@@ -851,7 +1110,7 @@ pub def resolveLockedPkgSrc(pkgName: String, envPrefix: String): String = {
       };
       match @found {
         Some(d) -> d,
-        None -> panic("resolveLockedPkgSrc: could not locate cache dir for " + pkgName + " (" + @hash12 + ")"),
+        None -> failTest("resolveLockedPkgSrc: could not locate cache dir for " + pkgName + " (" + @hash12 + ")"),
       }
     },
   }
@@ -939,8 +1198,21 @@ def test_harness_smoke(): Void = {
     writeFileOrFail(p, "  lead\nline2\r\n");
     let got = readFileOrFail(p);
     assertEqLf("preserve_leading_ws", "  lead\nline2", got);
+    assertEqCmdSubst("cmd_subst_strips_all_lf", "a\nb", "a\nb\n\n\n");
+    assertTrue("cmd_subst_keeps_trailing_cr", stripAllTrailingLf("a\r\n") == "a\r", "cmd_subst must keep trailing CR");
     assertEqCmpOut("cmp_out_keeps_lf", "  lead\nline2\n", got);
     assertEqExact("inline_cr_preserved", "a\rb", stripTrailingEol("a\rb\r\n"));
+    assertEqExact("win_cands_skip_bare", "C:/bin/sh.exe|C:/bin/sh.com|C:/bin/sh.cmd|C:/bin/sh.bat", strJoin(winCandidatePaths("C:/bin", "sh"), "|"));
+    assertTrue("win_batch_detect", isWinBatchPath("foo.CMD") && isWinBatchPath("bar.bat") && !isWinBatchPath("sh.exe"), "isWinBatchPath mismatch");
+    let callSample = "define i64 @t() {\n  %1=call i64 @strRangeEqSlow(ptr%a)\n  %2 = tail call i64 @\"__sdr_fn_strRangeEq\"(ptr %a)\n  ; call i64 @strRangeEq(ptr %a)\n  ret i64 %2\n}";
+    assertEqInt("call_suffix_rejects_slow", 1, countIrCallsSuffix(callSample, "strRangeEq"));
+    let compactSample = "define i64 @t2() {\n  %B=call fastcc i64 @__sdr_fn_strRangeEq(ptr%a)\n  ret i64 %B\n}";
+    assertEqInt("call_compact_ir", 1, countIrCallsSuffix(compactSample, "strRangeEq"));
+    match parseStatsLastWinsAfterTag("noise\n[sidra-fusion] list_map=2 vec_to_list=1 list_map=0\n[sidra-fusion] list_map=9\n", "[sidra-fusion]") {
+      Ok(kvs) -> assertEqInt("stats_last_wins", 0, match statsLookupLast(kvs, "list_map") { Some(v) -> v, None -> -1 }),
+      Err(e) -> failTest("parseStatsLastWinsAfterTag failed: " + e),
+    };
+    assertTrue("stats_rejects_malformed", match parseStatsLastWinsAfterTag("[sidra-fusion] badtok\n", "[sidra-fusion]") { Ok(_) -> false, Err(_) -> true }, "accepted malformed stats token");
     assertEqInt("count_substr", 3, countSubstr("ababa", "aba") + countSubstr("aabbab", "ab"));
     assertTrue("has_tool_non_panic", !hasTool("__sidra_definitely_missing_tool_xyz__"), "missing tool returned true");
     if (!isWinHost()) {
@@ -985,5 +1257,15 @@ def test_harness_smoke(): Void = {
     Ok(()) -> panic("expected intentional failure"),
     Err(msg) -> if (!strContains(msg, "boom")) panic("unexpected failure msg: " + msg),
   };
-  if (isDir(@failedDir)) panic("withTempDirResult leaked temp dir on TestFail: " + @failedDir)
+  if (isDir(@failedDir)) panic("withTempDirResult leaked temp dir on TestFail: " + @failedDir);
+  let missingPkgDir = cell "";
+  let missingPkgRes: Result String String = withTempDirResult("missing_pkg_cleanup", d -> {
+    missingPkgDir <- d;
+    resolveLockedPkgSrc("__sidra_missing_pkg_xyz__", "__SIDRA_MISSING_PKG_XYZ__")
+  });
+  match missingPkgRes {
+    Ok(p) -> panic("resolveLockedPkgSrc unexpectedly succeeded for missing pkg: " + p),
+    Err(msg) -> if (!strContains(msg, "not found")) panic("unexpected missing pkg msg: " + msg),
+  };
+  if (isDir(@missingPkgDir)) panic("withTempDirResult leaked temp dir on resolveLockedPkgSrc failure: " + @missingPkgDir)
 }

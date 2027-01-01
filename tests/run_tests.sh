@@ -33274,8 +33274,8 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave3b_containers_perf.sh
 PASS=$((PASS + 1))
 
-# 195. Grouped pure-Sidra runtime suites (`sidra test`: Wave 1 migration, Wave N0, Roast, std.eff, Wave 3C-1/3C-2, Taste Linter, P8.3 Core IR Pure-Call LICM, JS MVar)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/harness.sdr tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr tests/suites/js_mvar_and_match.sdr tests/suites/p8_3_pure_licm.sdr
+# 195. Grouped pure-Sidra runtime suites (`sidra test`: Wave 1 migration, Wave N0, Roast, std.eff, Wave 3C-1/3C-2, Taste Linter, P8.3 Core IR Pure-Call LICM & Cross-Safepoint CSE)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/harness.sdr tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr tests/suites/p8_3_pure_licm.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)
@@ -33286,8 +33286,8 @@ PASS=$((PASS + 1))
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/dev_cgu_cache_consistency.sh
 PASS=$((PASS + 1))
 
-# 198. Grouped pure-Sidra compiler & IR suites (Wave 5C non-platform: core_try_purity_resume, list_len_cmp, rev_append, str_hash_perf, join_point_wave_j0/j1/j2, P8.1, P8.2, P8.5, wasm_js_size_wave12)
-PARSEC_PKG_SRC="$PARSEC_PKG_SRC" CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/core_try_purity_resume.sdr tests/suites/list_len_cmp.sdr tests/suites/rev_append.sdr tests/suites/str_hash_perf.sdr tests/suites/join_point_wave_j0.sdr tests/suites/join_point_wave_j1.sdr tests/suites/join_point_wave_j2.sdr tests/suites/p8_1_stream_fusion.sdr tests/suites/p8_2_str_fusion.sdr tests/suites/p8_5_cpr_accum.sdr tests/suites/wasm_js_size_wave12.sdr
+# 198. Grouped pure-Sidra compiler & IR suites (Wave 5C non-platform: core_try_purity_resume, list_len_cmp, rev_append, str_hash_perf, join_point_wave_j0/j1/j2, js_mvar_and_match, P8.1, P8.2, P8.5, wasm_js_size_wave12)
+PARSEC_PKG_SRC="$PARSEC_PKG_SRC" CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/core_try_purity_resume.sdr tests/suites/list_len_cmp.sdr tests/suites/rev_append.sdr tests/suites/str_hash_perf.sdr tests/suites/join_point_wave_j0.sdr tests/suites/join_point_wave_j1.sdr tests/suites/join_point_wave_j2.sdr tests/suites/js_mvar_and_match.sdr tests/suites/p8_1_stream_fusion.sdr tests/suites/p8_2_str_fusion.sdr tests/suites/p8_5_cpr_accum.sdr tests/suites/wasm_js_size_wave12.sdr
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
