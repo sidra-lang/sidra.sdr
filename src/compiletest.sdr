@@ -27,7 +27,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{bytesNew, bytesZeroed, bytesClear, bytesLen, bytesGet, bytesFromString, bytesPushByte, bytesPushStr, bytesPushSlice, bytesToString}
 use compiletest.regex.{Regex, compile as regexCompile, isMatch as regexIsMatch}
 use compiletest.ir_blocks.{stripCrBytes, extractLlvmFnBlocks}
-use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, trimTrailingSlashStyle}
+use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, pathStem, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.{getEnv, hostOs, hostArch}
 use sys.fs.{fileExists, fileSize, isDir, mkdirAll, readDir, readFile, readFileBytes, writeFile, removeDirAll}
@@ -40,7 +40,7 @@ use sys.proc.{
 }
 use sys.time.{nowMs, monotonicMs, monotonicNanos, sleepMs}
 use host_ffi.hostWriteExcl
-use pkg.{parseManifestToml, resolveDefaultEntryFile}
+use pkg.{Manifest, ResolvedPkg, DepDecl, parseManifestToml, resolveDefaultEntryFile, mergeTargetConfigs}
 use std.codec.Value
 use par_pool.setParLongLivedSession
 use stdlib_sdri.loadPrebakedBuiltinMod
@@ -87,6 +87,8 @@ use compiletest.kernel.{
   evalMaxBytesCheck, isValidDeterministicJobPair,
   OptFlagEffect, OfeNone, OfeSetLevel, OfeSetDebug, OfeNeedNextArg,
   normalizeOptLevelTok, classifyOptFlagToken, finalizeLinkOptFlag,
+  ManifestTargetKind, MtkProjectRoot, MtkEntryFile, MtkSrcDir,
+  selectManifestCheckTargetKind, effectiveEmitDts,
   stripTrailingLf, unquoteLiteralToken,
   isAsciiDigitByte, isAsciiWsByte,
   isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
@@ -2850,7 +2852,7 @@ def runOptVerify(
     },
   }
 
-def selectLinkOptAndDebug(flags: List String): (String, Bool) = {
+def selectLinkOptAndDebug(flags: List String, manifestOpt: Option String): (String, Bool) = {
   let explicitOpt: Cell (Option String) = cell None;
   let debugInfo = cell false;
   let pendingOpt = cell false;
@@ -2870,7 +2872,7 @@ def selectLinkOptAndDebug(flags: List String): (String, Bool) = {
       }
     }
   });
-  (finalizeLinkOptFlag(@explicitOpt, @debugInfo), @debugInfo)
+  (finalizeLinkOptFlag(@explicitOpt, manifestOpt, @debugInfo), @debugInfo)
 }
 
 def linkLlvmIrToBin(
@@ -2878,6 +2880,7 @@ def linkLlvmIrToBin(
   outBin: String,
   runtime: String,
   flags: List String,
+  projInfoOpt: Option (Manifest, List ResolvedPkg),
   workDir: String,
   timeoutMs: Int
 ): (ExecOutcome, String, String) = {
@@ -2885,7 +2888,15 @@ def linkLlvmIrToBin(
     Some(c) if (strTrim(c) != "") -> strTrim(c),
     _ -> "clang",
   };
-  let (optArg, debugInfo) = selectLinkOptAndDebug(flags);
+  let (manifestOpt, cSources, cFlags, extraLinkFlags) = match projInfoOpt {
+    None -> (None, Nil, Nil, Nil),
+    Some((rootMf, resolvedPkgs)) -> {
+      let tc = mergeTargetConfigs(workDir, rootMf, resolvedPkgs, Nil, false, None);
+      let mOpt = match tc.tcOptLevel { Some(lvl) -> normalizeOptLevelTok(lvl), None -> None };
+      (mOpt, tc.tcCSources, tc.tcCFlags, tc.tcLinkFlags)
+    },
+  };
+  let (optArg, debugInfo) = selectLinkOptAndDebug(flags, manifestOpt);
   let debugArgs = if (debugInfo) ["-g"] else Nil;
   let os = hostOs();
   let arch = hostArch();
@@ -2899,20 +2910,65 @@ def linkLlvmIrToBin(
     else if (os == "windows") ["-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216"]
     else ["-lm"];
   let linkEnv = if (os == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil;
-  let linkArgs = listAppend(
-    targetArgs,
-    listAppend(
-      listAppend([optArg], debugArgs),
-      listAppend(
-        ["-Wno-override-module"],
+  match cSources {
+    Nil -> {
+      let linkArgs = listAppend(
+        targetArgs,
         listAppend(
-          pthreadArgs,
-          listAppend(["-x", "ir", llPath, "-x", "none", runtime], listAppend(sysLibArgs, ["-o", outBin]))
+          listAppend([optArg], debugArgs),
+          listAppend(
+            ["-Wno-override-module"],
+            listAppend(
+              pthreadArgs,
+              listAppend(
+                ["-x", "ir", llPath, "-x", "none", runtime],
+                listAppend(extraLinkFlags, listAppend(sysLibArgs, ["-o", outBin]))
+              )
+            )
+          )
         )
-      )
-    )
-  );
-  execWithTimeout(cc, linkArgs, linkEnv, workDir, timeoutMs)
+      );
+      execWithTimeout(cc, linkArgs, linkEnv, workDir, timeoutMs)
+    },
+    _ -> {
+      let tmpObj = llPath + ".sdr.o";
+      let irArgs = listAppend(
+        targetArgs,
+        listAppend(
+          listAppend([optArg], debugArgs),
+          ["-Wno-override-module", "-x", "ir", "-c", llPath, "-o", tmpObj]
+        )
+      );
+      let (objExec, objOut, objErr) = execWithTimeout(cc, irArgs, linkEnv, workDir, timeoutMs);
+      let objOk = match objExec {
+        ExExited(0) -> true,
+        ExExited(_) -> false,
+        ExSignaled(_) -> false,
+        ExTimedOut -> false,
+        ExSpawnErr -> false,
+      };
+      if (!objOk) (objExec, objOut, objErr)
+      else {
+        let linkArgs = listAppend(
+          targetArgs,
+          listAppend(
+            listAppend([optArg], debugArgs),
+            listAppend(
+              pthreadArgs,
+              listAppend(
+                cFlags,
+                listAppend(
+                  cSources,
+                  listAppend([tmpObj, runtime], listAppend(extraLinkFlags, listAppend(sysLibArgs, ["-o", outBin])))
+                )
+              )
+            )
+          )
+        );
+        execWithTimeout(cc, linkArgs, linkEnv, workDir, timeoutMs)
+      }
+    },
+  }
 }
 
 def filesByteEqual(p1: String, p2: String): Result (Bool, String) String =
@@ -2953,37 +3009,123 @@ def overrideJobAndCacheEnv(baseEnv: List (String, String), jobs: Int, cacheDir: 
   Cons(("SIDRA_JOBS", intToStr(jobs)), Cons(("SIDRA_CACHE_DIR", cacheDir), listRev(@filteredRev)))
 }
 
-def dirHasAnySdr(dir: String): Bool =
+/// Discover whether `dir` contains at least one visible `.sdr` module,
+/// matching `src/sidra.sdr:collectVerifyModKeysRec` (skipping `.`-prefixed hidden entries).
+def dirHasVisibleSdr(dir: String): Bool =
   if (!isDir(dir)) false
   else match readDir(dir) {
     Err(_) -> false,
-    Ok(entries) -> any(entries, name -> {
-      let full = pathJoin(dir, name);
-      if (isDir(full)) dirHasAnySdr(full)
-      else strEndsWith(name, ".sdr")
-    }),
+    Ok(entries) -> any(entries, name ->
+      if (name == "." || name == ".." || strStartsWith(name, ".")) false
+      else {
+        let full = pathJoin(dir, name);
+        if (isDir(full)) dirHasVisibleSdr(full)
+        else fileExists(full) && strEndsWith(name, ".sdr") && pathStem(name) != ""
+      }
+    ),
   }
 
+/// Read-only, `Send`-safe manifest and local path dependency graph resolver for materialized
+/// fixture projects, matching `src/sidra.sdr`'s pre-entry validation stages (manifest TOML parse,
+/// local path dependency existence/manifests, and manifest lint name checks) without mutating
+/// global state or writing `sidra.lock`.
+def resolveFixtureManifestGraphRec(
+  curDir: String,
+  toml: String,
+  visited: List String
+): Result (Manifest, List ResolvedPkg) String = {
+  match parseManifestToml(toml, pathBasename(curDir)) {
+    Err(e) -> Err(e),
+    Ok(mf) -> {
+      let badLint = any(mf.mfLints, ((lname, _)) -> !diagLintKnown(lname));
+      if (badLint) Err("unknown lint name in sidra.toml [lints]")
+      else {
+        let nextVisited = Cons(curDir, visited);
+        let accRev: Cell (List ResolvedPkg) = cell Nil;
+        let depErr = cell "";
+        forEach(mf.mfDeps, (d: DepDecl) -> {
+          if (@depErr == "") {
+            match d.depPath {
+              Some(relP) -> {
+                let depDir0 = if (isAbsPath(relP)) relP else pathJoin(curDir, relP);
+                let depDir =
+                  if (d.depSubdir != None) match d.depSubdir { Some(sd) -> pathJoin(depDir0, sd), None -> depDir0 }
+                  else depDir0;
+                let depTomlPath = pathJoin(depDir, "sidra.toml");
+                if (!isDir(depDir) || !fileExists(depTomlPath)) {
+                  depErr <- f"missing local path dependency '{d.depAlias}' at '{depDir}'"
+                } else if (any(nextVisited, v -> v == depDir)) {
+                  ()
+                } else {
+                  match readFile(depTomlPath) {
+                    Err(re) -> depErr <- re,
+                    Ok(depToml) -> match resolveFixtureManifestGraphRec(depDir, depToml, nextVisited) {
+                      Err(de) -> depErr <- de,
+                      Ok((depMf, subPkgs)) -> {
+                        forEach(subPkgs, sp -> accRev <- Cons(sp, @accRev));
+                        let rp = ResolvedPkg {
+                          rpId: d.depAlias,
+                          rpName: depMf.mfName,
+                          rpUrl: "",
+                          rpSubdir: "",
+                          rpVersion: depMf.mfVersion,
+                          rpRev: "",
+                          rpSha256: "",
+                          rpRootDir: depDir,
+                          rpSrcDirs: [pathJoin(depDir, depMf.mfSrcDir)],
+                          rpDeps: Nil,
+                          rpManifest: depMf,
+                          rpIsLocal: true,
+                        };
+                        accRev <- Cons(rp, @accRev)
+                      },
+                    },
+                  }
+                }
+              },
+              None -> match d.depGit {
+                Some(_) -> (),
+                None -> depErr <- f"dependency '{d.depAlias}' missing path or git source",
+              },
+            }
+          }
+        });
+        if (@depErr != "") Err(@depErr)
+        else Ok((mf, listRev(@accRev)))
+      }
+    },
+  }
+}
+
 /// Compute the JSON `"file"` label emitted by `sidra check --json` for a manifest project
-/// directory (matching `src/sidra.sdr`), without ever pre-aborting missing-entry or malformed
+/// directory (matching `src/sidra.sdr` stage-for-stage via `resolveFixtureManifestGraphRec` and
+/// `selectManifestCheckTargetKind`), without pre-aborting missing deps/entries or malformed
 /// manifests so the real CLI produces its actual exit status and diagnostics.
-def expectedManifestCheckTarget(projDir: String, toml: String): String =
-  match parseManifestToml(toml, pathBasename(projDir)) {
-    Err(_) -> projDir,
-    Ok(mf) -> match resolveDefaultEntryFile(projDir, mf) {
-      Ok(entryFile) -> entryFile,
-      Err(_) -> match mf.mfEntry {
-        Some(_) -> projDir,
-        None -> {
-          let srcDir = pathJoin(projDir, mf.mfSrcDir);
-          if (isDir(srcDir) && dirHasAnySdr(srcDir)) srcDir
-          else projDir
-        },
-      },
+def expectedManifestCheckTarget(projDir: String, toml: String): (String, Option (Manifest, List ResolvedPkg)) =
+  match resolveFixtureManifestGraphRec(projDir, toml, Nil) {
+    Err(_) -> {
+      let _ = selectManifestCheckTargetKind(false, false, false, false);
+      (projDir, None)
+    },
+    Ok((rootMf, resolvedPkgs)) -> {
+      let entryRes = resolveDefaultEntryFile(projDir, rootMf);
+      let hasResolvedEntry = match entryRes { Ok(_) -> true, Err(_) -> false };
+      let hasExplicitEntry = match rootMf.mfEntry { Some(_) -> true, None -> false };
+      let srcDir = pathJoin(projDir, rootMf.mfSrcDir);
+      let hasVisibleMods = !hasResolvedEntry && !hasExplicitEntry && isDir(srcDir) && dirHasVisibleSdr(srcDir);
+      let label = match selectManifestCheckTargetKind(true, hasResolvedEntry, hasExplicitEntry, hasVisibleMods) {
+        MtkEntryFile -> match entryRes { Ok(ef) -> ef, Err(_) -> projDir },
+        MtkSrcDir -> srcDir,
+        MtkProjectRoot -> projDir,
+      };
+      (label, Some((rootMf, resolvedPkgs)))
     },
   }
 
-def materializeFixtureProject(tmpDir: String, files: List (String, String)): Result (String, Bool, String) String = {
+def materializeFixtureProject(
+  tmpDir: String,
+  files: List (String, String)
+): Result (String, Bool, String, Option (Manifest, List ResolvedPkg)) String = {
   let projDir = pathJoin(tmpDir, "proj");
   match mkdirAll(projDir) {
     Err(e) -> Err(f"failed to create project fixture dir '{projDir}': {e}"),
@@ -3020,12 +3162,15 @@ def materializeFixtureProject(tmpDir: String, files: List (String, String)): Res
       });
       if (@writeErr != "") Err(@writeErr)
       else match @manifestSrc {
-        Some(toml) -> Ok((projDir, true, expectedManifestCheckTarget(projDir, toml))),
+        Some(toml) -> {
+          let (targetLabel, projInfoOpt) = expectedManifestCheckTarget(projDir, toml);
+          Ok((projDir, true, targetLabel, projInfoOpt))
+        },
         None ->
-          if (@hasSrcMain) Ok((projDir, false, pathJoin(projDir, "src/main.sdr")))
-          else if (@hasRootMain) Ok((projDir, false, pathJoin(projDir, "main.sdr")))
+          if (@hasSrcMain) Ok((projDir, false, pathJoin(projDir, "src/main.sdr"), None))
+          else if (@hasRootMain) Ok((projDir, false, pathJoin(projDir, "main.sdr"), None))
           else match @firstSdr {
-            Some(ep) -> Ok((projDir, false, pathJoin(projDir, ep))),
+            Some(ep) -> Ok((projDir, false, pathJoin(projDir, ep), None)),
             None -> Err("multi-file fixture without sidra.toml must contain at least one .sdr file"),
           },
       }
@@ -3033,13 +3178,25 @@ def materializeFixtureProject(tmpDir: String, files: List (String, String)): Res
   }
 }
 
-def expectedJsArtifacts(effFlags: List String): List String =
-  if (any(effFlags, f -> f == "--no-dts")) ["out.mjs"]
-  else ["out.mjs", "out.d.ts"]
+def expectedJsArtifacts(effFlags: List String, projInfoOpt: Option (Manifest, List ResolvedPkg)): List String = {
+  let cliNoDts = any(effFlags, f -> f == "--no-dts");
+  let manifestEmitDts = match projInfoOpt {
+    Some((mf, _)) -> mf.mfJs.tcEmitDts,
+    None -> true,
+  };
+  if (effectiveEmitDts(cliNoDts, manifestEmitDts)) ["out.mjs", "out.d.ts"]
+  else ["out.mjs"]
+}
 
-def expectedWasmGcArtifacts(effFlags: List String): List String =
-  if (any(effFlags, f -> f == "--no-dts")) ["out.wasm", "out.mjs"]
-  else ["out.wasm", "out.mjs", "out.d.ts", "out.d.mts"]
+def expectedWasmGcArtifacts(effFlags: List String, projInfoOpt: Option (Manifest, List ResolvedPkg)): List String = {
+  let cliNoDts = any(effFlags, f -> f == "--no-dts");
+  let manifestEmitDts = match projInfoOpt {
+    Some((mf, _)) -> mf.mfWasmGc.tcEmitDts,
+    None -> true,
+  };
+  if (effectiveEmitDts(cliNoDts, manifestEmitDts)) ["out.wasm", "out.mjs", "out.d.ts", "out.d.mts"]
+  else ["out.wasm", "out.mjs"]
+}
 
 def compareArtifactManifest(
   targetLabel: String,
@@ -3149,12 +3306,12 @@ def runSingleTestSubprocess(
         }
       };
       let setupRes = match spec.tsFiles {
-        Nil -> Ok((tmpDir, false, spec.tsPath, spec.tsFlags)),
+        Nil -> Ok((tmpDir, false, spec.tsPath, spec.tsFlags, None)),
         files -> match materializeFixtureProject(tmpDir, files) {
           Err(me) -> Err(me),
-          Ok((projDir, hasMf, entryPath)) -> match resolveFlagPaths(spec.tsFlags, projDir) {
+          Ok((projDir, hasMf, entryPath, projInfoOpt)) -> match resolveFlagPaths(spec.tsFlags, projDir) {
             Err(fe) -> Err(fe),
-            Ok(resolvedProjFlags) -> Ok((projDir, hasMf, entryPath, resolvedProjFlags)),
+            Ok(resolvedProjFlags) -> Ok((projDir, hasMf, entryPath, resolvedProjFlags, projInfoOpt)),
           },
         },
       };
@@ -3166,7 +3323,7 @@ def runSingleTestSubprocess(
           trDetail: f"  {se}\n",
           trDurationMs: monotonicMs() - t0,
         },
-        Ok((workDir, hasManifest, targetPath, effFlags)) -> {
+        Ok((workDir, hasManifest, targetPath, effFlags, projInfoOpt)) -> {
           let expectedFileNorm = normalizePathForCmp(targetPath);
           let (noProjArgs, posArgs) = modeTargetFlags(hasManifest, targetPath);
           let outBin = if (isWinHost()) pathJoin(tmpDir, "test_bin.exe") else pathJoin(tmpDir, "test_bin");
@@ -3293,7 +3450,7 @@ def runSingleTestSubprocess(
                         if (v2 != FrNone) (v2, true, "", outMjs1, bo2, berr2)
                         else {
                           let (cv, eq, dMsg) =
-                            compareArtifactManifest("js", dir1, dir2, expectedJsArtifacts(effFlags), j1, j2);
+                            compareArtifactManifest("js", dir1, dir2, expectedJsArtifacts(effFlags, projInfoOpt), j1, j2);
                           (cv, eq, dMsg, outMjs1, bo1, berr1)
                         }
                       }
@@ -3357,7 +3514,7 @@ def runSingleTestSubprocess(
                         if (v2 != FrNone) (v2, true, "", outWasm1, outMjs1, bo2, berr2)
                         else {
                           let (cv, eq, dMsg) =
-                            compareArtifactManifest("wasm-gc", dir1, dir2, expectedWasmGcArtifacts(effFlags), j1, j2);
+                            compareArtifactManifest("wasm-gc", dir1, dir2, expectedWasmGcArtifacts(effFlags, projInfoOpt), j1, j2);
                           (cv, eq, dMsg, outWasm1, outMjs1, bo1, berr1)
                         }
                       }
@@ -3725,7 +3882,7 @@ def runSingleTestSubprocess(
                       else irDet;
                     (preLinkVerdict, det)
                   } else {
-                    let (lExec, lOut, lErr) = linkLlvmIrToBin(outLl, outBin, runtime, effFlags, workDir, timeoutMs);
+                    let (lExec, lOut, lErr) = linkLlvmIrToBin(outLl, outBin, runtime, effFlags, projInfoOpt, workDir, timeoutMs);
                     let lVerdict = evalCompileStepVerdict(lExec);
                     if (lVerdict != FrNone) {
                       (lVerdict, "  failed linking emitted LLVM IR:\n" + formatSnippet("link stdout", lOut) + formatSnippet("link stderr", lErr))

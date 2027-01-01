@@ -72,8 +72,8 @@ DET_SKIP_NODE=""
 if ! command -v node >/dev/null 2>&1; then
     DET_SKIP_NODE="--skip-node"
 fi
-run_ct --dir "$CASES_DIR" --filter "check/" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
-run_ct --dir "$CASES_DIR" --filter "check/" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -2130,3 +2130,78 @@ EOF
     run_ct --dir "$TMP_DIR/w5a_wgc_nodts_ok" --compiler "$TMP_DIR/fake_wgc_dts_diverge.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_wgc_nodts_ok.out"
     echo "PASS [w5a_wgc_dts_manifest]: WasmGC determinism checks out.d.ts/.d.mts and respects --no-dts"
 fi
+
+# 20j. Wave 5A R3 regressions: multi-line define header symbol capture & [target.native] opt priority
+cat > "$TMP_DIR/fake_multiline_sym_ir.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+cat > "$out" <<'IR'
+define { i64, i64 }
+  @pair_multi() {
+entry:
+  ret { i64, i64 } zeroinitializer
+}
+IR
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_multiline_sym_ir.sh"
+mkdir -p "$TMP_DIR/w5a_multiline_sym_ok"
+cat > "$TMP_DIR/w5a_multiline_sym_ok/ok.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: pair_multi zeroinitializer
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w5a_multiline_sym_ok" --compiler "$TMP_DIR/fake_multiline_sym_ir.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_multiline_sym_ok.out"
+echo "PASS [w5a_multiline_sym_ok]: multi-line define header symbol captured cleanly"
+
+mkdir -p "$TMP_DIR/w5a_multiline_sym_not"
+cat > "$TMP_DIR/w5a_multiline_sym_not/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-not: pair* zeroinitializer
+def main(): Void = ()
+EOF
+expect_fail_case w5a_multiline_sym_not "forbidden-ir-present" "$TMP_DIR/fake_multiline_sym_ir.sh"
+
+mkdir -p "$TMP_DIR/w5a_manifest_opt0"
+rm -f "$TMP_DIR/cc_args.log"
+cat > "$TMP_DIR/w5a_manifest_opt0/ok.sdr" <<'EOF'
+// @mode: ir-run
+// @expect-stdout: manifest-opt0
+// @file: sidra.toml
+name = "mopt0"
+version = "0.1.0"
+[target.native]
+opt = "0"
+// @file: src/main.sdr
+def main(): Void = printLn("manifest-opt0")
+EOF
+(CC="$TMP_DIR/cc_record.sh" run_ct --dir "$TMP_DIR/w5a_manifest_opt0" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_manifest_opt0.out")
+if ! grep -Fq -- "-O0" "$TMP_DIR/cc_args.log"; then
+    echo "FAIL [w5a_manifest_opt0]: expected '-O0' from [target.native] opt = \"0\", got: $(cat "$TMP_DIR/cc_args.log")" >&2
+    exit 1
+fi
+mkdir -p "$TMP_DIR/w5a_manifest_opt0_cli_override"
+rm -f "$TMP_DIR/cc_args.log"
+cat > "$TMP_DIR/w5a_manifest_opt0_cli_override/ok.sdr" <<'EOF'
+// @mode: ir-run
+// @flags: --release
+// @expect-stdout: cli-wins
+// @file: sidra.toml
+name = "mopt0ovr"
+version = "0.1.0"
+[target.native]
+opt = "0"
+// @file: src/main.sdr
+def main(): Void = printLn("cli-wins")
+EOF
+(CC="$TMP_DIR/cc_record.sh" run_ct --dir "$TMP_DIR/w5a_manifest_opt0_cli_override" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_manifest_opt0_cli_override.out")
+if ! grep -Fq -- "-O2" "$TMP_DIR/cc_args.log"; then
+    echo "FAIL [w5a_manifest_opt0_cli_override]: expected CLI '--release' ('-O2') to override manifest opt = \"0\", got: $(cat "$TMP_DIR/cc_args.log")" >&2
+    exit 1
+fi
+echo "PASS [w5a_manifest_opt_priority]: [target.native] opt = \"0\" respected and CLI --release overrides it"
