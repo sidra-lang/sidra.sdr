@@ -21830,7 +21830,8 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
     passes_n4_src = slice_between(
         "src/backend/roast/opt/passes.sdr",
         "/// Verified unsigned 64-bit",
-        "// ============================================================================\n// 2. Exact 64-bit Signed Constant-Division",
+        "/// Compute the shared `SignedConstDivPlan`",
+        prefix=opt_types_prefix,
     )
     ra_n4_src = slice_between(
         "src/backend/regalloc.sdr",
@@ -21842,24 +21843,72 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
         "/// Encode `ADR Xd, #imm21`",
         "// ============================================================================\n// 4. Thin Instruction Emission Helpers",
     )
+    switch_n4_src = (
+        opt_types_prefix
+        + slice_between(
+            "src/backend/roast/types.sdr",
+            "/// Verified cross-architecture PC-relative jump-table dispatch plan",
+            "pub data FpBinOp",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/arm64_codegen.sdr",
+            "/// Verified ARM64 integer condition-code encoder",
+            "def intCmpToCc(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/x86_64_codegen.sdr",
+            "/// Verified x86_64 integer condition-code encoder",
+            "def intCmpToX64Cc(",
+        )
+    )
+    lower_cgu_n4_src = (
+        slice_between(
+            "src/backend/roast/lower.sdr",
+            "/// Verified fact-state transition for a `TmMatch` arm failure edge",
+            "/// Conservative syntactic check for small noreturn trap helpers",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/emit.sdr",
+            "/// Verified local stack-cursor rewind gate after lowering a `TmLet` initializer:",
+            "pub def saveLocalStackCursor",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/cgu.sdr",
+            "/// Verified external-callee summary byte hashed into caller CGU bucket keys:",
+            "/// Verified fail-closed external linker configuration gate:",
+        )
+    )
 
     groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
         ("opt_n4", opt_n4_src, [
             ("madd_allow_left_sub", "optPlanMaddFusion", "IbSub ->\n    if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(true)\n    else MfpReject,", "IbSub ->\n    if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(true)\n    else if (lHasMul && lMulIs32 == opIs32 && lMulFresh) MfpFuseLeft\n    else MfpReject,"),
             ("madd_ignore_width_match", "optPlanMaddFusion", "if (rHasMul && rMulIs32 == opIs32 && rMulFresh) MfpFuseRight(false)", "if (rHasMul && rMulFresh) MfpFuseRight(false)"),
             ("slide_step_ignore_read_dst", "optSlideScanStep", "} else if (candReadsDst || candWritesDst || candReadsTmp) SsaStop", "} else if (candWritesDst || candReadsTmp) SsaStop"),
-            ("slide_step_rewrite_stale_def", "optSlideScanStep", "if (optCanSlideRetarget(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass, interReadsDst, interWritesDst, interReadsTmp)) SsaRewrite", "if (true) SsaRewrite"),
+            ("slide_step_rewrite_stale_def", "optSlideScanStep", "if (optCanSlideRetarget(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass, false, false, false)) SsaRewrite", "if (true) SsaRewrite"),
         ]),
         ("passes_n4", passes_n4_src, [
             ("u64_ge_signed_cmp", "optU64Ge", "= {\n  let signBit = -9223372036854775807 - 1;\n  (a ^ signBit) >= (b ^ signBit)\n}", "= a >= b"),
             ("u64_lt_inverted", "optU64Lt", "= !optU64Ge(a, b)", "= optU64Ge(a, b)"),
             ("const_div_allow_pow2", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= !is32 && d >= 3 && d <= 4611686018427387904"),
             ("const_div_allow_i32", "optCanUseSignedConstDiv", "= !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0", "= d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0"),
-            ("promote_allow_escaped", "optCanPromoteStackField", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry", "= uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry"),
-            ("promote_allow_live_entry", "optCanPromoteStackField", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1"),
+            ("div_magic_shift_plus_one", "optFinalizeSignedDivMagic", "scdpShift: np - 64,", "scdpShift: np - 63,"),
+            ("div_magic_drop_add_input", "optFinalizeSignedDivMagic", "scdpAddInput: m < 0,", "scdpAddInput: false,"),
+            ("div_magic_step_no_term_cap", "optSignedDivMagicStep", "let keepGoing = np < 127 && (optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0));", "let keepGoing = optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0);"),
+            ("admit_allow_escaped", "optCanAdmitStackPromoteCand", "= !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1", "= uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1"),
+            ("promote_allow_live_entry", "optCanPromoteStackField", "= optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry", "= optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount)"),
+            ("escape_step_ignore_overlap", "optStackRangeEscapesStep", ") !optRangeDisjointWide(off, sz, escOff, escSz)", ") false"),
+            ("byte_unif_ignore_prev_owner", "optStackByteUniformStep", "= prevUniform && (prevOwnerOff == -1 || (prevOwnerOff == absOff && prevOwnerSz == sz))", "= prevUniform"),
+            ("bitmask_live_drop_def_kill", "optBitmaskLivenessStep", "= useMask | (outMask & ~defMask)", "= useMask | outMask"),
+            ("bitmask_test_wrong_shift", "optBitmaskTestBit", "= ((mask >>> idx) & 1) != 0", "= (mask & 1) != 0"),
             ("dead_store_allow_escaped", "optCanDeleteDeadStackStore", "= !escaped && loadCount == 0", "= loadCount == 0"),
-            ("hoist_load_across_write", "optCanHoistLoopInst", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || (isLoad && !loopHasMemWrite))", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || isLoad)"),
-            ("hoist_ignore_dom_latches", "optCanHoistLoopInst", "= defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || (isLoad && !loopHasMemWrite))", "= defCount == 1 && allUsesLoopInv && (isPure || (isLoad && !loopHasMemWrite))"),
+            ("hoist_load_across_write", "optCanHoistLoopInst", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && isLoopHeader && noPriorTrapInHeader))"),
+            ("hoist_load_non_header", "optCanHoistLoopInst", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && noPriorTrapInHeader))"),
+            ("hoist_load_past_trap", "optCanHoistLoopInst", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader))"),
+            ("hoist_ignore_dom_latches", "optCanHoistLoopInst", "= defCount == 1\n  && allUsesLoopInv\n  && dominatesAllLatches\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))", "= defCount == 1\n  && allUsesLoopInv\n  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))"),
             ("switch_allow_3_cases", "optPlanSwitchTable", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2", "= caseCount >= 3 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2"),
             ("switch_allow_span_256", "optPlanSwitchTable", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 255 && caseCount * 5 >= (maxVal - minVal + 1) * 2", "= caseCount >= 4 && minVal <= maxVal && (maxVal - minVal) <= 256 && caseCount * 5 >= (maxVal - minVal + 1) * 2"),
             ("pred_mem_allow_entry", "optCanInheritPredMem", "= bid != 0 && predCount == 1 && predProcessed", "= predCount == 1 && predProcessed"),
@@ -21869,7 +21918,12 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ("regalloc_n4", ra_n4_src, [
             ("cold_sink_allow_entry", "raIsColdSinkBlock", "= bid != 0 && termIsUnreachable && !hasAnyDef", "= termIsUnreachable && !hasAnyDef"),
             ("cold_sink_allow_has_def", "raIsColdSinkBlock", "= bid != 0 && termIsUnreachable && !hasAnyDef", "= bid != 0 && termIsUnreachable"),
-            ("call_clobber_def_by_call", "raCallClobbersLiveVReg", "= vIsLiveAfterCall && !vDefinedByCall", "= vIsLiveAfterCall"),
+            ("bit_word_idx_wrong_shift", "raBitWordIdx", "= idx >>> 6", "= idx >>> 5"),
+            ("bit_in_word_wrong_mask", "raBitInWord", "= idx & 63", "= idx & 31"),
+            ("word_set_bit0_only", "raWordSetBit", "= word | (1 << bitIdx)", "= word | 1"),
+            ("word_clear_bit0_only", "raWordClearBit", "= word & ~(1 << bitIdx)", "= word & ~1"),
+            ("liveness_step_drop_def_kill", "raLivenessWordStep", "= useWord | (liveAfterWord & ~defWord)", "= useWord | liveAfterWord"),
+            ("call_clobber_keep_def_bit", "raCallClobbersWordMask", "= prevCrossWord | (liveAfterWord & ~callDefWord)", "= prevCrossWord | liveAfterWord"),
             ("omit_frame_allow_call", "raCanOmitFrame", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs", "= frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs"),
             ("omit_frame_allow_stack_args", "raCanOmitFrame", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0 && !hasIncomingStackArgs", "= !hasAnyCall && frameTotalBytes == 0 && usedCalleeGpCount == 0\n  && usedCalleeFpCount == 0"),
         ]),
@@ -21879,6 +21933,18 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("mulhigh_swap_signed", "arm64EncMulHigh", "= (if (isUnsigned) 2613083136 else 2604694528)", "= (if (isUnsigned) 2604694528 else 2613083136)"),
             ("small_mul_wrong_7", "arm64PlanSmallMul", "else if (imm == 7) AsmLslSub(3)", "else if (imm == 7) AsmAddLsl(3)"),
             ("sext32_drop_needed", "arm64NeedSext32AfterOp", "= is32 && dstReadAs64", "= false"),
+        ]),
+        ("switch_n4", switch_n4_src, [
+            ("switch_plan_gt_instead_of_ge", "planSwitchTableDispatch", "sdpDefaultCmpCond: IcUGe,", "sdpDefaultCmpCond: IcUGt,"),
+            ("switch_rel32_off_by_4", "computeSwitchRel32Entry", "= targetBytes - tblBaseBytes", "= targetBytes - tblBaseBytes + 4"),
+            ("arm64_cc_uge_as_hi", "arm64IntCmpToCc", "IcUGe -> 2,", "IcUGe -> 8,"),
+            ("x64_cc_uge_as_a", "x64IntCmpToCc", "IcUGe -> 3,", "IcUGe -> 7,"),
+        ]),
+        ("lower_cgu_n4", lower_cgu_n4_src, [
+            ("match_guard_keep_on_cell_write", "roastPlanMatchGuardFailFacts", "else if (invCells) MffaInvalidateCellsOnly", "else if (invCells) MffaKeepEntry"),
+            ("match_guard_drop_prior_cont_mut", "roastPlanMatchGuardFailFacts", "= {\n  let invCells = hasGuard && guardWroteCells;\n  let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);", "= {\n  let invCells = hasGuard && guardWroteCells;\n  let invCont = hasGuard && guardMutatedContainers;"),
+            ("rewind_allow_deferred_agg", "canRewindStackAfterLetVal", "= !valIsStackAgg && !(isDeferredInlineCell && deferredPayloadIsStackAgg)", "= !valIsStackAgg"),
+            ("cgu_summary_drop_noreturn_bit", "cguExtCalleeSummaryByte", "| (if (isNoreturn) 2 else 0)", "| 0"),
         ]),
     ]
 
@@ -21896,7 +21962,7 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
                 "overlays": [{"path": bp, "content": base_src}],
             })
             for mname, fn_name, old_s, new_s in muts:
-                cnt = base_src.count(old_s)
+                cnt = _anchor_count(base_src, old_s)
                 assert cnt == 1, f"Wave N4 mutant anchor {mname!r} matched {cnt} times in {gname}"
                 mp = str(tmp / f"{gname}_mut_{mname}.sdr")
                 jobs.append({
@@ -21905,7 +21971,7 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
                     "no_project": True,
                     "no_cache": True,
                     "fn": [fn_name],
-                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
                 })
                 expected_muts.append((f"mut:{gname}:{mname}", fn_name))
 
@@ -21928,7 +21994,7 @@ def test_verify_native_wave_n4_kernels(sidra: str, z3_bin: str, repo_root: Path)
     assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
         f"verify/roast_wave_n4_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
-    print("PASS [verify_roast_wave_n4_theorems]: 5 universal Wave N4 algebraic/order/decision soundness theorems proved over production kernels")
+    print("PASS [verify_roast_wave_n4_theorems]: 9 universal/boundary Wave N4 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":

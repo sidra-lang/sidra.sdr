@@ -1052,6 +1052,60 @@ else
     FAIL=$((FAIL + 1))
 fi
 
+# ── Test 13: Cross-module noreturn summary cache invalidation & SIDRA_JOBS=1/4 parity ──
+if python3 - "$SIDRA" "$RUNTIME" "$TMPDIR" <<'PY'
+import hashlib, os, subprocess, sys
+sidra, rt, root = sys.argv[1], sys.argv[2], sys.argv[3]
+proj = os.path.join(root, "r1_noreturn_proj")
+os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+cache_dir = os.path.join(root, "r1_noreturn_cache")
+with open(os.path.join(proj, "sidra.toml"), "w") as f:
+    f.write('[package]\nname = "r1_nr"\nversion = "0.1.0"\nentry = "src/main.sdr"\n')
+with open(os.path.join(proj, "src", "main.sdr"), "w") as f:
+    f.write('use helper.{maybeStop}\npub def main(): Void = { maybeStop(); printLn("AFTER") }\n')
+
+# Step A: block-end panic in external module -> SIDRA_JOBS=1 and SIDRA_JOBS=4 MUST match identically.
+with open(os.path.join(proj, "src", "helper.sdr"), "w") as f:
+    f.write('pub def maybeStop(): Void = { let _ = 1; panic("stop") }\n')
+
+def build_bin(out_path, jobs, no_cache):
+    env = dict(os.environ, SIDRA_CACHE_DIR=cache_dir, SIDRA_JOBS=str(jobs))
+    cmd = [sidra, "build", "--backend=native", "-O0", "--runtime", rt, "-o", out_path]
+    if no_cache:
+        cmd.append("--no-cache")
+    p = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True)
+    assert p.returncode == 0, f"build failed (jobs={jobs}, no_cache={no_cache}):\n{p.stdout}\n{p.stderr}"
+
+bin_j1 = os.path.join(root, "r1_nr_j1")
+bin_j4 = os.path.join(root, "r1_nr_j4")
+build_bin(bin_j1, 1, True)
+build_bin(bin_j4, 4, True)
+d1 = subprocess.check_output(["objdump", "-d", bin_j1], text=True).splitlines()[2:]
+d4 = subprocess.check_output(["objdump", "-d", bin_j4], text=True).splitlines()[2:]
+assert d1 == d4, "SIDRA_JOBS=1 vs 4 disassembly mismatch on block-end panic"
+assert any("brk" in ln or "ud2" in ln for ln in d1), "expected noreturn trap instruction in caller disassembly"
+
+# Step B: warm cached build with panic -> then flip helper to normal printLn (same signature!).
+# Caller CGU cache key MUST invalidate so warm binary prints SAFE + AFTER (never stale trap).
+bin_warm = os.path.join(root, "r1_nr_warm")
+build_bin(bin_warm, 4, False)
+p_panic = subprocess.run([bin_warm], capture_output=True, text=True)
+assert p_panic.returncode != 0, f"expected panic exit, got {p_panic.returncode}"
+
+with open(os.path.join(proj, "src", "helper.sdr"), "w") as f:
+    f.write('pub def maybeStop(): Void = { printLn("SAFE") }\n')
+build_bin(bin_warm, 4, False)
+p_ok = subprocess.run([bin_warm], capture_output=True, text=True)
+assert p_ok.returncode == 0 and p_ok.stdout.strip() == "SAFE\nAFTER", (p_ok.returncode, p_ok.stdout, p_ok.stderr)
+PY
+then
+    echo "[PASS] 13_r1_noreturn_summary_cache_and_j1_j4 (block-end panic j1==j4 & warm noreturn->return invalidation)"
+    PASS=$((PASS + 1))
+else
+    echo "[FAIL] 13_r1_noreturn_summary_cache_and_j1_j4"
+    FAIL=$((FAIL + 1))
+fi
+
 echo ""
 echo "Native Backend Phase 3A Summary: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

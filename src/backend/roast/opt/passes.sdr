@@ -70,6 +70,23 @@ pub verified def optCanUseSignedConstDiv(d: Int, is32: Bool): Bool
   && ((d > 0 && (d & (d - 1)) == 0) ==> !ok)
   = !is32 && d >= 3 && d <= 4611686018427387904 && (d & (d - 1)) != 0
 
+/// Verified candidate admission predicate for non-escaping stack-slot SROA (before entry-liveness):
+pub verified def optCanAdmitStackPromoteCand(
+  escaped: Bool,
+  uniformOffAndSize: Bool,
+  supportedWidth: Bool,
+  storeCount: Int,
+  loadCount: Int
+): Bool
+  requires storeCount >= 0 && loadCount >= 0
+  ensures ok ->
+  (ok <==> (!escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1))
+  && (escaped ==> !ok)
+  && (!uniformOffAndSize ==> !ok)
+  && (!supportedWidth ==> !ok)
+  && ((storeCount == 0 || loadCount == 0) ==> !ok)
+  = !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1
+
 /// Verified non-escaping stack-slot scalar promotion (SROA / mem2reg) soundness gate:
 /// a stack byte range `[off, off + sz)` may be promoted to a virtual register iff it does not
 /// overlap any escaping `StackAddr` range, every access touching any byte in the range shares
@@ -85,13 +102,71 @@ pub verified def optCanPromoteStackField(
 ): Bool
   requires storeCount >= 0 && loadCount >= 0
   ensures ok ->
-  (ok <==> (!escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry))
+  (ok <==> (optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry))
   && (escaped ==> !ok)
   && (!uniformOffAndSize ==> !ok)
   && (!supportedWidth ==> !ok)
   && ((storeCount == 0 || loadCount == 0) ==> !ok)
   && (liveAtEntry ==> !ok)
-  = !escaped && uniformOffAndSize && supportedWidth && storeCount >= 1 && loadCount >= 1 && !liveAtEntry
+  = optCanAdmitStackPromoteCand(escaped, uniformOffAndSize, supportedWidth, storeCount, loadCount) && !liveAtEntry
+
+/// Verified step combining prior escape status with an escaped byte interval `[escOff, escOff + escSz)`:
+/// fails closed (`true`) if either range is outside `[0, 2^30]` / `[1, 2^30]` or overlaps.
+pub verified def optStackRangeEscapesStep(
+  prevEscaped: Bool,
+  off: Int,
+  sz: Int,
+  escOff: Int,
+  escSz: Int
+): Bool
+  ensures nextEsc -> {
+    let inBounds =
+      0 <= off && off <= 1073741824 && 1 <= sz && sz <= 1073741824
+      && 0 <= escOff && escOff <= 1073741824 && 1 <= escSz && escSz <= 1073741824;
+    (prevEscaped ==> nextEsc)
+      && (!inBounds ==> nextEsc)
+      && (inBounds ==> (nextEsc <==> (prevEscaped || !optRangeDisjointWide(off, sz, escOff, escSz))))
+  }
+= if (prevEscaped) true
+else if (
+  0 <= off && off <= 1073741824 && 1 <= sz && sz <= 1073741824
+  && 0 <= escOff && escOff <= 1073741824 && 1 <= escSz && escSz <= 1073741824
+) !optRangeDisjointWide(off, sz, escOff, escSz)
+else true
+
+/// Verified byte-ownership uniformity transition for stack-slot SROA:
+/// a field remains uniform across byte `b` iff it was previously uniform and `b` was either
+/// unowned (`prevOwnerOff == -1`) or owned by the exact same `(absOff, sz)` access.
+pub verified def optStackByteUniformStep(
+  prevUniform: Bool,
+  prevOwnerOff: Int,
+  prevOwnerSz: Int,
+  absOff: Int,
+  sz: Int
+): Bool
+  requires absOff >= 0 && sz >= 1
+  ensures nextU ->
+  (nextU <==> (prevUniform && (prevOwnerOff == -1 || (prevOwnerOff == absOff && prevOwnerSz == sz))))
+  && (!prevUniform ==> !nextU)
+  && ((prevOwnerOff != -1 && (prevOwnerOff != absOff || prevOwnerSz != sz)) ==> !nextU)
+  = prevUniform && (prevOwnerOff == -1 || (prevOwnerOff == absOff && prevOwnerSz == sz))
+
+/// Verified 64-bit bitmask backward liveness transition `useMask | (outMask & ~defMask)`.
+pub verified def optBitmaskLivenessStep(useMask: Int, outMask: Int, defMask: Int): Int
+  ensures nxt ->
+  (nxt == (useMask | (outMask & ~defMask)))
+  && ((nxt & useMask) == useMask)
+  && (((outMask & ~defMask) & ~nxt) == 0)
+  && ((nxt & defMask & ~useMask) == 0)
+  = useMask | (outMask & ~defMask)
+
+/// Verified 64-bit bitmask bit query for index `idx in [0, 63]`.
+pub verified def optBitmaskTestBit(mask: Int, idx: Int): Bool
+  requires 0 <= idx && idx < 64
+  ensures bit ->
+  (bit <==> (((mask >>> idx) & 1) != 0))
+  && ((mask == 0) ==> !bit)
+  = ((mask >>> idx) & 1) != 0
 
 /// Verified dead non-escaping stack-store elimination gate:
 /// a store to a non-escaping stack byte range whose bytes have zero loads anywhere in the
@@ -105,17 +180,23 @@ pub verified def optCanDeleteDeadStackStore(escaped: Bool, loadCount: Int): Bool
   = !escaped && loadCount == 0
 
 /// Verified natural-loop LICM hoisting gate:
-/// an instruction may be hoisted into a dedicated loop preheader iff its destination has
-/// a single static definition, all operands are loop-invariant, its block dominates all
-/// loop latches (never speculatively executed on a 0-trip or untaken side path), and either
-/// it is pure non-trapping OR it is a `Load` inside a loop with zero memory writes/calls.
+/// an instruction may be hoisted into a dedicated loop preheader (`Jump(header)`) iff:
+///   - its destination has a single static definition (`defCount == 1`),
+///   - all operands are loop-invariant (`allUsesLoopInv`),
+///   - its block dominates all loop latches (`dominatesAllLatches`), AND
+///   - either it is pure non-trapping (`isPure`), OR it is a `Load` inside a write-free loop
+///     (`!loopHasMemWrite`) situated directly in the loop header (`isLoopHeader`) with zero
+///     unhoisted trapping/effectful instructions preceding it in the header (`noPriorTrapInHeader`),
+///     guaranteeing unconditional execution on iteration 0 in exact original order.
 pub verified def optCanHoistLoopInst(
   isPure: Bool,
   isLoad: Bool,
   loopHasMemWrite: Bool,
   allUsesLoopInv: Bool,
   defCount: Int,
-  dominatesAllLatches: Bool
+  dominatesAllLatches: Bool,
+  isLoopHeader: Bool,
+  noPriorTrapInHeader: Bool
 ): Bool
   requires defCount >= 0
   ensures ok ->
@@ -123,14 +204,19 @@ pub verified def optCanHoistLoopInst(
     defCount == 1
     && allUsesLoopInv
     && dominatesAllLatches
-    && (isPure || (isLoad && !loopHasMemWrite))
+    && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))
   ))
   && ((defCount != 1) ==> !ok)
   && (!allUsesLoopInv ==> !ok)
   && (!dominatesAllLatches ==> !ok)
   && ((!isPure && !isLoad) ==> !ok)
   && ((!isPure && loopHasMemWrite) ==> !ok)
-  = defCount == 1 && allUsesLoopInv && dominatesAllLatches && (isPure || (isLoad && !loopHasMemWrite))
+  && ((!isPure && !isLoopHeader) ==> !ok)
+  && ((!isPure && !noPriorTrapInHeader) ==> !ok)
+  = defCount == 1
+  && allUsesLoopInv
+  && dominatesAllLatches
+  && (isPure || (isLoad && !loopHasMemWrite && isLoopHeader && noPriorTrapInHeader))
 
 /// Verified dense integer jump-table admission predicate (`Term.Switch`):
 /// requires at least 4 distinct cases, non-empty span `<= 256` entries (`maxVal - minVal <= 255`),
@@ -179,9 +265,97 @@ pub verified def optRangeDisjointWide(offA: Int, sizeA: Int, offB: Int, sizeB: I
 // 2. Exact 64-bit Signed Constant-Division Magic Multiplier (Warren Ch. 10)
 // ============================================================================
 
-/// Compute `(magicM, shift, addFlag)` for signed 64-bit `x / d` (`optCanUseSignedConstDiv(d, false)`):
-///   `t = smulh(x, magicM); if (addFlag) t = t + x; q = (t >> shift) + (x >>> 63)`
-pub def computeSignedDivMagic64(d: Int): (Int, Int, Bool) = {
+/// Shared verified lowering plan for 64-bit signed constant division/remainder via `SMULH`:
+///   `t = smulh(x, scdpMagicM); if (scdpAddInput) t = t + x;`
+///   `q = (t >> scdpShift) + (x >>> scdpSignShift);`
+///   `r = x - q * d` (via `IntMadd(dst, q, d, x, scdpRemSubMul, false)`).
+pub data SignedConstDivPlan {
+  scdpMagicM: Int,
+  scdpShift: Int,
+  scdpAddInput: Bool,
+  scdpMulHighOp: IntBinOp,
+  scdpAddOp: IntBinOp,
+  scdpShiftOp: IntBinOp,
+  scdpSignShiftOp: IntBinOp,
+  scdpSignShift: Int,
+  scdpRemSubMul: Bool,
+} : Eq
+
+/// Verified single-step doubling transition for Warren Ch. 10 signed magic multiplier search.
+pub verified def optSignedDivMagicStep(
+  p: Int,
+  q1: Int,
+  r1: Int,
+  q2: Int,
+  r2: Int,
+  anc: Int,
+  d: Int
+): (Int, Int, Int, Int, Int, Bool)
+  requires 63 <= p && p <= 126
+  requires d >= 3 && d <= 4611686018427387904
+  ensures res -> match res {
+    (np, nq1, nr1, nq2, nr2, keepGoing) -> {
+      let r1a = r1 << 1;
+      let r2a = r2 << 1;
+      let delta = d - nr2;
+      np == p + 1
+        && 64 <= np && np <= 127
+        && (nq1 == (if (optU64Ge(r1a, anc)) (q1 << 1) + 1 else (q1 << 1)))
+        && (nr1 == (if (optU64Ge(r1a, anc)) r1a - anc else r1a))
+        && (nq2 == (if (optU64Ge(r2a, d)) (q2 << 1) + 1 else (q2 << 1)))
+        && (nr2 == (if (optU64Ge(r2a, d)) r2a - d else r2a))
+        && (keepGoing <==> (np < 127 && (optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0))))
+        && ((np == 127) ==> !keepGoing)
+    },
+  }
+= {
+  let np = p + 1;
+  let q1a = q1 << 1;
+  let r1a = r1 << 1;
+  let (nq1, nr1) = if (optU64Ge(r1a, anc)) (q1a + 1, r1a - anc) else (q1a, r1a);
+  let q2a = q2 << 1;
+  let r2a = r2 << 1;
+  let (nq2, nr2) = if (optU64Ge(r2a, d)) (q2a + 1, r2a - d) else (q2a, r2a);
+  let delta = d - nr2;
+  let keepGoing = np < 127 && (optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0));
+  (np, nq1, nr1, nq2, nr2, keepGoing)
+}
+
+/// Verified finalization of `(np, nq2)` into the shared `SignedConstDivPlan`:
+/// locks exact shift `np - 64 in [0, 63]`, multiplier `nq2 + 1`, signed-overflow add-input flag
+/// (`m < 0`), and all lowering opcodes consumed by `roast/opt.sdr`.
+pub verified def optFinalizeSignedDivMagic(np: Int, nq2: Int): SignedConstDivPlan
+  requires 64 <= np && np <= 127
+  ensures plan -> {
+    let m = nq2 + 1;
+    plan.scdpMagicM == m
+      && plan.scdpShift == np - 64
+      && 0 <= plan.scdpShift && plan.scdpShift <= 63
+      && (plan.scdpAddInput <==> (m < 0))
+      && plan.scdpMulHighOp == IbSMulH
+      && plan.scdpAddOp == IbAdd
+      && plan.scdpShiftOp == IbAShr
+      && plan.scdpSignShiftOp == IbLShr
+      && plan.scdpSignShift == 63
+      && plan.scdpRemSubMul
+  }
+= {
+  let m = nq2 + 1;
+  SignedConstDivPlan {
+    scdpMagicM: m,
+    scdpShift: np - 64,
+    scdpAddInput: m < 0,
+    scdpMulHighOp: IbSMulH,
+    scdpAddOp: IbAdd,
+    scdpShiftOp: IbAShr,
+    scdpSignShiftOp: IbLShr,
+    scdpSignShift: 63,
+    scdpRemSubMul: true,
+  }
+}
+
+/// Compute the shared `SignedConstDivPlan` for signed 64-bit `x / d` (`optCanUseSignedConstDiv(d, false)`).
+pub def computeSignedDivMagic64(d: Int): SignedConstDivPlan = {
   let i64Max = 9223372036854775807;
   let remMax = i64Max % d;
   let remT = if (remMax + 1 == d) 0 else remMax + 1;
@@ -191,19 +365,11 @@ pub def computeSignedDivMagic64(d: Int): (Int, Int, Bool) = {
   let q2Base = i64Max / d;
   let (q2Init, r2Init) = if (remMax + 1 == d) (q2Base + 1, 0) else (q2Base, remMax + 1);
   for (p = 63, q1 = q1Init, r1 = r1Init, q2 = q2Init, r2 = r2Init) {
-    let np = p + 1;
-    let q1a = q1 << 1;
-    let r1a = r1 << 1;
-    let (nq1, nr1) = if (optU64Ge(r1a, anc)) (q1a + 1, r1a - anc) else (q1a, r1a);
-    let q2a = q2 << 1;
-    let r2a = r2 << 1;
-    let (nq2, nr2) = if (optU64Ge(r2a, d)) (q2a + 1, r2a - d) else (q2a, r2a);
-    let delta = d - nr2;
-    if (np < 127 && (optU64Lt(nq1, delta) || (nq1 == delta && nr1 == 0))) {
+    let (np, nq1, nr1, nq2, nr2, keepGoing) = optSignedDivMagicStep(p, q1, r1, q2, r2, anc, d);
+    if (keepGoing) {
       continue(np, nq1, nr1, nq2, nr2)
     } else {
-      let m = nq2 + 1;
-      (m, np - 64, m < 0)
+      optFinalizeSignedDivMagic(np, nq2)
     }
   }
 }
@@ -424,6 +590,7 @@ data StackFieldMeta {
   sfmOff: Int,
   sfmBytes: Int,
   sfmFirstW: LoadWidth,
+  sfmEscaped: Cell Bool,
   sfmHasLw64: Cell Bool,
   sfmHasLwF64: Cell Bool,
   sfmHasLwF32: Cell Bool,
@@ -628,19 +795,14 @@ pub def promoteStackSlots(
         for (ei = 0) {
           if (ei < nEsc && !@hit) {
             let (eOff, eSz) = escRanges.getOr(ei, (0, 1));
-            if (off >= 0 && off <= 1073741824 && sz >= 1 && sz <= 1073741824
-              && eOff >= 0 && eOff <= 1073741824 && eSz >= 1 && eSz <= 1073741824) {
-              if (!optRangeDisjointWide(off, sz, eOff, eSz)) hit <- true
-            } else {
-              hit <- true
-            };
+            hit <- optStackRangeEscapesStep(@hit, off, sz, eOff, eSz);
             continue(ei + 1)
           }
         };
         @hit
       };
 
-      // 3. Collect per-byte load/store counts and field-level uniformity for non-escaping slots.
+      // 3. Collect per-byte load/store counts, escape flags, and field-level uniformity.
       let byteOwnerOff: Vec Int = vecNew();
       let byteOwnerSz: Vec Int = vecNew();
       let byteLoads: Vec Int = vecNew();
@@ -657,7 +819,7 @@ pub def promoteStackSlots(
 
       let recordAccess = (absOff: Int, w: LoadWidth, isLoad: Bool) -> {
         let sz = widthBytesLocal(w);
-        if (absOff >= 0 && absOff + sz <= lfLocalBytes && !isRangeEscaped(absOff, sz)) {
+        if (absOff >= 0 && absOff + sz <= lfLocalBytes) {
           let meta = match fieldsByOff.get(absOff) {
             Some(m) -> m,
             None -> {
@@ -665,6 +827,7 @@ pub def promoteStackSlots(
                 sfmOff: absOff,
                 sfmBytes: sz,
                 sfmFirstW: w,
+                sfmEscaped: cell false,
                 sfmHasLw64: cell false,
                 sfmHasLwF64: cell false,
                 sfmHasLwF32: cell false,
@@ -678,6 +841,7 @@ pub def promoteStackSlots(
               m
             },
           };
+          if (isRangeEscaped(absOff, sz)) meta.sfmEscaped <- true;
           if (meta.sfmBytes != sz) meta.sfmUniform <- false;
           match w {
             Lw64 -> meta.sfmHasLw64 <- true,
@@ -697,11 +861,12 @@ pub def promoteStackSlots(
               if (isLoad) byteLoads.set(b, byteLoads.getOr(b, 0) + 1);
               let prevO = byteOwnerOff.getOr(b, -1);
               let prevS = byteOwnerSz.getOr(b, 0);
+              let nextU = optStackByteUniformStep(@meta.sfmUniform, prevO, prevS, absOff, sz);
+              meta.sfmUniform <- nextU;
               if (prevO == -1) {
                 byteOwnerOff.set(b, absOff);
                 byteOwnerSz.set(b, sz)
               } else if (prevO != absOff || prevS != sz) {
-                meta.sfmUniform <- false;
                 match fieldsByOff.get(prevO) {
                   Some(pm) -> pm.sfmUniform <- false,
                   None -> (),
@@ -745,7 +910,7 @@ pub def promoteStackSlots(
           match fieldsByOff.get(fOff) {
             Some(m) -> {
               let supportedW = !@m.sfmHasOtherW && !(@m.sfmHasLwF32 && (@m.sfmHasLw64 || @m.sfmHasLwF64));
-              if (optCanPromoteStackField(false, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount, false)) {
+              if (optCanAdmitStackPromoteCand(@m.sfmEscaped, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount)) {
                 candOffToIdx.insert(fOff, candMetas.len());
                 candMetas.push(m)
               }
@@ -824,7 +989,7 @@ pub def promoteStackSlots(
                   let sRi = blkToRpo.getOr(s, -1);
                   if (sRi >= 0) outM <- @outM | blkInMask.getOr(sRi, 0)
                 });
-                let nxtIn = blkUseMask.getOr(ri, 0) | (@outM & ~blkDefMask.getOr(ri, 0));
+                let nxtIn = optBitmaskLivenessStep(blkUseMask.getOr(ri, 0), @outM, blkDefMask.getOr(ri, 0));
                 if (nxtIn != blkInMask.getOr(ri, 0)) {
                   blkInMask.set(ri, nxtIn);
                   changed <- true
@@ -839,13 +1004,13 @@ pub def promoteStackSlots(
         for (ci = 0) {
           if (ci < nCands) {
             let m = candMetas.getOr(ci, StackFieldMeta {
-              sfmOff: 0, sfmBytes: 8, sfmFirstW: Lw64,
+              sfmOff: 0, sfmBytes: 8, sfmFirstW: Lw64, sfmEscaped: cell true,
               sfmHasLw64: cell false, sfmHasLwF64: cell false, sfmHasLwF32: cell false, sfmHasOtherW: cell false,
               sfmUniform: cell false, sfmStoreCount: cell 0, sfmLoadCount: cell 0,
             });
-            let liveEntry = ((entryLiveMask >>> ci) & 1) != 0;
+            let liveEntry = optBitmaskTestBit(entryLiveMask, ci);
             let supportedW = !@m.sfmHasOtherW && !(@m.sfmHasLwF32 && (@m.sfmHasLw64 || @m.sfmHasLwF64));
-            if (optCanPromoteStackField(false, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount, liveEntry)) {
+            if (optCanPromoteStackField(@m.sfmEscaped, @m.sfmUniform, supportedW, @m.sfmStoreCount, @m.sfmLoadCount, liveEntry)) {
               let rc =
                 if (@m.sfmHasLwF64) RcFp64
                 else if (@m.sfmHasLwF32) RcFp32
@@ -1040,9 +1205,51 @@ def instMayWriteMem(inst: Inst): Bool = match inst {
   Select(_, _, _, _, _) -> false,
 }
 
-/// Hoist loop-invariant pure instructions (and loads inside write-free loops) from latch-dominating
-/// loop blocks into dedicated `Jump(header)` preheaders, capped at 8 hoisted instructions per loop
-/// to avoid increasing register pressure.
+def instMayTrapOrMem(inst: Inst): Bool = match inst {
+  Load(_, _, _, _) -> true,
+  LoadIdx(_, _, _, _, _, _) -> true,
+  LoadAcquire(_, _, _) -> true,
+  Store(_, _, _, _) -> true,
+  StoreIdx(_, _, _, _, _, _) -> true,
+  CallDir(_, _, _, _, _, _) -> true,
+  CallInd(_, _, _, _, _, _) -> true,
+  IntBin(_, op, _, _, _) -> match op {
+    IbSDiv -> true, IbUDiv -> true, IbSRem -> true, IbURem -> true,
+    IbAdd -> false, IbSub -> false, IbMul -> false, IbSMulH -> false, IbUMulH -> false,
+    IbAnd -> false, IbOr -> false, IbXor -> false, IbShl -> false, IbAShr -> false, IbLShr -> false,
+  },
+  IntBinImm(_, op, _, _, _) -> match op {
+    IbSDiv -> true, IbUDiv -> true, IbSRem -> true, IbURem -> true,
+    IbAdd -> false, IbSub -> false, IbMul -> false, IbSMulH -> false, IbUMulH -> false,
+    IbAnd -> false, IbOr -> false, IbXor -> false, IbShl -> false, IbAShr -> false, IbLShr -> false,
+  },
+  SimdBin128(_, _, _, _, _, _, _, _) -> true,
+  SimdUn128(_, _, _, _, _, _) -> true,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> true,
+  SimdShift128(_, _, _, _, _, _) -> true,
+  SimdTer128(_, _, _, _, _, _, _) -> true,
+  SimdDupGp128(_, _, _, _) -> true,
+  SimdTbl128(_, _, _, _) -> true,
+  SimdReduce128(_, _, _, _, _) -> true,
+  Mov(_, _, _) -> false,
+  ConstI64(_, _) -> false,
+  ConstF64(_, _) -> false,
+  ConstF32(_, _) -> false,
+  SymAddr(_, _) -> false,
+  StackAddr(_, _) -> false,
+  IntMadd(_, _, _, _, _, _) -> false,
+  IntUn(_, _, _, _) -> false,
+  IntCmp(_, _, _, _, _) -> false,
+  IntCmpImm(_, _, _, _, _) -> false,
+  FpBin(_, _, _, _, _) -> false,
+  FpUn(_, _, _, _) -> false,
+  FpCmp(_, _, _, _, _) -> false,
+  Conv(_, _, _) -> false,
+  Select(_, _, _, _, _) -> false,
+}
+
+/// Hoist loop-invariant pure instructions (and unconditional loop-header loads inside write-free loops)
+/// into dedicated `Jump(header)` preheaders, capped at 6 hoisted instructions per loop.
 pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): Void = {
   let nBlocks = blocks.len();
   if (nBlocks < 2 || nBlocks > 1024) ()
@@ -1221,73 +1428,79 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                             let b = loopRpoBlocks.getOr(li, 0);
                             let domAll = cell true;
                             latches.forEach(lb -> if (!dominates(b, lb)) domAll <- false);
-                            if (@domAll) {
-                              let blk = blocks.getOr(b, dummy);
-                              let nI = blk.lbInsts.len();
-                              let kept: Vec Inst = vecNew();
-                              for (k = 0) {
-                                if (k < nI) {
-                                  let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
-                                  // First check whether an identical hoisted constant already exists in this preheader.
-                                  let dedupRepl: Option Inst = match inst {
-                                    ConstI64(d, imm) -> match hoistedI64.get(imm) {
-                                      Some(hv) -> Some(Mov(d, hv, RcGp)),
-                                      None -> None,
-                                    },
-                                    ConstF64(d, bits) -> match hoistedF64.get(bits) {
-                                      Some(hv) -> Some(Mov(d, hv, RcFp64)),
-                                      None -> None,
-                                    },
-                                    ConstF32(d, bits) -> match hoistedF32.get(bits) {
-                                      Some(hv) -> Some(Mov(d, hv, RcFp32)),
-                                      None -> None,
-                                    },
-                                    SymAddr(d, nm) -> match hoistedSym.get(nm) {
-                                      Some(hv) -> Some(Mov(d, hv, RcGp)),
-                                      None -> None,
-                                    },
-                                    _ -> None,
-                                  };
-                                  match dedupRepl {
-                                    Some(mv) -> kept.push(mv),
-                                    None -> {
-                                      let canTry = @hoistedCount < 6;
-                                      let hoisted =
-                                        if (!canTry) false
-                                        else match instDefLocal(inst) {
-                                          Some(d) if (d >= 0 && d < nVRegs) -> {
-                                            let isPure = instIsHoistablePure(inst);
-                                            let isLoad = match inst { Load(_, _, _, _) -> true, _ -> false };
-                                            let usesInv = cell true;
-                                            instForEachUseLocal(inst, u -> if (loopDefs.has(u)) usesInv <- false);
-                                            if (optCanHoistLoopInst(isPure, isLoad, @loopHasWrite, @usesInv, defCount.getOr(d, 0), true)) {
-                                              pBlk.lbInsts.push(inst);
-                                              let _ = loopDefs.mapRemove(d);
-                                              hoistedCount <- @hoistedCount + 1;
-                                              match inst {
-                                                ConstI64(_, imm) -> hoistedI64.insert(imm, d),
-                                                ConstF64(_, bits) -> hoistedF64.insert(bits, d),
-                                                ConstF32(_, bits) -> hoistedF32.insert(bits, d),
-                                                SymAddr(_, nm) -> hoistedSym.insert(nm, d),
-                                                _ -> (),
-                                              };
-                                              true
-                                            } else false
-                                          },
-                                          _ -> false,
-                                        };
-                                      if (!hoisted) kept.push(inst)
-                                    },
-                                  };
-                                  continue(k + 1)
-                                }
-                              };
-                              if (kept.len() != nI || @hoistedCount > 0) {
-                                vecClear(blk.lbInsts);
-                                let nk = kept.len();
-                                for (j = 0) {
-                                  if (j < nk) { blk.lbInsts.push(kept.getOr(j, ConstI64(0, 0))); continue(j + 1) }
-                                }
+                            let isHeader = b == hBid;
+                            let blk = blocks.getOr(b, dummy);
+                            let nI = blk.lbInsts.len();
+                            let kept: Vec Inst = vecNew();
+                            let seenUnhoistedTrap = cell false;
+                            for (k = 0) {
+                              if (k < nI) {
+                                let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+                                // First check whether an identical hoisted constant already exists in this preheader.
+                                let dedupRepl: Option Inst = match inst {
+                                  ConstI64(d, imm) -> match hoistedI64.get(imm) {
+                                    Some(hv) -> Some(Mov(d, hv, RcGp)),
+                                    None -> None,
+                                  },
+                                  ConstF64(d, bits) -> match hoistedF64.get(bits) {
+                                    Some(hv) -> Some(Mov(d, hv, RcFp64)),
+                                    None -> None,
+                                  },
+                                  ConstF32(d, bits) -> match hoistedF32.get(bits) {
+                                    Some(hv) -> Some(Mov(d, hv, RcFp32)),
+                                    None -> None,
+                                  },
+                                  SymAddr(d, nm) -> match hoistedSym.get(nm) {
+                                    Some(hv) -> Some(Mov(d, hv, RcGp)),
+                                    None -> None,
+                                  },
+                                  _ -> None,
+                                };
+                                match dedupRepl {
+                                  Some(mv) -> kept.push(mv),
+                                  None -> {
+                                    let canTry = @hoistedCount < 6;
+                                    let hoisted =
+                                      if (!canTry) false
+                                      else match instDefLocal(inst) {
+                                        Some(d) if (d >= 0 && d < nVRegs) -> {
+                                          let isPure = instIsHoistablePure(inst);
+                                          let isLoad = match inst { Load(_, _, _, _) -> true, _ -> false };
+                                          let usesInv = cell true;
+                                          instForEachUseLocal(inst, u -> if (loopDefs.has(u)) usesInv <- false);
+                                          if (optCanHoistLoopInst(
+                                            isPure, isLoad, @loopHasWrite, @usesInv,
+                                            defCount.getOr(d, 0), @domAll, isHeader, !@seenUnhoistedTrap
+                                          )) {
+                                            pBlk.lbInsts.push(inst);
+                                            let _ = loopDefs.mapRemove(d);
+                                            hoistedCount <- @hoistedCount + 1;
+                                            match inst {
+                                              ConstI64(_, imm) -> hoistedI64.insert(imm, d),
+                                              ConstF64(_, bits) -> hoistedF64.insert(bits, d),
+                                              ConstF32(_, bits) -> hoistedF32.insert(bits, d),
+                                              SymAddr(_, nm) -> hoistedSym.insert(nm, d),
+                                              _ -> (),
+                                            };
+                                            true
+                                          } else false
+                                        },
+                                        _ -> false,
+                                      };
+                                    if (!hoisted) {
+                                      if (instMayTrapOrMem(inst)) seenUnhoistedTrap <- true;
+                                      kept.push(inst)
+                                    }
+                                  },
+                                };
+                                continue(k + 1)
+                              }
+                            };
+                            if (kept.len() != nI) {
+                              vecClear(blk.lbInsts);
+                              let nk = kept.len();
+                              for (j = 0) {
+                                if (j < nk) { blk.lbInsts.push(kept.getOr(j, ConstI64(0, 0))); continue(j + 1) }
                               }
                             };
                             continue(li + 1)

@@ -40,7 +40,7 @@ use core.facts.{
   factQueryFactAfterEval, factCheckDivFacts, factEvalBoolConst,
   refWidthOfType, RefW64, RefW32
 }
-use core.facts.env.{bceMakeDirtyCells}
+use core.facts.env.{BceWriteSummary, BceWritesList, BceWritesAll, bceMakeDirtyCells}
 use core.pco.kernel.{pcoDivLoweringDecision}
 use core.layout.{newLayoutEnv, newLayoutEnvFromCoreProgram}
 use core.escape.{InlineCellAdtSpec, InlineCellPlan}
@@ -64,7 +64,7 @@ use backend.roast.types.{
   Inst, Mov, ConstI64, Load, LoadAcquire, Store, IntUn, FpBin, FpUn, FpCmp, CallInd, Select,
   Jump, Branch, Ret, Unreachable,
   Fn, ZeroData, RcDescTable, Module,
-  NativeDescEntry, LowerModCtx, RoastInlineCell, RicDeferred, RicActive, NjcDropCell, NjcDropStackAdt, NjcRegion, JoinTarget,
+  NativeDescEntry, LowerModCtx, InlineCellBinding, RicDeferred, RicActive, NjcDropCell, NjcDropStackAdt, NjcRegion, JoinTarget,
   NarZst, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged,
   lookupLocal
 }
@@ -72,11 +72,11 @@ use backend.roast.emit.{
   Ask, Emit, RoastMod, RoastFn, withRoastMod, withRoastFn, curMod, curFn,
   setLowerErr, allocUniqueFnSym, canonicalCbTrampSym, emitStringLitAddr, emitStaticClosureAddr, allocGlobalSlot, allocGlobalSlotEx, newLowerFnCtx, newLowerFnCtxFull,
   freshVReg, newBlock, setBlock, curTerminated, emit, emitTerm,
-  emitStackSlotAddr, saveLocalStackCursor, restoreLocalStackCursor,
+  emitStackSlotAddr, canRewindStackAfterLetVal, saveLocalStackCursor, restoreLocalStackCursor,
   emitConstI64, emitConstF64, emitConstF32, emitSymAddr,
   emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitZeroWords, emitCopyWords, finishFn,
   roastRegionHandle, roastEnterRegion, roastInstallRegionPlans, roastWithFactEnvScope,
-  lookupRoastInlineCell, isRoastDeferredInlineCell
+  lookupInlineCellBinding, isRoastDeferredInlineCell
 }
 use backend.roast.abi.{
   regClassOfTy, isInt32Ty, isFloat64Ty, isFloat32Ty, isStringTy,
@@ -106,6 +106,44 @@ def isNativeStackAlloc(esc: EscapeInfo, fnName: String, varName: String): Bool =
     None -> false,
   }
 
+/// Verified fact-state transition for a `TmMatch` arm failure edge (joining pattern-match
+/// failure with guard-false failure before entering the next arm):
+/// whenever a guard wrote any `Cell` or mutated any container, the next arm's entry state
+/// MUST invalidate the written `Cell` facts and/or container length/alias facts rather than
+/// restoring the pre-match snapshot verbatim.
+pub data MatchFailFactAction {
+  MffaKeepEntry,
+  MffaInvalidateCellsOnly,
+  MffaInvalidateContainersOnly,
+  MffaInvalidateBoth,
+} : Eq
+
+pub verified def roastPlanMatchGuardFailFacts(
+  hasGuard: Bool,
+  guardWroteCells: Bool,
+  guardMutatedContainers: Bool,
+  priorContainersMutated: Bool
+): MatchFailFactAction
+  ensures act -> {
+    let invCells = hasGuard && guardWroteCells;
+    let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);
+    (act == MffaKeepEntry <==> (!invCells && !invCont))
+      && (act == MffaInvalidateCellsOnly <==> (invCells && !invCont))
+      && (act == MffaInvalidateContainersOnly <==> (!invCells && invCont))
+      && (act == MffaInvalidateBoth <==> (invCells && invCont))
+      && ((hasGuard && guardWroteCells) ==> (act == MffaInvalidateCellsOnly || act == MffaInvalidateBoth))
+      && ((hasGuard && guardMutatedContainers) ==> (act == MffaInvalidateContainersOnly || act == MffaInvalidateBoth))
+      && (priorContainersMutated ==> (act == MffaInvalidateContainersOnly || act == MffaInvalidateBoth))
+  }
+= {
+  let invCells = hasGuard && guardWroteCells;
+  let invCont = priorContainersMutated || (hasGuard && guardMutatedContainers);
+  if (invCells && invCont) MffaInvalidateBoth
+  else if (invCells) MffaInvalidateCellsOnly
+  else if (invCont) MffaInvalidateContainersOnly
+  else MffaKeepEntry
+}
+
 /// Conservative syntactic check for small noreturn trap helpers (e.g. `std.vec.vecOobFail`)
 /// whose body unconditionally invokes `panic` / contract failure.
 def termAlwaysPanics(tm: TaggedTerm, depth: Int): Bool =
@@ -128,6 +166,20 @@ def termAlwaysPanics(tm: TaggedTerm, depth: Int): Bool =
     _ -> false,
   }
 
+/// Compute the immutable program-wide noreturn function summary ONCE before any CGU
+/// body stripping, consumed identically by bucket-key hashing, parallel CGU snapshots,
+/// single-CGU lowering, and multi-CGU lowering.
+pub def computeNativeNoreturnFns(prog: CoreProgram): Map String Bool = {
+  let out: Map String Bool = mapNew();
+  prog.coreFnNames.forEach((fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> if (termAlwaysPanics(fd.fnBody, 0)) out.insert(fnm, true),
+      None -> (),
+    }
+  );
+  out
+}
+
 def emitInlineMakeDataRoast(
   resTy: Type,
   spec: InlineCellAdtSpec,
@@ -144,7 +196,7 @@ def emitInlineMakeDataRoast(
       let fv = match ftm.tnode {
         TmApplyDir(fvd, Cons(initTm, Nil)) if (fvd.vname == "cellNew" || fvd.vname == "$gs$cellNew") ->
           lowerTermRec(initTm, locals),
-        TmVar(vn) -> match lookupRoastInlineCell(@fc.lfcInlineCells, vn) {
+        TmVar(vn) -> match lookupInlineCellBinding(@fc.lfcInlineCells, vn) {
           Some(RicDeferred(initV, _)) -> initV,
           _ -> emitLoadCellPayload(elemTy, lowerTermRec(ftm, locals)),
         },
@@ -292,7 +344,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       let vTy = schemeBody(vd.vscm);
       let isStackVar = isNativeStackAlloc(mc.lmProg.coreEscape, fc.lfcSidraName, vd.vname);
       fc.lfcPendingInlineHost <- None;
-      let (vReg, cleanupOpt, shadowEvalTm) = match valTm.tnode {
+      let (vReg, cleanupOpt, shadowEvalTm, isDeferredInline, deferredPayloadAgg) = match valTm.tnode {
         TmApplyDir(avd, Cons(initTm, Nil)) if (
           (avd.vname == "cellNew" || avd.vname == "$gs$cellNew")
           && isRoastDeferredInlineCell(vd.vname)
@@ -301,7 +353,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
           let initV = lowerTerm(initTm, locals);
           let elemTy = schemeBody(initTm.tscm);
           fc.lfcInlineCells <- Cons((vd.vname, RicDeferred(initV, elemTy)), @fc.lfcInlineCells);
-          (initV, None, valTm)
+          (initV, None, valTm, true, isStackAggTy(elemTy))
         },
         TmApplyDir(avd, Cons(initTm, Nil)) if (
           avd.vname == "$gs$localCellNew"
@@ -317,7 +369,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
           };
           emitStoreCellPayload(initV, elemTy, cellPtr);
           let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(elemTy) != RtkNone);
-          (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None, valTm)
+          (cellPtr, if (dropOnExit) Some(NjcDropCell(cellPtr, elemTy)) else None, valTm, false, false)
         },
         TmApplyDir(avd, Cons(innerVal, Nil)) if (avd.vname == "$gs$localData" && isNativeLocalDataStackAllocable(innerVal)) ->
           match innerVal.tnode {
@@ -330,9 +382,9 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
                 },
               };
               let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(vTy) != RtkNone);
-              (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None, innerVal)
+              (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None, innerVal, false, false)
             },
-            _ -> (lowerTerm(valTm, locals), None, valTm),
+            _ -> (lowerTerm(valTm, locals), None, valTm, false, false),
           },
         TmMakeData(adtName, tag, fieldExprs, fieldTys, _targs) if (isStackVar && isNativeLocalDataStackAllocable(valTm)) -> {
           let adtPtr = match lookupInlineCellSpec(vTy) {
@@ -343,9 +395,9 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
             },
           };
           let (_, dropOnExit) = rcLocalBindingStorageClass(true, rcKindOf(vTy) != RtkNone);
-          (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None, valTm)
+          (adtPtr, if (dropOnExit) Some(NjcDropStackAdt(adtPtr, vTy)) else None, valTm, false, false)
         },
-        _ -> (lowerTerm(valTm, locals), None, valTm),
+        _ -> (lowerTerm(valTm, locals), None, valTm, false, false),
       };
       let pendingHostOpt = @fc.lfcPendingInlineHost;
       fc.lfcPendingInlineHost <- None;
@@ -371,13 +423,15 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       };
       // Inherit inline cell tracking across trivial `let c2 = c1` aliases.
       match shadowEvalTm.tnode {
-        TmVar(sv) -> match lookupRoastInlineCell(@fc.lfcInlineCells, sv) {
+        TmVar(sv) -> match lookupInlineCellBinding(@fc.lfcInlineCells, sv) {
           Some(ric) -> fc.lfcInlineCells <- Cons((vd.vname, ric), @fc.lfcInlineCells),
           None -> (),
         },
         _ -> (),
       };
-      if (!isStackAggTy(vTy)) restoreLocalStackCursor(savedBeforeLet);
+      if (canRewindStackAfterLetVal(isStackAggTy(vTy), isDeferredInline, deferredPayloadAgg)) {
+        restoreLocalStackCursor(savedBeforeLet)
+      };
       let bodyLocals = Cons((vd.vname, (vReg, vTy)), @innerLocalsBase);
       let bodyV = roastWithFactEnvScope(
         st -> factBindLet(st, vd.vname, vTy, valTm, factWritesSince(st, factLogBeforeVal)),
@@ -830,15 +884,20 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       if (!isStackAggTy(scrutTy)) restoreLocalStackCursor(savedScrut);
       let dirtyScrut = factWritesSinceOpt(@fc.lfcFactState, logBeforeScrut);
       let factMatchOpt = match @fc.lfcFactState {
-        Some(st) -> Some((
-          st,
-          factSnapshotEnv(st),
-          factSnapshotCells(st),
-          factSnapshotContainers(st),
-          factMarkWrites(st),
-          factContainerMutCountOpt(Some(st)),
-          factGetDiverged(st)
-        )),
+        Some(st) -> {
+          let initCells = factSnapshotCells(st);
+          Some((
+            st,
+            factSnapshotEnv(st),
+            initCells,
+            factSnapshotContainers(st),
+            factMarkWrites(st),
+            factContainerMutCountOpt(Some(st)),
+            factGetDiverged(st),
+            cell initCells,
+            cell false
+          ))
+        },
         None -> None,
       };
       let isAgg = isStackAggTy(resTy);
@@ -853,10 +912,11 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
         if (!curTerminated()) {
           fc.lfcInlineCells <- prevInlineCells;
           match factMatchOpt {
-            Some((st, savedEnv, savedCells, savedCont, _, _, _)) -> {
+            Some((st, savedEnv, _, savedCont, _, _, _, armEntryCells, armContMut)) -> {
               factRestoreEnv(st, savedEnv);
-              factRestoreCells(st, savedCells);
-              factRestoreContainers(st, savedCont);
+              factRestoreCells(st, @armEntryCells);
+              if (@armContMut) factFinishContainersAfterLoop(st, savedCont)
+              else factRestoreContainers(st, savedCont);
               factSetDiverged(st, false)
             },
             None -> (),
@@ -869,10 +929,32 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
               match arm.caGuard {
                 Some(gTm) -> {
                   let logG = factMarkWritesOpt(@fc.lfcFactState);
+                  let mutBeforeG = factContainerMutCountOpt(@fc.lfcFactState);
                   let savedGuard = saveLocalStackCursor();
                   let gv = lowerTerm(gTm, armLocals);
                   restoreLocalStackCursor(savedGuard);
                   let dirtyG = factWritesSinceOpt(@fc.lfcFactState, logG);
+                  let guardMutCont = factContainerMutCountOpt(@fc.lfcFactState) != mutBeforeG;
+                  let guardWroteCells = match dirtyG {
+                    BceWritesAll -> true,
+                    BceWritesList(Nil) -> false,
+                    BceWritesList(_) -> true,
+                  };
+                  match factMatchOpt {
+                    Some((_, _, _, _, _, _, _, armEntryCells, armContMut)) ->
+                      match roastPlanMatchGuardFailFacts(true, guardWroteCells, guardMutCont, @armContMut) {
+                        MffaKeepEntry -> (),
+                        MffaInvalidateCellsOnly ->
+                          armEntryCells <- factClearWrittenFromCells(@armEntryCells, dirtyG),
+                        MffaInvalidateContainersOnly ->
+                          armContMut <- true,
+                        MffaInvalidateBoth -> {
+                          armEntryCells <- factClearWrittenFromCells(@armEntryCells, dirtyG);
+                          armContMut <- true
+                        },
+                      },
+                    None -> (),
+                  };
                   let bodyBlk = newBlock();
                   emitTerm(Branch(gv, bodyBlk, nextArmBlk));
                   setBlock(bodyBlk);
@@ -902,7 +984,7 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       };
       setBlock(mergeBlk);
       match factMatchOpt {
-        Some((st, savedEnv, savedCells, savedCont, logBeforeMatch, mutBeforeMatch, savedDiv)) -> {
+        Some((st, savedEnv, savedCells, savedCont, logBeforeMatch, mutBeforeMatch, savedDiv, _, _)) -> {
           factRestoreEnv(st, savedEnv);
           factRestoreCells(st, factClearWrittenFromCells(savedCells, factWritesSince(st, logBeforeMatch)));
           if (factContainerMutCountOpt(Some(st)) == mutBeforeMatch) factRestoreContainers(st, savedCont)
@@ -1068,8 +1150,8 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
               TyArr(_, _, _, r) -> r,
               _ -> resTy,
             };
-            if (termAlwaysPanics(targetFd.fnBody, 0)) {
-              // Noreturn panic helpers (e.g. `std.vec.vecOobFail`) never return a value or write `sret`:
+            if (mc.lmNoreturnFns.has(nm)) {
+              // Pre-strip immutable noreturn summary (e.g. `std.vec.vecOobFail`):
               // emitting a void call with null sret + `Unreachable` avoids unused def vregs (allowing
               // `raIsColdSinkBlock` to sink the trap out of hot loops) and avoids escaping aggregate slots.
               let callArgs = if (isStackAggTy(fnRetTy)) Cons((emitConstI64(0), RcGp), argPairs) else argPairs;
@@ -1734,8 +1816,8 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     Some(p) -> p,
     None -> InlineCellPlan { icpSpecs: mapNew(), icpDeferredCells: mapNew() },
   };
-  let (layout, cbTargetSet, hasAnyCallbackProg) = match opts.neoPrecomputedOpt {
-    Some(pre) -> (pre.npLayout, pre.npCbTargetSet, pre.npHasAnyCallback),
+  let (layout, cbTargetSet, hasAnyCallbackProg, noreturnFns) = match opts.neoPrecomputedOpt {
+    Some(pre) -> (pre.npLayout, pre.npCbTargetSet, pre.npHasAnyCallback, pre.npNoreturnFns),
     None -> {
       let icKeys: Map String Bool = mapNew();
       mapKeys(inlineCellPlan.icpSpecs).toList().forEach(k -> icKeys.insert(k, true));
@@ -1747,7 +1829,7 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
       let cbs = mapNew();
       cbTargets.forEach(t -> cbs.insert(t, true));
       let hasAny = match cbTargets { Nil -> false, _ -> true };
-      (lay, cbs, hasAny)
+      (lay, cbs, hasAny, computeNativeNoreturnFns(prog))
     },
   };
   let (isMultiCgu, isBootUnit, targetFnNames) = match opts.neoCguUnitOpt {
@@ -1771,6 +1853,7 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     lmRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> m, None -> mapNew() },
     lmRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> m, None -> mapNew() },
     lmInlineCellPlan: inlineCellPlan,
+    lmNoreturnFns: noreturnFns,
     lmHasFmtI64Helper: cell false,
     lmFnSymMap: mapNew(),
     lmUsedSyms: mapNew(),

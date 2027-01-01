@@ -21,8 +21,7 @@ use par_pool.{parMapChunksWithInit, immortalizeParReadOnly}
 use host_ffi.{resolveWorkerMaxJobs}
 use ast.{TyVoid, ScmMono, LitUnit, emptySpan, sortUniqueStrings}
 use infer.{AdtInfo, VariantInfo}
-use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopeRegion, RegionVariantLayout, TaggedTerm, TmLit, TmApplyDir}
-use builtins.{lookupBuiltinId, BiPanic, BiGsContractFail}
+use core.ir.{CoreProgram, FunDef, GlobalValDef, ExternDef, EscapeInfo, ScopeRegion, RegionVariantLayout, TaggedTerm, TmLit}
 use core.layout.{LayoutEnv, newLayoutEnv}
 use core.escape.{InlineCellAdtSpec, InlineCellPlan}
 use core.rc.kernel.{BorrowMode, borrowModeRank}
@@ -44,7 +43,7 @@ use backend.target.{
 }
 use backend.roast.{
   Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary,
-  collectNativeCallbackTargets, buildNativeBootDepSummary,
+  collectNativeCallbackTargets, computeNativeNoreturnFns, buildNativeBootDepSummary,
   nativeBootKeyDepsWord, planNativeModInitVisibility, planCallbackTrampolineEmission,
   lowerCoreToRoastEx, optimizeModule
 }
@@ -183,6 +182,24 @@ pub verified def planCoreOptForBackend(
     cobEnableInlineCells: doOpt && !isFreestanding,
     cobForceAllSelfTailRec: doOpt && isNativeBackend,
   }
+
+/// Verified external-callee summary byte hashed into caller CGU bucket keys:
+/// encodes `(hasOwnedParam, isNoreturn, hasRegionCallee)` injectively into bits 0..2 so
+/// flipping any external callee summary bit (including noreturn status) strictly changes the
+/// caller bucket hash and guarantees cache invalidation.
+pub verified def cguExtCalleeSummaryByte(
+  hasOwnedParam: Bool,
+  isNoreturn: Bool,
+  hasRegionCallee: Bool
+): Int
+  ensures code ->
+  0 <= code && code <= 7
+  && (((code & 1) != 0) <==> hasOwnedParam)
+  && (((code & 2) != 0) <==> isNoreturn)
+  && (((code & 4) != 0) <==> hasRegionCallee)
+  = (if (hasOwnedParam) 1 else 0)
+  | (if (isNoreturn) 2 else 0)
+  | (if (hasRegionCallee) 4 else 0)
 
 /// Verified fail-closed external linker configuration gate:
 /// any user/package `link_flags`, `LIBRARY_PATH`, or `CCC_OVERRIDE_OPTIONS`
@@ -392,6 +409,7 @@ def computeNativeCguBucketKey(
   envKeyPrefix: String,
   globalByName: Map String GlobalValDef,
   cbTargetSet: Map String Bool,
+  noreturnFns: Map String Bool,
   bootDep: NativeBootDepSummary,
   workerCanRefInitOnce: Bool,
   hasEarlyModInit: Bool,
@@ -411,7 +429,7 @@ def computeNativeCguBucketKey(
   };
   let domId = nativeCguKeyDomainId(true, unit.ncuIsBoot, opts.neoNoMain, hasBootSym);
 
-  fhUpdateStr(b, "ncgu-v5");
+  fhUpdateStr(b, "ncgu-v6");
   fhUpdateStr(b, nativeTargetKey(opts.neoTarget));
   fhUpdateStr(b, machOBuildVersionKey(opts.neoMachOBuildVer));
   fhUpdateInt(b, domId);
@@ -508,10 +526,13 @@ def computeNativeCguBucketKey(
           },
           None -> fhUpdateByte(b, 0),
         };
-        match opts.neoRcOwnedParamFnsOpt {
-          Some(om) -> fhUpdateBool(b, om.has(fnm)),
-          None -> fhUpdateBool(b, false),
-        }
+        let hasOwnedParam = match opts.neoRcOwnedParamFnsOpt {
+          Some(om) -> om.has(fnm),
+          None -> false,
+        };
+        let isNoreturn = noreturnFns.has(fnm);
+        let hasRegionCallee = prog.coreEscape.escRegionCallees.has(fnm);
+        fhUpdateByte(b, cguExtCalleeSummaryByte(hasOwnedParam, isNoreturn, hasRegionCallee))
       },
       None -> (),
     }
@@ -645,16 +666,13 @@ def computeNativeCguBucketKey(
 // ============================================================================
 
 def stripNativeFunBody(fd: FunDef): FunDef =
-  match fd.fnBody.tnode {
-    TmApplyDir(vd, _) if (match lookupBuiltinId(vd.vname) { Some(BiPanic) -> true, Some(BiGsContractFail) -> true, _ -> false }) -> fd,
-    _ -> FunDef {
-      fnName: fd.fnName,
-      fnSpan: fd.fnSpan,
-      fnScm: fd.fnScm,
-      fnParams: fd.fnParams,
-      fnFvs: fd.fnFvs,
-      fnBody: TaggedTerm { tnode: TmLit(LitUnit), tscm: ScmMono(TyVoid), tspan: emptySpan() },
-    },
+  FunDef {
+    fnName: fd.fnName,
+    fnSpan: fd.fnSpan,
+    fnScm: fd.fnScm,
+    fnParams: fd.fnParams,
+    fnFvs: fd.fnFvs,
+    fnBody: TaggedTerm { tnode: TmLit(LitUnit), tscm: ScmMono(TyVoid), tspan: emptySpan() },
   }
 
 def indexSkipClsFvsByFn(skipMapOpt: Option (Map String Bool)): Map String (List String) = {
@@ -704,6 +722,7 @@ data ParNativeCguSnapshot {
   pnsRegionCallees: List (String, ScopeRegion),
   pnsCbTargets: List String,
   pnsHasAnyCallback: Bool,
+  pnsNoreturnFns: List String,
   pnsRcOwnedParamFns: List String,
   pnsRcFnParamModes: List (String, List BorrowMode),
   pnsInlineCellSpecs: List (String, InlineCellAdtSpec),
@@ -735,6 +754,7 @@ data ParNativeCguWorkerEnv {
   pnwFnStubs: Map String FunDef,
   pnwLayout: LayoutEnv,
   pnwCbTargetSet: Map String Bool,
+  pnwNoreturnFns: Map String Bool,
   pnwRcOwnedParamFns: Map String Bool,
   pnwRcFnParamModes: Map String (List BorrowMode),
   pnwInlineCellSpecs: Map String InlineCellAdtSpec,
@@ -744,7 +764,8 @@ def buildParNativeCguSnapshot(
   prog: CoreProgram,
   opts: NativeEmitOpts,
   cbTargets: List String,
-  hasAnyCb: Bool
+  hasAnyCb: Bool,
+  noreturnFns: Map String Bool
 ): ParNativeCguSnapshot = {
   let stubsRev: Cell (List (String, FunDef)) = cell Nil;
   prog.coreFnNames.forEach((fnm: String) ->
@@ -773,6 +794,7 @@ def buildParNativeCguSnapshot(
     pnsRegionCallees: vecToList(mapEntries(prog.coreEscape.escRegionCallees)),
     pnsCbTargets: cbTargets,
     pnsHasAnyCallback: hasAnyCb,
+    pnsNoreturnFns: vecToList(mapKeys(noreturnFns)),
     pnsRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> vecToList(mapKeys(m)), None -> Nil },
     pnsRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> vecToList(mapEntries(m)), None -> Nil },
     pnsInlineCellSpecs: match opts.neoInlineCellPlanOpt { Some(p) -> vecToList(mapEntries(p.icpSpecs)), None -> Nil },
@@ -798,6 +820,8 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
   snap.pnsRegionCallees.forEach(((k, v)) -> wRegionCallees.insert(k, v));
   let wCbTargetSet: Map String Bool = mapWithCapacity(len(snap.pnsCbTargets) + 4);
   snap.pnsCbTargets.forEach(k -> wCbTargetSet.insert(k, true));
+  let wNoreturnFns: Map String Bool = mapWithCapacity(len(snap.pnsNoreturnFns) + 8);
+  snap.pnsNoreturnFns.forEach(k -> wNoreturnFns.insert(k, true));
   let wOwnedParamFns: Map String Bool = mapWithCapacity(len(snap.pnsRcOwnedParamFns) + 16);
   snap.pnsRcOwnedParamFns.forEach(k -> wOwnedParamFns.insert(k, true));
   let wFnParamModes: Map String (List BorrowMode) = mapWithCapacity(len(snap.pnsRcFnParamModes) + 16);
@@ -853,6 +877,7 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
     pnwFnStubs: wStubs,
     pnwLayout: wLayout,
     pnwCbTargetSet: wCbTargetSet,
+    pnwNoreturnFns: wNoreturnFns,
     pnwRcOwnedParamFns: wOwnedParamFns,
     pnwRcFnParamModes: wFnParamModes,
     pnwInlineCellSpecs: wInlineSpecs,
@@ -901,6 +926,7 @@ def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): Pa
     npLayout: wenv.pnwLayout,
     npCbTargetSet: wenv.pnwCbTargetSet,
     npHasAnyCallback: wenv.pnwSnap.pnsHasAnyCallback,
+    npNoreturnFns: wenv.pnwNoreturnFns,
   };
   let unitOpts = NativeEmitOpts {
     neoTarget: wenv.pnwSnap.pnsTarget,
@@ -976,12 +1002,13 @@ pub def compileNativeCgusCached(
         let cbTargetSet: Map String Bool = mapNew();
         cbTargets.forEach(t -> cbTargetSet.insert(t, true));
         let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
+        let noreturnFns = computeNativeNoreturnFns(prog);
         let bootDep = buildNativeBootDepSummary(prog, opts, false, hasAnyCb);
         let bootPlan = planNativeModInitVisibility(bootDep, false);
         let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
         let singleUnit = NativeCguUnit { ncuName: "__single", ncuIsBoot: true, ncuFns: sortUniqueStrings(prog.coreFnNames) };
         let h = computeNativeCguBucketKey(
-          prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+          prog, singleUnit, opts, envKeyPrefix, globalByName, cbTargetSet, noreturnFns, bootDep,
           bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
         );
         let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
@@ -1001,6 +1028,7 @@ pub def compileNativeCgusCached(
             ),
             npCbTargetSet: cbTargetSet,
             npHasAnyCallback: hasAnyCb,
+            npNoreturnFns: noreturnFns,
           };
           let singleOpts = NativeEmitOpts { ..opts, neoPrecomputedOpt: Some(pre) };
           let roastMod = lowerCoreToRoastEx(prog, singleOpts)?;
@@ -1018,6 +1046,7 @@ pub def compileNativeCgusCached(
       let cbTargetSet: Map String Bool = mapNew();
       cbTargets.forEach(t -> cbTargetSet.insert(t, true));
       let hasAnyCb = match cbTargets { Nil -> false, _ -> true };
+      let noreturnFns = computeNativeNoreturnFns(prog);
       let bootDep = buildNativeBootDepSummary(prog, opts, true, hasAnyCb);
       let bootPlan = planNativeModInitVisibility(bootDep, false);
       let skipClsFvsByFn = indexSkipClsFvsByFn(opts.neoRcSkipClsFvsOpt);
@@ -1040,7 +1069,7 @@ pub def compileNativeCgusCached(
         } else {
           let unitOpts = NativeEmitOpts { ..opts, neoCguUnitOpt: Some(unit) };
           let h = computeNativeCguBucketKey(
-            prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, bootDep,
+            prog, unit, unitOpts, envKeyPrefix, globalByName, cbTargetSet, noreturnFns, bootDep,
             bootPlan.nmipWorkerCanRefInitOnce, bootPlan.nmipRegisterModInit, skipClsFvsByFn
           );
           let objPath = shardedPath(nativeCguDir, h, "ncgu_" + h + ".o");
@@ -1075,6 +1104,7 @@ pub def compileNativeCgusCached(
           ),
           npCbTargetSet: cbTargetSet,
           npHasAnyCallback: hasAnyCb,
+          npNoreturnFns: noreturnFns,
         };
         dirtyList.forEach(((idx, unit, dstPath, isTemp)) -> {
           if (match @errCell { None -> true, Some(_) -> false }) {
@@ -1101,7 +1131,7 @@ pub def compileNativeCgusCached(
           }
         })
       } else {
-        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb);
+        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb, noreturnFns);
         immortalizeParReadOnly(snap);
         let parTasks = dirtyList.map(((idx, unit, dstPath, isTemp)) -> {
           let fnsRev: Cell (List (String, FunDef)) = cell Nil;

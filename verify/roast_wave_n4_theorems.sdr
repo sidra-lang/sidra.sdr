@@ -1,33 +1,184 @@
 // Production-Wired Wave N4 Universal Soundness Theorems (`verify/roast_wave_n4_theorems.sdr`)
 //
 // Directly imports and proves universal bitvector/algebraic/decision theorems over
-// production Roast Wave N4 kernels (`backend.roast.opt`, `backend.roast.opt.passes`,
-// `backend.regalloc`, `backend.arm64_enc`) — zero shadow models and zero orphan
-// `verified def`s in `src/` under `sidra verify --check-wired .`.
+// production Roast Wave N4 kernels (`backend.roast.types`, `backend.roast.emit`,
+// `backend.roast.lower`, `backend.cgu`, `backend.roast.opt`, `backend.roast.opt.passes`,
+// `backend.regalloc`, `backend.arm64_enc`, `backend.arm64_codegen`, `backend.x86_64_codegen`)
+// — zero shadow models and zero orphan `verified def`s in `src/` under
+// `sidra verify --check-wired .`.
 
 use backend.roast.types.{
-  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr
+  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  SwitchDispatchPlan, planSwitchTableDispatch, computeSwitchRel32Entry
 }
+use backend.roast.emit.{canRewindStackAfterLetVal}
+use backend.roast.lower.{
+  MatchFailFactAction, MffaKeepEntry, MffaInvalidateCellsOnly, MffaInvalidateContainersOnly, MffaInvalidateBoth,
+  roastPlanMatchGuardFailFacts
+}
+use backend.cgu.{cguExtCalleeSummaryByte}
 use backend.roast.opt.{
   MaddFusionPlan, MfpReject, MfpFuseRight, MfpFuseLeft, optPlanMaddFusion,
   SlideStepAction, SsaStop, SsaContinue, SsaRewrite, optSlideScanStep
 }
 use backend.roast.opt.passes.{
   optU64Ge, optU64Lt, optCanUseSignedConstDiv,
-  optCanPromoteStackField, optCanDeleteDeadStackStore,
+  SignedConstDivPlan, optSignedDivMagicStep, optFinalizeSignedDivMagic,
+  optCanAdmitStackPromoteCand, optCanPromoteStackField,
+  optStackRangeEscapesStep, optStackByteUniformStep,
+  optBitmaskLivenessStep, optBitmaskTestBit,
+  optCanDeleteDeadStackStore,
   optCanHoistLoopInst, optPlanSwitchTable, optCanInheritPredMem, optRangeDisjointWide
 }
 use backend.regalloc.{
-  raIsColdSinkBlock, raCallClobbersLiveVReg, raCanOmitFrame
+  raIsColdSinkBlock, raBitWordIdx, raBitInWord, raWordSetBit, raWordClearBit,
+  raLivenessWordStep, raCallClobbersWordMask, raCanOmitFrame
 }
 use backend.arm64_enc.{
   Arm64SmallMulPlan, AsmMulImm, AsmAddLsl, AsmLslSub, AsmAddLslShl,
   arm64PlanSmallMul, arm64NeedSext32AfterOp
 }
+use backend.arm64_codegen.{arm64IntCmpToCc}
+use backend.x86_64_codegen.{x64IntCmpToCc}
+
+/// Exact 64×64 -> high-64 signed multiplication (`SMULH`) over 64-bit two's-complement `Int`:
+/// splits `x` and `m` into signed high 32-bit and unsigned low 32-bit halves so every
+/// intermediate product fits without signed overflow, matching AArch64 `SMULH` / x86_64 `IMUL r64` RDX.
+pub verified def smulh64Exact(x: Int, m: Int): Int
+  ensures hi -> {
+    let mask32 = 4294967295;
+    let xLo = x & mask32;
+    let xHi = x >> 32;
+    let mLo = m & mask32;
+    let mHi = m >> 32;
+    let p0 = xLo * mLo;
+    let p1 = xHi * mLo;
+    let p2 = xLo * mHi;
+    let p3 = xHi * mHi;
+    let mid = (p0 >>> 32) + (p1 & mask32) + (p2 & mask32);
+    hi == p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+  }
+= {
+  let mask32 = 4294967295;
+  let xLo = x & mask32;
+  let xHi = x >> 32;
+  let mLo = m & mask32;
+  let mHi = m >> 32;
+  let p0 = xLo * mLo;
+  let p1 = xHi * mLo;
+  let p2 = xLo * mHi;
+  let p3 = xHi * mHi;
+  let mid = (p0 >>> 32) + (p1 & mask32) + (p2 & mask32);
+  p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+}
+
+/// Universal 64-bit truncation-toward-zero & remainder sign/magnitude soundness theorem for
+/// `SignedConstDivPlan`: for EVERY 64-bit signed dividend `x` (including `INT64_MIN` and
+/// `INT64_MAX`), EVERY admitted divisor `d` (`optCanUseSignedConstDiv(d, false)`), and ANY
+/// biased floor quotient `floorQ` with `prod = floorQ * d` satisfying Warren Ch. 10's exact
+/// floor invariant, executing `plan`'s sign correction `q = floorQ + (x >>> scdpSignShift)`
+/// and `r = x - q * d` yields exact truncated-toward-zero quotient `q` and exact remainder `r`.
+pub verified def signedConstDivTruncAndRemUniversal(
+  x: Int,
+  d: Int,
+  floorQ: Int,
+  prod: Int,
+  np: Int,
+  nq2: Int
+): Bool
+  requires optCanUseSignedConstDiv(d, false)
+  requires 64 <= np && np <= 127
+  requires(x >= 0) ==> (floorQ >= 0 && 0 <= x - prod && x - prod < d)
+  requires(x == 0) ==> (floorQ == 0)
+  requires(x < 0) ==> (floorQ <= -1 && 0 < x - prod && x - prod <= d)
+  ensures ok -> ok
+= {
+  let plan = optFinalizeSignedDivMagic(np, nq2);
+  let sgn = x >>> plan.scdpSignShift;
+  let q = floorQ + sgn;
+  let qTimesD = prod + (if (sgn != 0) d else 0);
+  let r = if (plan.scdpRemSubMul) x - qTimesD else x + qTimesD;
+  let remSignOk =
+    if (r == 0) true
+    else if (x >= 0) r > 0 && r < d
+    else r < 0 && r > (0 - d);
+  let quotSignOk =
+    if (x == 0) q == 0
+    else if (x > 0) q >= 0
+    else q <= 0;
+  plan.scdpMulHighOp == IbSMulH
+    && plan.scdpAddOp == IbAdd
+    && plan.scdpShiftOp == IbAShr
+    && plan.scdpSignShiftOp == IbLShr
+    && plan.scdpSignShift == 63
+    && plan.scdpRemSubMul
+    && (qTimesD + r == x)
+    && remSignOk
+    && quotSignOk
+}
+
+/// Exact `smulh64Exact` + `optFinalizeSignedDivMagic` boundary verification for `d = 3, 7, 10, 10^9, 2^62 - 1`
+/// covering `INT64_MIN`, `-d`, `d`, `INT64_MAX`, step termination (`np == 127 ==> !keepGoing`),
+/// and admission boundary exclusions (`2`, `2^62`, 32-bit mode).
+pub verified def signedConstDivMagicBoundariesSound(
+  q1: Int,
+  r1: Int,
+  q2: Int,
+  r2: Int,
+  anc: Int,
+  d: Int
+): Bool
+  requires d >= 3 && d <= 4611686018427387904
+  ensures ok -> ok
+= {
+  let i64Min = -9223372036854775807 - 1;
+  let i64Max = 9223372036854775807;
+  let (npTerm, _, _, _, _, keepTerm) = optSignedDivMagicStep(126, q1, r1, q2, r2, anc, d);
+  let p3 = optFinalizeSignedDivMagic(64, 6148914691236517205);
+  let q3Min = (smulh64Exact(i64Min, p3.scdpMagicM) >> p3.scdpShift) + (i64Min >>> p3.scdpSignShift);
+  let q3Max = (smulh64Exact(i64Max, p3.scdpMagicM) >> p3.scdpShift) + (i64Max >>> p3.scdpSignShift);
+  let q3Neg = (smulh64Exact(-3, p3.scdpMagicM) >> p3.scdpShift) + (-3 >>> p3.scdpSignShift);
+  let p7 = optFinalizeSignedDivMagic(65, 5270498306774157604);
+  let q7Min = (smulh64Exact(i64Min, p7.scdpMagicM) >> p7.scdpShift) + (i64Min >>> p7.scdpSignShift);
+  let q7Max = (smulh64Exact(i64Max, p7.scdpMagicM) >> p7.scdpShift) + (i64Max >>> p7.scdpSignShift);
+  let p10 = optFinalizeSignedDivMagic(66, 7378697629483820646);
+  let q10Min = (smulh64Exact(i64Min, p10.scdpMagicM) >> p10.scdpShift) + (i64Min >>> p10.scdpSignShift);
+  let q10Max = (smulh64Exact(i64Max, p10.scdpMagicM) >> p10.scdpShift) + (i64Max >>> p10.scdpSignShift);
+  let p1e9 = optFinalizeSignedDivMagic(90, 1237940039285380274);
+  let q1e9Min = (smulh64Exact(i64Min, p1e9.scdpMagicM) >> p1e9.scdpShift) + (i64Min >>> p1e9.scdpSignShift);
+  let q1e9Max = (smulh64Exact(i64Max, p1e9.scdpMagicM) >> p1e9.scdpShift) + (i64Max >>> p1e9.scdpSignShift);
+  let pMax = optFinalizeSignedDivMagic(125, -9223372036854775806);
+  let tMaxMin = smulh64Exact(i64Min, pMax.scdpMagicM) + (if (pMax.scdpAddInput) i64Min else 0);
+  let qMaxMin = (tMaxMin >> pMax.scdpShift) + (i64Min >>> pMax.scdpSignShift);
+  let tMaxMax = smulh64Exact(i64Max, pMax.scdpMagicM) + (if (pMax.scdpAddInput) i64Max else 0);
+  let qMaxMax = (tMaxMax >> pMax.scdpShift) + (i64Max >>> pMax.scdpSignShift);
+  npTerm == 127
+    && !keepTerm
+    && optCanUseSignedConstDiv(3, false)
+    && optCanUseSignedConstDiv(7, false)
+    && optCanUseSignedConstDiv(10, false)
+    && optCanUseSignedConstDiv(1000000000, false)
+    && optCanUseSignedConstDiv(4611686018427387903, false)
+    && !optCanUseSignedConstDiv(2, false)
+    && !optCanUseSignedConstDiv(4611686018427387904, false)
+    && !optCanUseSignedConstDiv(10, true)
+    && q3Min == -3074457345618258602 && (i64Min - q3Min * 3 == -2)
+    && q3Max == 3074457345618258602 && (i64Max - q3Max * 3 == 1)
+    && q3Neg == -1 && (-3 - q3Neg * 3 == 0)
+    && q7Min == -1317624576693539401 && (i64Min - q7Min * 7 == -1)
+    && q7Max == 1317624576693539401 && (i64Max - q7Max * 7 == 0)
+    && q10Min == -922337203685477580 && (i64Min - q10Min * 10 == -8)
+    && q10Max == 922337203685477580 && (i64Max - q10Max * 10 == 7)
+    && q1e9Min == -9223372036 && (i64Min - q1e9Min * 1000000000 == -854775808)
+    && q1e9Max == 9223372036 && (i64Max - q1e9Max * 1000000000 == 854775807)
+    && pMax.scdpAddInput
+    && qMaxMin == -2 && (i64Min - qMaxMin * 4611686018427387903 == -2)
+    && qMaxMax == 2 && (i64Max - qMaxMax * 4611686018427387903 == 1)
+}
 
 /// Universal 64-bit algebraic exactness theorem for `arm64PlanSmallMul(imm)` over EVERY
-/// supported small multiplier `{3, 5, 7, 9, 10, 15, 24, 31}` and EVERY 64-bit `x: Int`:
-/// executing the shift-add/sub plan yields exact two's-complement `x * imm`.
+/// supported small multiplier `{3, 5, 7, 9, 10, 15, 24, 31}` and EVERY 64-bit `x: Int`.
 pub verified def arm64SmallMulUniversalExact(x: Int): Bool
   ensures ok -> ok
 = (match arm64PlanSmallMul(3) { AsmAddLsl(1) -> x + (x << 1) == x * 3, _ -> false })
@@ -39,8 +190,7 @@ pub verified def arm64SmallMulUniversalExact(x: Int): Bool
   && (match arm64PlanSmallMul(24) { AsmAddLslShl(1, 3) -> (x + (x << 1)) << 3 == x * 24, _ -> false })
   && (match arm64PlanSmallMul(31) { AsmLslSub(5) -> (x << 5) - x == x * 31, _ -> false })
 
-/// Universal unsigned 64-bit total-order consistency between `optU64Ge` and `optU64Lt`
-/// across all 64-bit signed-represented bit patterns `a, b: Int`.
+/// Universal unsigned 64-bit total-order consistency between `optU64Ge` and `optU64Lt`.
 pub verified def u64OrderTotalAndAsymmetric(a: Int, b: Int): Bool
   ensures ok -> ok
 = (optU64Ge(a, b) <==> !optU64Lt(a, b))
@@ -49,9 +199,7 @@ pub verified def u64OrderTotalAndAsymmetric(a: Int, b: Int): Bool
   && ((optU64Lt(a, b)) ==> !optU64Lt(b, a))
   && ((optU64Ge(a, b) && optU64Ge(b, a)) ==> (a == b))
 
-/// Universal soundness theorem for `optPlanMaddFusion`:
-/// subtraction (`IbSub`) NEVER fuses the left operand (non-commutativity), and any fusion
-/// requires matching 32/64-bit width and fresh non-stale operand versions.
+/// Universal soundness theorem for `optPlanMaddFusion`.
 pub verified def maddFusionUniversalSound(
   op: IntBinOp,
   is32: Bool,
@@ -73,19 +221,134 @@ pub verified def maddFusionUniversalSound(
     && !(op == IbAdd && lHasMul && lMulIs32 == is32 && lFresh),
 }
 
-/// Universal switch jump-table bounds & density soundness for `optPlanSwitchTable`.
-pub verified def switchTablePlanUniversalSound(caseCount: Int, minVal: Int, maxVal: Int): Bool
+/// Universal jump-table admission, arbitrary-key unsigned dispatch, condition-code encoding,
+/// and signed rel32 target reconstruction soundness across ARM64 and x86_64.
+pub verified def switchDispatchAndRel32UniversalSound(
+  key: Int,
+  minVal: Int,
+  nTargets: Int,
+  caseCount: Int,
+  tblBase: Int,
+  targetOff: Int
+): Bool
   requires 0 <= caseCount && caseCount <= 4096
-  requires -1073741824 <= minVal && minVal <= 1073741824
-  requires -1073741824 <= maxVal && maxVal <= 1073741824
+  requires -1073741824 <= minVal && minVal <= 1073741568
+  requires 1 <= nTargets && nTargets <= 256
+  requires 0 <= tblBase && tblBase <= 1073741824
+  requires 0 <= targetOff && targetOff <= 1073741824
   ensures ok -> ok
-= optPlanSwitchTable(caseCount, minVal, maxVal) ==> (
-  caseCount >= 4 && minVal <= maxVal && (maxVal - minVal + 1) <= 256
-  && caseCount * 5 >= (maxVal - minVal + 1) * 2
-)
+= {
+  let sp = planSwitchTableDispatch(minVal, nTargets);
+  let idx = key - sp.sdpMinVal;
+  let takeDefault = optU64Ge(idx, sp.sdpTableLen);
+  let inRange = minVal <= key && key < minVal + nTargets;
+  let rel32 = computeSwitchRel32Entry(tblBase, targetOff);
+  let maxVal = minVal + nTargets - 1;
+  (!takeDefault <==> inRange)
+    && (arm64IntCmpToCc(sp.sdpDefaultCmpCond) == 2)
+    && (x64IntCmpToCc(sp.sdpDefaultCmpCond) == 3)
+    && (tblBase + rel32 == targetOff)
+    && (optPlanSwitchTable(caseCount, minVal, maxVal) ==> (
+      caseCount >= 4 && minVal <= maxVal && (maxVal - minVal + 1) <= 256
+      && caseCount * 5 >= (maxVal - minVal + 1) * 2
+    ))
+}
 
-/// Universal safety theorem for Wave N4 regalloc & SROA/CSE/LICM decision gates.
-pub verified def waveN4SafetyGatesUniversal(
+/// Universal word-level & cross-word regalloc liveness and cross-call clobber theorem.
+pub verified def regallocBitwiseLivenessUniversal(
+  idx: Int,
+  word: Int,
+  useW: Int,
+  outW: Int,
+  defW: Int,
+  liveW: Int,
+  callDefW: Int,
+  prevCrossW: Int
+): Bool
+  requires 0 <= idx && idx <= 1073741824
+  ensures ok -> ok
+= {
+  let wIdx = raBitWordIdx(idx);
+  let bIdx = raBitInWord(idx);
+  let setW = raWordSetBit(word, bIdx);
+  let clrW = raWordClearBit(word, bIdx);
+  let stepW = raLivenessWordStep(useW, outW, defW);
+  let crossW = raCallClobbersWordMask(liveW, callDefW, prevCrossW);
+  ((wIdx << 6) + bIdx == idx)
+    && (raBitWordIdx(63) == 0 && raBitInWord(63) == 63)
+    && (raBitWordIdx(64) == 1 && raBitInWord(64) == 0)
+    && (raBitWordIdx(127) == 1 && raBitInWord(127) == 63)
+    && (((setW >>> bIdx) & 1) == 1)
+    && (((clrW >>> bIdx) & 1) == 0)
+    && ((setW & ~(1 << bIdx)) == (word & ~(1 << bIdx)))
+    && ((clrW & ~(1 << bIdx)) == (word & ~(1 << bIdx)))
+    && (stepW == (useW | (outW & ~defW)))
+    && (crossW == (prevCrossW | (liveW & ~callDefW)))
+    && ((crossW & prevCrossW) == prevCrossW)
+    && (((crossW & ~prevCrossW) & callDefW) == 0)
+}
+
+/// Universal SROA escape/uniformity/liveness & LICM header-load safety theorem.
+pub verified def sroaAndLicmSafetyUniversal(
+  off: Int,
+  sz: Int,
+  escOff: Int,
+  escSz: Int,
+  prevEsc: Bool,
+  prevUnif: Bool,
+  prevOwnerOff: Int,
+  prevOwnerSz: Int,
+  useM: Int,
+  outM: Int,
+  defM: Int,
+  ci: Int,
+  isPure: Bool,
+  isLoad: Bool,
+  loopHasWrite: Bool,
+  usesInv: Bool,
+  defCnt: Int,
+  domAll: Bool,
+  isHeader: Bool,
+  noPriorTrap: Bool
+): Bool
+  requires 0 <= off && off <= 1073741824 && 1 <= sz && sz <= 1073741824
+  requires 0 <= escOff && escOff <= 1073741824 && 1 <= escSz && escSz <= 1073741824
+  requires 0 <= ci && ci < 64 && defCnt >= 0
+  ensures ok -> ok
+= {
+  let escNext = optStackRangeEscapesStep(prevEsc, off, sz, escOff, escSz);
+  let unifNext = optStackByteUniformStep(prevUnif, prevOwnerOff, prevOwnerSz, off, sz);
+  let liveIn = optBitmaskLivenessStep(useM, outM, defM);
+  let liveAtEntry = optBitmaskTestBit(liveIn, ci);
+  let overlap = !optRangeDisjointWide(off, sz, escOff, escSz);
+  (overlap ==> escNext)
+    && (prevEsc ==> escNext)
+    && (escNext ==> !optCanAdmitStackPromoteCand(escNext, unifNext, true, 1, 1))
+    && (escNext ==> !optCanPromoteStackField(escNext, unifNext, true, 1, 1, liveAtEntry))
+    && (liveAtEntry ==> !optCanPromoteStackField(false, true, true, 1, 1, liveAtEntry))
+    && ((!isPure && !isHeader) ==> !optCanHoistLoopInst(isPure, isLoad, loopHasWrite, usesInv, defCnt, domAll, isHeader, noPriorTrap))
+    && ((!isPure && !noPriorTrap) ==> !optCanHoistLoopInst(isPure, isLoad, loopHasWrite, usesInv, defCnt, domAll, isHeader, noPriorTrap))
+    && ((!isPure && loopHasWrite) ==> !optCanHoistLoopInst(isPure, isLoad, loopHasWrite, usesInv, defCnt, domAll, isHeader, noPriorTrap))
+    && (!domAll ==> !optCanHoistLoopInst(isPure, isLoad, loopHasWrite, usesInv, defCnt, domAll, isHeader, noPriorTrap))
+}
+
+/// Universal soundness theorem for R1-fixed lowering & CGU contracts:
+///   1. `roastPlanMatchGuardFailFacts`: guard writing cells or mutating containers MUST invalidate
+///   2. `canRewindStackAfterLetVal`: deferred stack-aggregate inline cell MUST block stack rewind
+///   3. `cguExtCalleeSummaryByte`: injective over `(hasOwned, isNoreturn, hasRegion)` — flipping
+///      `isNoreturn` ALWAYS produces a distinct summary byte (guaranteeing caller cache invalidation)
+///   4. Cold-sink, frame-elision, single-pred CSE, and simplified `optSlideScanStep` invariants
+pub verified def matchGuardDeferredAndCguSummaryUniversal(
+  hasGuard: Bool,
+  wroteCells: Bool,
+  mutCont: Bool,
+  priorMutCont: Bool,
+  valIsAgg: Bool,
+  isDeferred: Bool,
+  defPayIsAgg: Bool,
+  hasOwned: Bool,
+  isNoreturn: Bool,
+  hasRegion: Bool,
   bid: Int,
   predCount: Int,
   predProcessed: Bool,
@@ -99,26 +362,24 @@ pub verified def waveN4SafetyGatesUniversal(
 ): Bool
   requires bid >= 0 && predCount >= 0 && frameBytes >= 0 && savedGp >= 0 && savedFp >= 0
   ensures ok -> ok
-= ((bid == 0) ==> (!raIsColdSinkBlock(bid, isUnreach, hasDef) && !optCanInheritPredMem(bid, predCount, predProcessed)))
-  && (hasDef ==> !raIsColdSinkBlock(bid, isUnreach, hasDef))
-  && (hasCall ==> !raCanOmitFrame(hasCall, frameBytes, savedGp, savedFp, hasStackArgs))
-  && ((frameBytes > 0 || savedGp > 0 || savedFp > 0 || hasStackArgs) ==> !raCanOmitFrame(hasCall, frameBytes, savedGp, savedFp, hasStackArgs))
-  && (raCallClobbersLiveVReg(true, true) == false)
-  && (raCallClobbersLiveVReg(false, false) == false)
-  && (raCallClobbersLiveVReg(true, false) == true)
-  && (arm64NeedSext32AfterOp(false, true) == false)
-  && (arm64NeedSext32AfterOp(true, false) == false)
-  && (arm64NeedSext32AfterOp(true, true) == true)
-  && (optCanPromoteStackField(true, true, true, 1, 1, false) == false)
-  && (optCanPromoteStackField(false, true, true, 1, 1, true) == false)
-  && (optCanDeleteDeadStackStore(true, 0) == false)
-  && (optCanDeleteDeadStackStore(false, 1) == false)
-  && (optCanHoistLoopInst(false, true, true, true, 1, true) == false)
-  && (optCanUseSignedConstDiv(8, false) == false)
-  && (optCanUseSignedConstDiv(10, true) == false)
-  && (optCanUseSignedConstDiv(10, false) == true)
-  && (optRangeDisjointWide(0, 16, 16, 16) == true)
-  && (optRangeDisjointWide(0, 16, 8, 16) == false)
-  && (optSlideScanStep(true, 1, 1, false, true, false, false, false, false, false, false) == SsaRewrite)
-  && (optSlideScanStep(false, 1, 1, false, true, false, false, false, true, false, false) == SsaStop)
-  && (optSlideScanStep(false, 1, 1, false, true, false, false, false, false, false, false) == SsaContinue)
+= {
+  let gAct = roastPlanMatchGuardFailFacts(hasGuard, wroteCells, mutCont, priorMutCont);
+  let s0 = cguExtCalleeSummaryByte(hasOwned, isNoreturn, hasRegion);
+  let sFlipNr = cguExtCalleeSummaryByte(hasOwned, !isNoreturn, hasRegion);
+  let sFlipOwn = cguExtCalleeSummaryByte(!hasOwned, isNoreturn, hasRegion);
+  let sFlipReg = cguExtCalleeSummaryByte(hasOwned, isNoreturn, !hasRegion);
+  ((hasGuard && wroteCells) ==> (gAct == MffaInvalidateCellsOnly || gAct == MffaInvalidateBoth))
+    && ((hasGuard && mutCont) ==> (gAct == MffaInvalidateContainersOnly || gAct == MffaInvalidateBoth))
+    && (priorMutCont ==> (gAct == MffaInvalidateContainersOnly || gAct == MffaInvalidateBoth))
+    && ((isDeferred && defPayIsAgg) ==> !canRewindStackAfterLetVal(valIsAgg, isDeferred, defPayIsAgg))
+    && (valIsAgg ==> !canRewindStackAfterLetVal(valIsAgg, isDeferred, defPayIsAgg))
+    && (s0 != sFlipNr && s0 != sFlipOwn && s0 != sFlipReg)
+    && ((bid == 0) ==> (!raIsColdSinkBlock(bid, isUnreach, hasDef) && !optCanInheritPredMem(bid, predCount, predProcessed)))
+    && (hasDef ==> !raIsColdSinkBlock(bid, isUnreach, hasDef))
+    && (hasCall ==> !raCanOmitFrame(hasCall, frameBytes, savedGp, savedFp, hasStackArgs))
+    && ((frameBytes > 0 || savedGp > 0 || savedFp > 0 || hasStackArgs) ==> !raCanOmitFrame(hasCall, frameBytes, savedGp, savedFp, hasStackArgs))
+    && (!arm64NeedSext32AfterOp(false, true) && !arm64NeedSext32AfterOp(true, false) && arm64NeedSext32AfterOp(true, true))
+    && (optSlideScanStep(true, 1, 1, false, true, false, false, false) == SsaRewrite)
+    && (optSlideScanStep(false, 1, 1, false, true, true, false, false) == SsaStop)
+    && (optSlideScanStep(false, 1, 1, false, true, false, false, false) == SsaContinue)
+}
