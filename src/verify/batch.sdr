@@ -16,27 +16,31 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.control.{forEach, len, map, all}
+use std.control.{forEach, len, map, all, any}
 use std.list.{listRev, listAppend}
 use std.str.{strTrim, strStartsWith, strEndsWith, strJoin, intToStr}
 use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapKeys, mapLen}
+use std.vec.vecToList
 use std.sha256.sha256Hex
 use std.codec.{Value, VBool, VStr, VInt as JsonVInt, VArr, VObj}
 use json.stringify as jsonStringify
 use sys.fs.readFile
 use sys.io.eprintLn
 use sys.time.monotonicMs
+use ast.{Def, ItForm, ConstraintSpec}
+use infer.{InferOutput, TypeInvMeta}
 use core.CoreProgram
 use builtins.{isFreestandingMode, setFreestandingMode}
 use diag.{diagClearErrors, diagTakeDeniedErrors, diagResetToCliLints}
 use fast_hash.fastHash128Hex
 use par_pool.setParLongLivedSession
 use loader.{
-  LoaderDepSnap, loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays,
-  overlayFileExists, loaderSetParsedModCache, loaderClearParsedModCache,
+  PkgSpec, LoaderDepSnap, loaderCanonicalPath, loaderSetOverlay, loaderClearAllOverlays,
+  loaderGetOverlay, overlayFileExists, loaderSetParsedModCache, loaderClearParsedModCache,
   loaderLastLoadedDeps, loaderSnapshotDiskDep, loaderIsDiskDepFresh, loaderNegativeProbes
 }
+use sdri_cache.{SdriSnapshot, SdriModEntry, SdriInferHit, isEditableModOwner, tryIncrementalSdriInferForVerify}
 use verify.verifyCoreProgramWithOptionsJsonSinkKeepSession
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
 use verify.wiring.VerifyWiringOpts
@@ -47,6 +51,8 @@ use verify.batch_kernel.{
   stepVerifyBatchTally, verifyBatchAllOk, verifyBatchExitCode,
   WorkingSourceOrigin, WsoWorkingOverlay, WsoDiskFresh,
   selectReplacementBaseOrigin, canReuseVerifyCoreCache,
+  VerifyCoreReuseMode, VcrmExactHit, VcrmOverlayIncremental, VcrmFullBuild,
+  selectVerifyCoreReuseMode,
   BatchSessionAction, BsaCreate, BsaReuse, BsaEvictAndCreate,
   selectBatchSessionTransition, releaseBatchSessionTransition
 }
@@ -124,15 +130,26 @@ pub data VerifyBatchJob {
   vbjReplacements: List VerifyReplaceSpec,
 }
 
+pub data VerifyOverlayBaseCapture {
+  vobcSdriSnap: SdriSnapshot,
+  vobcInf: InferOutput,
+  vobcRootSpec: PkgSpec,
+  vobcExtSpecs: List PkgSpec,
+  vobcUseProjLoader: Bool,
+}
+
 pub data PreparedVerifyLoad {
   pvlTargetLabel: String,
   pvlScopeDirs: List String,
   pvlProjectRootOpt: Option String,
+  pvlBaseKey: String,
   pvlLoadKey: String,
+  pvlFullScopeLoadKey: String,
   pvlEffectiveGraphSig: String,
   pvlLintPolicyFp: String,
   pvlManifestPaths: List String,
-  pvlLoadThunk: () -> Result (CoreProgram, List Int) String,
+  pvlLoadThunk: () -> Result (CoreProgram, List Int, Option VerifyOverlayBaseCapture) String,
+  pvlLowerInfFn: Option (InferOutput -> Result CoreProgram String),
 }
 
 data CachedDiskSource {
@@ -149,6 +166,21 @@ data CachedVerifyCore {
   cvcDetachedFileIds: List Int,
   cvcDepSnaps: List LoaderDepSnap,
   cvcNegProbes: List String,
+}
+
+data CachedVerifyOverlayBase {
+  cvobBaseKey: String,
+  cvobOverlaySig: String,
+  cvobSdriSnap: SdriSnapshot,
+  cvobRootSpec: PkgSpec,
+  cvobExtSpecs: List PkgSpec,
+  cvobUseProjLoader: Bool,
+  cvobEditableModCount: Int,
+  cvobBaseDefByIdent: Map String Def,
+  cvobBaseAdtInvs: Map String (List TypeInvMeta),
+  cvobBaseDefAutoConstraints: Map String (List ConstraintSpec),
+  cvobDepSnaps: List LoaderDepSnap,
+  cvobNegProbes: List String,
 }
 
 // ============================================================================
@@ -753,6 +785,113 @@ def checkDepSnapsFresh(snaps: List LoaderDepSnap): (Bool, Bool) = {
 def allNegProbesStillAbsent(probes: List String): Bool =
   all(probes, p -> !overlayFileExists(p))
 
+def checkBaseNonOverlaidFresh(snaps: List LoaderDepSnap): Bool = {
+  let ok = cell true;
+  forEach(snaps, (snap: LoaderDepSnap) ->
+    if (@ok) {
+      let curOverlaid =
+        match loaderGetOverlay(snap.ldsLogicalPath) {
+          Some(_) -> true,
+          None -> match loaderGetOverlay(snap.ldsResolvedPath) { Some(_) -> true, None -> false },
+        };
+      if (!curOverlaid && !snap.ldsWasOverlaid) {
+        let (sameBinding, fresh) = loaderIsDiskDepFresh(snap);
+        if (!sameBinding || !fresh) ok <- false
+      }
+    }
+  );
+  @ok
+}
+
+def countEditableModsInSnap(snap: SdriSnapshot, rootSpec: PkgSpec): Int = {
+  let cnt = cell 0;
+  forEach(snap.ssMods, (m: SdriModEntry) ->
+    if (!m.smIsBuiltin && !m.smIsSynthetic && isEditableModOwner(m.smPkgOwner, rootSpec)) {
+      cnt <- @cnt + 1
+    }
+  );
+  @cnt
+}
+
+def buildCachedVerifyOverlayBase(
+  baseKey: String,
+  overlaySig: String,
+  cap: VerifyOverlayBaseCapture,
+  depSnaps: List LoaderDepSnap,
+  negProbes: List String
+): Option CachedVerifyOverlayBase = {
+  let editableCnt = countEditableModsInSnap(cap.vobcSdriSnap, cap.vobcRootSpec);
+  if (editableCnt < 2) None
+  else {
+    let defMap: Map String Def = mapWithCapacity(len(cap.vobcInf.defs) + 16);
+    forEach(cap.vobcInf.defs, (d: Def) -> match d.item {
+      ItForm(_) -> mapInsert(defMap, d.ident, d),
+      _ -> (),
+    });
+    Some(CachedVerifyOverlayBase {
+      cvobBaseKey: baseKey,
+      cvobOverlaySig: overlaySig,
+      cvobSdriSnap: cap.vobcSdriSnap,
+      cvobRootSpec: cap.vobcRootSpec,
+      cvobExtSpecs: cap.vobcExtSpecs,
+      cvobUseProjLoader: cap.vobcUseProjLoader,
+      cvobEditableModCount: editableCnt,
+      cvobBaseDefByIdent: defMap,
+      cvobBaseAdtInvs: cap.vobcInf.adtInvs,
+      cvobBaseDefAutoConstraints: cap.vobcInf.defAutoConstraints,
+      cvobDepSnaps: depSnaps,
+      cvobNegProbes: negProbes,
+    })
+  }
+}
+
+def spliceVerifyOverlayInferOutput(base: CachedVerifyOverlayBase, hit: SdriInferHit): InferOutput = {
+  let loadedIdents: Map String Bool = mapNew();
+  forEach(vecToList(mapKeys(hit.sihLoadedModRawDefs)), mk ->
+    forEach(mapGet(hit.sihLoadedModRawDefs, mk), ds ->
+      forEach(ds, (d: Def) -> mapInsert(loadedIdents, d.ident, true))
+    )
+  );
+  let splicedDefs = map(hit.sihInferOut.defs, (d: Def) -> match d.item {
+    ItForm(f) if ((d.dpos.fileId == -1 || f.pos.fileId == -1) && !mapContains(loadedIdents, d.ident)) ->
+      match mapGet(base.cvobBaseDefByIdent, d.ident) {
+        Some(baseDef) -> baseDef,
+        None -> d,
+      },
+    _ -> d,
+  });
+  let mergedAdtInvs: Map String (List TypeInvMeta) = mapWithCapacity(mapLen(hit.sihInferOut.adtInvs) + mapLen(base.cvobBaseAdtInvs) + 4);
+  forEach(vecToList(mapKeys(hit.sihInferOut.adtInvs)), k ->
+    forEach(mapGet(hit.sihInferOut.adtInvs, k), v -> mapInsert(mergedAdtInvs, k, v))
+  );
+  forEach(vecToList(mapKeys(base.cvobBaseAdtInvs)), k ->
+    forEach(mapGet(base.cvobBaseAdtInvs, k), baseMetas -> {
+      let needsBase = match mapGet(mergedAdtInvs, k) {
+        None -> true,
+        Some(curMetas) -> any(curMetas, (m: TypeInvMeta) -> m.timSpan.fileId == -1),
+      };
+      if (needsBase) mapInsert(mergedAdtInvs, k, baseMetas)
+    })
+  );
+  let mergedAuto: Map String (List ConstraintSpec) = mapWithCapacity(mapLen(hit.sihInferOut.defAutoConstraints) + mapLen(base.cvobBaseDefAutoConstraints) + 4);
+  forEach(vecToList(mapKeys(hit.sihInferOut.defAutoConstraints)), k ->
+    forEach(mapGet(hit.sihInferOut.defAutoConstraints, k), v -> mapInsert(mergedAuto, k, v))
+  );
+  forEach(vecToList(mapKeys(base.cvobBaseDefAutoConstraints)), k ->
+    if (!mapContains(loadedIdents, k) && !mapContains(mergedAuto, k)) {
+      forEach(mapGet(base.cvobBaseDefAutoConstraints, k), v -> mapInsert(mergedAuto, k, v))
+    }
+  );
+  InferOutput {
+    ..hit.sihInferOut,
+    defs: splicedDefs,
+    adtInvs: mergedAdtInvs,
+    defAutoConstraints: mergedAuto,
+    skippedDefs: mapNew(),
+    effectLintsChecked: cell false,
+  }
+}
+
 def formatBatchItemErrorJson(file: String, msg: String): String =
   jsonStringify(VObj([
     ("schema_version", JsonVInt(2)),
@@ -826,6 +965,7 @@ pub def runVerifyBatch(
 
   let baseSourceCache: Map String CachedDiskSource = mapNew();
   let coreCache: Map String CachedVerifyCore = mapNew();
+  let overlayBaseCache: Map String CachedVerifyOverlayBase = mapNew();
   let activeSession: Cell (Option (String, SolverSession)) = cell None;
   let activeSessionCount: Cell Int = cell 0;
   defer {
@@ -920,55 +1060,110 @@ pub def runVerifyBatch(
             (1, formatBatchItemErrorJson(job.vbjTarget, prepErr))
           },
           Ok(plan) -> {
-            let loadedRes = match mapGet(coreCache, plan.pvlLoadKey) {
-              Some(ent) -> {
+            let exactHitOpt = match mapGet(coreCache, plan.pvlFullScopeLoadKey) {
+              Some(ent) -> Some((plan.pvlFullScopeLoadKey, ent)),
+              None -> match mapGet(coreCache, plan.pvlLoadKey) {
+                Some(ent) -> Some((plan.pvlLoadKey, ent)),
+                None -> None,
+              },
+            };
+            let (hasExact, exactOk, exactValOpt) = match exactHitOpt {
+              Some((expectedKey, ent)) -> {
                 let (bindingsOk, metaOk) = checkDepSnapsFresh(ent.cvcDepSnaps);
-                if (canReuseVerifyCoreCache(
-                  ent.cvcLoadKey == plan.pvlLoadKey,
+                let ok = canReuseVerifyCoreCache(
+                  ent.cvcLoadKey == expectedKey,
                   ent.cvcEffectiveGraphSig == plan.pvlEffectiveGraphSig,
                   ent.cvcLintPolicyFp == plan.pvlLintPolicyFp,
                   ent.cvcOverlaySig == overlaySig,
                   bindingsOk,
                   metaOk,
                   allNegProbesStillAbsent(ent.cvcNegProbes)
-                )) Ok((ent.cvcCore, ent.cvcDetachedFileIds))
-                else match (plan.pvlLoadThunk)() {
-                  Err(e) -> Err(e),
-                  Ok((coreProg, detachedFids)) -> {
-                    let depSnaps = collectJobDepSnaps(plan.pvlManifestPaths);
-                    let negProbes = loaderNegativeProbes();
-                    mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
-                      cvcLoadKey: plan.pvlLoadKey,
-                      cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
-                      cvcLintPolicyFp: plan.pvlLintPolicyFp,
-                      cvcOverlaySig: overlaySig,
-                      cvcCore: coreProg,
-                      cvcDetachedFileIds: detachedFids,
-                      cvcDepSnaps: depSnaps,
-                      cvcNegProbes: negProbes,
-                    });
-                    Ok((coreProg, detachedFids))
-                  },
-                }
+                );
+                (true, ok, if (ok) Some((ent.cvcCore, ent.cvcDetachedFileIds)) else None)
               },
-              None -> match (plan.pvlLoadThunk)() {
-                Err(e) -> Err(e),
-                Ok((coreProg, detachedFids)) -> {
-                  let depSnaps = collectJobDepSnaps(plan.pvlManifestPaths);
-                  let negProbes = loaderNegativeProbes();
-                  mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
-                    cvcLoadKey: plan.pvlLoadKey,
-                    cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
-                    cvcLintPolicyFp: plan.pvlLintPolicyFp,
-                    cvcOverlaySig: overlaySig,
-                    cvcCore: coreProg,
-                    cvcDetachedFileIds: detachedFids,
-                    cvcDepSnaps: depSnaps,
-                    cvcNegProbes: negProbes,
-                  });
-                  Ok((coreProg, detachedFids))
+              None -> (false, false, None),
+            };
+            let ovBaseOpt = match plan.pvlLowerInfFn {
+              Some(_) -> mapGet(overlayBaseCache, plan.pvlBaseKey),
+              None -> None,
+            };
+            let (hasOvBase, sameBaseKey, sameOvSig, baseFresh, baseNegAbsent, baseEditableCnt) = match ovBaseOpt {
+              Some(vob) -> (
+                true,
+                vob.cvobBaseKey == plan.pvlBaseKey,
+                vob.cvobOverlaySig == overlaySig,
+                checkBaseNonOverlaidFresh(vob.cvobDepSnaps),
+                allNegProbesStillAbsent(vob.cvobNegProbes),
+                vob.cvobEditableModCount
+              ),
+              None -> (false, false, false, false, false, 0),
+            };
+            let runFullBuild = () -> match (plan.pvlLoadThunk)() {
+              Err(e) -> Err(e),
+              Ok((coreProg, detachedFids, capOpt)) -> {
+                let depSnaps = collectJobDepSnaps(plan.pvlManifestPaths);
+                let negProbes = loaderNegativeProbes();
+                mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
+                  cvcLoadKey: plan.pvlLoadKey,
+                  cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
+                  cvcLintPolicyFp: plan.pvlLintPolicyFp,
+                  cvcOverlaySig: overlaySig,
+                  cvcCore: coreProg,
+                  cvcDetachedFileIds: detachedFids,
+                  cvcDepSnaps: depSnaps,
+                  cvcNegProbes: negProbes,
+                });
+                if (!mapContains(overlayBaseCache, plan.pvlBaseKey)) {
+                  match capOpt {
+                    Some(cap) -> match buildCachedVerifyOverlayBase(plan.pvlBaseKey, overlaySig, cap, depSnaps, negProbes) {
+                      Some(vob) -> mapInsert(overlayBaseCache, plan.pvlBaseKey, vob),
+                      None -> (),
+                    },
+                    None -> (),
+                  }
+                };
+                Ok((coreProg, detachedFids))
+              },
+            };
+            let loadedRes = match selectVerifyCoreReuseMode(
+              hasExact, exactOk, hasOvBase, sameBaseKey, sameOvSig,
+              baseFresh, baseNegAbsent, baseEditableCnt
+            ) {
+              VcrmExactHit -> match exactValOpt {
+                Some(pair) -> Ok(pair),
+                None -> runFullBuild(),
+              },
+              VcrmOverlayIncremental -> match (ovBaseOpt, plan.pvlLowerInfFn) {
+                (Some(vob), Some(lowerInfFn)) -> {
+                  let maxDirty = if (vob.cvobEditableModCount / 2 > 1) vob.cvobEditableModCount / 2 else 1;
+                  match tryIncrementalSdriInferForVerify(
+                    vob.cvobSdriSnap, vob.cvobRootSpec, vob.cvobExtSpecs, vob.cvobUseProjLoader, maxDirty, 1
+                  ) {
+                    Some(hit) -> {
+                      let splicedInf = spliceVerifyOverlayInferOutput(vob, hit);
+                      match lowerInfFn(splicedInf) {
+                        Ok(coreProg) -> {
+                          mapInsert(coreCache, plan.pvlLoadKey, CachedVerifyCore {
+                            cvcLoadKey: plan.pvlLoadKey,
+                            cvcEffectiveGraphSig: plan.pvlEffectiveGraphSig,
+                            cvcLintPolicyFp: plan.pvlLintPolicyFp,
+                            cvcOverlaySig: overlaySig,
+                            cvcCore: coreProg,
+                            cvcDetachedFileIds: Nil,
+                            cvcDepSnaps: vob.cvobDepSnaps,
+                            cvcNegProbes: vob.cvobNegProbes,
+                          });
+                          Ok((coreProg, Nil))
+                        },
+                        Err(_) -> runFullBuild(),
+                      }
+                    },
+                    None -> runFullBuild(),
+                  }
                 },
+                _ -> runFullBuild(),
               },
+              VcrmFullBuild -> runFullBuild(),
             };
 
             match loadedRes {

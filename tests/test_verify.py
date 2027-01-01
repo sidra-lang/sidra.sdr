@@ -11002,6 +11002,7 @@ def main() -> int:
     sched.submit(test_verify_taste_lint_kernels, sidra_abs, z3_bin, repo_root, name="verify_taste_lint_kernels", weight=8)
     sched.submit(test_verify_native_wave_n2_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n2_kernels", weight=12)
     sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
+    sched.submit(test_verify_wave4_cold_perf_kernels, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_wave4_cold_perf_kernels", weight=6)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -21023,6 +21024,158 @@ def test_verify_native_wave_n2_kernels(sidra: str, z3_bin: str, repo_root: Path)
             assert refuted and dm.get("unknown", 0) == 0, f"Wave N2 mutant {jid} did not refute ensures on {fn_name}: {dm}"
 
     print(f"PASS [verify_native_wave_n2_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+
+def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutants + E2E isolation tests for Wave 4 kernels:
+      - `verify.batch_kernel`: `selectVerifyCoreReuseMode`, `canDemandLowerVerifyCore`
+      - `pkg.test_runner_kernel`: `classifyTestFileForUnity`, `decideTestUnityBatch`,
+        `decideUnityCompileFallback`, `isValidUnityDispatchBinding`
+      - `compiletest.kernel`: `classifyUnityRunFlag`, `canBatchRunCaseInUnity`,
+        `decideUnityRunCaseOutcome`, `isSupportedInProcEnvVar`
+    """
+    bk_path = repo_root / "src" / "verify" / "batch_kernel.sdr"
+    tk_path = repo_root / "src" / "pkg" / "test_runner_kernel.sdr"
+    ck_path = repo_root / "src" / "compiletest" / "kernel.sdr"
+
+    bk_src = bk_path.read_text(encoding="utf-8")
+    tk_src = tk_path.read_text(encoding="utf-8")
+    ck_src = ck_path.read_text(encoding="utf-8")
+
+    # Slice the Wave 4 sections (with required ADT decls) for standalone cold Z3 mutant tests.
+    bk_slice = bk_src[bk_src.index("/// Cache-lookup decision for `verify --batch`"):]
+    tk_tfe = tk_src[tk_src.index("pub data TestFileEntryMode"):tk_src.index("/// Source-root selection policy")]
+    tk_slice = tk_tfe + "\n" + tk_src[tk_src.index("// Unity Test Compilation Eligibility"):]
+    ck_mode = ck_src[ck_src.index("pub data TestMode"):ck_src.index("/// Header scanning phase")]
+    ck_slice = ck_mode + "\n" + ck_src[ck_src.index("// Unity `run` Mode Batch Compilation"):]
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("batch_kernel", bk_slice, [
+            ("reuse_ignore_same_overlay", "selectVerifyCoreReuseMode", "&& !sameOverlaySig\n    && allBaseNonOverlaidFresh\n    && allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& allBaseNonOverlaidFresh\n    && allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental"),
+            ("reuse_allow_1_editable", "selectVerifyCoreReuseMode", "&& baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& baseEditableModCount >= 1\n  ) VcrmOverlayIncremental"),
+            ("reuse_drop_neg_probes", "selectVerifyCoreReuseMode", "&& allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& baseEditableModCount >= 2\n  ) VcrmOverlayIncremental"),
+            ("demand_allow_wired", "canDemandLowerVerifyCore", "= !checkWired && !isFreestanding", "= !isFreestanding"),
+            ("demand_allow_freestanding", "canDemandLowerVerifyCore", "= !checkWired && !isFreestanding", "= !checkWired"),
+        ]),
+        ("test_runner_kernel", tk_slice, [
+            ("unity_allow_norun", "classifyTestFileForUnity", "= if (hasNoRun) UfeNoRunMode\n  else match entryMode {", "= match entryMode {"),
+            ("unity_allow_export", "classifyTestFileForUnity", "else if (hasExportOrCtor) UfeHasExportOrCtor", "else if (false) UfeHasExportOrCtor"),
+            ("unity_allow_top_global", "classifyTestFileForUnity", "else if (hasTopLevelGlobal) UfeHasTopLevelGlobal", "else if (false) UfeHasTopLevelGlobal"),
+            ("batch_allow_1", "decideTestUnityBatch", "= if (!unityDisabled && eligibleCount >= 2) UbdUseUnity else UbdSingleFileMode", "= if (!unityDisabled && eligibleCount >= 1) UbdUseUnity else UbdSingleFileMode"),
+            ("batch_ignore_disabled", "decideTestUnityBatch", "= if (!unityDisabled && eligibleCount >= 2) UbdUseUnity else UbdSingleFileMode", "= if (eligibleCount >= 2) UbdUseUnity else UbdSingleFileMode"),
+            ("fallback_invert", "decideUnityCompileFallback", "= if (unityCompileOk) UcfAcceptUnity else UcfFallbackPerFile", "= if (!unityCompileOk) UcfAcceptUnity else UcfFallbackPerFile"),
+            ("binding_global_le", "isValidUnityDispatchBinding", "= totalCases > 0\n    && unitFnCount > 0\n    && globalIdx >= 0 && globalIdx < totalCases", "= totalCases > 0\n    && unitFnCount > 0\n    && globalIdx >= 0 && globalIdx <= totalCases"),
+            ("binding_drop_local_ge0", "isValidUnityDispatchBinding", "= totalCases > 0\n    && unitFnCount > 0\n    && globalIdx >= 0 && globalIdx < totalCases\n    && localIdx >= 0 && localIdx < unitFnCount", "= totalCases > 0\n    && unitFnCount > 0\n    && globalIdx >= 0 && globalIdx < totalCases\n    && localIdx < unitFnCount"),
+        ]),
+        ("compiletest_kernel", ck_slice, [
+            ("flag_drop_o2", "classifyUnityRunFlag", 'else if (rawTok == "-O2") UrfOpt2', 'else if (rawTok == "-O2") UrfUnsupported'),
+            ("flag_drop_contracts_check", "classifyUnityRunFlag", '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=check"\n      || rawTok == "--contracts=keep"\n  ) UrfContracts', '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=keep"\n  ) UrfContracts'),
+            ("run_allow_export", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasTopLevelGlobal"),
+            ("run_allow_global", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && hasValidZeroArgMain"),
+            ("run_ignore_main", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal"),
+            ("outcome_ignore_pass", "decideUnityRunCaseOutcome", "= if (batchCompiledOk && casePassedInUnity) UroAcceptPass else UroRetryStandalone", "= if (batchCompiledOk) UroAcceptPass else UroRetryStandalone"),
+            ("env_allow_zero_jobs", "isSupportedInProcEnvVar", '= envKey == "SIDRA_JOBS" && parsedJobs >= 1', '= envKey == "SIDRA_JOBS" && parsedJobs >= 0'),
+            ("env_allow_any_key", "isSupportedInProcEnvVar", '= envKey == "SIDRA_JOBS" && parsedJobs >= 1', "= parsedJobs >= 1"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_w4_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave 4 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave 4 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave 4 mutant {jid} did not refute ensures on {fn_name}: {dm}"
+
+        # E2E cross-overlay incremental verify isolation check:
+        # Clean base -> mutated leaf -> mutated leaf #2 -> clean again in ONE `verify --batch` process.
+        proj = tmp / "ov_proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "sidra.toml").write_text('name = "ov_proj"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj / "src" / "helper.sdr").write_text(
+            "pub def addOne(x: Int): Int = x + 1\n", encoding="utf-8"
+        )
+        main_p = proj / "src" / "main.sdr"
+        main_base = (
+            "use helper.addOne\n"
+            "pub verified def incOk(x: Int): Int\n"
+            "    requires x >= 0 && x < 1000\n"
+            "    ensures r -> r == x + 1\n"
+            "= addOne(x)\n"
+            "def main(): Void = ()\n"
+        )
+        main_p.write_text(main_base, encoding="utf-8")
+        ov_jobs = [
+            {"id": "clean_1", "file": str(main_p), "no_cache": True, "fn": ["incOk"]},
+            {
+                "id": "mut_bad",
+                "file": str(main_p),
+                "no_cache": True,
+                "fn": ["incOk"],
+                "replacements": [{"path": str(main_p), "old": "= addOne(x)", "new": "= addOne(x) + 1"}],
+            },
+            {
+                "id": "mut_good",
+                "file": str(main_p),
+                "no_cache": True,
+                "fn": ["incOk"],
+                "replacements": [{"path": str(main_p), "old": "x < 1000", "new": "x < 500"}],
+            },
+            {"id": "clean_2", "file": str(main_p), "no_cache": True, "fn": ["incOk"]},
+        ]
+        ov_res = _run_verify_batch(sidra, z3_bin, ov_jobs, cwd=proj)
+        assert ov_res["clean_1"][0] == 0 and ov_res["clean_1"][1]["ok"] is True, ov_res["clean_1"]
+        assert ov_res["mut_bad"][0] != 0 and ov_res["mut_bad"][1]["ok"] is False, ov_res["mut_bad"]
+        assert ov_res["mut_good"][0] == 0 and ov_res["mut_good"][1]["ok"] is True, ov_res["mut_good"]
+        assert ov_res["clean_2"][0] == 0 and ov_res["clean_2"][1]["ok"] is True, ov_res["clean_2"]
+
+        # E2E Unity `sidra test` compilation + per-file compile-error fallback test
+        u_dir = tmp / "unity_tests"
+        u_dir.mkdir()
+        t_a = u_dir / "t_a.sdr"
+        t_b = u_dir / "t_b.sdr"
+        t_bad = u_dir / "t_bad.sdr"
+        t_a.write_text('def helper(): Int = 1\ndef test_a(): Void = assert(helper() == 1)\n', encoding="utf-8")
+        t_b.write_text('def helper(): Int = 2\ndef test_b(): Void = assert(helper() == 2)\n', encoding="utf-8")
+        t_bad.write_text('def test_bad(): Void = { let x: Int = "oops"; () }\n', encoding="utf-8")
+        r_ok = run([sidra, "test", "--no-cache", "--runtime", runtime, str(t_a), str(t_b)], cwd=u_dir)
+        assert r_ok.returncode == 0 and "All 2 test target(s) passed." in r_ok.stdout, (r_ok.returncode, r_ok.stdout, r_ok.stderr)
+        r_fb = run([sidra, "test", "--no-cache", "--runtime", runtime, str(t_a), str(t_bad)], cwd=u_dir)
+        assert r_fb.returncode != 0 and "t_bad.sdr" in (r_fb.stdout + r_fb.stderr), (r_fb.returncode, r_fb.stdout, r_fb.stderr)
+
+    print(f"PASS [verify_wave4_cold_perf_kernels]: 10 kernels + {len(expected_muts)} cold Z3 mutants + overlay/unity E2E verified")
 
 
 if __name__ == "__main__":

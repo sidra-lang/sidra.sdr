@@ -11,6 +11,7 @@ use std.hash.hash
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
 use std.conc.{MVar, mvarNew, mvarRead, mvarTake, mvarPut}
+use sys.rc.markImmortal
 use ast.{
     Span,
     Type, TyVoid, TyVar, TyFresh, TyCon, TyArr, TyTuple, TyComp, tyEffEmpty, mkEffCons, isEffEmptyType,
@@ -7275,22 +7276,58 @@ def registerPreludeAutoConcepts(ctx: InferCtx): Void = {
     registerPreludeAutoInst(ctx, "Send", false, ["n", "e"], Nil, TyComp(TyComp(TyCon("Simd"), tvN), tvE))
 }
 
-def registerBuiltinAdt(ctx: InferCtx, adtName: String, typeParams: List String, variants: List VariantInfo): Void = {
-    mapInsert(ctx.mutAdtReg, adtName, AdtInfo {
-        adtName: adtName,
-        typeParams: typeParams,
-        variants: variants,
-        isCStruct: false,
-        isOpaque: false,
-    });
-    vecPush(ctx.mutAdtNames, adtName);
-    forEach(variants, (vi: VariantInfo) -> mapInsert(ctx.mutCtorToAdt, vi.vname, adtName))
+data PreludeConceptTemplate {
+    pctName: String,
+    pctTypeParams: List String,
+    pctParamKinds: List Kind,
+    pctSupers: List ConstraintSpec,
+    pctFundeps: List FunDep,
+    pctMethods: List (String, Scheme),
+    pctIsAuto: Bool,
+    pctIsBuiltinAuto: Bool,
 }
 
-pub def initInferCtxFor(freestanding: Bool): InferCtx = {
+data PreludeInstTemplate {
+    pitConceptName: String,
+    pitTypeParams: List String,
+    pitConstraints: List ConstraintSpec,
+    pitTargetTypes: List Type,
+    pitIsNegative: Bool,
+}
+
+data PreludeCtxSnap {
+    pcsTyConKinds: ImmArray (String, Kind),
+    pcsConceptMethods: ImmArray (String, (String, Int)),
+    pcsConcepts: ImmArray PreludeConceptTemplate,
+    pcsInstances: ImmArray PreludeInstTemplate,
+    pcsListAdt: AdtInfo,
+    pcsListParamVar: ImmArray Int,
+}
+
+data PreludeSchemesSnap {
+    pssPrelude: ImmArray (String, Scheme),
+    pssRuntime: ImmArray (String, Scheme),
+}
+
+def gPreludeCtxSnapNormal: MVar (Option PreludeCtxSnap) = mvarNew(None)
+def gPreludeCtxSnapFreestanding: MVar (Option PreludeCtxSnap) = mvarNew(None)
+def gPreludeSchemesSnap: MVar (Option PreludeSchemesSnap) = mvarNew(None)
+
+def freezeListToImmArray(xs: List a, fallback: a): ImmArray a = {
+    let n = len(xs);
+    let arr = arrayNew(n, fallback);
+    let i = cell 0;
+    forEach(xs, x -> {
+        arraySet(arr, @i, x);
+        i <- @i + 1
+    });
+    arrayFreeze(arr)
+}
+
+def buildPreludeCtxSnap(freestanding: Bool): PreludeCtxSnap = {
     let ctx = mkInferCtx(
         emptyInferProgEnv(true, freestanding),
-        DefScratchpad { ..defaultDefScratchpad(), dsSubst: tySubstWithCap(256) }
+        DefScratchpad { ..defaultDefScratchpad(), dsSubst: tySubstWithCap(32) }
     );
     let kStarNames = ["Int", "Int32", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Never", "Ptr", "ForeignPtr", "AtomicInt", "CancelHandle"];
     forEach(kStarNames, n -> mapInsert(ctx.mutTyConKinds, n, KStar));
@@ -7301,8 +7338,6 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
     mapInsert(ctx.mutTyConKinds, "$Mode", KArr(KMode, KArr(KStar, KStar)));
     mapInsert(ctx.mutTyConKinds, "$EffEmpty", KEff);
     mapInsert(ctx.mutTyConKinds, "$EffCons", KArr(KEff, KArr(KEff, KEff)));
-    // `Int64` is a built-in transparent alias of 64-bit `Int` (expanded directly in
-    // `expandTypeWithMode` so a user-defined `type Int = ...` in another module cannot capture it).
     let kUnaryNames = ["List", "Cell", "MutArray", "ImmArray", "MVar", "Chan", "Task", "Actor", "GCHandle", "CFnPtr"];
     forEach(kUnaryNames, n -> mapInsert(ctx.mutTyConKinds, n, KArr(KStar, KStar)));
     mapInsert(ctx.mutTyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
@@ -7340,16 +7375,150 @@ pub def initInferCtxFor(freestanding: Bool): InferCtx = {
     registerInternalConstraint(ctx, "$builtin.KnownLabel", ["l"], [KStar]);
     registerInternalConstraint(ctx, "$builtin.TryFrom", ["a", "b"], [KStar, KStar]);
 
-    // Default `List a { Nil, Cons(a, List a) }`
     let listTy = TyComp(TyCon("List"), tvA);
     let nilScm = ScmPoly(["a"], listTy);
     let consScm = ScmPoly([".$m_cons", "a"], TyArr(TyVar(".$m_cons"), tyEffEmpty(), [tvA, listTy], listTy));
-    registerBuiltinAdt(ctx, "List", ["a"], [
-        VariantInfo { vname: "Nil", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: nilScm },
-        VariantInfo { vname: "Cons", tag: 1, fieldNames: None, fieldTypes: [tvA, listTy], ctorScm: consScm },
-    ]);
-    mapInsert(ctx.mutAdtParamVar, "List", arrayFreeze(arrayNew(1, 1)));
-    mapInsert(ctx.mutAdtParamEffVar, "List", arrayFreeze(arrayNew(1, 1)));
+    let listAdt = AdtInfo {
+        adtName: "List",
+        typeParams: ["a"],
+        variants: [
+            VariantInfo { vname: "Nil", tag: 0, fieldNames: None, fieldTypes: Nil, ctorScm: nilScm },
+            VariantInfo { vname: "Cons", tag: 1, fieldNames: None, fieldTypes: [tvA, listTy], ctorScm: consScm },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    };
+
+    let kindsListRev: Cell (List (String, Kind)) = cell Nil;
+    forEach(mapEntries(ctx.mutTyConKinds), e -> kindsListRev <- Cons(e, @kindsListRev));
+    let methodsListRev: Cell (List (String, (String, Int))) = cell Nil;
+    forEach(mapEntries(ctx.mutConceptMethods), e -> methodsListRev <- Cons(e, @methodsListRev));
+    let conceptsListRev: Cell (List PreludeConceptTemplate) = cell Nil;
+    forEach(mapEntries(ctx.mutConceptReg), entry -> {
+        let (_, ci) = entry;
+        conceptsListRev <- Cons(PreludeConceptTemplate {
+            pctName: ci.conceptName,
+            pctTypeParams: ci.typeParams,
+            pctParamKinds: ci.paramKinds,
+            pctSupers: ci.superclasses,
+            pctFundeps: ci.fundeps,
+            pctMethods: ci.methods,
+            pctIsAuto: ci.isAuto,
+            pctIsBuiltinAuto: ci.isBuiltinAuto,
+        }, @conceptsListRev)
+    });
+    let instsList = map(listRev(@ctx.instanceReg), (ii: InstanceInfo) -> PreludeInstTemplate {
+        pitConceptName: ii.conceptName,
+        pitTypeParams: ii.typeParams,
+        pitConstraints: ii.constraints,
+        pitTargetTypes: ii.targetTypes,
+        pitIsNegative: ii.isNegative,
+    });
+    let snap = PreludeCtxSnap {
+        pcsTyConKinds: freezeListToImmArray(listRev(@kindsListRev), ("", KStar)),
+        pcsConceptMethods: freezeListToImmArray(listRev(@methodsListRev), ("", ("", 0))),
+        pcsConcepts: freezeListToImmArray(listRev(@conceptsListRev), PreludeConceptTemplate {
+            pctName: "", pctTypeParams: Nil, pctParamKinds: Nil, pctSupers: Nil,
+            pctFundeps: Nil, pctMethods: Nil, pctIsAuto: false, pctIsBuiltinAuto: false,
+        }),
+        pcsInstances: freezeListToImmArray(instsList, PreludeInstTemplate {
+            pitConceptName: "", pitTypeParams: Nil, pitConstraints: Nil, pitTargetTypes: Nil, pitIsNegative: false,
+        }),
+        pcsListAdt: listAdt,
+        pcsListParamVar: arrayFreeze(arrayNew(1, 1)),
+    };
+    markImmortal(snap);
+    snap
+}
+
+def getPreludeCtxSnap(freestanding: Bool): PreludeCtxSnap = {
+    let slot = if (freestanding) gPreludeCtxSnapFreestanding else gPreludeCtxSnapNormal;
+    match mvarRead(slot) {
+        Some(snap) -> snap,
+        None -> {
+            let cur = mvarTake(slot);
+            match cur {
+                Some(existing) -> {
+                    mvarPut(slot, cur);
+                    existing
+                },
+                None -> {
+                    let built = buildPreludeCtxSnap(freestanding);
+                    mvarPut(slot, Some(built));
+                    built
+                },
+            }
+        },
+    }
+}
+
+pub def initInferCtxFor(freestanding: Bool): InferCtx = {
+    let snap = getPreludeCtxSnap(freestanding);
+    let ctx = mkInferCtx(
+        emptyInferProgEnv(true, freestanding),
+        DefScratchpad { ..defaultDefScratchpad(), dsSubst: tySubstWithCap(256) }
+    );
+    // Per-ctx read-only empty maps (zero cross-thread Map sharing, zero per-concept/per-instance allocs).
+    let emptyDefaultImpls: Map String Form = mapNew();
+    let emptyMethodImpls: Map String String = mapNew();
+    let nKinds = immArrayLen(snap.pcsTyConKinds);
+    for (i = 0) {
+        if (i < nKinds) {
+            let (k, v) = immArrayGet(snap.pcsTyConKinds, i);
+            mapInsert(ctx.mutTyConKinds, k, v);
+            continue(i + 1)
+        }
+    };
+    let nMethods = immArrayLen(snap.pcsConceptMethods);
+    for (i = 0) {
+        if (i < nMethods) {
+            let (m, info) = immArrayGet(snap.pcsConceptMethods, i);
+            mapInsert(ctx.mutConceptMethods, m, info);
+            continue(i + 1)
+        }
+    };
+    let nConcepts = immArrayLen(snap.pcsConcepts);
+    for (i = 0) {
+        if (i < nConcepts) {
+            let ct = immArrayGet(snap.pcsConcepts, i);
+            mapInsert(ctx.mutConceptReg, ct.pctName, ConceptInfo {
+                conceptName: ct.pctName,
+                typeParams: ct.pctTypeParams,
+                paramKinds: ct.pctParamKinds,
+                superclasses: ct.pctSupers,
+                fundeps: ct.pctFundeps,
+                methods: ct.pctMethods,
+                defaultImpls: emptyDefaultImpls,
+                isAuto: ct.pctIsAuto,
+                isBuiltinAuto: ct.pctIsBuiltinAuto,
+            });
+            continue(i + 1)
+        }
+    };
+    let nInsts = immArrayLen(snap.pcsInstances);
+    for (i = 0) {
+        if (i < nInsts) {
+            let it = immArrayGet(snap.pcsInstances, i);
+            registerInstanceAppend(ctx, InstanceInfo {
+                conceptName: it.pitConceptName,
+                typeParams: it.pitTypeParams,
+                constraints: it.pitConstraints,
+                targetTypes: it.pitTargetTypes,
+                methodImpls: emptyMethodImpls,
+                isNegative: it.pitIsNegative,
+                instGlobalDeps: Nil,
+                instExtraGlobalCaps: Nil,
+                instHasLocalImpl: false,
+            });
+            continue(i + 1)
+        }
+    };
+    mapInsert(ctx.mutAdtReg, "List", snap.pcsListAdt);
+    vecPush(ctx.mutAdtNames, "List");
+    mapInsert(ctx.mutCtorToAdt, "Nil", "List");
+    mapInsert(ctx.mutCtorToAdt, "Cons", "List");
+    mapInsert(ctx.mutAdtParamVar, "List", snap.pcsListParamVar);
+    mapInsert(ctx.mutAdtParamEffVar, "List", snap.pcsListParamVar);
     ctx
 }
 
@@ -7464,17 +7633,66 @@ def finalizePreludeScheme(nm: String, rawScm: Scheme): Scheme = {
     quantifyModeVarsInScheme(updated)
 }
 
+def buildPreludeSchemesSnap(): PreludeSchemesSnap = {
+    let preList = map(preludePrimSpecs(), ((nm, sig)) -> (nm, finalizePreludeScheme(nm, parseTypeSchemeFromStr(sig))));
+    let rtList = map(runtimePrimSpecs(), ((nm, sig)) -> (nm, finalizePreludeScheme(nm, parseTypeSchemeFromStr(sig))));
+    let snap = PreludeSchemesSnap {
+        pssPrelude: freezeListToImmArray(preList, ("", ScmSlot)),
+        pssRuntime: freezeListToImmArray(rtList, ("", ScmSlot)),
+    };
+    markImmortal(snap);
+    snap
+}
+
+def getPreludeSchemesSnap(): PreludeSchemesSnap =
+    match mvarRead(gPreludeSchemesSnap) {
+        Some(snap) -> snap,
+        None -> {
+            let cur = mvarTake(gPreludeSchemesSnap);
+            match cur {
+                Some(existing) -> {
+                    mvarPut(gPreludeSchemesSnap, cur);
+                    existing
+                },
+                None -> {
+                    let built = buildPreludeSchemesSnap();
+                    mvarPut(gPreludeSchemesSnap, Some(built));
+                    built
+                },
+            }
+        },
+    }
+
+/// Pre-warm and immortalize the immutable Prelude context and scheme snapshots while the
+/// runtime is strictly quiescent (before spawning concurrent worker threads), so concurrent
+/// readers perform zero atomic RC traffic on shared Prelude strings/types/schemes.
+pub def warmPreludeInferSnapshots(): Void = {
+    let _ = getPreludeCtxSnap(false);
+    let _ = getPreludeCtxSnap(true);
+    let _ = getPreludeSchemesSnap();
+    ()
+}
+
 pub def buildPreludeBaseMapFor(includeRuntime: Bool): Map String Scheme = {
-    let m: Map String Scheme = mapNew();
-    forEach(preludePrimSpecs(), entry -> {
-        let (nm, sig) = entry;
-        mapInsert(m, nm, finalizePreludeScheme(nm, parseTypeSchemeFromStr(sig)))
-    });
+    let snap = getPreludeSchemesSnap();
+    let nPre = immArrayLen(snap.pssPrelude);
+    let nRt = if (includeRuntime) immArrayLen(snap.pssRuntime) else 0;
+    let m: Map String Scheme = mapWithCapacity(nPre + nRt + 32);
+    for (i = 0) {
+        if (i < nPre) {
+            let (nm, scm) = immArrayGet(snap.pssPrelude, i);
+            mapInsert(m, nm, scm);
+            continue(i + 1)
+        }
+    };
     if (includeRuntime) {
-        forEach(runtimePrimSpecs(), entry -> {
-            let (nm, sig) = entry;
-            mapInsert(m, nm, finalizePreludeScheme(nm, parseTypeSchemeFromStr(sig)))
-        })
+        for (j = 0) {
+            if (j < nRt) {
+                let (nm, scm) = immArrayGet(snap.pssRuntime, j);
+                mapInsert(m, nm, scm);
+                continue(j + 1)
+            }
+        }
     };
     m
 }

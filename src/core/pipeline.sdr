@@ -3,7 +3,7 @@
 use std.control.{Foldable, forEach, any, map, filter, len}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend}
-use std.vec.{Vec, vecNew, vecPush, vecToList}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet, mapInsert, mapContains, mapRemove, mapKeys, mapLen, mapEntries}
 use std.str.{strContains, strStartsWith, strEndsWith}
 use par_pool.{computeChunkLayout, parMapChunksWithInit}
@@ -16,10 +16,13 @@ use ast.{
   schemeBody, schemeTypeParams, sortUniqueStrings, listContainsStr, patBoundNames,
   LitStr, LitUnit,
   ItForm, ItExtern, ItAlias, ItEffect, Def, Form, MatchArm, ExAbs, ExVar, ExApply, ExLet, ExMatch, ExHandle, ExContract, EnsuresClause,
+  ExBin, ExUn, ExFor, ExTry, ExInterpStr,
   AttrExport, AttrCtor, AttrVerified,
   VarDecl,
   Plate, eachChild, anyChild, anyNode, mapChildren
 }
+use stdlib_sdri.types.{binOpConceptNameOpt, unOpConceptNameOpt}
+use infer.unify.isTypeInvFnName
 use diag.{diagGetFile, diagTakeDeniedErrors, diagSetErrors, diagFormatErrorList}
 use sym.{SymTable, SymId, symTableNew, symIntern}
 use infer.{InferOutput, AdtInfo, TypeInvMeta, VariantInfo, ConceptInfo, InstanceInfo, EffectInfo}
@@ -807,7 +810,7 @@ pub def lowerToNativeCorePrunedWithPcoEx(
   earlyPruneRoots: Option (List String),
   forceAllSelfTailRec: Bool
 ): Result (CoreProgram, Option ParamEscapeSeed, Map String VerifiedRetSummary) String =
-  lowerToCoreInternalEx(inf, EscFull, true, false, parseContractMode(contractMode), false, None, earlyPruneRoots, forceAllSelfTailRec)
+  lowerToCoreInternalEx(inf, EscFull, true, false, parseContractMode(contractMode), false, None, earlyPruneRoots, forceAllSelfTailRec, None)
 
 pub def lowerToNativeCorePrunedWithPco(inf: InferOutput, contractMode: String, earlyPruneRoots: Option (List String)): Result (CoreProgram, Option ParamEscapeSeed, Map String VerifiedRetSummary) String =
   lowerToNativeCorePrunedWithPcoEx(inf, contractMode, earlyPruneRoots, false)
@@ -855,7 +858,107 @@ def checkDeniedLintsRes(): Result Void String =
     },
   }
 
-def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCtxOpt: Option MonoReplCtx, useCpsForL3: Bool): Result LowerPreOptOut String = {
+def computeVerifyKeepSet(inf: InferOutput, rootIdents: List String): Map String Bool = {
+  let nDefs = len(inf.defs);
+  let defByIdent: Map String Form = mapWithCapacity(nDefs + 16);
+  let keepSet: Map String Bool = mapWithCapacity(128);
+  let queue: Vec String = vecNew();
+  let enqueue = (nm: String) ->
+    if (!mapContains(keepSet, nm) && mapContains(defByIdent, nm)) {
+      mapInsert(keepSet, nm, true);
+      vecPush(queue, nm)
+    };
+  forEach(inf.defs, (d: Def) -> match d.item {
+    ItForm(f) -> mapInsert(defByIdent, d.ident, f),
+    _ -> (),
+  });
+  let instsByConcept: Map String (Cell (List String)) = mapNew();
+  forEach(inf.instanceReg, (inst: InstanceInfo) -> {
+    let cellOpt = mapGet(instsByConcept, inst.conceptName);
+    let c = match cellOpt {
+      Some(x) -> x,
+      None -> { let x = cell Nil; mapInsert(instsByConcept, inst.conceptName, x); x },
+    };
+    forEach(vecToList(mapKeys(inst.methodImpls)), mn ->
+      forEach(mapGet(inst.methodImpls, mn), implNm -> c <- Cons(implNm, @c))
+    )
+  });
+  let seenConcepts: Map String Bool = mapNew();
+  let enqueueConcept = (cn0: String) -> {
+    let cQueue: Vec String = vecNew();
+    if (!mapContains(seenConcepts, cn0)) {
+      mapInsert(seenConcepts, cn0, true);
+      vecPush(cQueue, cn0)
+    };
+    for (ci = 0) {
+      if (ci < vecLen(cQueue)) {
+        let cn = vecGetOr(cQueue, ci, "");
+        forEach(mapGet(instsByConcept, cn), implsCell ->
+          forEach(@implsCell, implNm -> enqueue(implNm))
+        );
+        forEach(mapGet(inf.conceptReg, cn), (cinfo: ConceptInfo) ->
+          forEach(cinfo.superclasses, sc ->
+            if (!mapContains(seenConcepts, sc.conceptName)) {
+              mapInsert(seenConcepts, sc.conceptName, true);
+              vecPush(cQueue, sc.conceptName)
+            }
+          )
+        );
+        continue(ci + 1)
+      }
+    }
+  };
+  forEach(rootIdents, nm -> enqueue(nm));
+  forEach(inf.defs, (d: Def) -> match d.item {
+    ItForm(_) if (isTypeInvFnName(d.ident)) -> enqueue(d.ident),
+    _ -> (),
+  });
+  for (qi = 0) {
+    if (qi < vecLen(queue)) {
+      let curNm = vecGetOr(queue, qi, "");
+      forEach(mapGet(defByIdent, curNm), (f: Form) -> {
+        let _ = anyNode(f, (node: Form) -> {
+          match node.node {
+            ExVar(v) -> {
+              enqueue(v);
+              forEach(mapGet(inf.conceptMethods, v), ((cn, _)) -> enqueueConcept(cn))
+            },
+            ExBin(op, _, _) -> forEach(binOpConceptNameOpt(op), enqueueConcept),
+            ExUn(op, _) -> forEach(unOpConceptNameOpt(op), enqueueConcept),
+            ExFor(_, _, _, _) -> {
+              enqueueConcept("std.iter.Iterable");
+              enqueueConcept("std.iter.Cursor")
+            },
+            ExTry(_) -> enqueueConcept("std.convert.From"),
+            ExInterpStr(_) -> {
+              enqueueConcept("std.fmt.Display");
+              enqueueConcept("std.show.Show");
+              enqueueConcept("std.fmt.FmtInt");
+              enqueueConcept("std.fmt.FmtFloat");
+              enqueueConcept("std.fmt.FmtZeroPad");
+              enqueue("std.bytes.bytesWithCap");
+              enqueue("std.bytes.bytesToString");
+              enqueue("std.bytes.bytesReserve");
+              enqueue("std.bytes.bytesCheckedAddLen");
+              enqueue("std.bytes.bytesIntDecimalLen");
+              enqueue("std.bytes.bytesIntRadixLen");
+              enqueue("std.bytes.bytesPushStr");
+              enqueue("std.bytes.bytesLen");
+              enqueue("std.fmt.fmtApplyAlign")
+            },
+            _ -> (),
+          };
+          false
+        });
+        ()
+      });
+      continue(qi + 1)
+    }
+  };
+  keepSet
+}
+
+def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCtxOpt: Option MonoReplCtx, useCpsForL3: Bool, verifyKeepSetOpt: Option (Map String Bool)): Result LowerPreOptOut String = {
   checkEffectTierLints(inf);
   checkDeniedLintsRes()?;
   let nDefs = len(inf.defs);
@@ -937,6 +1040,9 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
   });
 
   let skipDeadHandleForms = mapLen(inf.effectReg) == 0;
+  let keepFormDef = (d: Def, f: Form) ->
+    (!skipDeadHandleForms || !coreFormHasHandle(f))
+    && (match verifyKeepSetOpt { Some(ks) -> mapContains(ks, d.ident), None -> true });
   let maxLowerJobs = resolveWorkerMaxJobs();
   let canParLower = cell (maxLowerJobs > 1);
   let parLowerTasksRev: Cell (List ParLowerTask) = cell Nil;
@@ -944,7 +1050,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
   if (@canParLower) {
     let seenIdent: Map String Bool = mapWithCapacity(nDefs + 16);
     forEach(inf.defs, (d: Def) -> if (@canParLower) match d.item {
-      ItForm(f) if (!skipDeadHandleForms || !coreFormHasHandle(f)) ->
+      ItForm(f) if (keepFormDef(d, f)) ->
         if (mapContains(seenIdent, d.ident) || strContains(d.ident, ".inner.closure.")) {
           canParLower <- false
         } else {
@@ -960,7 +1066,7 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
     parLowerTopForms(ctx, listRev(@parLowerTasksRev), maxLowerJobs)
   } else {
     forEach(inf.defs, (d: Def) -> match d.item {
-      ItForm(f0) if (!skipDeadHandleForms || !coreFormHasHandle(f0)) -> {
+      ItForm(f0) if (keepFormDef(d, f0)) -> {
         let _ = lowerSingleTopDef(ctx, d, f0, true);
         ()
       },
@@ -1009,11 +1115,11 @@ def lowerToCorePreOpt(inf: InferOutput, parsedContractMode: ContractMode, replCt
 }
 
 def lowerToCoreInternal(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, replCtxOpt: Option MonoReplCtx, earlyPruneRootsOpt: Option (List String)): Result (CoreProgram, Option ParamEscapeSeed, Map String VerifiedRetSummary) String =
-  lowerToCoreInternalEx(inf, escapeMode, runInline, compactOpt, parsedContractMode, checkConcOnly, replCtxOpt, earlyPruneRootsOpt, false)
+  lowerToCoreInternalEx(inf, escapeMode, runInline, compactOpt, parsedContractMode, checkConcOnly, replCtxOpt, earlyPruneRootsOpt, false, None)
 
-def lowerToCoreInternalEx(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, replCtxOpt: Option MonoReplCtx, earlyPruneRootsOpt: Option (List String), forceAllSelfTailRec: Bool): Result (CoreProgram, Option ParamEscapeSeed, Map String VerifiedRetSummary) String = {
+def lowerToCoreInternalEx(inf: InferOutput, escapeMode: EscapeAnalysisMode, runInline: Bool, compactOpt: Bool, parsedContractMode: ContractMode, checkConcOnly: Bool, replCtxOpt: Option MonoReplCtx, earlyPruneRootsOpt: Option (List String), forceAllSelfTailRec: Bool, verifyKeepSetOpt: Option (Map String Bool)): Result (CoreProgram, Option ParamEscapeSeed, Map String VerifiedRetSummary) String = {
   let useCpsForL3 = match escapeMode { EscDisabled -> true, _ -> false };
-  let pre = lowerToCorePreOpt(inf, parsedContractMode, replCtxOpt, useCpsForL3)?;
+  let pre = lowerToCorePreOpt(inf, parsedContractMode, replCtxOpt, useCpsForL3, verifyKeepSetOpt)?;
   let ctx = pre.lpoCtx;
   let concreteFns = pre.lpoFns;
   let ctorMap = pre.lpoCtorMap;
@@ -1245,6 +1351,19 @@ pub def lowerToCoreMode(inf: InferOutput, contractMode: String): Result CoreProg
   lowerToCoreOptMode(inf, true, runInline, contractMode)
 }
 
+/// Fast Core lowering for `sidra verify`: uses `EscLayoutOnly` (computing `escRecAdts` /
+/// `escInlineCycleAdts` for freestanding layout validation while keeping `useCpsForL3 = false`
+/// and skipping full interprocedural escape analysis), and optionally prunes lowering to the
+/// transitive AST closure of `keepRootsOpt` when `len(inf.defs) >= 256`.
+pub def lowerToCoreForVerify(inf: InferOutput, keepRootsOpt: Option (List String)): Result CoreProgram String = {
+  let keepSetOpt = match keepRootsOpt {
+    Some(roots) if (len(inf.defs) >= 256) -> Some(computeVerifyKeepSet(inf, roots)),
+    _ -> None,
+  };
+  let (prog, _, _) = lowerToCoreInternalEx(inf, EscLayoutOnly, false, false, ContractKeep, false, None, None, false, keepSetOpt)?;
+  Ok(prog)
+}
+
 def checkFormFastScan(
   form: Form,
   locals: List String,
@@ -1360,7 +1479,7 @@ pub def lowerToCoreForCheckWithLinted(inf: InferOutput): Result (Map String Bool
     Some(emsg) -> Err(emsg),
     None -> {
       if (mapLen(inf.effectReg) > 0 && @hasLocalStack) {
-        let _ = lowerToCorePreOpt(inf, ContractErase, None, false)?;
+        let _ = lowerToCorePreOpt(inf, ContractErase, None, false, None)?;
         ()
       };
       checkDeniedLintsRes()?;

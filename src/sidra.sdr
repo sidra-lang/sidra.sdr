@@ -53,15 +53,17 @@ use sys.proc.{
 use ast.{addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp, ModDef, ItForm}
 use loader.{
   PkgSpec, isIgnoredWorkspaceDir, loaderHasOverlays, overlayReadFile, buildCanonSrcRootSet,
+  loaderLastSnapMeta, loaderNegativeProbes,
   loadSingleSourceProgramWithPkgsNamed, loadBuiltinStdlibProgram, loadProjectProgramWithPkgs,
-  loadProjectProgramWithPkgsAndExtraMods, loadSingleFileTestDispatchProgramWithPkgs
+  loadProjectProgramWithPkgsAndExtraMods, loadSingleFileTestDispatchProgramWithPkgs,
+  loadUnityDispatchProgramWithPkgs
 }
 use stdlib_bundle.builtinModuleSource
 use stdlib_sdri.installPrebakedStdlibLoader
 use stdlib_sdri_bake.emitBuiltinStdlibSdriBundle
-use infer.{inferProgram, InferOutput}
+use infer.{inferProgram, inferProgramWithCheckCache, InferOutput, CheckCacheCtx}
 use build_cache.{tryReadCguRef, writeCguRef}
-use sdri_cache.SdriSnapshot
+use sdri_cache.{SdriSnapshot, mkBaseCheckCacheCtx, buildSdriSnapshotFromRun}
 use dev_cgu_cache.{DevCguBucketEntry, DevBucketCoreFn, DevCoreFnSig, DevCguSnapshot, DevFastZeroEdit, DevFastDirtyBucket}
 use query_cache.{
   QueryArtifactStore, LastSnapCache, QimBuildTyped,
@@ -82,7 +84,7 @@ use unique_container.optimizeUniqueContainers
 use core.CoreProgram
 use core.ir.EscapeInfo
 use core.escape.{ParamEscapeSeed, InlineCellPlan}
-use core.pipeline.{lowerToNativeCorePrunedWithPco, lowerToNativeCorePrunedWithPcoEx, lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck}
+use core.pipeline.{lowerToNativeCorePrunedWithPco, lowerToNativeCorePrunedWithPcoEx, lowerToNativeCorePruned, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreOptModeCompact, lowerToCoreOptModePruned, lowerToCoreNativeDevModePruned, pruneNativeExecutable, lowerToCoreForCheck, lowerToCoreForVerify}
 use core.effects.plan.{EffPlanReport, EffInstanceReport, EffPromotedHandlerReport, effReportSetEnabled, effReportReset, effReportTake}
 use core.dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use core.join_lint.lintJoinProgram
@@ -115,10 +117,12 @@ use repl.runRepl
 use parser.parseFileModule
 use verify.solver.session.solverSession
 use verify.{verifyCoreProgramWithOptions, verifyCoreProgramWithOptionsJsonSink, collectUserVerifyFnNamesWithScopes}
+use verify.analysis.collectVerifyKeepRootsFromInfer
+use verify.batch_kernel.canDemandLowerVerifyCore
 use verify.solver.{FmIeee, FmReal, isValidBoundAdtDepth}
 use verify.wiring.{VerifyWiringOpts, checkWiredConflictError}
 use verify.wiring.kernels.{verifyShouldSkipDiscoveryDir}
-use verify.batch.{VerifyBatchDefaults, VerifyBatchJob, PreparedVerifyLoad, runVerifyBatch}
+use verify.batch.{VerifyBatchDefaults, VerifyBatchJob, VerifyOverlayBaseCapture, PreparedVerifyLoad, runVerifyBatch}
 use compiletest.{cmdCompiletest, printCompiletestUsage}
 use taste_lint.{
   Finding, LintSeverity, classifyTasteSeverity, tasteCheckExitCode,
@@ -2293,6 +2297,28 @@ def discoverVerifyModFiles(srcRoots: List String, projDirOpt: Option String): Li
   listRev(@uniqRev)
 }
 
+def lowerVerifyInfWithOptions(
+  inf: InferOutput,
+  targetLabel: String,
+  scopeDirs: List String,
+  fnFilters: List String,
+  verifyAll: Bool,
+  protocolMode: Bool,
+  equivPairs: List (String, String),
+  checkWired: Bool,
+  freestanding: Bool
+): Result CoreProgram String = {
+  let keepRootsOpt =
+    if (canDemandLowerVerifyCore(checkWired, freestanding))
+      collectVerifyKeepRootsFromInfer(inf, targetLabel, scopeDirs, fnFilters, verifyAll, protocolMode, equivPairs)
+    else None;
+  let coreProg = lowerToCoreForVerify(inf, keepRootsOpt)?;
+  if (freestanding) {
+    validateFreestandingCoreLayouts(coreProg, 8)?
+  };
+  Ok(coreProg)
+}
+
 def verifyLoadedDefsWithWiringAndJsonSink(
   rawDefs: List ast.Def,
   targetLabel: String,
@@ -2303,10 +2329,12 @@ def verifyLoadedDefsWithWiringAndJsonSink(
   jsonSink: Option (Cell (List String))
 ): Result Int String = {
   let inf = inferProgram(rawDefs)?;
-  let coreProg = lowerToCoreMode(inf, "keep")?;
-  if (isFreestandingMode()) {
-    validateFreestandingCoreLayouts(coreProg, 8)?
-  };
+  let hasDumpCore = match opts.optDumpCore { Some(_) -> true, None -> false };
+  let coreProg = lowerVerifyInfWithOptions(
+    inf, targetLabel, scopeDirs, opts.optVerifyFns, opts.optVerifyAll,
+    opts.optVerifyProtocol, opts.optVerifyEquivs,
+    opts.optVerifyCheckWired || hasDumpCore, isFreestandingMode()
+  )?;
   match opts.optDumpCore {
     Some(dumpPath) -> {
       let userRoots = collectUserVerifyFnNamesWithScopes(coreProg, targetLabel, scopeDirs, opts.optVerifyFns, opts.optVerifyAll);
@@ -2594,13 +2622,74 @@ def runVerifyTarget(opts: CliOpts, noProjMsg: String): Result Int String = {
   }
 }
 
-def inferAndLowerVerifyCore(rawDefs: List ast.Def): Result CoreProgram String = {
+def inferAndLowerVerifyCoreWithJob(
+  rawDefs: List ast.Def,
+  targetLabel: String,
+  scopeDirs: List String,
+  job: VerifyBatchJob
+): Result CoreProgram String = {
   let inf = inferProgram(rawDefs)?;
-  let coreProg = lowerToCoreMode(inf, "keep")?;
-  if (isFreestandingMode()) {
-    validateFreestandingCoreLayouts(coreProg, 8)?
+  lowerVerifyInfWithOptions(
+    inf, targetLabel, scopeDirs, job.vbjFns, job.vbjAll,
+    job.vbjProtocol, job.vbjEquivs, job.vbjCheckWired, isFreestandingMode()
+  )
+}
+
+def inferAndLowerVerifyCoreCaptureBase(
+  snapKey: String,
+  rawDefs: List ast.Def,
+  targetLabel: String,
+  scopeDirs: List String,
+  job: VerifyBatchJob,
+  rootSpec: PkgSpec,
+  extSpecs: List PkgSpec,
+  useProjLoader: Bool
+): Result (CoreProgram, Option VerifyOverlayBaseCapture) String = {
+  let defCapsCell: Cell (Map String (List (String, ast.Type))) = cell mapNew();
+  let instCapsCell: Cell (Map String (List (String, ast.Type))) = cell mapNew();
+  let impureCell: Cell (Map String Bool) = cell mapNew();
+  let pubSigsCell: Cell (Map Int (List (String, String))) = cell mapNew();
+  let purityCell: Cell (Map String (Bool, List String)) = cell mapNew();
+  let schemesCell: Cell (Map String ast.Scheme) = cell mapNew();
+  let captured = cell false;
+  let baseCc = mkBaseCheckCacheCtx(mapNew(), mapNew(), false);
+  let cc = CheckCacheCtx {
+    ..baseCc,
+    ccOnInferSnapshot: (dc, ic, imp, ps, pur, scms) -> {
+      defCapsCell <- dc;
+      instCapsCell <- ic;
+      impureCell <- imp;
+      pubSigsCell <- ps;
+      purityCell <- pur;
+      schemesCell <- scms;
+      captured <- true
+    },
   };
-  Ok(coreProg)
+  let inf = inferProgramWithCheckCache(rawDefs, Some(cc))?;
+  let capOpt =
+    if (!@captured) None
+    else match loaderLastSnapMeta() {
+      None -> None,
+      Some(meta) ->
+        match buildSdriSnapshotFromRun(
+          snapKey, meta, rawDefs, false, useProjLoader, loaderNegativeProbes(), Nil,
+          @defCapsCell, @instCapsCell, @impureCell, @pubSigsCell, @purityCell, @schemesCell
+        ) {
+          Some(sSnap) -> Some(VerifyOverlayBaseCapture {
+            vobcSdriSnap: sSnap,
+            vobcInf: inf,
+            vobcRootSpec: rootSpec,
+            vobcExtSpecs: extSpecs,
+            vobcUseProjLoader: useProjLoader,
+          }),
+          None -> None,
+        },
+    };
+  let coreProg = lowerVerifyInfWithOptions(
+    inf, targetLabel, scopeDirs, job.vbjFns, job.vbjAll,
+    job.vbjProtocol, job.vbjEquivs, job.vbjCheckWired, isFreestandingMode()
+  )?;
+  Ok((coreProg, capOpt))
 }
 
 def appendPkgSpecSig(b: std.bytes.Bytes, p: PkgSpec): Void = {
@@ -2670,6 +2759,55 @@ def collectManifestPathsForRoots(projDirOpt: Option String, srcRootOpt: Option S
   listRev(@rev)
 }
 
+def computeVerifyPrunedFnsKey(job: VerifyBatchJob): String =
+  if (!canDemandLowerVerifyCore(job.vbjCheckWired, job.vbjFreestanding) || job.vbjProtocol || job.vbjAll) "*"
+  else match (job.vbjEquivs, job.vbjFns) {
+    (Cons(_, _), _) -> "*",
+    (Nil, Nil) -> "*",
+    (Nil, fns) -> "fn:" + strJoin(ast.sortUniqueStrings(fns), ","),
+  }
+
+def mkPreparedVerifyLoadEx(
+  targetLabel: String,
+  scopeDirs: List String,
+  projectRootOpt: Option String,
+  logicalEntry: String,
+  physicalEntry: String,
+  loaderMode: String,
+  rootSpec: PkgSpec,
+  extSpecs: List PkgSpec,
+  libPaths: List String,
+  discoveredMods: List (String, String),
+  manifestPaths: List String,
+  freestanding: Bool,
+  overlaySig: String,
+  prunedFnsKey: String,
+  loadThunk: () -> Result (CoreProgram, List Int, Option VerifyOverlayBaseCapture) String,
+  lowerInfFnOpt: Option (InferOutput -> Result CoreProgram String)
+): PreparedVerifyLoad = {
+  let effGraphSig = buildVerifyEffectiveGraphSig(
+    logicalEntry, physicalEntry, loaderMode,
+    rootSpec, extSpecs, libPaths, discoveredMods, scopeDirs
+  );
+  let lintFp = diagLintFingerprint();
+  let baseKey = effGraphSig + "\nL:" + lintFp + "\nF:" + (if (freestanding) "1" else "0");
+  let fullScopeKey = baseKey + "\nO:" + overlaySig + "\nP:*";
+  let loadKey = baseKey + "\nO:" + overlaySig + "\nP:" + prunedFnsKey;
+  PreparedVerifyLoad {
+    pvlTargetLabel: targetLabel,
+    pvlScopeDirs: scopeDirs,
+    pvlProjectRootOpt: projectRootOpt,
+    pvlBaseKey: baseKey,
+    pvlLoadKey: loadKey,
+    pvlFullScopeLoadKey: fullScopeKey,
+    pvlEffectiveGraphSig: effGraphSig,
+    pvlLintPolicyFp: lintFp,
+    pvlManifestPaths: manifestPaths,
+    pvlLoadThunk: loadThunk,
+    pvlLowerInfFn: lowerInfFnOpt,
+  }
+}
+
 def mkPreparedVerifyLoad(
   targetLabel: String,
   scopeDirs: List String,
@@ -2684,25 +2822,18 @@ def mkPreparedVerifyLoad(
   manifestPaths: List String,
   freestanding: Bool,
   overlaySig: String,
+  prunedFnsKey: String,
   loadThunk: () -> Result (CoreProgram, List Int) String
-): PreparedVerifyLoad = {
-  let effGraphSig = buildVerifyEffectiveGraphSig(
-    logicalEntry, physicalEntry, loaderMode,
-    rootSpec, extSpecs, libPaths, discoveredMods, scopeDirs
-  );
-  let lintFp = diagLintFingerprint();
-  let loadKey = effGraphSig + "\nL:" + lintFp + "\nF:" + (if (freestanding) "1" else "0") + "\nO:" + overlaySig;
-  PreparedVerifyLoad {
-    pvlTargetLabel: targetLabel,
-    pvlScopeDirs: scopeDirs,
-    pvlProjectRootOpt: projectRootOpt,
-    pvlLoadKey: loadKey,
-    pvlEffectiveGraphSig: effGraphSig,
-    pvlLintPolicyFp: lintFp,
-    pvlManifestPaths: manifestPaths,
-    pvlLoadThunk: loadThunk,
-  }
-}
+): PreparedVerifyLoad =
+  mkPreparedVerifyLoadEx(
+    targetLabel, scopeDirs, projectRootOpt, logicalEntry, physicalEntry, loaderMode,
+    rootSpec, extSpecs, libPaths, discoveredMods, manifestPaths, freestanding, overlaySig, prunedFnsKey,
+    () -> {
+      let (cp, dfids) = loadThunk()?;
+      Ok((cp, dfids, None))
+    },
+    None
+  )
 
 def prepareVerifyBatchLoad(
   baseOpts: CliOpts,
@@ -2738,6 +2869,7 @@ def prepareVerifyBatchLoad(
     optNoImplicit: job.vbjNoImplicit,
   };
   let target = job.vbjTarget;
+  let prunedKey = computeVerifyPrunedFnsKey(job);
   let emptyRoot = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
   match builtinModuleSource(target) {
     Some(_) -> {
@@ -2745,10 +2877,10 @@ def prepareVerifyBatchLoad(
       Ok(mkPreparedVerifyLoad(
         virtLabel, Nil, None, virtLabel, virtLabel, "builtin",
         emptyRoot, Nil, jobOpts.optLibPaths, Nil, Nil,
-        job.vbjFreestanding, overlaySig,
+        job.vbjFreestanding, overlaySig, prunedKey,
         () -> {
           let rawDefs = loadBuiltinStdlibProgram(target, jobOpts.optLibPaths)?;
-          let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+          let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, virtLabel, Nil, job)?;
           Ok((coreProg, Nil))
         }
       ))
@@ -2783,10 +2915,10 @@ def prepareVerifyBatchLoad(
                     target, effScopes, Some(projDir),
                     resolvePreservingSymlinkName(entryFile), absPath(entryFile), "dir_proj_entry",
                     rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                    job.vbjFreestanding, overlaySig,
+                    job.vbjFreestanding, overlaySig, prunedKey,
                     () -> {
                       let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(entryFile, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, effScopes, job)?;
                       Ok((coreProg, detachedFids))
                     }
                   ))
@@ -2801,10 +2933,10 @@ def prepareVerifyBatchLoad(
                         target, scopeDirs, Some(projDir),
                         logIn, absIn, "dir_proj_multi",
                         rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                        job.vbjFreestanding, overlaySig,
+                        job.vbjFreestanding, overlaySig, prunedKey,
                         () -> {
                           let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                          let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                          let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, scopeDirs, job)?;
                           Ok((coreProg, Nil))
                         }
                       ))
@@ -2825,10 +2957,10 @@ def prepareVerifyBatchLoad(
                       target, [target], Some(projDir),
                       resolvePreservingSymlinkName(candMain), absPath(candMain), "dir_self_entry",
                       rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                      job.vbjFreestanding, overlaySig,
+                      job.vbjFreestanding, overlaySig, prunedKey,
                       () -> {
                         let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                        let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                        let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, [target], job)?;
                         Ok((coreProg, detachedFids))
                       }
                     ))
@@ -2838,10 +2970,10 @@ def prepareVerifyBatchLoad(
                       target, [target], Some(projDir),
                       logIn, absIn, "dir_self_multi",
                       rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                      job.vbjFreestanding, overlaySig,
+                      job.vbjFreestanding, overlaySig, prunedKey,
                       () -> {
                         let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                        let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                        let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, [target], job)?;
                         Ok((coreProg, Nil))
                       }
                     ))
@@ -2864,10 +2996,10 @@ def prepareVerifyBatchLoad(
                     target, [target], Some(target),
                     resolvePreservingSymlinkName(candMain), absPath(candMain), "dir_standalone_entry",
                     rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                    job.vbjFreestanding, overlaySig,
+                    job.vbjFreestanding, overlaySig, prunedKey,
                     () -> {
                       let (rawDefs, detachedFids) = loadProjectProgramWithPkgsAndExtraMods(candMain, extraMods, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, [target], job)?;
                       Ok((coreProg, detachedFids))
                     }
                   ))
@@ -2877,10 +3009,10 @@ def prepareVerifyBatchLoad(
                     target, [target], Some(target),
                     logIn, absIn, "dir_standalone_multi",
                     rootSpec, extSpecs, jobOpts.optLibPaths, extraMods, mfPaths,
-                    job.vbjFreestanding, overlaySig,
+                    job.vbjFreestanding, overlaySig, prunedKey,
                     () -> {
                       let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-dir>", buildMultiModPkgUseSrc(modKeys), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                      let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                      let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, target, [target], job)?;
                       Ok((coreProg, Nil))
                     }
                   ))
@@ -2905,17 +3037,26 @@ def prepareVerifyBatchLoad(
           Err((_, msg)) -> Err(msg),
           Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) -> {
             let mfPaths = collectManifestPathsForRoots(autoProjOpt, jobOpts.optSrcRoot, extSpecs);
-            Ok(mkPreparedVerifyLoad(
+            let snapKey = absPath(entryFile);
+            let lowerInfFn = (inf: InferOutput) ->
+              lowerVerifyInfWithOptions(
+                inf, entryFile, scopeDirs, job.vbjFns, job.vbjAll,
+                job.vbjProtocol, job.vbjEquivs, job.vbjCheckWired, isFreestandingMode()
+              );
+            Ok(mkPreparedVerifyLoadEx(
               entryFile, scopeDirs, projRootOpt,
               resolvePreservingSymlinkName(entryFile), absPath(entryFile),
               if (useProjLoader) "entry_proj" else "entry_file",
               rootSpec, extSpecs, jobOpts.optLibPaths, Nil, mfPaths,
-              job.vbjFreestanding, overlaySig,
+              job.vbjFreestanding, overlaySig, prunedKey,
               () -> {
                 let rawDefs = loadEntryProgramDefs(entryFile, useProjLoader, rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                let coreProg = inferAndLowerVerifyCore(rawDefs)?;
-                Ok((coreProg, Nil))
-              }
+                let (coreProg, capOpt) = inferAndLowerVerifyCoreCaptureBase(
+                  snapKey, rawDefs, entryFile, scopeDirs, job, rootSpec, extSpecs, useProjLoader
+                )?;
+                Ok((coreProg, Nil, capOpt))
+              },
+              Some(lowerInfFn)
             ))
           },
           Ok(TargetMultiModule(projDir, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) -> {
@@ -2925,10 +3066,10 @@ def prepareVerifyBatchLoad(
               scopeDir, scopeDirs, Some(projDir),
               resolvePreservingSymlinkName(scopeDir), absPath(scopeDir), "multi_mod",
               rootSpec, extSpecs, jobOpts.optLibPaths, discPairs, mfPaths,
-              job.vbjFreestanding, overlaySig,
+              job.vbjFreestanding, overlaySig, prunedKey,
               () -> {
                 let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", buildMultiModPkgUseSrc(sortedMods), rootSpec, extSpecs, jobOpts.optLibPaths)?;
-                let coreProg = inferAndLowerVerifyCore(rawDefs)?;
+                let coreProg = inferAndLowerVerifyCoreWithJob(rawDefs, scopeDir, scopeDirs, job)?;
                 Ok((coreProg, Nil))
               }
             ))
@@ -6037,6 +6178,66 @@ def makeCompileCallbacksEx(
       compileNativeExeCore(entryFile, Nil, rootSpec, extSpecs, tc, outOpt, None, None, dumpCoreOpt, rtOpt, cacheDirOpt),
     cbCompileTestArtifact: (entryFile, testFnNames, rootSpec, extSpecs, tc, outBin, publishCacheBinOpt, verifyBeforePublish, rtOpt, cacheDirOpt) ->
       compileNativeExeCore(entryFile, testFnNames, rootSpec, extSpecs, tc, Some(outBin), publishCacheBinOpt, Some(verifyBeforePublish), None, rtOpt, cacheDirOpt),
+    cbCompileUnityTestArtifact: (units, rootSpec, extSpecs, tc, outBin, rtOpt, cacheDirOpt) -> {
+      diagReset();
+      let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+      let cacheDir = effectiveCacheDir(cacheDirOpt);
+      let firstFile = match units { Cons((f, _), _) -> f, Nil -> "" };
+      if (strLen(firstFile) > 0) setWorktreeRootForEntry(firstFile, useProjectLoader);
+      withCacheReadScope(!noCache, cacheDir, () ->
+        withDriverOptLevel(effOpt, () -> {
+          let ccBinForPlan = resolveNativeCcBin();
+          let linkerPlan = resolveLinkerPlan("native", effOpt, debugInfo, singleCgu, tc.tcLinkFlags, ccBinForPlan);
+          let targetArch = resolveNativeTargetArch();
+          let useNativeBackend = @gBackend == "native";
+          let unityUnits = map(units, ((f, fns)) -> (f, Some(fns)));
+          let rawDefs = loadUnityDispatchProgramWithPkgs(unityUnits, "SIDRA_TEST_CASE_IDX", rootSpec, extSpecs, libPaths)?;
+          let (inf, _) = inferLoadedDefsWithBuildCache(rawDefs, extSpecs, !noCache, cacheDir, false)?;
+          let runOpt = effOpt != "0";
+          let lowered = lowerInferOutToOptCore(rawDefs, inf, None, tc.tcExports, tc.tcOwnsMain, !debugInfo && runOpt, !runOpt, false)?;
+          if (useNativeBackend) {
+            let rtArchive = resolveRuntimeArchiveForLink(rtOpt, false, tc.tcLinkFlags, ccBinForPlan)?;
+            let natTarget = resolveCurrentNativeTarget(hostOs(), targetArch)?;
+            if (!noCache) ensureActiveBuildCacheGen(cacheDir);
+            let cguDir = if (noCache) pathJoin(cacheDir, "cgu") else genCguDir(cacheDir, activeGenId());
+            let nativeEnvKey =
+              "native-env-v4|" + nativeTargetKey(natTarget)
+              + "|O" + effOpt
+              + "|contracts:" + @gContractMode
+              + "|" + scriptCompilerFingerprint(rtArchive);
+            let nOpts = NativeEmitOpts {
+              neoTarget: natTarget,
+              neoMachOBuildVer: defaultMachOBuildVersion(),
+              neoExports: tc.tcExports,
+              neoNoMain: tc.tcOwnsMain,
+              neoBootSymOpt: tc.tcBootSymbol,
+              neoCguUnitOpt: None,
+              neoRcSkipClsFvsOpt: Some(lowered.lcRcMeta.rcmSkipClsFvs),
+              neoRcOwnedParamFnsOpt: Some(lowered.lcRcMeta.rcmOwnedParamFns),
+              neoRcFnParamModesOpt: Some(lowered.lcRcMeta.rcmFnParamModes),
+              neoPrecomputedOpt: None,
+            };
+            let (cguObjs, cguHit, cguMiss, cguTotal, tempObjs) = compileNativeCgusCached(
+              lowered.lcProg, nOpts, singleCgu, noCache, cguDir, nativeEnvKey, intToStr(currentPid())
+            )?;
+            let nativeLinkerPlan = LinkerPlan { lpUseThinLto: false, lpUseLld: linkerPlan.lpUseLld, lpAddFuseLld: linkerPlan.lpAddFuseLld };
+            let linkRes = linkNativeExecutableFromObjs(
+              cguTotal, cguObjs, cguHit, cguMiss,
+              outBin, tc, rtArchive, cacheDir, effOpt, debugInfo, nativeLinkerPlan, noCache
+            );
+            forEach(tempObjs, p -> { let _ = removeFile(p); () });
+            let _ = linkRes?;
+            Ok(())
+          } else {
+            let (_, _, _) = emitNativeExecutableFromCoreProg(
+              lowered, targetArch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, singleCgu, linkerPlan,
+              outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache
+            )?;
+            Ok(())
+          }
+        })
+      )
+    },
     cbSnapshotCachedTestBin: (entryFile, testFnNames, rootSpec, extSpecs, tc, cacheBin, runBinOpt, rtOpt, cacheDirOpt) ->
       snapshotCachedTestBinCore(entryFile, testFnNames, rootSpec, extSpecs, tc, cacheBin, runBinOpt, rtOpt, cacheDirOpt),
     cbCompileNativeExeSource: (entryLabel, srcText, rootSpec, extSpecs, tc, outOpt, rtOpt) -> {
@@ -8101,10 +8302,76 @@ def buildSingleFileCli(inputFile: String, opts: CliOpts, effOptLevel: String, _o
     }
   }
 
+def runInternalUnityRunManifest(manifestPath: String): Result Void String = {
+  let raw = readFile(manifestPath)?;
+  let runtime = cell "";
+  let optLvl = cell "0";
+  let contracts = cell "erase";
+  let noCache = cell false;
+  let srcRoot = cell "";
+  let outBin = cell "";
+  let filesRev: Cell (List String) = cell Nil;
+  forEach(strSplitChar(raw, '\n'), line0 -> {
+    let line = if (strEndsWith(line0, "\r")) strSlice(line0, 0, strLen(line0) - 1) else line0;
+    if (strStartsWith(line, "runtime=")) runtime <- strSlice(line, 8, strLen(line))
+    else if (strStartsWith(line, "opt=")) optLvl <- strSlice(line, 4, strLen(line))
+    else if (strStartsWith(line, "contracts=")) contracts <- strSlice(line, 10, strLen(line))
+    else if (strStartsWith(line, "no_cache=")) noCache <- (strSlice(line, 9, strLen(line)) == "1")
+    else if (strStartsWith(line, "src_root=")) srcRoot <- strSlice(line, 9, strLen(line))
+    else if (strStartsWith(line, "out_bin=")) outBin <- strSlice(line, 8, strLen(line))
+    else if (strStartsWith(line, "file=")) filesRev <- Cons(strSlice(line, 5, strLen(line)), @filesRev)
+  });
+  let files = listRev(@filesRev);
+  if (strLen(@outBin) == 0 || match files { Nil -> true, _ -> false }) {
+    Err("invalid internal unity-run manifest")
+  } else {
+    gContractMode <- @contracts;
+    let effOpt = @optLvl;
+    let useNoCache = @noCache;
+    let rootDirs = if (strLen(@srcRoot) > 0) [@srcRoot] else Nil;
+    let rootSpec = PkgSpec { entryLibraryId: "", pkgId: "", pkgName: "", srcRoots: rootDirs, deps: Nil };
+    let tc = TargetCfg {
+      tcCSources: Nil, tcCFlags: Nil, tcLinkFlags: Nil, tcExtraUnits: Nil,
+      tcRspDeps: Nil, tcRspUnverified: false,
+      tcExports: Nil, tcWebAssets: Nil, tcOwnsMain: false,
+      tcBootSymbol: None, tcOptLevel: Some(effOpt),
+      tcStrip: false, tcEmitDts: false,
+    };
+    let rtOpt = if (strLen(@runtime) > 0) Some(@runtime) else None;
+    let cacheDir = defaultBuildCacheDir();
+    withCacheReadScope(!useNoCache, cacheDir, () ->
+      withDriverOptLevel(effOpt, () -> {
+        diagReset();
+        let ccBinForPlan = resolveNativeCcBin();
+        let linkerPlan = resolveLinkerPlan("native", effOpt, false, false, Nil, ccBinForPlan);
+        let targetArch = resolveNativeTargetArch();
+        let units = map(files, f -> (f, None));
+        let rawDefs = loadUnityDispatchProgramWithPkgs(units, "SIDRA_UNITY_CASE", rootSpec, Nil, Nil)?;
+        let (inf, _) = inferLoadedDefsWithBuildCache(rawDefs, Nil, !useNoCache, cacheDir, false)?;
+        let runOpt = effOpt != "0";
+        let lowered = lowerInferOutToOptCore(rawDefs, inf, None, Nil, false, runOpt, !runOpt, false)?;
+        let (_, _, _) = emitNativeExecutableFromCoreProg(
+          lowered, targetArch, Nil, false, None, false, linkerPlan,
+          @outBin, tc, rtOpt, cacheDir, effOpt, false, useNoCache
+        )?;
+        Ok(())
+      })
+    )
+  }
+}
+
 def main(): Void = {
   installPrebakedStdlibLoader();
   if (argCount() == 3 && argAt(1) == "--emit-builtin-stdlib-sdri") {
     match emitBuiltinStdlibSdriBundle(argAt(2)) {
+      Ok(()) -> (),
+      Err(msg) -> {
+        eprintLn("error: " + msg);
+        exit(1)
+      },
+    }
+  } else if (argCount() == 3 && argAt(1) == "--internal-unity-run") {
+    match runInternalUnityRunManifest(argAt(2)) {
       Ok(()) -> (),
       Err(msg) -> {
         eprintLn("error: " + msg);

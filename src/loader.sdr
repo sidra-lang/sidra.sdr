@@ -4290,6 +4290,168 @@ pub def loadSingleFileTestDispatchProgramWithPkgs(
     finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
 }
 
+def buildUnityUnitRunnerDef(
+    fileId: Int,
+    defs: List (Visibility, Def),
+    testFnNamesOpt: Option (List String)
+): (Visibility, Def) = {
+    let sp0 = Span { fileId: fileId, start: 0, end: 0 };
+    let findFnSpan = (fnNm: String) ->
+        match findMap(defs, ((_, d)) -> if (d.ident == fnNm) Some(d.dpos) else None) {
+            Some(sp) -> sp,
+            None -> sp0,
+        };
+    let bodyForm = match testFnNamesOpt {
+        None -> {
+            let mainSp = findFnSpan("main");
+            let unitSp = Span { fileId: mainSp.fileId, start: mainSp.start, end: mainSp.start };
+            let callForm = mkForm(mainSp, ExApply(mkForm(mainSp, ExVar("main")), Nil));
+            mkForm(mainSp, ExBlock([callForm, mkForm(unitSp, ExLit(LitUnit))]))
+        },
+        Some(testFnNames) -> {
+            let idx = cell 0;
+            let armsRev: Cell (List MatchArm) = cell Nil;
+            forEach(testFnNames, fnNm -> {
+                let i = @idx;
+                idx <- i + 1;
+                let fnSp = findFnSpan(fnNm);
+                let unitSp = Span { fileId: fnSp.fileId, start: fnSp.start, end: fnSp.start };
+                let callForm = mkForm(fnSp, ExApply(mkForm(fnSp, ExVar(fnNm)), Nil));
+                let armBody = mkForm(fnSp, ExBlock([callForm, mkForm(unitSp, ExLit(LitUnit))]));
+                armsRev <- Cons(MatchArm { pat: PatLit(LitInt(i)), guard: None, body: armBody }, @armsRev)
+            });
+            let defaultArm = MatchArm { pat: PatWild, guard: None, body: mkForm(sp0, ExLit(LitUnit)) };
+            let arms = listAppend(listRev(@armsRev), [defaultArm]);
+            mkForm(sp0, ExMatch(mkForm(sp0, ExVar("__sidra_unity_local_idx")), arms))
+        },
+    };
+    let paramVd = VarDecl { vname: "__sidra_unity_local_idx", vscm: ScmMono(TyCon("Int")) };
+    let runForm = mkForm(sp0, ExAbs([paramVd], Some(TyVoid), None, bodyForm));
+    let runDef = Def { ident: "__sidra_unity_run", dpos: sp0, vis: VisPublic, attrs: Nil, item: ItForm(runForm) };
+    (VisPublic, runDef)
+}
+
+/// Load multiple independent test/run files into isolated synthetic modules
+/// (`__sidra_unity_u0`, `__sidra_unity_u1`, ...) under a single synthetic root `main()`
+/// dispatcher reading `envVarName`.
+///
+/// Each unit is `(entryFile, testFnNamesOpt)`:
+///   - `Some(fns)` (`sidra test` `TfeIntraFileFns`): dispatches global indices across
+///     each unit's `test_*()` functions without modifying user source files.
+///   - `None` (`compiletest` `run` mode): dispatches each unit's `main()` by unit index.
+pub def loadUnityDispatchProgramWithPkgs(
+    units: List (String, Option (List String)),
+    envVarName: String,
+    rootPkg: PkgSpec,
+    extPkgs: List PkgSpec,
+    libPaths: List String
+): Result (List Def) String = {
+    let pkgMap = buildPkgMap(rootPkg, extPkgs);
+    let cache: Map String LoadedMod = mapNew();
+    let orderKeys: Vec String = vecNew();
+    let legacyLibRoots: Map String Bool = mapNew();
+
+    let pstate = resetLoaderRunState();
+    let rootFid = diagRegisterFile("<unity-dispatch>", "");
+    let sp0 = Span { fileId: rootFid, start: 0, end: 0 };
+
+    let rootImportsRev: Cell (List (Visibility, UseItem)) = cell [
+        (VisPrivate, UseMulti(["sys", "proc"], Nil, sp0)),
+        (VisPrivate, UseMulti(["sys", "io"], Nil, sp0)),
+        (VisPrivate, UseMulti(["sys", "env"], Nil, sp0)),
+        (VisPrivate, UseMulti(["std", "str"], Nil, sp0)),
+        (VisPrivate, UseMulti(["std", "result"], Nil, sp0)),
+        (VisPrivate, UseMulti(["std", "option"], Nil, sp0)),
+    ];
+    let rootArmsRev: Cell (List MatchArm) = cell Nil;
+    let uIdx = cell 0;
+    let globalIdx = cell 0;
+
+    // Reserve root module slot "" first so synthetic root sits at index 0 in `orderKeys`.
+    let emptyRootFm = FileModule { modPath: Nil, items: Nil, qualifiedTypes: Nil };
+    registerParsedModule("", rootFid, "", Nil, emptyRootFm, cache, orderKeys);
+
+    for u in units {
+        let (entryFile, testFnNamesOpt) = u;
+        let curU = @uIdx;
+        uIdx <- curU + 1;
+        let modKey = "__sidra_unity_u" + intToStr(curU);
+        loadEntryFileMod(rootPkg, modKey, entryFile, cache, orderKeys)?;
+        match mapGet(cache, modKey) {
+            Some(m) -> {
+                match testFnNamesOpt {
+                    Some(_) -> { let _ = checkSingleFileTestFnBindings(m.defs, m.imports)?; () },
+                    None -> (),
+                };
+                let runnerItem = buildUnityUnitRunnerDef(m.fileId, m.defs, testFnNamesOpt);
+                mapInsert(cache, modKey, LoadedMod {
+                    ..m,
+                    defs: listAppend(m.defs, [runnerItem]),
+                });
+                rootImportsRev <- Cons((VisPrivate, UseMulti([modKey], Nil, sp0)), @rootImportsRev);
+                let runCallee = modKey + ".__sidra_unity_run";
+                let localCount = match testFnNamesOpt {
+                    Some(fns) -> len(fns),
+                    None -> 1,
+                };
+                for (li = 0) {
+                    if (li < localCount) {
+                        let gIdx = @globalIdx;
+                        globalIdx <- gIdx + 1;
+                        let callForm = mkForm(sp0, ExApply(mkForm(sp0, ExVar(runCallee)), [mkForm(sp0, ExLit(LitInt(li)))]));
+                        let pat = PatLit(LitInt(gIdx));
+                        rootArmsRev <- Cons(MatchArm { pat: pat, guard: None, body: callForm }, @rootArmsRev);
+                        continue(li + 1)
+                    }
+                }
+            },
+            None -> Err("internal error: missing loaded unity module '" + modKey + "'")?,
+        }
+    };
+
+    let mkErrArm = (pat: Pattern, msg: String) -> MatchArm {
+        pat: pat,
+        guard: None,
+        body: mkForm(sp0, ExBlock([
+            mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.io.eprintLn")), [mkForm(sp0, ExLit(LitStr(msg)))])),
+            mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.proc.exit")), [mkForm(sp0, ExLit(LitInt(2)))])),
+        ])),
+    };
+    // Parse `envVarName` into an unboxed `Int` BEFORE dispatching so the temporary `Option String`
+    // from `getEnv` is dropped before entering any test body (preserving `rc_live_bytes() == 0`).
+    let parseExpr = mkForm(sp0, ExMatch(
+        mkForm(sp0, ExApply(mkForm(sp0, ExVar("std.str.parseInt")), [mkForm(sp0, ExVar("__sidra_u_s"))])),
+        [
+            MatchArm { pat: PatCtor("std.result.Ok", [PatVar("__sidra_u_n", sp0)]), guard: None, body: mkForm(sp0, ExVar("__sidra_u_n")) },
+            MatchArm { pat: PatCtor("std.result.Err", [PatWild]), guard: None, body: mkForm(sp0, ExLit(LitInt(-2))) },
+        ]
+    ));
+    let idxInit = mkForm(sp0, ExMatch(
+        mkForm(sp0, ExApply(mkForm(sp0, ExVar("sys.env.getEnv")), [mkForm(sp0, ExLit(LitStr(envVarName)))])),
+        [
+            MatchArm { pat: PatCtor("std.option.Some", [PatVar("__sidra_u_s", sp0)]), guard: None, body: parseExpr },
+            MatchArm { pat: PatCtor("std.option.None", Nil), guard: None, body: mkForm(sp0, ExLit(LitInt(-1))) },
+        ]
+    ));
+    let arms = listAppend(listRev(@rootArmsRev), [
+        mkErrArm(PatLit(LitInt(-1)), "missing " + envVarName),
+        mkErrArm(PatWild, "unknown unity test case index"),
+    ]);
+    let dispatchMatch = mkForm(sp0, ExMatch(mkForm(sp0, ExVar("__sidra_u_idx")), arms));
+    let mainBody = mkForm(sp0, ExLet(VarDecl { vname: "__sidra_u_idx", vscm: ScmMono(TyCon("Int")) }, idxInit, dispatchMatch));
+    let mainForm = mkForm(sp0, ExAbs(Nil, Some(TyVoid), None, mainBody));
+    let mainDef = Def { ident: "main", dpos: sp0, vis: VisPrivate, attrs: Nil, item: ItForm(mainForm) };
+    match mapGet(cache, "") {
+        Some(rm) -> mapInsert(cache, "", LoadedMod {
+            ..rm,
+            defs: [(VisPrivate, mainDef)],
+            imports: listRev(@rootImportsRev),
+        }),
+        None -> (),
+    };
+    finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
+}
+
 /// Load a project from `entryFile` plus any additional discovered modules `(modKey, filePath)`
 /// under the project's source roots that were not imported by `entryFile`.
 /// Returns `(defs, detachedFileIds)` where `detachedFileIds` contains the exact `fileId`s of
