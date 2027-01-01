@@ -1,4 +1,4 @@
-// ARM64 NEON Hardware SIMD Lowering (`backend.lir.simd`)
+// ARM64 NEON Hardware SIMD Lowering (`backend.roast.simd`)
 //
 // Lowers `std.simd` builtins (`__simdSplat`, `__simdIota`, `__simdExtract`, `__simdReplace`,
 // `__simdUnary`, `__simdBin`, `__simdShift`, `__simdTernary`, `__simdCmp`, `__simdReduce`,
@@ -20,15 +20,15 @@ use builtins.{
   BiSimdShift, BiSimdTernary, BiSimdCmp, BiSimdReduce, BiSimdPermute, BiSimdConvert,
   BiSimdCombine, BiSimdLoad, BiSimdStore, BiSimdLoadMasked, BiSimdStoreMasked
 }
-use backend.target.{TaArm64, TaX86_64}
+use backend.target.{TargetSpec, TaArm64, TaX86_64}
 use backend.x86_64_enc.{
-  XbpScalar, selectX64SimdBinPlan,
-  XupScalar, selectX64SimdUnaryPlan,
-  XcpScalar, selectX64SimdCmpPlan,
-  XspScalar, selectX64SimdShiftPlan,
+  XbpSse2, XbpSse38, XbpScalar, selectX64SimdBinPlan,
+  XupNot, XupFpNeg, XupFpAbs, XupFpSqrt, XupFpRound, XupIntNeg, XupIntAbs, XupScalar, selectX64SimdUnaryPlan,
+  XcpFp, XcpIntEq, XcpIntGt, XcpScalar, selectX64SimdCmpPlan,
+  XspSse2, XspScalar, selectX64SimdShiftPlan,
   XbmpHw, XbmpScalar, selectX64SimdBitmaskPlan, x64SimdBitmaskChunkShift
 }
-use backend.lir.types.{
+use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
@@ -39,20 +39,21 @@ use backend.lir.types.{
   FcEq, FcNe, FcLt, FcLe, FcGt, FcGe,
   CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvU64ToF64, CvU64ToF32, CvF64ToU64, CvF32ToU64, CvF64ToF32, CvF32ToF64,
   CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
-  LiMov, LiLoad, LiStore, LiIntBin, LiIntUn, LiFpBin, LiFpUn, LiFpCmp, LiConv, LiSelect,
-  LiSimdBin128, LiSimdUn128, LiSimdCmp128, LiSimdShift128,
-  LiSimdTer128, LiSimdDupGp128, LiSimdTbl128, LiSimdReduce128,
-  LtJump, LtBranch, LtUnreachable
+  SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
+  Inst, Mov, Load, Store, IntBin, IntUn, FpBin, FpUn, FpCmp, Conv, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Jump, Branch, Unreachable
 }
-use backend.lir.emit.{
-  LirMod, LirFnBuild, curTargetSpec,
+use backend.roast.emit.{
+  Ask, Emit, RoastMod, RoastFn, curTargetSpec,
   freshVReg, newBlock, setBlock, emit, emitTerm,
   emitStackSlotAddr, emitConstI64, emitConstF64, emitConstF32, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitCopyWords, emitZeroWords
 }
-use backend.lir.abi.{unwrapTy}
-use backend.lir.pat.{emitBoundsCheck}
-use backend.lir.ffi.{emitDivZeroGuard}
+use backend.roast.abi.{unwrapTy}
+use backend.roast.pat.{emitBoundsCheck}
+use backend.roast.ffi.{emitDivZeroGuard}
 
 // ============================================================================
 // 1. Verified NEON Layout & Instruction Selection Kernels
@@ -544,25 +545,25 @@ def extractConstInt(tm: TaggedTerm): Int = match tm.tnode {
   _ -> 0,
 }
 
-def emitSimdContainerRangeTrapNative(base: Int, idx: Int, needUnits: Int): Void / LirFnBuild = {
+def emitSimdContainerRangeTrapNative(base: Int, idx: Int, needUnits: Int): Void / { RoastFn, Emit Inst } = {
   let cLen = freshVReg(RcGp);
-  emit(LiLoad(cLen, base, 0, Lw64));
+  emit(Load(cLen, base, 0, Lw64));
   let lim = emitIntBin(IbSub, cLen, needUnits, false);
   let bad = emitIntBin(IbOr, emitIntCmp(IcSLt, idx, emitConstI64(0), false), emitIntCmp(IcSGt, idx, lim, false), false);
   let failBlk = newBlock();
   let okBlk = newBlock();
-  emitTerm(LtBranch(bad, failBlk, okBlk));
+  emitTerm(Branch(bad, failBlk, okBlk));
   setBlock(failBlk);
   emitVoidCall("sdr_bounds_fail64", [(idx, RcGp), (cLen, RcGp)]);
-  emitTerm(LtUnreachable);
+  emitTerm(Unreachable);
   setBlock(okBlk)
 }
 
-def emitSimdActiveRangeCheckNative(base: Int, idx: Int, maskBits: Int, containerKind: Int, sh: SimdShape): Void / LirFnBuild = {
+def emitSimdActiveRangeCheckNative(base: Int, idx: Int, maskBits: Int, containerKind: Int, sh: SimdShape): Void / { RoastFn, Emit Inst } = {
   let rp = planSimdActiveRangeCheck(containerKind, sh.ssLanes, sh.ssElemBytes);
   if (rp.sarpCheckBounds) {
     let lz = freshVReg(RcGp);
-    emit(LiIntUn(lz, IuClz, maskBits, false));
+    emit(IntUn(lz, IuClz, maskBits, false));
     let needLanes = emitIntBin(IbSub, emitConstI64(rp.sarpClzSubBase), lz, false);
     let needUnits =
       if (rp.sarpUnitScale > 1) emitIntBin(IbMul, needLanes, emitConstI64(rp.sarpUnitScale), false)
@@ -595,7 +596,7 @@ def simdLaneRegClass(sh: SimdShape): RegClass =
     if (sh.ssElemBytes == 4) RcFp32 else RcFp64
   } else RcGp
 
-def forEachNeonChunk(totalBytes: Int, f: Int -> Void / LirFnBuild): Void / LirFnBuild = {
+def forEachNeonChunk(totalBytes: Int, f: Int -> Void / e): Void / e = {
   let chunks = neonChunkCount(if (totalBytes == 32) 32 else 16);
   for (c = 0) {
     if (c < chunks) {
@@ -605,16 +606,16 @@ def forEachNeonChunk(totalBytes: Int, f: Int -> Void / LirFnBuild): Void / LirFn
   }
 }
 
-def loadLaneConstOff(basePtr: Int, byteOff: Int, sh: SimdShape): Int / LirFnBuild = {
+def loadLaneConstOff(basePtr: Int, byteOff: Int, sh: SimdShape): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(simdLaneRegClass(sh));
-  emit(LiLoad(r, basePtr, byteOff, simdLaneLoadWidth(sh)));
+  emit(Load(r, basePtr, byteOff, simdLaneLoadWidth(sh)));
   r
 }
 
-def storeLaneConstOff(valReg: Int, basePtr: Int, byteOff: Int, sh: SimdShape): Void / LirFnBuild =
-  emit(LiStore(valReg, basePtr, byteOff, simdLaneStoreWidth(sh)))
+def storeLaneConstOff(valReg: Int, basePtr: Int, byteOff: Int, sh: SimdShape): Void / Emit Inst =
+  emit(Store(valReg, basePtr, byteOff, simdLaneStoreWidth(sh)))
 
-def simdScalarKindOf(ty: Type): Int / LirMod = match unwrapTy(ty) {
+def simdScalarKindOf(ty: Type): Int / RoastMod = match unwrapTy(ty) {
   TyCon("Float32") -> 3,
   TyCon("Float") -> 4,
   TyCon("Int32") -> 1,
@@ -625,98 +626,98 @@ def simdScalarKindOf(ty: Type): Int / LirMod = match unwrapTy(ty) {
   _ -> 0,
 }
 
-def emitCoerceScalarToSimdLane(valReg: Int, srcTy: Type, sh: SimdShape): Int / { LirMod, LirFnBuild } =
+def emitCoerceScalarToSimdLane(valReg: Int, srcTy: Type, sh: SimdShape): Int / { RoastMod, RoastFn, Emit Inst } =
   match planSimdScalarToLaneCast(simdScalarKindOf(srcTy), sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes) {
     SslcIdentity -> valReg,
     SslcFpTrunc -> {
       let r = freshVReg(RcFp32);
-      emit(LiConv(r, CvF64ToF32, valReg));
+      emit(Conv(r, CvF64ToF32, valReg));
       r
     },
     SslcFpExt -> {
       let r = freshVReg(RcFp64);
-      emit(LiConv(r, CvF32ToF64, valReg));
+      emit(Conv(r, CvF32ToF64, valReg));
       r
     },
     SslcI64ToF32 -> {
       let r = freshVReg(RcFp32);
-      emit(LiConv(r, CvI64ToF32, valReg));
+      emit(Conv(r, CvI64ToF32, valReg));
       r
     },
     SslcI32ToF32 -> {
       let s64 = freshVReg(RcGp);
-      emit(LiIntUn(s64, IuSext32, valReg, false));
+      emit(IntUn(s64, IuSext32, valReg, false));
       let r = freshVReg(RcFp32);
-      emit(LiConv(r, CvI64ToF32, s64));
+      emit(Conv(r, CvI64ToF32, s64));
       r
     },
     SslcU8ToF32 -> {
       let u8 = freshVReg(RcGp);
-      emit(LiIntUn(u8, IuZext8, valReg, false));
+      emit(IntUn(u8, IuZext8, valReg, false));
       let r = freshVReg(RcFp32);
-      emit(LiConv(r, CvI64ToF32, u8));
+      emit(Conv(r, CvI64ToF32, u8));
       r
     },
     SslcI64ToF64 -> {
       let r = freshVReg(RcFp64);
-      emit(LiConv(r, CvI64ToF64, valReg));
+      emit(Conv(r, CvI64ToF64, valReg));
       r
     },
     SslcI32ToF64 -> {
       let s64 = freshVReg(RcGp);
-      emit(LiIntUn(s64, IuSext32, valReg, false));
+      emit(IntUn(s64, IuSext32, valReg, false));
       let r = freshVReg(RcFp64);
-      emit(LiConv(r, CvI64ToF64, s64));
+      emit(Conv(r, CvI64ToF64, s64));
       r
     },
     SslcU8ToF64 -> {
       let u8 = freshVReg(RcGp);
-      emit(LiIntUn(u8, IuZext8, valReg, false));
+      emit(IntUn(u8, IuZext8, valReg, false));
       let r = freshVReg(RcFp64);
-      emit(LiConv(r, CvI64ToF64, u8));
+      emit(Conv(r, CvI64ToF64, u8));
       r
     },
     SslcZext8 -> {
       let r = freshVReg(RcGp);
-      emit(LiIntUn(r, IuZext8, valReg, false));
+      emit(IntUn(r, IuZext8, valReg, false));
       r
     },
     SslcZext32 -> {
       let r = freshVReg(RcGp);
-      emit(LiIntUn(r, IuZext32, valReg, false));
+      emit(IntUn(r, IuZext32, valReg, false));
       r
     },
     SslcSext32 -> {
       let r = freshVReg(RcGp);
-      emit(LiIntUn(r, IuSext32, valReg, false));
+      emit(IntUn(r, IuSext32, valReg, false));
       r
     },
     SslcF32ToI64 -> {
       let r = freshVReg(RcGp);
-      emit(LiConv(r, CvF32ToI64, valReg));
+      emit(Conv(r, CvF32ToI64, valReg));
       r
     },
     SslcF64ToI64 -> {
       let r = freshVReg(RcGp);
-      emit(LiConv(r, CvF64ToI64, valReg));
+      emit(Conv(r, CvF64ToI64, valReg));
       r
     },
   }
 
-def scalarToGpBits(valReg: Int, sh: SimdShape): Int / LirFnBuild =
+def scalarToGpBits(valReg: Int, sh: SimdShape): Int / { RoastFn, Emit Inst } =
   if (sh.ssFloat) {
     let r = freshVReg(RcGp);
-    if (sh.ssElemBytes == 4) emit(LiConv(r, CvF32ToBits, valReg))
-    else emit(LiConv(r, CvF64ToBits, valReg));
+    if (sh.ssElemBytes == 4) emit(Conv(r, CvF32ToBits, valReg))
+    else emit(Conv(r, CvF64ToBits, valReg));
     r
   } else valReg
 
-def normalizeScalarForRet(valReg: Int, sh: SimdShape, retTy: Type): Int / { LirMod, LirFnBuild } =
+def normalizeScalarForRet(valReg: Int, sh: SimdShape, retTy: Type): Int / { RoastMod, RoastFn, Emit Inst } =
   if (sh.ssFloat) valReg
   else match unwrapTy(retTy) {
     TyCon("Int32") -> {
       let r = freshVReg(RcGp);
-      emit(LiIntUn(r, IuSext32, valReg, false));
+      emit(IntUn(r, IuSext32, valReg, false));
       r
     },
     _ -> valReg,
@@ -732,34 +733,34 @@ def rawLaneLoadWidth(elemBytes: Int): LoadWidth =
   else if (elemBytes == 4) Lw32U
   else Lw64
 
-def emitFpRoundEvenScalar(x: Int, isF64: Bool): Int / LirFnBuild = {
+def emitFpRoundEvenScalar(x: Int, isF64: Bool): Int / { RoastFn, Emit Inst } = {
   let rc = if (isF64) RcFp64 else RcFp32;
   let floorSym = if (isF64) "floor" else "floorf";
   let f = emitCall(floorSym, [(x, rc)], rc);
   let diff = freshVReg(rc);
-  emit(LiFpBin(diff, FbSub, x, f, isF64));
+  emit(FpBin(diff, FbSub, x, f, isF64));
   let half = if (isF64) emitConstF64(0.5) else emitConstF32(0.5f32);
   let one = if (isF64) emitConstF64(1.0) else emitConstF32(1.0f32);
   let fPlus1 = freshVReg(rc);
-  emit(LiFpBin(fPlus1, FbAdd, f, one, isF64));
+  emit(FpBin(fPlus1, FbAdd, f, one, isF64));
   let gtHalf = freshVReg(RcGp);
-  emit(LiFpCmp(gtHalf, FcGt, diff, half, isF64));
+  emit(FpCmp(gtHalf, FcGt, diff, half, isF64));
   let eqHalf = freshVReg(RcGp);
-  emit(LiFpCmp(eqHalf, FcEq, diff, half, isF64));
+  emit(FpCmp(eqHalf, FcEq, diff, half, isF64));
   // For exact half-way tie (`diff == 0.5`), round up iff `floor(x)` is odd.
   let fInt = freshVReg(RcGp);
-  emit(LiConv(fInt, if (isF64) CvF64ToI64 else CvF32ToI64, f));
+  emit(Conv(fInt, if (isF64) CvF64ToI64 else CvF32ToI64, f));
   let fOdd = emitIntBin(IbAnd, fInt, emitConstI64(1), false);
   let tieUp = emitIntBin(IbAnd, eqHalf, fOdd, false);
   let roundUp = emitIntBin(IbOr, gtHalf, tieUp, false);
   let chosen = freshVReg(rc);
-  emit(LiSelect(chosen, roundUp, fPlus1, f, rc));
+  emit(Select(chosen, roundUp, fPlus1, f, rc));
   // Preserve IEEE-754 sign bit of `x` on every result (critical for `-0.25` / `-0.5` / `-0.0` -> `-0.0`).
   let sm = fpRoundEvenSignMask(isF64);
   let chosenBits = freshVReg(RcGp);
-  emit(LiConv(chosenBits, if (isF64) CvF64ToBits else CvF32ToBits, chosen));
+  emit(Conv(chosenBits, if (isF64) CvF64ToBits else CvF32ToBits, chosen));
   let xBits = freshVReg(RcGp);
-  emit(LiConv(xBits, if (isF64) CvF64ToBits else CvF32ToBits, x));
+  emit(Conv(xBits, if (isF64) CvF64ToBits else CvF32ToBits, x));
   let signedBits = emitIntBin(
     IbOr,
     emitIntBin(IbAnd, chosenBits, emitConstI64(sm.fsbmMagMask), false),
@@ -767,19 +768,19 @@ def emitFpRoundEvenScalar(x: Int, isF64: Bool): Int / LirFnBuild = {
     false
   );
   let signedChosen = freshVReg(rc);
-  emit(LiConv(signedChosen, if (isF64) CvBitsToF64 else CvBitsToF32, signedBits));
+  emit(Conv(signedChosen, if (isF64) CvBitsToF64 else CvBitsToF32, signedBits));
   // Preserve `x` unchanged for NaN, Inf, or large values `|x| >= 2^52` (`2^23` for f32).
   let ax = freshVReg(rc);
-  emit(LiFpUn(ax, FuAbs, x, isF64));
+  emit(FpUn(ax, FuAbs, x, isF64));
   let bigLim = if (isF64) emitConstF64(4503599627370496.0) else emitConstF32(8388608.0f32);
   let isSmall = freshVReg(RcGp);
-  emit(LiFpCmp(isSmall, FcLt, ax, bigLim, isF64));
+  emit(FpCmp(isSmall, FcLt, ax, bigLim, isF64));
   let res = freshVReg(rc);
-  emit(LiSelect(res, isSmall, signedChosen, x, rc));
+  emit(Select(res, isSmall, signedChosen, x, rc));
   res
 }
 
-def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int / LirFnBuild = {
+def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int / { RoastFn, Emit Inst } = {
   if (op == 5 || op == 6 || op == 7) {
     let rw = rawLaneLoadWidth(sh.ssElemBytes);
     let bop = if (op == 5) IbAnd else if (op == 6) IbOr else IbXor;
@@ -788,10 +789,10 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
         let off = i * sh.ssElemBytes;
         let a = freshVReg(RcGp);
         let b = freshVReg(RcGp);
-        emit(LiLoad(a, va, off, rw));
-        emit(LiLoad(b, vb, off, rw));
+        emit(Load(a, va, off, rw));
+        emit(Load(b, vb, off, rw));
         let r = emitIntBin(bop, a, b, false);
-        emit(LiStore(r, dst, off, rw));
+        emit(Store(r, dst, off, rw));
         continue(i + 1)
       }
     };
@@ -817,7 +818,7 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
               else if (op == 8) FbMinNum
               else FbMaxNum;
             let r = freshVReg(rc);
-            emit(LiFpBin(r, fop, a, b, isF64));
+            emit(FpBin(r, fop, a, b, isF64));
             r
           }
         } else if (op == 0) {
@@ -840,23 +841,23 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
             let isNeg1 = emitIntCmp(IcEq, b, emitConstI64(-1), false);
             let isOv = emitIntBin(IbAnd, isMin, isNeg1, false);
             let safeB = freshVReg(RcGp);
-            emit(LiSelect(safeB, isOv, emitConstI64(1), b, RcGp));
+            emit(Select(safeB, isOv, emitConstI64(1), b, RcGp));
             let q = emitIntBin(if (op == 3) IbSDiv else IbSRem, a, safeB, false);
             if (op == 4) {
               let r = freshVReg(RcGp);
-              emit(LiSelect(r, isOv, emitConstI64(0), q, RcGp));
+              emit(Select(r, isOv, emitConstI64(0), q, RcGp));
               r
             } else q
           }
         } else if (op == 8) {
           let cmp = emitIntCmp(if (sh.ssUnsigned) IcULt else IcSLt, a, b, false);
           let r = freshVReg(RcGp);
-          emit(LiSelect(r, cmp, a, b, RcGp));
+          emit(Select(r, cmp, a, b, RcGp));
           r
         } else if (op == 9) {
           let cmp = emitIntCmp(if (sh.ssUnsigned) IcUGt else IcSGt, a, b, false);
           let r = freshVReg(RcGp);
-          emit(LiSelect(r, cmp, a, b, RcGp));
+          emit(Select(r, cmp, a, b, RcGp));
           r
         } else if (op == 10 || op == 11) {
           // Saturating add (10) / saturating sub (11)
@@ -876,23 +877,23 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
             let hiR = emitConstI64(hi);
             let tooLo = emitIntCmp(IcSLt, s, loR, false);
             let c1 = freshVReg(RcGp);
-            emit(LiSelect(c1, tooLo, loR, s, RcGp));
+            emit(Select(c1, tooLo, loR, s, RcGp));
             let tooHi = emitIntCmp(IcSGt, c1, hiR, false);
             let c2 = freshVReg(RcGp);
-            emit(LiSelect(c2, tooHi, hiR, c1, RcGp));
+            emit(Select(c2, tooHi, hiR, c1, RcGp));
             c2
           } else if (sh.ssUnsigned) {
             if (isAdd) {
               let s = emitIntBin(IbAdd, a, b, false);
               let ov = emitIntCmp(IcULt, s, a, false);
               let r = freshVReg(RcGp);
-              emit(LiSelect(r, ov, emitConstI64(-1), s, RcGp));
+              emit(Select(r, ov, emitConstI64(-1), s, RcGp));
               r
             } else {
               let s = emitIntBin(IbSub, a, b, false);
               let uf = emitIntCmp(IcULt, a, b, false);
               let r = freshVReg(RcGp);
-              emit(LiSelect(r, uf, emitConstI64(0), s, RcGp));
+              emit(Select(r, uf, emitConstI64(0), s, RcGp));
               r
             }
           } else {
@@ -905,9 +906,9 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
             let ov = emitIntCmp(IcSLt, ovBits, emitConstI64(0), false);
             let aNeg = emitIntCmp(IcSLt, a, emitConstI64(0), false);
             let satVal = freshVReg(RcGp);
-            emit(LiSelect(satVal, aNeg, emitConstI64(-9223372036854775807 - 1), emitConstI64(9223372036854775807), RcGp));
+            emit(Select(satVal, aNeg, emitConstI64(-9223372036854775807 - 1), emitConstI64(9223372036854775807), RcGp));
             let r = freshVReg(RcGp);
-            emit(LiSelect(r, ov, satVal, s, RcGp));
+            emit(Select(r, ov, satVal, s, RcGp));
             r
           }
         } else {
@@ -921,7 +922,7 @@ def emitSimdBinScalar(op: Int, sh: SimdShape, va: Int, vb: Int, dst: Int): Int /
   }
 }
 
-def emitSimdBinNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod, LirFnBuild } = {
+def emitSimdBinNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { Ask TargetSpec, RoastFn, Emit Inst } = {
   let dst = emitStackSlotAddr(sh.ssTotalBytes);
   let spec = curTargetSpec();
   let useHw =
@@ -932,14 +933,15 @@ def emitSimdBinNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod,
         NbpScalar -> false,
       },
       TaX86_64 -> match selectX64SimdBinPlan(op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes) {
+        XbpSse2(_, _) -> true,
+        XbpSse38(_) -> true,
         XbpScalar -> false,
-        _ -> true,
       },
     };
   if (!useHw) emitSimdBinScalar(op, sh, va, vb, dst)
   else {
     forEachNeonChunk(sh.ssTotalBytes, off ->
-      emit(LiSimdBin128(dst, va, vb, off, op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes))
+      emit(SimdBin128(dst, va, vb, off, op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes))
     );
     dst
   }
@@ -958,7 +960,7 @@ def loadWidthForScalarUnary(ld: SimdScalarUnaryLoad): LoadWidth = match ld {
   SsulF64 -> LwF64,
 }
 
-def emitSimdUnaryScalar(op: Int, sh: SimdShape, va: Int, dst: Int): Int / LirFnBuild = {
+def emitSimdUnaryScalar(op: Int, sh: SimdShape, va: Int, dst: Int): Int / { RoastFn, Emit Inst } = {
   let uLoad = planSimdScalarUnaryLoad(op, sh.ssFloat, sh.ssElemBytes);
   let lw = loadWidthForScalarUnary(uLoad);
   if (op == 1) {
@@ -967,10 +969,10 @@ def emitSimdUnaryScalar(op: Int, sh: SimdShape, va: Int, dst: Int): Int / LirFnB
       if (i < sh.ssLanes) {
         let off = i * sh.ssElemBytes;
         let x = freshVReg(RcGp);
-        emit(LiLoad(x, va, off, lw));
+        emit(Load(x, va, off, lw));
         let r = freshVReg(RcGp);
-        emit(LiIntUn(r, IuNot, x, false));
-        emit(LiStore(r, dst, off, rw));
+        emit(IntUn(r, IuNot, x, false));
+        emit(Store(r, dst, off, rw));
         continue(i + 1)
       }
     };
@@ -980,23 +982,23 @@ def emitSimdUnaryScalar(op: Int, sh: SimdShape, va: Int, dst: Int): Int / LirFnB
       if (i < sh.ssLanes) {
         let off = i * sh.ssElemBytes;
         let x = freshVReg(simdLaneRegClass(sh));
-        emit(LiLoad(x, va, off, lw));
+        emit(Load(x, va, off, lw));
         let res = if (sh.ssFloat) {
           let isF64 = sh.ssElemBytes == 8;
           let rc = if (isF64) RcFp64 else RcFp32;
-          if (op == 0) { let r = freshVReg(rc); emit(LiFpUn(r, FuNeg, x, isF64)); r }
-          else if (op == 2) { let r = freshVReg(rc); emit(LiFpUn(r, FuAbs, x, isF64)); r }
-          else if (op == 3) { let r = freshVReg(rc); emit(LiFpUn(r, FuSqrt, x, isF64)); r }
+          if (op == 0) { let r = freshVReg(rc); emit(FpUn(r, FuNeg, x, isF64)); r }
+          else if (op == 2) { let r = freshVReg(rc); emit(FpUn(r, FuAbs, x, isF64)); r }
+          else if (op == 3) { let r = freshVReg(rc); emit(FpUn(r, FuSqrt, x, isF64)); r }
           else if (op == 4) emitCall(if (isF64) "floor" else "floorf", [(x, rc)], rc)
           else if (op == 5) emitCall(if (isF64) "ceil" else "ceilf", [(x, rc)], rc)
           else emitFpRoundEvenScalar(x, isF64)
         } else {
           let neg = freshVReg(RcGp);
-          emit(LiIntUn(neg, IuNeg, x, false));
+          emit(IntUn(neg, IuNeg, x, false));
           if (op == 0) neg else {
             let isNeg = emitIntCmp(IcSLt, x, emitConstI64(0), false);
             let r = freshVReg(RcGp);
-            emit(LiSelect(r, isNeg, neg, x, RcGp));
+            emit(Select(r, isNeg, neg, x, RcGp));
             r
           }
         };
@@ -1008,7 +1010,7 @@ def emitSimdUnaryScalar(op: Int, sh: SimdShape, va: Int, dst: Int): Int / LirFnB
   }
 }
 
-def emitSimdUnaryNative(op: Int, sh: SimdShape, va: Int): Int / { LirMod, LirFnBuild } = {
+def emitSimdUnaryNative(op: Int, sh: SimdShape, va: Int): Int / { Ask TargetSpec, RoastFn, Emit Inst } = {
   let dst = emitStackSlotAddr(sh.ssTotalBytes);
   let spec = curTargetSpec();
   let useHw =
@@ -1019,20 +1021,26 @@ def emitSimdUnaryNative(op: Int, sh: SimdShape, va: Int): Int / { LirMod, LirFnB
         NupScalarInt64 -> false,
       },
       TaX86_64 -> match selectX64SimdUnaryPlan(op, sh.ssFloat, sh.ssElemBytes) {
+        XupNot -> true,
+        XupFpNeg(_) -> true,
+        XupFpAbs(_) -> true,
+        XupFpSqrt(_) -> true,
+        XupFpRound(_, _) -> true,
+        XupIntNeg(_) -> true,
+        XupIntAbs(_) -> true,
         XupScalar -> false,
-        _ -> true,
       },
     };
   if (!useHw) emitSimdUnaryScalar(op, sh, va, dst)
   else {
     forEachNeonChunk(sh.ssTotalBytes, off ->
-      emit(LiSimdUn128(dst, va, off, op, sh.ssFloat, sh.ssElemBytes))
+      emit(SimdUn128(dst, va, off, op, sh.ssFloat, sh.ssElemBytes))
     );
     dst
   }
 }
 
-def emitSimdCmpNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod, LirFnBuild } = {
+def emitSimdCmpNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { Ask TargetSpec, RoastFn, Emit Inst } = {
   let dst = emitStackSlotAddr(sh.ssTotalBytes);
   let spec = curTargetSpec();
   let useHw =
@@ -1040,8 +1048,10 @@ def emitSimdCmpNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod,
     else match spec.tsArch {
       TaArm64 -> true,
       TaX86_64 -> match selectX64SimdCmpPlan(op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes) {
+        XcpFp(_, _, _) -> true,
+        XcpIntEq(_, _, _) -> true,
+        XcpIntGt(_, _, _, _) -> true,
         XcpScalar -> false,
-        _ -> true,
       },
     };
   if (!useHw) {
@@ -1063,7 +1073,7 @@ def emitSimdCmpNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod,
             else if (op == 4) FcGt
             else FcGe;
           let c = freshVReg(RcGp);
-          emit(LiFpCmp(c, fc, a, b, isF64));
+          emit(FpCmp(c, fc, a, b, isF64));
           c
         } else {
           let ic =
@@ -1076,21 +1086,21 @@ def emitSimdCmpNative(op: Int, sh: SimdShape, va: Int, vb: Int): Int / { LirMod,
           emitIntCmp(ic, a, b, false)
         };
         let maskVal = freshVReg(RcGp);
-        emit(LiSelect(maskVal, cmp, allOnes, zero, RcGp));
-        emit(LiStore(maskVal, dst, off, rw));
+        emit(Select(maskVal, cmp, allOnes, zero, RcGp));
+        emit(Store(maskVal, dst, off, rw));
         continue(i + 1)
       }
     };
     dst
   } else {
     forEachNeonChunk(sh.ssTotalBytes, off ->
-      emit(LiSimdCmp128(dst, va, vb, off, op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes))
+      emit(SimdCmp128(dst, va, vb, off, op, sh.ssFloat, sh.ssUnsigned, sh.ssElemBytes))
     );
     dst
   }
 }
 
-def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { LirMod, LirFnBuild } = {
+def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst } = {
   let spec = curTargetSpec();
   let useSimd = spec.tsUseSimd128;
   if (op == 6) {
@@ -1099,7 +1109,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
       let acc = cell emitConstI64(0);
       forEachNeonChunk(sh.ssTotalBytes, off -> {
         let mx = freshVReg(RcGp);
-        emit(LiSimdReduce128(mx, va, off, 1, 1));
+        emit(SimdReduce128(mx, va, off, AnyNonZero, 1));
         acc <- emitIntBin(IbOr, @acc, mx, false)
       });
       emitIntCmp(IcNe, @acc, emitConstI64(0), false)
@@ -1109,7 +1119,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
       for (w = 0) {
         if (w < nWords) {
           let cur = freshVReg(RcGp);
-          emit(LiLoad(cur, va, w * 8, Lw64));
+          emit(Load(cur, va, w * 8, Lw64));
           acc <- emitIntBin(IbOr, @acc, cur, false);
           continue(w + 1)
         }
@@ -1131,7 +1141,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
         let chunkIdx = cell 0;
         forEachNeonChunk(sh.ssTotalBytes, off -> {
           let bm = freshVReg(RcGp);
-          emit(LiSimdReduce128(bm, va, off, 2, sh.ssElemBytes));
+          emit(SimdReduce128(bm, va, off, Bitmask, sh.ssElemBytes));
           let shiftAmt = x64SimdBitmaskChunkShift(@chunkIdx, lanesPerChunk);
           let part = if (shiftAmt == 0) bm else emitIntBin(IbShl, bm, emitConstI64(shiftAmt), false);
           acc <- emitIntBin(IbOr, @acc, part, false);
@@ -1150,7 +1160,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
         for (i = 0) {
           if (i < sh.ssLanes) {
             let lane = freshVReg(RcGp);
-            emit(LiLoad(lane, va, i * sh.ssElemBytes, lw));
+            emit(Load(lane, va, i * sh.ssElemBytes, lw));
             let bit = emitIntBin(IbAnd, emitIntBin(IbLShr, lane, emitConstI64(msbShift), false), emitConstI64(1), false);
             let shifted = emitIntBin(IbShl, bit, emitConstI64(i), false);
             acc <- emitIntBin(IbOr, @acc, shifted, false);
@@ -1169,13 +1179,13 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
       else Lw64;
     let acc = cell {
       let r = freshVReg(RcGp);
-      emit(LiLoad(r, va, 0, lw));
+      emit(Load(r, va, 0, lw));
       r
     };
     for (i = 1) {
       if (i < sh.ssLanes) {
         let cur = freshVReg(RcGp);
-        emit(LiLoad(cur, va, i * sh.ssElemBytes, lw));
+        emit(Load(cur, va, i * sh.ssElemBytes, lw));
         acc <- emitIntBin(if (op == 3) IbOr else IbAnd, @acc, cur, false);
         continue(i + 1)
       }
@@ -1189,7 +1199,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
         if (useSimd) {
           forEachNeonChunk(sh.ssTotalBytes, off -> {
             let sum = freshVReg(RcGp);
-            emit(LiSimdReduce128(sum, va, off, 0, sh.ssElemBytes));
+            emit(SimdReduce128(sum, va, off, AddAcross, sh.ssElemBytes));
             acc <- emitIntBin(IbAdd, @acc, sum, false)
           })
         } else {
@@ -1203,12 +1213,12 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
         };
         let raw = @acc;
         let extended = match plan.srpExt {
-          SreZext8 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuZext8, raw, false)); r },
-          SreSext8 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuSext8, raw, false)); r },
-          SreZext16 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuZext16, raw, false)); r },
-          SreSext16 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuSext16, raw, false)); r },
-          SreZext32 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuZext32, raw, false)); r },
-          SreSext32 -> { let r = freshVReg(RcGp); emit(LiIntUn(r, IuSext32, raw, false)); r },
+          SreZext8 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuZext8, raw, false)); r },
+          SreSext8 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuSext8, raw, false)); r },
+          SreZext16 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuZext16, raw, false)); r },
+          SreSext16 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuSext16, raw, false)); r },
+          SreZext32 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuZext32, raw, false)); r },
+          SreSext32 -> { let r = freshVReg(RcGp); emit(IntUn(r, IuSext32, raw, false)); r },
           SreNone -> raw,
         };
         normalizeScalarForRet(extended, sh, retTy)
@@ -1233,7 +1243,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
             let cur = loadLaneConstOff(va, i * sh.ssElemBytes, sh);
             let cmp = emitIntCmp(cond, cur, @acc, false);
             let r = freshVReg(RcGp);
-            emit(LiSelect(r, cmp, cur, @acc, RcGp));
+            emit(Select(r, cmp, cur, @acc, RcGp));
             acc <- r;
             continue(i + 1)
           }
@@ -1265,7 +1275,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
                 let e0 = prev.getOr(k * 2, 0);
                 let e1 = prev.getOr(k * 2 + 1, 0);
                 let s = freshVReg(rc);
-                emit(LiFpBin(s, FbAdd, e0, e1, isF64));
+                emit(FpBin(s, FbAdd, e0, e1, isF64));
                 nxt.push(s);
                 continue(k + 1)
               }
@@ -1284,7 +1294,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
           if (i < sh.ssLanes) {
             let cur = loadLaneConstOff(va, i * sh.ssElemBytes, sh);
             let r = freshVReg(rc);
-            emit(LiFpBin(r, FbMinNum, @acc, cur, isF64));
+            emit(FpBin(r, FbMinNum, @acc, cur, isF64));
             acc <- r;
             continue(i + 1)
           }
@@ -1299,7 +1309,7 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
           if (i < sh.ssLanes) {
             let cur = loadLaneConstOff(va, i * sh.ssElemBytes, sh);
             let r = freshVReg(rc);
-            emit(LiFpBin(r, FbMaxNum, @acc, cur, isF64));
+            emit(FpBin(r, FbMaxNum, @acc, cur, isF64));
             acc <- r;
             continue(i + 1)
           }
@@ -1310,17 +1320,17 @@ def emitSimdReduceNative(op: Int, sh: SimdShape, va: Int, retTy: Type): Int / { 
   }
 }
 
-def emitSimdElemCastLane(valReg: Int, srcSh: SimdShape, dstSh: SimdShape): Int / { LirMod, LirFnBuild } =
+def emitSimdElemCastLane(valReg: Int, srcSh: SimdShape, dstSh: SimdShape): Int / { Ask TargetSpec, RoastFn, Emit Inst } =
   match planSimdElemCast(srcSh.ssFloat, srcSh.ssUnsigned, srcSh.ssElemBytes, dstSh.ssFloat, dstSh.ssUnsigned, dstSh.ssElemBytes) {
     ScpIdentity -> valReg,
     ScpFpExt -> {
       let r = freshVReg(RcFp64);
-      emit(LiConv(r, CvF32ToF64, valReg));
+      emit(Conv(r, CvF32ToF64, valReg));
       r
     },
     ScpFpTrunc -> {
       let r = freshVReg(RcFp32);
-      emit(LiConv(r, CvF64ToF32, valReg));
+      emit(Conv(r, CvF64ToF32, valReg));
       r
     },
     ScpIntToFp(srcUnsigned, dstF64) -> {
@@ -1329,7 +1339,7 @@ def emitSimdElemCastLane(valReg: Int, srcSh: SimdShape, dstSh: SimdShape): Int /
       let cvOp =
         if (srcUnsigned) (if (dstF64) CvU64ToF64 else CvU64ToF32)
         else (if (dstF64) CvI64ToF64 else CvI64ToF32);
-      emit(LiConv(r, cvOp, valReg));
+      emit(Conv(r, cvOp, valReg));
       r
     },
     ScpFpToIntSat(srcF64, dstUnsigned, dstBytes, satMin, satMax) -> {
@@ -1341,78 +1351,78 @@ def emitSimdElemCastLane(valReg: Int, srcSh: SimdShape, dstSh: SimdShape): Int /
         let cvOp =
           if (dstUnsigned) (if (srcF64) CvF64ToU64 else CvF32ToU64)
           else (if (srcF64) CvF64ToI64 else CvF32ToI64);
-        emit(LiConv(raw, cvOp, valReg));
+        emit(Conv(raw, cvOp, valReg));
         if (dstBytes == 8) {
           raw
         } else if (dstUnsigned) {
           let hiReg = emitConstI64(satMax);
           let tooHi = emitIntCmp(IcUGt, raw, hiReg, false);
           let r = freshVReg(RcGp);
-          emit(LiSelect(r, tooHi, hiReg, raw, RcGp));
+          emit(Select(r, tooHi, hiReg, raw, RcGp));
           r
         } else {
           let loReg = emitConstI64(satMin);
           let hiReg = emitConstI64(satMax);
           let tooLo = emitIntCmp(IcSLt, raw, loReg, false);
           let cl1 = freshVReg(RcGp);
-          emit(LiSelect(cl1, tooLo, loReg, raw, RcGp));
+          emit(Select(cl1, tooLo, loReg, raw, RcGp));
           let tooHi = emitIntCmp(IcSGt, cl1, hiReg, false);
           let cl2 = freshVReg(RcGp);
-          emit(LiSelect(cl2, tooHi, hiReg, cl1, RcGp));
+          emit(Select(cl2, tooHi, hiReg, cl1, RcGp));
           cl2
         }
       } else {
         // Portable saturating FP->Int for x86_64 (`cvttsd2si`/`cvttss2si` return 0x8000... on NaN/overflow).
         let isNan = freshVReg(RcGp);
-        emit(LiFpCmp(isNan, FcNe, valReg, valReg, srcF64));
+        emit(FpCmp(isNan, FcNe, valReg, valReg, srcF64));
         let zero = emitConstI64(0);
         if (dstBytes == 8 && dstUnsigned) {
           let fZero = if (srcF64) emitConstF64(0.0) else emitConstF32(0.0f32);
           let fLim = if (srcF64) emitConstF64(18446744073709551616.0) else emitConstF32(18446744073709551616.0f32);
           let leZero = freshVReg(RcGp);
-          emit(LiFpCmp(leZero, FcLe, valReg, fZero, srcF64));
+          emit(FpCmp(leZero, FcLe, valReg, fZero, srcF64));
           let geLim = freshVReg(RcGp);
-          emit(LiFpCmp(geLim, FcGe, valReg, fLim, srcF64));
+          emit(FpCmp(geLim, FcGe, valReg, fLim, srcF64));
           let raw = freshVReg(RcGp);
-          emit(LiConv(raw, if (srcF64) CvF64ToU64 else CvF32ToU64, valReg));
+          emit(Conv(raw, if (srcF64) CvF64ToU64 else CvF32ToU64, valReg));
           let c1 = freshVReg(RcGp);
-          emit(LiSelect(c1, geLim, emitConstI64(-1), raw, RcGp));
+          emit(Select(c1, geLim, emitConstI64(-1), raw, RcGp));
           let c2 = freshVReg(RcGp);
-          emit(LiSelect(c2, emitIntBin(IbOr, isNan, leZero, false), zero, c1, RcGp));
+          emit(Select(c2, emitIntBin(IbOr, isNan, leZero, false), zero, c1, RcGp));
           c2
         } else if (dstBytes == 8) {
           let fMin = if (srcF64) emitConstF64(-9223372036854775808.0) else emitConstF32(-9223372036854775808.0f32);
           let fMax = if (srcF64) emitConstF64(9223372036854775808.0) else emitConstF32(9223372036854775808.0f32);
           let leMin = freshVReg(RcGp);
-          emit(LiFpCmp(leMin, FcLe, valReg, fMin, srcF64));
+          emit(FpCmp(leMin, FcLe, valReg, fMin, srcF64));
           let geMax = freshVReg(RcGp);
-          emit(LiFpCmp(geMax, FcGe, valReg, fMax, srcF64));
+          emit(FpCmp(geMax, FcGe, valReg, fMax, srcF64));
           let raw = freshVReg(RcGp);
-          emit(LiConv(raw, if (srcF64) CvF64ToI64 else CvF32ToI64, valReg));
+          emit(Conv(raw, if (srcF64) CvF64ToI64 else CvF32ToI64, valReg));
           let c1 = freshVReg(RcGp);
-          emit(LiSelect(c1, leMin, emitConstI64(-9223372036854775807 - 1), raw, RcGp));
+          emit(Select(c1, leMin, emitConstI64(-9223372036854775807 - 1), raw, RcGp));
           let c2 = freshVReg(RcGp);
-          emit(LiSelect(c2, geMax, emitConstI64(9223372036854775807), c1, RcGp));
+          emit(Select(c2, geMax, emitConstI64(9223372036854775807), c1, RcGp));
           let c3 = freshVReg(RcGp);
-          emit(LiSelect(c3, isNan, zero, c2, RcGp));
+          emit(Select(c3, isNan, zero, c2, RcGp));
           c3
         } else {
           let fLo = freshVReg(if (srcF64) RcFp64 else RcFp32);
-          emit(LiConv(fLo, if (srcF64) CvI64ToF64 else CvI64ToF32, emitConstI64(satMin)));
+          emit(Conv(fLo, if (srcF64) CvI64ToF64 else CvI64ToF32, emitConstI64(satMin)));
           let fHi = freshVReg(if (srcF64) RcFp64 else RcFp32);
-          emit(LiConv(fHi, if (srcF64) CvI64ToF64 else CvI64ToF32, emitConstI64(satMax)));
+          emit(Conv(fHi, if (srcF64) CvI64ToF64 else CvI64ToF32, emitConstI64(satMax)));
           let leLo = freshVReg(RcGp);
-          emit(LiFpCmp(leLo, FcLe, valReg, fLo, srcF64));
+          emit(FpCmp(leLo, FcLe, valReg, fLo, srcF64));
           let geHi = freshVReg(RcGp);
-          emit(LiFpCmp(geHi, FcGe, valReg, fHi, srcF64));
+          emit(FpCmp(geHi, FcGe, valReg, fHi, srcF64));
           let raw = freshVReg(RcGp);
-          emit(LiConv(raw, if (srcF64) CvF64ToI64 else CvF32ToI64, valReg));
+          emit(Conv(raw, if (srcF64) CvF64ToI64 else CvF32ToI64, valReg));
           let c1 = freshVReg(RcGp);
-          emit(LiSelect(c1, leLo, emitConstI64(satMin), raw, RcGp));
+          emit(Select(c1, leLo, emitConstI64(satMin), raw, RcGp));
           let c2 = freshVReg(RcGp);
-          emit(LiSelect(c2, geHi, emitConstI64(satMax), c1, RcGp));
+          emit(Select(c2, geHi, emitConstI64(satMax), c1, RcGp));
           let c3 = freshVReg(RcGp);
-          emit(LiSelect(c3, isNan, zero, c2, RcGp));
+          emit(Select(c3, isNan, zero, c2, RcGp));
           c3
         }
       }
@@ -1429,8 +1439,8 @@ pub def tryLowerSimdBuiltin(
   args: List TaggedTerm,
   retTy: Type,
   locals: List (String, (Int, Type)),
-  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { LirMod, LirFnBuild }
-): Option Int / { LirMod, LirFnBuild } = {
+  lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst }
+): Option Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst } = {
   let ea = (idx: Int) -> match lookup(args, idx) {
     Some(a) -> lowerTermFn(a, locals),
     None -> emitConstI64(0),
@@ -1452,7 +1462,7 @@ pub def tryLowerSimdBuiltin(
         let dst = emitStackSlotAddr(sh.ssTotalBytes);
         if (curTargetSpec().tsUseSimd128) {
           let gpVal = scalarToGpBits(laneVal, sh);
-          forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiSimdDupGp128(dst, gpVal, off, sh.ssElemBytes)))
+          forEachNeonChunk(sh.ssTotalBytes, off -> emit(SimdDupGp128(dst, gpVal, off, sh.ssElemBytes)))
         } else {
           for (i = 0) {
             if (i < sh.ssLanes) {
@@ -1474,7 +1484,7 @@ pub def tryLowerSimdBuiltin(
               let iv = emitConstI64(i);
               let rc = if (sh.ssElemBytes == 8) RcFp64 else RcFp32;
               let r = freshVReg(rc);
-              emit(LiConv(r, if (sh.ssElemBytes == 8) CvI64ToF64 else CvI64ToF32, iv));
+              emit(Conv(r, if (sh.ssElemBytes == 8) CvI64ToF64 else CvI64ToF32, iv));
               r
             } else emitConstI64(i);
             storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh);
@@ -1493,7 +1503,7 @@ pub def tryLowerSimdBuiltin(
         let byteOff = emitIntBin(IbMul, masked, emitConstI64(sh.ssElemBytes), false);
         let addr = emitIntBin(IbAdd, vecPtr, byteOff, false);
         let r = freshVReg(simdLaneRegClass(sh));
-        emit(LiLoad(r, addr, 0, simdLaneLoadWidth(sh)));
+        emit(Load(r, addr, 0, simdLaneLoadWidth(sh)));
         Some(normalizeScalarForRet(r, sh, retTy))
       },
     },
@@ -1508,7 +1518,7 @@ pub def tryLowerSimdBuiltin(
         let masked = emitIntBin(IbAnd, idx, emitConstI64(sh.ssLanes - 1), false);
         let byteOff = emitIntBin(IbMul, masked, emitConstI64(sh.ssElemBytes), false);
         let addr = emitIntBin(IbAdd, dst, byteOff, false);
-        emit(LiStore(laneVal, addr, 0, simdLaneStoreWidth(sh)));
+        emit(Store(laneVal, addr, 0, simdLaneStoreWidth(sh)));
         Some(dst)
       },
     },
@@ -1535,12 +1545,12 @@ pub def tryLowerSimdBuiltin(
           else match spec.tsArch {
             TaArm64 -> true,
             TaX86_64 -> match selectX64SimdShiftPlan(op, sh.ssElemBytes) {
+              XspSse2(_) -> true,
               XspScalar -> false,
-              _ -> true,
             },
           };
         if (useHwShift) {
-          forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiSimdShift128(dst, va, mAmt, off, op, sh.ssElemBytes)))
+          forEachNeonChunk(sh.ssTotalBytes, off -> emit(SimdShift128(dst, va, mAmt, off, op, sh.ssElemBytes)))
         } else {
           let rw = if (op == 1) {
             if (sh.ssElemBytes == 1) Lw8S else if (sh.ssElemBytes == 2) Lw16S else if (sh.ssElemBytes == 4) Lw32S else Lw64
@@ -1552,7 +1562,7 @@ pub def tryLowerSimdBuiltin(
             if (i < sh.ssLanes) {
               let off = i * sh.ssElemBytes;
               let v = freshVReg(RcGp);
-              emit(LiLoad(v, va, off, rw));
+              emit(Load(v, va, off, rw));
               let r = emitIntBin(bop, v, mAmt, false);
               storeLaneConstOff(r, dst, off, sh);
               continue(i + 1)
@@ -1575,12 +1585,12 @@ pub def tryLowerSimdBuiltin(
           if (op == 1) {
             // select(mask, b, c): hardware NEON BSL.16B (ARM64) / PAND+PANDN+POR (x86_64)!
             forEachNeonChunk(sh.ssTotalBytes, off ->
-              emit(LiSimdTer128(dst, va, vb, vc, off, true, false))
+              emit(SimdTer128(dst, va, vb, vc, off, true, false))
             )
           } else {
             // fma(a, b, c): hardware NEON FMLA.4S / FMLA.2D on ARM64!
             forEachNeonChunk(sh.ssTotalBytes, off ->
-              emit(LiSimdTer128(dst, va, vb, vc, off, false, sh.ssElemBytes == 8))
+              emit(SimdTer128(dst, va, vb, vc, off, false, sh.ssElemBytes == 8))
             )
           }
         } else if (op == 1) {
@@ -1590,13 +1600,13 @@ pub def tryLowerSimdBuiltin(
               let m = freshVReg(RcGp);
               let bv = freshVReg(RcGp);
               let cv = freshVReg(RcGp);
-              emit(LiLoad(m, va, w * 8, Lw64));
-              emit(LiLoad(bv, vb, w * 8, Lw64));
-              emit(LiLoad(cv, vc, w * 8, Lw64));
+              emit(Load(m, va, w * 8, Lw64));
+              emit(Load(bv, vb, w * 8, Lw64));
+              emit(Load(cv, vc, w * 8, Lw64));
               let nm = freshVReg(RcGp);
-              emit(LiIntUn(nm, IuNot, m, false));
+              emit(IntUn(nm, IuNot, m, false));
               let r = emitIntBin(IbOr, emitIntBin(IbAnd, m, bv, false), emitIntBin(IbAnd, nm, cv, false), false);
-              emit(LiStore(r, dst, w * 8, Lw64));
+              emit(Store(r, dst, w * 8, Lw64));
               continue(w + 1)
             }
           }
@@ -1637,7 +1647,7 @@ pub def tryLowerSimdBuiltin(
         if (op == 6) {
           if (curTargetSpec().tsUseSimd128) {
             // swizzle16: hardware NEON TBL.16B (ARM64) / PADDUSB+PSHUFB (x86_64)!
-            forEachNeonChunk(sh.ssTotalBytes, off -> emit(LiSimdTbl128(dst, va, vb, off)))
+            forEachNeonChunk(sh.ssTotalBytes, off -> emit(SimdTbl128(dst, va, vb, off)))
           } else {
             let chunks = neonChunkCount(if (sh.ssTotalBytes == 32) 32 else 16);
             let zero = emitConstI64(0);
@@ -1650,15 +1660,15 @@ pub def tryLowerSimdBuiltin(
                 for (j = 0) {
                   if (j < 16) {
                     let idxV = freshVReg(RcGp);
-                    emit(LiLoad(idxV, vb, cOff + j, Lw8U));
+                    emit(Load(idxV, vb, cOff + j, Lw8U));
                     let inRange = emitIntCmp(IcULt, idxV, c16, false);
                     let safeIdx = emitIntBin(IbAnd, idxV, c15, false);
                     let ptr = emitIntBin(IbAdd, tblBase, safeIdx, false);
                     let bVal = freshVReg(RcGp);
-                    emit(LiLoad(bVal, ptr, 0, Lw8U));
+                    emit(Load(bVal, ptr, 0, Lw8U));
                     let outB = freshVReg(RcGp);
-                    emit(LiSelect(outB, inRange, bVal, zero, RcGp));
-                    emit(LiStore(outB, dst, cOff + j, Lw8U));
+                    emit(Select(outB, inRange, bVal, zero, RcGp));
+                    emit(Store(outB, dst, cOff + j, Lw8U));
                     continue(j + 1)
                   }
                 };
@@ -1788,7 +1798,7 @@ pub def tryLowerSimdBuiltin(
               if (i < sh.ssLanes) {
                 let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
                 let v = freshVReg(simdLaneRegClass(sh));
-                emit(LiLoad(v, srcAddr, i * 8, lw));
+                emit(Load(v, srcAddr, i * 8, lw));
                 storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh);
                 continue(i + 1)
               }
@@ -1817,7 +1827,7 @@ pub def tryLowerSimdBuiltin(
               if (i < sh.ssLanes) {
                 let v = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
                 let sw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-                emit(LiStore(v, dstAddr, i * 8, sw));
+                emit(Store(v, dstAddr, i * 8, sw));
                 continue(i + 1)
               }
             };
@@ -1852,10 +1862,10 @@ pub def tryLowerSimdBuiltin(
             let badCount = emitIntBin(IbOr, emitIntCmp(IcSLt, count, emitConstI64(0), false), emitIntCmp(IcSGt, count, emitConstI64(sh.ssTotalBytes), false), false);
             let cFailBlk = newBlock();
             let cOkBlk = newBlock();
-            emitTerm(LtBranch(badCount, cFailBlk, cOkBlk));
+            emitTerm(Branch(badCount, cFailBlk, cOkBlk));
             setBlock(cFailBlk);
             emitVoidCall("sdr_bounds_fail64", [(count, RcGp), (emitConstI64(sh.ssTotalBytes), RcGp)]);
-            emitTerm(LtUnreachable);
+            emitTerm(Unreachable);
             setBlock(cOkBlk);
             let srcBase = if (containerKind == 1) {
               emitSimdContainerRangeTrapNative(base, idx, count);
@@ -1878,7 +1888,7 @@ pub def tryLowerSimdBuiltin(
             for (i = 0) {
               if (i < sh.ssLanes) {
                 let mv = freshVReg(RcGp);
-                emit(LiLoad(mv, maskPtr, i * sh.ssElemBytes, mlw));
+                emit(Load(mv, maskPtr, i * sh.ssElemBytes, mlw));
                 let bit = emitIntBin(IbAnd, emitIntBin(IbLShr, mv, emitConstI64(msbShift), false), emitConstI64(1), false);
                 let shifted = emitIntBin(IbShl, bit, emitConstI64(i), false);
                 mbits <- emitIntBin(IbOr, @mbits, shifted, false);
@@ -1889,7 +1899,7 @@ pub def tryLowerSimdBuiltin(
             let anyActive = emitIntCmp(IcNe, maskBits, emitConstI64(0), false);
             let actBlk = newBlock();
             let doneBlk = newBlock();
-            emitTerm(LtBranch(anyActive, actBlk, doneBlk));
+            emitTerm(Branch(anyActive, actBlk, doneBlk));
             setBlock(actBlk);
 
             emitSimdActiveRangeCheckNative(base, idx, maskBits, containerKind, sh);
@@ -1905,23 +1915,23 @@ pub def tryLowerSimdBuiltin(
                 let laneBit = emitIntBin(IbAnd, emitIntBin(IbLShr, maskBits, emitConstI64(i), false), emitConstI64(1), false);
                 let loadBlk = newBlock();
                 let skipBlk = newBlock();
-                emitTerm(LtBranch(laneBit, loadBlk, skipBlk));
+                emitTerm(Branch(laneBit, loadBlk, skipBlk));
                 setBlock(loadBlk);
                 if (isArr) {
                   let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
                   let v = freshVReg(simdLaneRegClass(sh));
-                  emit(LiLoad(v, srcBase, i * 8, lw));
+                  emit(Load(v, srcBase, i * 8, lw));
                   storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
                 } else {
                   let v = loadLaneConstOff(srcBase, i * sh.ssElemBytes, sh);
                   storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
                 };
-                emitTerm(LtJump(skipBlk));
+                emitTerm(Jump(skipBlk));
                 setBlock(skipBlk);
                 continue(i + 1)
               }
             };
-            emitTerm(LtJump(doneBlk));
+            emitTerm(Jump(doneBlk));
             setBlock(doneBlk);
             Some(dst)
           },
@@ -1943,7 +1953,7 @@ pub def tryLowerSimdBuiltin(
         for (i = 0) {
           if (i < sh.ssLanes) {
             let mv = freshVReg(RcGp);
-            emit(LiLoad(mv, maskPtr, i * sh.ssElemBytes, mlw));
+            emit(Load(mv, maskPtr, i * sh.ssElemBytes, mlw));
             let bit = emitIntBin(IbAnd, emitIntBin(IbLShr, mv, emitConstI64(msbShift), false), emitConstI64(1), false);
             let shifted = emitIntBin(IbShl, bit, emitConstI64(i), false);
             mbits <- emitIntBin(IbOr, @mbits, shifted, false);
@@ -1954,7 +1964,7 @@ pub def tryLowerSimdBuiltin(
         let anyActive = emitIntCmp(IcNe, maskBits, emitConstI64(0), false);
         let actBlk = newBlock();
         let doneBlk = newBlock();
-        emitTerm(LtBranch(anyActive, actBlk, doneBlk));
+        emitTerm(Branch(anyActive, actBlk, doneBlk));
         setBlock(actBlk);
         emitSimdActiveRangeCheckNative(base, idx, maskBits, if (isArr) 2 else 0, sh);
         let dstBase = if (isArr) {
@@ -1967,21 +1977,21 @@ pub def tryLowerSimdBuiltin(
             let laneBit = emitIntBin(IbAnd, emitIntBin(IbLShr, maskBits, emitConstI64(i), false), emitConstI64(1), false);
             let stBlk = newBlock();
             let skipBlk = newBlock();
-            emitTerm(LtBranch(laneBit, stBlk, skipBlk));
+            emitTerm(Branch(laneBit, stBlk, skipBlk));
             setBlock(stBlk);
             let v = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
             if (isArr) {
               let sw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-              emit(LiStore(v, dstBase, i * 8, sw))
+              emit(Store(v, dstBase, i * 8, sw))
             } else {
               storeLaneConstOff(v, dstBase, i * sh.ssElemBytes, sh)
             };
-            emitTerm(LtJump(skipBlk));
+            emitTerm(Jump(skipBlk));
             setBlock(skipBlk);
             continue(i + 1)
           }
         };
-        emitTerm(LtJump(doneBlk));
+        emitTerm(Jump(doneBlk));
         setBlock(doneBlk);
         Some(emitConstI64(0))
       },

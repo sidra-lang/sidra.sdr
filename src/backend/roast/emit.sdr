@@ -1,77 +1,98 @@
-// L1 Algebraic Effect Contexts (`LirMod`, `LirFnBuild`) & LIR Builder Primitives (`backend.lir.emit`)
+// L1 Algebraic Effect Contexts (`RoastMod`, `RoastFn`, `Emit`, `Ask`) & Roast Builder Primitives (`backend.roast.emit`)
 //
-// Provides two minimal, orthogonal Layer 1 Reader effects matching `codegen.emit`
-// (`EmitMod` / `EmitFn`), eliminating explicit `(mc, fc)` parameter threading across
-// all native LIR lowering modules while specializing to direct `ptr` parameters with
-// zero closure allocation or indirect dispatch under Wave E0 `$effspec$`.
+// Combines standard Layer 1 `std.eff.Emit` (instruction streaming) and `std.eff.Ask`
+// (read-only `TargetSpec` queries) with minimal module/function Reader effects (`RoastMod`, `RoastFn`),
+// decoupling target-aware and instruction-emitting passes from god-struct context threading while
+// compiling via zero-overhead Layer 1 evidence passing under Wave E0 `$effspec$`.
 
 use std.control.{len, map}
 use std.option.{Option, Some, None}
-use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.eff.{Ask, Emit, runAsk, collectEmit, forEachEmit}
+use std.vec.{Vec, vecNew, vecPush as push, vecGet, vecGetOr as getOr, vecSet as set}
 use std.map.{mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.bytes.{bytesWithCap, bytesPushByte as pushByte, bytesPushStr as pushStr}
 use std.str.{intToStr}
 use fast_hash.{fastHash128Hex}
 use codegen.rc_layout.{rcImmortalHeaderWord}
-use backend.target.{TargetSpec, targetSpecOf}
-use backend.lir.types.{
+use backend.target.{NativeTarget, TargetSpec, targetSpecOf}
+use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, callArgFromRegClass,
-  LirRetKind, LrkVoid, LrkScalar, LrkCSret, lirRetKindFromOpt,
+  RetKind, RetVoid, RetScalar, RetCSret, retKindFromOpt,
   LoadWidth, Lw64,
   IntBinOp, IntCmpCond,
-  LirInst, LiConstI64, LiConstF64, LiConstF32, LiSymAddr, LiStackAddr,
-  LiLoad, LiStore, LiIntBin, LiIntCmp, LiCallDir,
-  LirTerm, LtRet, LtUnreachable,
-  LirBlock, LirFn, LirConstBlob, LirDataItem, LdiZero, LdiZeroGlobal, LdiStaticClosure,
+  Inst, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, Store, IntBin, IntCmp, CallDir,
+  Term, Ret, Unreachable,
+  Block, Fn, ConstBlob, DataItem, ZeroData, ZeroGlobal, StaticClosure,
   LowerModCtx, LowerFnCtx,
   sanitizeIdent, pushU64LeBytes
 }
 
 // ============================================================================
-// 1. Minimal Orthogonal L1 Reader Effects & Scoped Handlers
+// 1. Minimal Orthogonal L1 Effects & Scoped Handlers
 // ============================================================================
 
-/// Module-level LIR lowering context Reader effect (`LowerModCtx`).
-pub effect LirMod {
+pub use std.eff.{Ask, Emit, runAsk, collectEmit, forEachEmit}
+
+/// Module-level Roast lowering context Reader effect (`LowerModCtx`).
+pub effect RoastMod {
   def modCtx(): LowerModCtx,
 }
 
-/// Function-level LIR builder cursor Reader effect (`LowerFnCtx`).
-pub effect LirFnBuild {
+/// Function-level Roast CFG/vreg/stack builder Reader effect (`LowerFnCtx`).
+pub effect RoastFn {
   def fnCtx(): LowerFnCtx,
 }
 
-/// Run `body` with `LirMod` bound to `mc`.
-pub def withLirMod(mc: LowerModCtx, body: () -> a / { LirMod | e }): a / e =
+/// Run `body` with `Ask TargetSpec` bound to `targetSpecOf(target)` (no `LowerModCtx` needed).
+pub def withTarget(target: NativeTarget, body: () -> a / { Ask TargetSpec | e }): a / e =
+  runAsk(targetSpecOf(target), body)
+
+/// Run `body` with `RoastMod` bound to `mc` and `Ask TargetSpec` bound to `targetSpecOf(mc.lmTarget)`.
+pub def withRoastMod(mc: LowerModCtx, body: () -> a / { RoastMod, Ask TargetSpec | e }): a / e = {
+  let spec = targetSpecOf(mc.lmTarget);
   match body() {
-    effect LirMod.modCtx() -> resume(mc),
+    effect RoastMod.modCtx() -> resume(mc),
+    effect Ask.ask() -> resume(spec),
+  }
+}
+
+/// Run `body` with `RoastFn` bound to `fc` and `Emit Inst` streaming into `fc`'s active block.
+pub def withRoastFn(fc: LowerFnCtx, body: () -> a / { RoastFn, Emit Inst | e }): a / e =
+  match body() {
+    effect RoastFn.fnCtx() -> resume(fc),
+    effect Emit.emit(inst) -> {
+      match fc.lfcBlocks.vecGet (@fc.lfcCurBlk) {
+        Some(blk) -> if (!@blk.lbHasTerm) blk.lbInsts.push(inst),
+        None -> (),
+      };
+      resume (())
+    },
   }
 
-/// Run `body` with `LirFnBuild` bound to `fc`.
-pub def withLirFn(fc: LowerFnCtx, body: () -> a / { LirFnBuild | e }): a / e =
-  match body() {
-    effect LirFnBuild.fnCtx() -> resume(fc),
-  }
-
-/// Run `body` with both `LirMod` and `LirFnBuild` bound to `(mc, fc)`.
-pub def withLirCtx(mc: LowerModCtx, fc: LowerFnCtx, body: () -> a / { LirMod, LirFnBuild | e }): a / e =
-  withLirMod(mc, () -> withLirFn(fc, body))
+/// Run `body` with module, target, function builder, and instruction-stream effects bound.
+pub def withRoastCtx(
+  mc: LowerModCtx,
+  fc: LowerFnCtx,
+  body: () -> a / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst | e }
+): a / e =
+  withRoastMod(mc, () -> withRoastFn(fc, body))
 
 /// Access the active `LowerModCtx`.
-pub def curMod(): LowerModCtx / LirMod = LirMod.modCtx()
+pub def curMod(): LowerModCtx / RoastMod = RoastMod.modCtx()
 
-/// Access the active target specification.
-pub def curTargetSpec(): TargetSpec / LirMod = targetSpecOf(curMod().lmTarget)
+/// Access the active target specification via L1 `Ask TargetSpec`.
+pub def curTargetSpec(): TargetSpec / Ask TargetSpec = Ask.ask()
 
 /// Access the active `LowerFnCtx`.
-pub def curFn(): LowerFnCtx / LirFnBuild = LirFnBuild.fnCtx()
+pub def curFn(): LowerFnCtx / RoastFn = RoastFn.fnCtx()
 
 // ============================================================================
-// 2. Module-Level (`LirMod`) Symbol & Constant Pool Builders
+// 2. Module-Level (`RoastMod`) Symbol & Constant Pool Builders
 // ============================================================================
 
-pub def setLowerErr(msg: String): Void / LirMod = {
+pub def setLowerErr(msg: String): Void / RoastMod = {
   let mc = curMod();
   match @mc.lmErr {
     None -> mc.lmErr <- Some(msg),
@@ -79,7 +100,7 @@ pub def setLowerErr(msg: String): Void / LirMod = {
   }
 }
 
-pub def nextSymId(): Int / LirMod = {
+pub def nextSymId(): Int / RoastMod = {
   let mc = curMod();
   let id = @mc.lmSymSeq;
   mc.lmSymSeq <- id + 1;
@@ -98,7 +119,7 @@ def multiCguStableSym(prefix: String, rawName: String): String = {
 pub def canonicalCbTrampSym(targetName: String): String =
   multiCguStableSym("__sdr_ncb_", targetName)
 
-pub def allocUniqueFnSym(sidraName: String): String / LirMod = {
+pub def allocUniqueFnSym(sidraName: String): String / RoastMod = {
   let mc = curMod();
   match mc.lmFnSymMap.get(sidraName) {
     Some(s) -> s,
@@ -117,7 +138,7 @@ pub def allocUniqueFnSym(sidraName: String): String / LirMod = {
   }
 }
 
-pub def internStringLit(s: String): String / LirMod = {
+pub def internStringLit(s: String): String / RoastMod = {
   let mc = curMod();
   match mc.lmStrPool.get(s) {
     Some(sym) -> sym,
@@ -129,14 +150,14 @@ pub def internStringLit(s: String): String / LirMod = {
       pushU64LeBytes(b, slen);
       b.pushStr(s);
       b.pushByte(0);
-      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mc.lmConstsRev <- Cons(ConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
       mc.lmStrPool.insert(s, sym);
       sym
     },
   }
 }
 
-pub def internNullaryTagConst(tag: Int): String / LirMod = {
+pub def internNullaryTagConst(tag: Int): String / RoastMod = {
   let mc = curMod();
   match mc.lmNullaryPool.get(tag) {
     Some(sym) -> sym,
@@ -145,27 +166,27 @@ pub def internNullaryTagConst(tag: Int): String / LirMod = {
       let b = bytesWithCap(16);
       pushU64LeBytes(b, rcImmortalHeaderWord());
       pushU64LeBytes(b, tag);
-      mc.lmConstsRev <- Cons(LirConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
+      mc.lmConstsRev <- Cons(ConstBlob { lcbSym: sym, lcbPayloadOff: 8, lcbBytes: b }, @mc.lmConstsRev);
       mc.lmNullaryPool.insert(tag, sym);
       sym
     },
   }
 }
 
-pub def internStaticClosure(fnSym: String): String / LirMod = {
+pub def internStaticClosure(fnSym: String): String / RoastMod = {
   let mc = curMod();
   match mc.lmStaticClsPool.get(fnSym) {
     Some(sym) -> sym,
     None -> {
       let sym = "L$scls_" + intToStr(nextSymId());
-      mc.lmDataRev <- Cons(LdiStaticClosure(sym, fnSym), @mc.lmDataRev);
+      mc.lmDataRev <- Cons(StaticClosure(sym, fnSym), @mc.lmDataRev);
       mc.lmStaticClsPool.insert(fnSym, sym);
       sym
     },
   }
 }
 
-pub def allocGlobalSlotEx(gname: String, byteSz: Int, defineStorage: Bool): String / LirMod = {
+pub def allocGlobalSlotEx(gname: String, byteSz: Int, defineStorage: Bool): String / RoastMod = {
   let mc = curMod();
   match mc.lmGlobalSymMap.get(gname) {
     Some(sym) -> sym,
@@ -173,25 +194,25 @@ pub def allocGlobalSlotEx(gname: String, byteSz: Int, defineStorage: Bool): Stri
       if (mc.lmIsMultiCgu) {
         let sym = multiCguStableSym("__sdr_ng_", gname);
         let effSz = if (byteSz < 8) 8 else byteSz;
-        if (defineStorage) mc.lmDataRev <- Cons(LdiZeroGlobal(sym, effSz), @mc.lmDataRev);
+        if (defineStorage) mc.lmDataRev <- Cons(ZeroGlobal(sym, effSz), @mc.lmDataRev);
         mc.lmGlobalSymMap.insert(gname, sym);
         sym
       } else {
         let sym = "L$glob_" + intToStr(nextSymId());
         let effSz = if (byteSz < 8) 8 else byteSz;
-        if (defineStorage) mc.lmDataRev <- Cons(LdiZero(sym, effSz), @mc.lmDataRev);
+        if (defineStorage) mc.lmDataRev <- Cons(ZeroData(sym, effSz), @mc.lmDataRev);
         mc.lmGlobalSymMap.insert(gname, sym);
         sym
       },
   }
 }
 
-pub def allocGlobalSlot(gname: String, byteSz: Int): String / LirMod =
+pub def allocGlobalSlot(gname: String, byteSz: Int): String / RoastMod =
   allocGlobalSlotEx(gname, byteSz, true)
 
 pub def newLowerFnCtx(name: String): LowerFnCtx = {
-  let blocks: Vec LirBlock = vecNew();
-  blocks.push(LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  let blocks: Vec Block = vecNew();
+  blocks.push(Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
   LowerFnCtx {
     lfcName: name,
     lfcBlocks: blocks,
@@ -208,42 +229,51 @@ pub def newLowerFnCtx(name: String): LowerFnCtx = {
 }
 
 // ============================================================================
-// 3. Function-Level (`LirFnBuild`) Instruction & CFG Builders
+// 3. Function-Level (`RoastFn`) Instruction & CFG Builders
 // ============================================================================
 
-pub def freshVReg(rc: RegClass): Int / LirFnBuild = {
+pub def freshVReg(rc: RegClass): Int / RoastFn = {
   let fc = curFn();
   let id = fc.lfcVRegClasses.len();
   fc.lfcVRegClasses.push(rc);
   id
 }
 
-pub def newBlock(): Int / LirFnBuild = {
+pub def newBlock(): Int / RoastFn = {
   let fc = curFn();
   let id = fc.lfcBlocks.len();
-  fc.lfcBlocks.push(LirBlock { lbId: id, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
+  fc.lfcBlocks.push(Block { lbId: id, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
   id
 }
 
-pub def curBlock(): LirBlock / LirFnBuild = {
+pub def curBlock(): Block / RoastFn = {
   let fc = curFn();
-  fc.lfcBlocks.getOr(@fc.lfcCurBlk, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false })
+  fc.lfcBlocks.getOr(@fc.lfcCurBlk, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false })
 }
 
-pub def setBlock(blkId: Int): Void / LirFnBuild = {
+pub def setBlock(blkId: Int): Void / RoastFn = {
   curFn().lfcCurBlk <- blkId
 }
 
-pub def curTerminated(): Bool / LirFnBuild = @(curBlock().lbHasTerm)
+pub def curTerminated(): Bool / RoastFn = {
+  let fc = curFn();
+  match fc.lfcBlocks.vecGet(@fc.lfcCurBlk) {
+    Some(blk) -> @blk.lbHasTerm,
+    None -> false,
+  }
+}
 
-pub def emit(inst: LirInst): Void / LirFnBuild =
-  if (!curTerminated()) curBlock().lbInsts.push(inst) else ()
+/// Emit a single Roast instruction via L1 `Emit Inst`.
+pub def emit(inst: Inst): Void / Emit Inst = Emit.emit(inst)
 
-pub def emitTerm(term: LirTerm): Void / LirFnBuild = {
-  let blk = curBlock();
-  if (!@blk.lbHasTerm) {
-    blk.lbTerm <- term;
-    blk.lbHasTerm <- true
+pub def emitTerm(term: Term): Void / RoastFn = {
+  let fc = curFn();
+  match fc.lfcBlocks.vecGet(@fc.lfcCurBlk) {
+    Some(blk) -> if (!@blk.lbHasTerm) {
+      blk.lbTerm <- term;
+      blk.lbHasTerm <- true
+    },
+    None -> (),
   }
 }
 
@@ -357,7 +387,7 @@ pub verified def planEntryLifetimeStackSlot(
   }
 }
 
-pub def allocStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / LirFnBuild = {
+pub def allocStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / RoastFn = {
   let fc = curFn();
   let cur = @fc.lfcLocalBytes;
   let aln = if (alignBytes == 16) 16 else 8;
@@ -375,12 +405,12 @@ pub def allocStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / LirFnBuild
   off
 }
 
-pub def allocStackSlot(sizeBytes: Int): Int / LirFnBuild =
+pub def allocStackSlot(sizeBytes: Int): Int / RoastFn =
   allocStackSlotAligned(sizeBytes, 8)
 
 /// Allocate a pinned (function-lifetime) local stack slot that will never be reclaimed
 /// by scoped branch cursor rewinds.
-pub def allocPinnedStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / LirFnBuild = {
+pub def allocPinnedStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / RoastFn = {
   let off = allocStackSlotAligned(sizeBytes, alignBytes);
   let fc = curFn();
   let cur = @fc.lfcLocalBytes;
@@ -388,19 +418,19 @@ pub def allocPinnedStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / LirF
   off
 }
 
-pub def allocPinnedStackSlot(sizeBytes: Int): Int / LirFnBuild =
+pub def allocPinnedStackSlot(sizeBytes: Int): Int / RoastFn =
   allocPinnedStackSlotAligned(sizeBytes, 8)
 
-pub def emitPinnedStackSlotAddr(sizeBytes: Int): Int / LirFnBuild = {
+pub def emitPinnedStackSlotAddr(sizeBytes: Int): Int / { RoastFn, Emit Inst } = {
   let off = allocPinnedStackSlot(sizeBytes);
   let r = freshVReg(RcGp);
-  emit(LiStackAddr(r, off));
+  emit(StackAddr(r, off));
   r
 }
 
-pub def saveLocalStackCursor(): Int / LirFnBuild = @curFn().lfcLocalBytes
+pub def saveLocalStackCursor(): Int / RoastFn = @curFn().lfcLocalBytes
 
-pub def restoreLocalStackCursor(savedCursor: Int): Void / LirFnBuild = {
+pub def restoreLocalStackCursor(savedCursor: Int): Void / RoastFn = {
   let fc = curFn();
   let cur = @fc.lfcLocalBytes;
   let maxB = @fc.lfcLocalMaxBytes;
@@ -411,80 +441,80 @@ pub def restoreLocalStackCursor(savedCursor: Int): Void / LirFnBuild = {
   }
 }
 
-pub def emitStackSlotAddrAligned(sizeBytes: Int, alignBytes: Int): Int / LirFnBuild = {
+pub def emitStackSlotAddrAligned(sizeBytes: Int, alignBytes: Int): Int / { RoastFn, Emit Inst } = {
   let off = allocStackSlotAligned(sizeBytes, alignBytes);
   let r = freshVReg(RcGp);
-  emit(LiStackAddr(r, off));
+  emit(StackAddr(r, off));
   r
 }
 
-pub def emitStackSlotAddr(sizeBytes: Int): Int / LirFnBuild =
+pub def emitStackSlotAddr(sizeBytes: Int): Int / { RoastFn, Emit Inst } =
   emitStackSlotAddrAligned(sizeBytes, 8)
 
-pub def emitConstI64(imm: Int): Int / LirFnBuild = {
+pub def emitConstI64(imm: Int): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcGp);
-  emit(LiConstI64(r, imm));
+  emit(ConstI64(r, imm));
   r
 }
 
-pub def emitConstF64(d: Float): Int / LirFnBuild = {
+pub def emitConstF64(d: Float): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcFp64);
-  emit(LiConstF64(r, floatToBits64(d)));
+  emit(ConstF64(r, floatToBits64(d)));
   r
 }
 
-pub def emitConstF32(f: Float32): Int / LirFnBuild = {
+pub def emitConstF32(f: Float32): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcFp32);
-  emit(LiConstF32(r, f32ToBits32(f)));
+  emit(ConstF32(r, f32ToBits32(f)));
   r
 }
 
-pub def emitSymAddr(sym: String): Int / LirFnBuild = {
+pub def emitSymAddr(sym: String): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcGp);
-  emit(LiSymAddr(r, sym));
+  emit(SymAddr(r, sym));
   r
 }
 
-pub def emitIntBin(op: IntBinOp, lhs: Int, rhs: Int, is32: Bool): Int / LirFnBuild = {
+pub def emitIntBin(op: IntBinOp, lhs: Int, rhs: Int, is32: Bool): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcGp);
-  emit(LiIntBin(r, op, lhs, rhs, is32));
+  emit(IntBin(r, op, lhs, rhs, is32));
   r
 }
 
-pub def emitIntCmp(cond: IntCmpCond, lhs: Int, rhs: Int, is32: Bool): Int / LirFnBuild = {
+pub def emitIntCmp(cond: IntCmpCond, lhs: Int, rhs: Int, is32: Bool): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(RcGp);
-  emit(LiIntCmp(r, cond, lhs, rhs, is32));
+  emit(IntCmp(r, cond, lhs, rhs, is32));
   r
 }
 
 pub def mapSidraCallArgs(args: List (Int, RegClass)): List (Int, CallArgKind) =
   args.map(((v, rc)) -> (v, callArgFromRegClass(rc)))
 
-pub def emitVoidCall(sym: String, args: List (Int, RegClass)): Void / LirFnBuild =
-  emit(LiCallDir(None, sym, mapSidraCallArgs(args), LrkVoid, None, false))
+pub def emitVoidCall(sym: String, args: List (Int, RegClass)): Void / Emit Inst =
+  emit(CallDir(None, sym, mapSidraCallArgs(args), RetVoid, None, false))
 
-pub def emitCall(sym: String, args: List (Int, RegClass), retRc: RegClass): Int / LirFnBuild = {
+pub def emitCall(sym: String, args: List (Int, RegClass), retRc: RegClass): Int / { RoastFn, Emit Inst } = {
   let r = freshVReg(retRc);
-  emit(LiCallDir(Some(r), sym, mapSidraCallArgs(args), LrkScalar(retRc), None, false));
+  emit(CallDir(Some(r), sym, mapSidraCallArgs(args), RetScalar(retRc), None, false));
   r
 }
 
-pub def emitCopyWords(dstPtr: Int, srcPtr: Int, nWords: Int): Void / LirFnBuild =
+pub def emitCopyWords(dstPtr: Int, srcPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
   for (i = 0) {
     if (i < nWords) {
       let tmp = freshVReg(RcGp);
-      emit(LiLoad(tmp, srcPtr, i * 8, Lw64));
-      emit(LiStore(tmp, dstPtr, i * 8, Lw64));
+      emit(Load(tmp, srcPtr, i * 8, Lw64));
+      emit(Store(tmp, dstPtr, i * 8, Lw64));
       continue(i + 1)
     }
   }
 
-pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / LirFnBuild =
+pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / { RoastFn, Emit Inst } =
   if (nWords > 0) {
     let z = emitConstI64(0);
     for (i = 0) {
       if (i < nWords) {
-        emit(LiStore(z, dstPtr, i * 8, Lw64));
+        emit(Store(z, dstPtr, i * 8, Lw64));
         continue(i + 1)
       }
     }
@@ -492,7 +522,7 @@ pub def emitZeroWords(dstPtr: Int, nWords: Int): Void / LirFnBuild =
 
 /// Allocate a function-entry-initialized stack slot above the historical peak watermark
 /// so neither earlier temporary scopes nor subsequent rewinds can overlap it.
-pub def allocEntryLifetimeStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / LirFnBuild = {
+pub def allocEntryLifetimeStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int / RoastFn = {
   let fc = curFn();
   let cur = @fc.lfcLocalBytes;
   let maxB = @fc.lfcLocalMaxBytes;
@@ -516,7 +546,7 @@ pub def allocEntryLifetimeStackSlotAligned(sizeBytes: Int, alignBytes: Int): Int
   }
 }
 
-pub def ensureDynAllocaHeadSlot(): Int / LirFnBuild = {
+pub def ensureDynAllocaHeadSlot(): Int / RoastFn = {
   let fc = curFn();
   match @fc.lfcDynAllocaSlot {
     Some(off) -> off,
@@ -533,25 +563,25 @@ pub def finishFnCAbi(
   params: List (Int, CallArgKind, Option Int),
   isCAbi: Bool,
   sretVReg: Option Int,
-  retKind: LirRetKind
-): LirFn / LirFnBuild = {
+  retKind: RetKind
+): Fn / { RoastFn, Emit Inst } = {
   if (!curTerminated()) {
     match retKind {
-      LrkVoid -> emitTerm(LtRet(None)),
-      LrkCSret -> emitTerm(LtRet(None)),
-      LrkScalar(RcGp) -> {
+      RetVoid -> emitTerm(Ret(None)),
+      RetCSret -> emitTerm(Ret(None)),
+      RetScalar(RcGp) -> {
         let z = emitConstI64(0);
-        emitTerm(LtRet(Some((z, LrkScalar(RcGp)))))
+        emitTerm(Ret(Some((z, RetScalar(RcGp)))))
       },
-      LrkScalar(RcFp64) -> {
+      RetScalar(RcFp64) -> {
         let z = emitConstF64(0.0);
-        emitTerm(LtRet(Some((z, LrkScalar(RcFp64)))))
+        emitTerm(Ret(Some((z, RetScalar(RcFp64)))))
       },
-      LrkScalar(RcFp32) -> {
+      RetScalar(RcFp32) -> {
         let z = emitConstF32(0.0f32);
-        emitTerm(LtRet(Some((z, LrkScalar(RcFp32)))))
+        emitTerm(Ret(Some((z, RetScalar(RcFp32)))))
       },
-      _ -> emitTerm(LtRet(None)),
+      _ -> emitTerm(Ret(None)),
     }
   };
   let fc = curFn();
@@ -559,19 +589,19 @@ pub def finishFnCAbi(
     Some(headOff) -> {
       let addrV = freshVReg(RcGp);
       let zeroV = freshVReg(RcGp);
-      let blk0 = fc.lfcBlocks.getOr(0, LirBlock { lbId: 0, lbInsts: vecNew(), lbTerm: cell LtUnreachable, lbHasTerm: cell false });
-      let newInsts: Vec LirInst = vecNew();
-      newInsts.push(LiStackAddr(addrV, headOff));
-      newInsts.push(LiConstI64(zeroV, 0));
-      newInsts.push(LiStore(zeroV, addrV, 0, Lw64));
+      let blk0 = fc.lfcBlocks.getOr(0, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      let newInsts: Vec Inst = vecNew();
+      newInsts.push(StackAddr(addrV, headOff));
+      newInsts.push(ConstI64(zeroV, 0));
+      newInsts.push(Store(zeroV, addrV, 0, Lw64));
       let nOld = blk0.lbInsts.len();
       for (i = 0) {
         if (i < nOld) {
-          newInsts.push(blk0.lbInsts.getOr(i, LiConstI64(zeroV, 0)));
+          newInsts.push(blk0.lbInsts.getOr(i, ConstI64(zeroV, 0)));
           continue(i + 1)
         }
       };
-      fc.lfcBlocks.set(0, LirBlock {
+      fc.lfcBlocks.set(0, Block {
         lbId: blk0.lbId,
         lbInsts: newInsts,
         lbTerm: blk0.lbTerm,
@@ -580,7 +610,7 @@ pub def finishFnCAbi(
     },
     None -> (),
   };
-  LirFn {
+  Fn {
     lfName: fc.lfcName,
     lfGlobal: isGlobal,
     lfParams: params,
@@ -599,14 +629,14 @@ pub def finishFnEx(
   params: List (Int, CallArgKind),
   isCAbi: Bool,
   retRcOpt: Option RegClass
-): LirFn / LirFnBuild =
+): Fn / { RoastFn, Emit Inst } =
   finishFnCAbi(
     isGlobal,
     params.map(((v, cak)) -> (v, cak, None)),
     isCAbi,
     None,
-    lirRetKindFromOpt(retRcOpt)
+    retKindFromOpt(retRcOpt)
   )
 
-pub def finishFn(isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): LirFn / LirFnBuild =
+pub def finishFn(isGlobal: Bool, params: List (Int, RegClass), retRcOpt: Option RegClass): Fn / { RoastFn, Emit Inst } =
   finishFnEx(isGlobal, mapSidraCallArgs(params), false, retRcOpt)
