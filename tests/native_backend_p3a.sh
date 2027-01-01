@@ -952,6 +952,7 @@ def make_archive(work_dir, lib_path, val):
 def build_and_run(proj_dir, cache_dir, out_bin, extra_env=None):
     env = dict(os.environ, SIDRA_CACHE_DIR=cache_dir, SIDRA_CACHE_STATS="1")
     env.pop("LIBRARY_PATH", None)
+    env.pop("CCC_OVERRIDE_OPTIONS", None)
     if extra_env:
         env.update(extra_env)
     p = subprocess.run(
@@ -962,8 +963,8 @@ def build_and_run(proj_dir, cache_dir, out_bin, extra_env=None):
     out = subprocess.check_output([out_bin], text=True).strip()
     return out, p.stdout + p.stderr
 
-# 12a. Pure Sidra project (empty `link_flags` and empty `LIBRARY_PATH`) hits `project_hit=1`,
-#      while non-empty `LIBRARY_PATH` fails closed without skipping link.
+# 12a. Pure Sidra project (empty `link_flags`, `LIBRARY_PATH`, and `CCC_OVERRIDE_OPTIONS`) hits `project_hit=1`,
+#      while non-empty `LIBRARY_PATH` or `CCC_OVERRIDE_OPTIONS` fails closed without skipping link.
 d_pure = os.path.join(root, "r2_pure_proj")
 os.makedirs(os.path.join(d_pure, "src"))
 cache_pure = os.path.join(root, "r2_pure_cache")
@@ -979,6 +980,8 @@ p2, pl2 = build_and_run(d_pure, cache_pure, out_pure)
 assert p2 == "PURE_OK" and "project_hit=1" in pl2, (p2, pl2)
 p3, pl3 = build_and_run(d_pure, cache_pure, out_pure, extra_env={"LIBRARY_PATH": d_pure})
 assert p3 == "PURE_OK" and "project_hit=1" not in pl3, (p3, pl3)
+p4, pl4 = build_and_run(d_pure, cache_pure, out_pure, extra_env={"CCC_OVERRIDE_OPTIONS": "#"})
+assert p4 == "PURE_OK" and "project_hit=1" not in pl4, (p4, pl4)
 
 # 12b. Any external `link_flags` (direct `libfoo.a`, symlinked archive, or `-L/-l`) fails closed
 #      (no `project_hit=1`) and immediately picks up replaced archives while reusing cached CGUs.

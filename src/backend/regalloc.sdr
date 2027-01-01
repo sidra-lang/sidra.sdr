@@ -23,11 +23,13 @@ use backend.roast.{
   callArgRegClass,
   RetKind, RetCSret,
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
-  Load, LoadAcquire, Store, IntBin, IntUn, IntCmp, FpBin, FpUn, FpCmp,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp,
   Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
-  Term, Jump, Branch, Ret, Unreachable,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Ret, Unreachable,
   Block, Fn
 }
 
@@ -314,6 +316,72 @@ pub verified def raSpillSlotCanReuse(prevMaxEnd: Int, ivStart: Int, ivEnd: Int):
   && (ok ==> !raIntervalsOverlap(prevMaxEnd, prevMaxEnd, ivStart, ivEnd))
   && ((prevMaxEnd >= ivStart && prevMaxEnd < ivEnd) ==> !ok)
   = prevMaxEnd < ivStart
+
+/// Verified monotonic loop-depth weighting for register spill priority (`depth >= 0`).
+/// Caps at depth 4 (`10000`) so accumulated per-vreg weights never overflow 64-bit arithmetic.
+pub verified def raLoopWeight(depth: Int): Int
+  requires 0 <= depth
+  ensures w ->
+  1 <= w && w <= 10000
+  && ((depth == 0) <==> (w == 1))
+  && ((depth == 1) <==> (w == 10))
+  && ((depth == 2) <==> (w == 100))
+  && ((depth == 3) <==> (w == 1000))
+  && ((depth >= 4) <==> (w == 10000))
+  = match depth {
+    0 -> 1,
+    1 -> 10,
+    2 -> 100,
+    3 -> 1000,
+    _ -> 10000,
+  }
+
+/// Verified loop-weighted spill-density victim comparator:
+/// returns true iff active interval `vic` has strictly lower spill density (`weight / len`)
+/// than `cur`, or equal density with a strictly further end point (`vicEnd > curEnd`).
+/// Uses exact cross-multiplication (`vicWeight * curLen` vs `curWeight * vicLen`) to avoid division.
+pub verified def raShouldEvictVictim(
+  curWeight: Int,
+  curLen: Int,
+  vicWeight: Int,
+  vicLen: Int,
+  curEnd: Int,
+  vicEnd: Int
+): Bool
+  requires 1 <= curWeight && curWeight <= 100000000
+  requires 1 <= vicWeight && vicWeight <= 100000000
+  requires 1 <= curLen && curLen <= 10000000
+  requires 1 <= vicLen && vicLen <= 10000000
+  ensures evict ->
+  (evict <==> (
+    vicWeight * curLen < curWeight * vicLen
+    || (vicWeight * curLen == curWeight * vicLen && vicEnd > curEnd)
+  ))
+  && ((vicWeight * curLen > curWeight * vicLen) ==> !evict)
+  && ((vicWeight * curLen < curWeight * vicLen) ==> evict)
+  = {
+    let lhs = vicWeight * curLen;
+    let rhs = curWeight * vicLen;
+    lhs < rhs || (lhs == rhs && vicEnd > curEnd)
+  }
+
+/// Verified move-coalescing boundary check:
+/// an active interval `src` may expire at `dstStart` (allowing `dst` to inherit `src`'s
+/// exact physical register with zero move) iff `src` dies right at `dstStart`, shares
+/// `dst`'s register class, and `dst` is defined by `Mov(dst, src)` at `dstStart`.
+pub verified def raCanCoalesceAtDef(
+  srcEnd: Int,
+  dstStart: Int,
+  sameClass: Bool,
+  isMovFromSrc: Bool
+): Bool
+  requires 0 <= srcEnd && 0 <= dstStart
+  ensures ok ->
+  (ok <==> (srcEnd == dstStart && sameClass && isMovFromSrc))
+  && ((srcEnd != dstStart) ==> !ok)
+  && (!sameClass ==> !ok)
+  && (!isMovFromSrc ==> !ok)
+  = srcEnd == dstStart && sameClass && isMovFromSrc
 
 /// Place a `CallArgKind` through the single verified `aapcs64PlaceArg` transition kernel.
 pub def placeCallArgKind(
@@ -761,6 +829,25 @@ pub verified def raLocalSlotSpOffset(
   && ((alignBytes == 16) ==> ((spOff & 15) == 0))
   = localsOff + slotOff
 
+/// Verified stack-address rematerialization eligibility:
+/// a vreg defined exclusively by a single `StackAddr(slotOff)` (not a parameter or sret)
+/// can be rematerialized directly from constant `SP`/`RSP` (`LocStackAddr(slotOff)`)
+/// with zero register allocation and zero stack spill slots.
+pub verified def raCanRematStackAddr(
+  defCount: Int,
+  isParam: Bool,
+  isSret: Bool,
+  slotOff: Int
+): Bool
+  requires defCount >= 0
+  ensures ok ->
+  (ok <==> (defCount == 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576))
+  && ((defCount != 1) ==> !ok)
+  && (isParam ==> !ok)
+  && (isSret ==> !ok)
+  && ((slotOff < 0) ==> !ok)
+  = defCount == 1 && !isParam && !isSret && slotOff >= 0 && slotOff <= 1048576
+
 // ============================================================================
 // 2. Allocation Result Types
 // ============================================================================
@@ -769,6 +856,7 @@ pub data VRegLoc {
   LocGpReg(Int),
   LocFpReg(Int),
   LocSpill(Int),
+  LocStackAddr(Int),
 }
 
 pub data RegAllocResult {
@@ -797,6 +885,9 @@ def computeRpoBlocks(fn: Fn): List Int = {
       match @blk.lbTerm {
         Jump(t) -> dfs(t),
         Branch(_, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmpImm(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchFpCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
         Ret(_) -> (),
         Unreachable -> (),
       };
@@ -815,11 +906,16 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   SymAddr(_, _) -> (),
   StackAddr(_, _) -> (),
   Load(_, base, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _) -> { f(base); f(idx) },
   LoadAcquire(_, base, _) -> f(base),
   Store(v, base, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _) -> { f(v); f(base); f(idx) },
   IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
   IntUn(_, _, s, _) -> f(s),
   IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
   FpBin(_, _, l, r, _) -> { f(l); f(r) },
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
@@ -852,11 +948,16 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   SymAddr(d, _) -> Some(d),
   StackAddr(d, _) -> Some(d),
   Load(d, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _) -> Some(d),
   LoadAcquire(d, _, _) -> Some(d),
   Store(_, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _) -> None,
   IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
   IntUn(d, _, _, _) -> Some(d),
   IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
   FpBin(d, _, _, _, _) -> Some(d),
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
@@ -883,6 +984,9 @@ def instIsCall(inst: Inst): Bool = match inst {
 def termForEachUse(term: Term, f: Int -> Void): Void = match term {
   Jump(_) -> (),
   Branch(c, _, _) -> f(c),
+  BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
+  BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
   Ret(Some((v, _))) -> f(v),
   Ret(None) -> (),
   Unreachable -> (),
@@ -943,6 +1047,7 @@ data LiveInterval {
   liEnd: Int,
   liIsFp: Bool,
   liCrossesCall: Bool,
+  liWeight: Int,
 }
 
 def bitsetWords(nVRegs: Int): Int = (nVRegs + 63) >>> 6
@@ -986,7 +1091,7 @@ def bitsetOrInto(dst: Vec Int, src: Vec Int, words: Int): Bool = {
 
 def sortIntervalsByStart(xs: Vec LiveInterval): Vec LiveInterval = {
   let n = xs.len();
-  let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: false, liCrossesCall: false };
+  let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: false, liCrossesCall: false, liWeight: 1 };
   for (i = 1) {
     if (i < n) {
       let key = xs.getOr(i, dummy);
@@ -1108,6 +1213,9 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
           match @blk.lbTerm {
             Jump(t) -> mergeSucc(t),
             Branch(_, t, f) -> { mergeSucc(t); mergeSucc(f) },
+            BranchIntCmp(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
+            BranchIntCmpImm(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
+            BranchFpCmp(_, _, _, _, t, f) -> { mergeSucc(t); mergeSucc(f) },
             Ret(_) -> (),
             Unreachable -> (),
           };
@@ -1129,12 +1237,64 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     }
   };
 
+  // Compute natural loop depths from RPO back-edges (`sRi <= ri`).
+  let blkLoopDepth: Vec Int = vecNew();
+  for (ri = 0) {
+    if (ri < nRpo) { blkLoopDepth.push(0); continue(ri + 1) }
+  };
+  let markBackEdge = (fromRi: Int, toBid: Int) -> {
+    let toRi = blkToRpo.getOr(toBid, -1);
+    if (toRi >= 0 && toRi <= fromRi) {
+      for (k = toRi) {
+        if (k <= fromRi) {
+          let curD = blkLoopDepth.getOr(k, 0);
+          if (curD < 4) blkLoopDepth.set(k, curD + 1);
+          continue(k + 1)
+        }
+      }
+    }
+  };
+  for (ri = 0) {
+    if (ri < nRpo) {
+      let bid = rpoIds.getOr(ri, 0);
+      let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+      match @blk.lbTerm {
+        Jump(t) -> markBackEdge(ri, t),
+        Branch(_, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+        BranchIntCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+        BranchIntCmpImm(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+        BranchFpCmp(_, _, _, _, t, f) -> { markBackEdge(ri, t); markBackEdge(ri, f) },
+        Ret(_) -> (),
+        Unreachable -> (),
+      };
+      continue(ri + 1)
+    }
+  };
+
   let ivStart: Vec Int = vecNew();
   let ivEnd: Vec Int = vecNew();
+  let ivWeight: Vec Int = vecNew();
+  let vDefCount: Vec Int = vecNew();
+  let vStackSlot: Vec Int = vecNew();
+  let vIsParam: Vec Bool = vecNew();
+  let vIsSret: Vec Bool = vecNew();
+  // Coalescing hints: `movHintPeer[v]` holds a preferred peer vreg connected by `Mov`;
+  // `movDefSrc[v]` records `(srcVReg, defPos)` when `v`'s definition at `defPos` is `Mov(v, src)`.
+  let movHintPeer: Vec Int = vecNew();
+  let movDefSrc: Vec Int = vecNew();
+  let movDefPos: Vec Int = vecNew();
   for (v = 0) {
     if (v < nVRegs) {
       ivStart.push(2147483647);
       ivEnd.push(-1);
+      ivWeight.push(1);
+      vDefCount.push(0);
+      vStackSlot.push(-1);
+      vIsParam.push(false);
+      vIsSret.push(false);
+      movHintPeer.push(-1);
+      movDefSrc.push(-1);
+      movDefPos.push(-1);
       continue(v + 1)
     }
   };
@@ -1146,10 +1306,28 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       if (pEnd > curE) ivEnd.set(v, pEnd)
     }
   };
+  let addWeight = (v: Int, w: Int) -> {
+    if (v >= 0 && v < nVRegs) {
+      let nw = ivWeight.getOr(v, 1) + w;
+      ivWeight.set(v, if (nw > 100000000) 100000000 else nw)
+    }
+  };
 
-  fn.lfParams.forEach(((pv, _, _)) -> extendRange(pv, 0, 0));
+  fn.lfParams.forEach(((pv, _, _)) -> {
+    extendRange(pv, 0, 0);
+    if (pv >= 0 && pv < nVRegs) {
+      vIsParam.set(pv, true);
+      vDefCount.set(pv, vDefCount.getOr(pv, 0) + 1)
+    }
+  });
   match fn.lfSretVReg {
-    Some(sv) -> extendRange(sv, 0, 0),
+    Some(sv) -> {
+      extendRange(sv, 0, 0);
+      if (sv >= 0 && sv < nVRegs) {
+        vIsSret.set(sv, true);
+        vDefCount.set(sv, vDefCount.getOr(sv, 0) + 1)
+      }
+    },
     None -> (),
   };
 
@@ -1157,6 +1335,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     if (ri < nRpo) {
       let bStart = rpoStartPos.getOr(ri, 1);
       let bEnd = rpoEndPos.getOr(ri, 1);
+      let bw = raLoopWeight(blkLoopDepth.getOr(ri, 0));
       let inBs = blkIn.getOr(ri, newBitset(0));
       let outBs = blkOut.getOr(ri, newBitset(0));
       for (v = 0) {
@@ -1173,17 +1352,40 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
         if (k < nInsts) {
           let ip = bStart + k;
           let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
-          instForEachUse(inst, v -> extendRange(v, ip, ip));
+          instForEachUse(inst, v -> { extendRange(v, ip, ip); addWeight(v, bw) });
           match instDefOpt(inst) {
-            Some(dv) -> extendRange(dv, ip, ip),
+            Some(dv) -> {
+              extendRange(dv, ip, ip);
+              addWeight(dv, bw);
+              if (dv >= 0 && dv < nVRegs) vDefCount.set(dv, vDefCount.getOr(dv, 0) + 1)
+            },
             None -> (),
+          };
+          match inst {
+            StackAddr(d, slotOff) if (d >= 0 && d < nVRegs) -> vStackSlot.set(d, slotOff),
+            Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs && d != s) -> {
+              if (movHintPeer.getOr(d, -1) < 0) movHintPeer.set(d, s);
+              if (movHintPeer.getOr(s, -1) < 0) movHintPeer.set(s, d);
+              if (movDefPos.getOr(d, -1) < 0) {
+                movDefSrc.set(d, s);
+                movDefPos.set(d, ip)
+              } else {
+                movDefSrc.set(d, -2) // multiple defs: disallow boundary coalesce
+              }
+            },
+            _ -> (),
           };
           continue(k + 1)
         }
       };
-      termForEachUse(@blk.lbTerm, v -> extendRange(v, bEnd, bEnd));
+      termForEachUse(@blk.lbTerm, v -> { extendRange(v, bEnd, bEnd); addWeight(v, bw) });
       continue(ri + 1)
     }
+  };
+
+  let locs: Vec VRegLoc = vecNew();
+  for (v = 0) {
+    if (v < nVRegs) { locs.push(LocSpill(0)); continue(v + 1) }
   };
 
   let nCalls = callPositions.len();
@@ -1194,26 +1396,30 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       let s = ivStart.getOr(v, 2147483647);
       let e = ivEnd.getOr(v, -1);
       if (s <= e) {
-        let crosses = cell false;
-        for (ci = 0) {
-          if (ci < nCalls && !@crosses) {
-            let cp = callPositions.getOr(ci, -1);
-            if (s < cp && e > cp) crosses <- true;
-            continue(ci + 1)
-          }
-        };
         let rc = fn.lfVRegClasses.getOr(v, RcGp);
         let isFp = match rc { RcGp -> false, _ -> true };
-        let iv = LiveInterval { liVReg: v, liStart: s, liEnd: e, liIsFp: isFp, liCrossesCall: @crosses };
-        if (isFp) fpIvs.push(iv) else gpIvs.push(iv)
+        let sOff = vStackSlot.getOr(v, -1);
+        if (!isFp && raCanRematStackAddr(vDefCount.getOr(v, 0), vIsParam.getOr(v, false), vIsSret.getOr(v, false), sOff)) {
+          locs.set(v, LocStackAddr(sOff))
+        } else {
+          let crosses = cell false;
+          for (ci = 0) {
+            if (ci < nCalls && !@crosses) {
+              let cp = callPositions.getOr(ci, -1);
+              if (s < cp && e > cp) crosses <- true;
+              continue(ci + 1)
+            }
+          };
+          let w = ivWeight.getOr(v, 1);
+          let iv = LiveInterval {
+            liVReg: v, liStart: s, liEnd: e, liIsFp: isFp, liCrossesCall: @crosses,
+            liWeight: if (w < 1) 1 else if (w > 100000000) 100000000 else w,
+          };
+          if (isFp) fpIvs.push(iv) else gpIvs.push(iv)
+        }
       };
       continue(v + 1)
     }
-  };
-
-  let locs: Vec VRegLoc = vecNew();
-  for (v = 0) {
-    if (v < nVRegs) { locs.push(LocSpill(0)); continue(v + 1) }
   };
   let nextSpill = cell 0;
   let usedCalleeGpMap: Map Int Bool = mapNew();
@@ -1249,9 +1455,11 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   let runLinearScan = (ivsRaw: Vec LiveInterval, isFp: Bool) -> {
     let ivs = sortIntervalsByStart(ivsRaw);
     let n = ivs.len();
-    let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: isFp, liCrossesCall: false };
+    let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: isFp, liCrossesCall: false, liWeight: 1 };
     let calleePool = if (isFp) calleeFpPool else calleeGpPool;
     let fullPool = if (isFp) fullFpPool else fullGpPool;
+    let fullSet: Map Int Bool = mapNew();
+    fullPool.forEach(r -> fullSet.insert(r, true));
 
     let active: Cell (List (LiveInterval, Int)) = cell Nil;
     let activeSpills: Cell (List (Int, Int)) = cell Nil;
@@ -1295,10 +1503,20 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     for (i = 0) {
       if (i < n) {
         let cur = ivs.getOr(i, dummy);
+        let curDefSrc = movDefSrc.getOr(cur.liVReg, -1);
+        let curDefPos = movDefPos.getOr(cur.liVReg, -1);
         let keptRev: Cell (List (LiveInterval, Int)) = cell Nil;
         (@active).forEach(entry -> {
           let (aIv, _) = entry;
-          if (aIv.liEnd >= cur.liStart) keptRev <- Cons(entry, @keptRev)
+          let coalesceExpire =
+            aIv.liEnd >= 0 && cur.liStart >= 0
+            && raCanCoalesceAtDef(
+              aIv.liEnd,
+              cur.liStart,
+              aIv.liIsFp == cur.liIsFp,
+              curDefSrc == aIv.liVReg && curDefPos == cur.liStart
+            );
+          if (aIv.liEnd >= cur.liStart && !coalesceExpire) keptRev <- Cons(entry, @keptRev)
         });
         active <- (@keptRev).listRev();
 
@@ -1312,6 +1530,20 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
 
         let pool = if (cur.liCrossesCall) calleePool else fullPool;
         let chosen: Cell (Option Int) = cell None;
+        // First try the move-coalescing preferred peer register if free and ABI-compatible.
+        let peerV = movHintPeer.getOr(cur.liVReg, -1);
+        if (peerV >= 0 && peerV < nVRegs) {
+          let prefRegOpt = match locs.getOr(peerV, LocSpill(0)) {
+            LocGpReg(r) if (!isFp) -> Some(r),
+            LocFpReg(r) if (isFp) -> Some(r),
+            _ -> None,
+          };
+          match prefRegOpt {
+            Some(pr) if (fullSet.has(pr) && (!cur.liCrossesCall || isCalleeSavedReg(pr)) && !isRegInUse(pr, cur)) ->
+              chosen <- Some(pr),
+            _ -> (),
+          }
+        };
         pool.forEach(r ->
           match @chosen {
             Some(_) -> (),
@@ -1325,14 +1557,24 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             active <- Cons((cur, reg), @active)
           },
           None -> {
+            let curLenRaw = cur.liEnd - cur.liStart + 1;
+            let curLen = if (curLenRaw < 1) 1 else if (curLenRaw > 10000000) 10000000 else curLenRaw;
             let bestVictim: Cell (Option (LiveInterval, Int)) = cell None;
             (@active).forEach(entry -> {
               let (aIv, aReg) = entry;
               let regAllowed = !cur.liCrossesCall || isCalleeSavedReg(aReg);
-              if (regAllowed && aIv.liEnd > cur.liEnd) {
+              let aLenRaw = aIv.liEnd - aIv.liStart + 1;
+              let aLen = if (aLenRaw < 1) 1 else if (aLenRaw > 10000000) 10000000 else aLenRaw;
+              if (regAllowed && raShouldEvictVictim(cur.liWeight, curLen, aIv.liWeight, aLen, cur.liEnd, aIv.liEnd)) {
                 match @bestVictim {
                   None -> bestVictim <- Some(entry),
-                  Some((bIv, _)) -> if (aIv.liEnd > bIv.liEnd) bestVictim <- Some(entry),
+                  Some((bIv, _)) -> {
+                    let bLenRaw = bIv.liEnd - bIv.liStart + 1;
+                    let bLen = if (bLenRaw < 1) 1 else if (bLenRaw > 10000000) 10000000 else bLenRaw;
+                    if (raShouldEvictVictim(bIv.liWeight, bLen, aIv.liWeight, aLen, bIv.liEnd, aIv.liEnd)) {
+                      bestVictim <- Some(entry)
+                    }
+                  },
                 }
               }
             });

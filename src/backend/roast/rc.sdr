@@ -18,13 +18,17 @@ use core.rc.kernel.{rcLocalDataUsesStack}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{
   rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
-  rcCodegenPackHeader
+  rcCodegenPackHeader, rcCodegenPayloadClass,
+  RcCallInline, RcCallOutline,
+  rcDefaultPtrLoopInlineBudget, rcDefaultPtrRecInlineBudget, rcPtrSiteInlineStep
 }
 use codegen.shared.{eachZippedIndexed, substTypeList}
 use backend.roast.types.{
-  RcGp, Lw64, IbAdd, IbMul, IbAnd, IbOr, IbShl, IcEq, IcNe, IcSLt,
+  RcGp, Lw32S, Lw32U, Lw64,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
   CakArgGp64, RetVoid,
-  Inst, Mov, Load, LoadAcquire, Store, CallInd,
+  Inst, Mov, Load, LoadAcquire, Store, IntBinImm, IntCmpImm, CallInd,
   Jump, Branch,
   ZeroData,
   NativeDescEntry, NativeJoinCleanup, NjcDropCell, NjcDropStackAdt,
@@ -46,13 +50,213 @@ use backend.roast.abi.{
 // 1. Value-Level RC Dup / Drop / Visit / Immortal Marking
 // ============================================================================
 
+/// Complete SSOT lowering plan for inline acyclic Perceus RC fast path.
+/// `emitRcPtrDupOrDrop` interprets ONLY these fields with zero ad-hoc `if (isDrop)` branch logic.
+pub data NativeRcFastPlan {
+  nrfpMinPtr: Int, // universal null + niche sentinel threshold (`p >u 15`)
+  nrfpSubBias: Int, // 1 for dup, 2 for drop
+  nrfpRangeLimit: Int, // 2147483646 for dup, 2147483645 for drop
+  nrfpFastOp: IntBinOp, // `IbAdd` for dup, `IbSub` for drop
+  nrfpFastDelta: Int, // `1`
+  nrfpSkipZeroOnSlow: Bool, // true for drop (skip immortal `rc == 0` before `<=s 1`), false for dup
+  nrfpSlowCmpCond: IntCmpCond, // `IcSLe` for drop (`rc <=s 1`), `IcSLt` for dup (`rc <s 0`)
+  nrfpSlowCmpImm: Int, // `1` for drop, `0` for dup
+} : Eq
+
+/// Verified Perceus RC inline fast-path SSOT planner proving exact refcount transitions
+/// across all boundary classes (immortal `0`, saturated `2147483647`, MT negative `-2^31..-1`,
+/// unique `1`, and ST active `2..2147483646`). Universal soundness across all `rc in [-2^31, 2^31-1]`
+/// is additionally proved directly over this kernel in `verify/roast_wave_n3_theorems.sdr`.
+pub verified def planNativeRcFastPath(isDrop: Bool): NativeRcFastPlan
+  ensures p -> {
+    let subBias = p.nrfpSubBias;
+    let rangeLim = p.nrfpRangeLimit;
+    let delta = p.nrfpFastDelta;
+    let isAdd = match p.nrfpFastOp {
+      IbAdd -> true,
+      IbSub -> false,
+      IbMul -> false,
+      IbSDiv -> false,
+      IbUDiv -> false,
+      IbSRem -> false,
+      IbURem -> false,
+      IbAnd -> false,
+      IbOr -> false,
+      IbXor -> false,
+      IbShl -> false,
+      IbAShr -> false,
+      IbLShr -> false,
+    };
+    let isSub = match p.nrfpFastOp {
+      IbSub -> true,
+      IbAdd -> false,
+      IbMul -> false,
+      IbSDiv -> false,
+      IbUDiv -> false,
+      IbSRem -> false,
+      IbURem -> false,
+      IbAnd -> false,
+      IbOr -> false,
+      IbXor -> false,
+      IbShl -> false,
+      IbAShr -> false,
+      IbLShr -> false,
+    };
+    let skipZero = p.nrfpSkipZeroOnSlow;
+    let slowImm = p.nrfpSlowCmpImm;
+    let isSlowSLe = match p.nrfpSlowCmpCond {
+      IcSLe -> true,
+      IcEq -> false,
+      IcNe -> false,
+      IcSLt -> false,
+      IcSGt -> false,
+      IcSGe -> false,
+      IcULt -> false,
+      IcULe -> false,
+      IcUGt -> false,
+      IcUGe -> false,
+    };
+    let isSlowSLt = match p.nrfpSlowCmpCond {
+      IcSLt -> true,
+      IcEq -> false,
+      IcNe -> false,
+      IcSLe -> false,
+      IcSGt -> false,
+      IcSGe -> false,
+      IcULt -> false,
+      IcULe -> false,
+      IcUGt -> false,
+      IcUGe -> false,
+    };
+    p.nrfpMinPtr == 15
+      && delta == 1
+      && (if (isDrop) isSub else isAdd)
+      && (isDrop ==> (subBias == 2 && rangeLim == 2147483645 && skipZero && isSlowSLe && slowImm == 1))
+      && (!isDrop ==> (subBias == 1 && rangeLim == 2147483646 && !skipZero && isSlowSLt && slowImm == 0))
+      && (((0 - subBias) & 4294967295) >= rangeLim)
+      && (((2147483647 - subBias) & 4294967295) >= rangeLim)
+      && (((-1 - subBias) & 4294967295) >= rangeLim)
+      && (((-2147483648 - subBias) & 4294967295) >= rangeLim)
+      && ((((1 - subBias) & 4294967295) < rangeLim) <==> !isDrop)
+      && (((2 - subBias) & 4294967295) < rangeLim)
+      && (((2147483646 - subBias) & 4294967295) < rangeLim)
+  }
+= if (isDrop) {
+  NativeRcFastPlan {
+    nrfpMinPtr: 15,
+    nrfpSubBias: 2,
+    nrfpRangeLimit: 2147483645,
+    nrfpFastOp: IbSub,
+    nrfpFastDelta: 1,
+    nrfpSkipZeroOnSlow: true,
+    nrfpSlowCmpCond: IcSLe,
+    nrfpSlowCmpImm: 1,
+  }
+} else {
+  NativeRcFastPlan {
+    nrfpMinPtr: 15,
+    nrfpSubBias: 1,
+    nrfpRangeLimit: 2147483646,
+    nrfpFastOp: IbAdd,
+    nrfpFastDelta: 1,
+    nrfpSkipZeroOnSlow: false,
+    nrfpSlowCmpCond: IcSLt,
+    nrfpSlowCmpImm: 0,
+  }
+}
+
+/// Verified fixed-size heap allocation dispatch plan.
+pub data NativeFixedAllocPlan {
+  NfaSmallDirect(Int), // compile-time size class `0..30` -> direct `rc_alloc_small(cls, hdr)`
+  NfaGeneric(Bool), // `zeroInit` -> `rc_alloc` / `rc_alloc_zeroed`
+} : Eq
+
+/// Verified fixed-size allocation planner: routes non-zeroed small objects (`<= 4088B`)
+/// directly to `rc_alloc_small(cls, hdr)` with compile-time size class `cls in 0..30`,
+/// bypassing `rc_alloc`'s runtime size-class lookup and header re-stamping.
+pub verified def planNativeFixedAlloc(byteSz: Int, zeroInit: Bool): NativeFixedAllocPlan
+  requires byteSz >= 0
+  ensures plan -> match plan {
+    NfaSmallDirect(cls) ->
+      !zeroInit
+      && byteSz <= 4088
+      && 0 <= cls && cls <= 30
+      && cls == rcCodegenPayloadClass(if (byteSz < 8) 8 else byteSz),
+    NfaGeneric(z) ->
+      z == zeroInit && (zeroInit || byteSz > 4088),
+  }
+= {
+  let effBytes = if (byteSz < 8) 8 else byteSz;
+  if (!zeroInit && effBytes <= 4088) NfaSmallDirect(rcCodegenPayloadClass(effBytes))
+  else NfaGeneric(zeroInit)
+}
+
+def emitRcPtrDupOrDrop(valReg: Int, mayCycle: Bool, isDrop: Bool): Void / { RoastMod, RoastFn, Emit Inst } = {
+  let fc = curFn();
+  let loopDepth = @fc.lfcLoopDepth;
+  let usedInFn = @fc.lfcRcInlineUsed;
+  let (pol, nextUsed) = rcPtrSiteInlineStep(
+    if (loopDepth < 0) 0 else loopDepth,
+    fc.lfcIsSelfRec,
+    mayCycle,
+    if (usedInFn < 0) 0 else usedInFn,
+    rcDefaultPtrLoopInlineBudget(),
+    rcDefaultPtrRecInlineBudget()
+  );
+  match pol {
+    RcCallOutline -> emitVoidCall(if (isDrop) "rc_drop" else "rc_dup", [(valReg, RcGp)]),
+    RcCallInline -> {
+      fc.lfcRcInlineUsed <- nextUsed;
+      let fp = planNativeRcFastPath(isDrop);
+      let validPtr = freshVReg(RcGp);
+      emit(IntCmpImm(validPtr, IcUGt, valReg, fp.nrfpMinPtr, false));
+      let nnBlk = newBlock();
+      let fastBlk = newBlock();
+      let slowChkBlk = newBlock();
+      let slowBlk = newBlock();
+      let doneBlk = newBlock();
+      emitTerm(Branch(validPtr, nnBlk, doneBlk));
+
+      setBlock(nnBlk);
+      let rcReg = freshVReg(RcGp);
+      emit(Load(rcReg, valReg, -8, Lw32S));
+      let limReg = emitConstI64(fp.nrfpRangeLimit);
+      let tReg = freshVReg(RcGp);
+      emit(IntBinImm(tReg, IbSub, rcReg, fp.nrfpSubBias, true));
+      let isFast = emitIntCmp(IcULt, tReg, limReg, true);
+      emitTerm(Branch(isFast, fastBlk, slowChkBlk));
+
+      setBlock(fastBlk);
+      let nxtRc = freshVReg(RcGp);
+      emit(IntBinImm(nxtRc, fp.nrfpFastOp, rcReg, fp.nrfpFastDelta, true));
+      emit(Store(nxtRc, valReg, -8, Lw32U));
+      emitTerm(Jump(doneBlk));
+
+      setBlock(slowChkBlk);
+      if (fp.nrfpSkipZeroOnSlow) {
+        let isZero = freshVReg(RcGp);
+        emit(IntCmpImm(isZero, IcEq, rcReg, 0, true));
+        let nonZeroBlk = newBlock();
+        emitTerm(Branch(isZero, doneBlk, nonZeroBlk));
+        setBlock(nonZeroBlk)
+      };
+      let needSlow = freshVReg(RcGp);
+      emit(IntCmpImm(needSlow, fp.nrfpSlowCmpCond, rcReg, fp.nrfpSlowCmpImm, true));
+      emitTerm(Branch(needSlow, slowBlk, doneBlk));
+
+      setBlock(slowBlk);
+      emitVoidCall(if (isDrop) "rc_drop" else "rc_dup", [(valReg, RcGp)]);
+      emitTerm(Jump(doneBlk));
+
+      setBlock(doneBlk)
+    },
+  }
+}
+
 pub def emitRcDupOrDropVal(valReg: Int, ty: Type, isDrop: Bool): Void / { RoastMod, RoastFn, Emit Inst } =
   match rcKindOf(ty) {
     RtkNone -> (),
-    RtkHeapPtr(_, _) -> {
-      let sym = if (isDrop) "rc_drop" else "rc_dup";
-      emitVoidCall(sym, [(valReg, RcGp)])
-    },
+    RtkHeapPtr(_, _) -> emitRcPtrDupOrDrop(valReg, rcMayCycleOf(ty), isDrop),
     RtkAggregate -> match unwrapTy(ty) {
       TyTuple(es) -> emitRcFieldsDupOrDrop(valReg, 0, es, isDrop),
       u -> match resolveAdtRepr(u) {
@@ -69,15 +273,9 @@ pub def emitRcDupOrDropVal(valReg: Int, ty: Type, isDrop: Bool): Void / { RoastM
           emitTerm(Jump(doneBlk));
           setBlock(doneBlk)
         },
-        Some(NarNullableBoxed(_)) -> {
-          let sym = if (isDrop) "rc_drop" else "rc_dup";
-          emitVoidCall(sym, [(valReg, RcGp)])
-        },
+        Some(NarNullableBoxed(_)) -> emitRcPtrDupOrDrop(valReg, rcMayCycleOf(ty), isDrop),
         Some(NarSingleStruct(ftys, false)) -> emitRcFieldsDupOrDrop(valReg, 0, ftys, isDrop),
-        Some(NarSingleStruct(_, true)) -> {
-          let sym = if (isDrop) "rc_drop" else "rc_dup";
-          emitVoidCall(sym, [(valReg, RcGp)])
-        },
+        Some(NarSingleStruct(_, true)) -> emitRcPtrDupOrDrop(valReg, rcMayCycleOf(ty), isDrop),
         Some(NarTagged(ai, targs, false)) -> {
           let zero = emitConstI64(0);
           let valid = emitIntCmp(IcNe, valReg, zero, false);
@@ -105,10 +303,7 @@ pub def emitRcDupOrDropVal(valReg: Int, ty: Type, isDrop: Bool): Void / { RoastM
           emitTerm(Jump(doneBlk));
           setBlock(doneBlk)
         },
-        Some(NarTagged(_, _, true)) -> {
-          let sym = if (isDrop) "rc_drop" else "rc_dup";
-          emitVoidCall(sym, [(valReg, RcGp)])
-        },
+        Some(NarTagged(_, _, true)) -> emitRcPtrDupOrDrop(valReg, rcMayCycleOf(ty), isDrop),
         None -> (),
       },
     },
@@ -857,17 +1052,17 @@ pub def ensureCellDesc(elemTy: Type): Int / RoastMod =
 // 3. Heap / Stack Allocation, ADT Construction & Join Cleanups
 // ============================================================================
 
-def emitRcHeaderWord(descId: Int, mayCycle: Bool): Int / { RoastMod, RoastFn, Emit Inst } = {
+def emitRcHeaderWord(descId: Int, sizeClass: Int, mayCycle: Bool): Int / { RoastMod, RoastFn, Emit Inst } = {
   let mc = curMod();
   match planNativeRcHeaderMode(mc.lmIsMultiCgu, descId >= rcDescFirstUser(), mc.lmModInitPlan.nmipRegisterModInit) {
     NrhmConstHeader ->
-      emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, descId)),
+      emitConstI64(rcCodegenPackHeader(1, sizeClass, mayCycle, false, descId)),
     NrhmCguDirectSlot -> {
       let idx = descId - rcDescFirstUser();
       let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
       let idReg = freshVReg(RcGp);
       emit(Load(idReg, slotPtr, 0, Lw64));
-      let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
+      let baseHdr = emitConstI64(rcCodegenPackHeader(1, sizeClass, mayCycle, false, 0));
       let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
       let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
       emitIntBin(IbOr, baseHdr, shifted, false)
@@ -888,7 +1083,7 @@ def emitRcHeaderWord(descId: Int, mayCycle: Bool): Int / { RoastMod, RoastFn, Em
       let slotPtr = emitSymAddr("L$sdr_rc_desc_id_" + intToStr(idx));
       let idReg = freshVReg(RcGp);
       emit(Load(idReg, slotPtr, 0, Lw64));
-      let baseHdr = emitConstI64(rcCodegenPackHeader(1, 0, mayCycle, false, 0));
+      let baseHdr = emitConstI64(rcCodegenPackHeader(1, sizeClass, mayCycle, false, 0));
       let masked = emitIntBin(IbAnd, idReg, emitConstI64(1048575), false);
       let shifted = emitIntBin(IbShl, masked, emitConstI64(44), false);
       emitIntBin(IbOr, baseHdr, shifted, false)
@@ -898,14 +1093,23 @@ def emitRcHeaderWord(descId: Int, mayCycle: Bool): Int / { RoastMod, RoastFn, Em
 
 pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / { RoastMod, RoastFn, Emit Inst } = {
   let effBytes = if (byteSz < 8) 8 else byteSz;
-  let szReg = emitConstI64(effBytes);
-  let hdrReg = emitRcHeaderWord(descId, mayCycle);
-  let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
-  emitCall(fnSym, [(szReg, RcGp), (hdrReg, RcGp)], RcGp)
+  match planNativeFixedAlloc(effBytes, zeroInit) {
+    NfaSmallDirect(cls) -> {
+      let clsReg = emitConstI64(cls);
+      let hdrReg = emitRcHeaderWord(descId, cls, mayCycle);
+      emitCall("rc_alloc_small", [(clsReg, RcGp), (hdrReg, RcGp)], RcGp)
+    },
+    NfaGeneric(isZero) -> {
+      let szReg = emitConstI64(effBytes);
+      let hdrReg = emitRcHeaderWord(descId, 0, mayCycle);
+      let fnSym = if (isZero) "rc_alloc_zeroed" else "rc_alloc";
+      emitCall(fnSym, [(szReg, RcGp), (hdrReg, RcGp)], RcGp)
+    },
+  }
 }
 
 pub def emitRcAllocDyn(byteSzReg: Int, descId: Int, mayCycle: Bool, zeroInit: Bool): Int / { RoastMod, RoastFn, Emit Inst } = {
-  let hdrReg = emitRcHeaderWord(descId, mayCycle);
+  let hdrReg = emitRcHeaderWord(descId, 0, mayCycle);
   let fnSym = if (zeroInit) "rc_alloc_zeroed" else "rc_alloc";
   emitCall(fnSym, [(byteSzReg, RcGp), (hdrReg, RcGp)], RcGp)
 }

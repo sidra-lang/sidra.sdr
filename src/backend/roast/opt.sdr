@@ -1,0 +1,2288 @@
+// Linear-Time Sidra Roast LIR/SSA Optimizer (`backend.roast.opt`)
+//
+// Target-agnostic optimization pass sitting between Core->Roast lowering and
+// ARM64/x86_64 codegen (`emitRoastModuleToObjBytes`). Built strictly with
+// L1 `std.eff.{Ask, Emit}`, closed ADTs with exhaustive `match`, and Spec-First
+// `verified def` soundness kernels:
+//   1. Global SSA single-def copy propagation & constant propagation
+//   2. Constant folding, algebraic identities, and Z3-proven power-of-2 strength
+//      reduction (including branchless signed div/rem over all 64-bit ints)
+//   3. Immediate ALU/CMP folding, bit-exact integer MADD/MSUB fusion, and
+//      scaled-index addressing mode folding (`LoadIdx`/`StoreIdx`)
+//   4. Basic-block CSE, load-after-store forwarding, and redundant zext/sext removal
+//   5. Compare+Branch fusion (`BranchIntCmp`/`BranchIntCmpImm`/`BranchFpCmp`),
+//      constant branch folding, and short-circuit `&&`/`||` jump threading
+//   6. Reachability pruning, cascading backward DCE, and single-use `def+Mov` fusion
+
+use std.control.{forEach, len, map}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapRemove, mapClear}
+use std.str.{intToStr}
+use std.eff.{Ask, Emit, runAsk, collectEmit}
+use backend.roast.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  FpBinOp, FbAdd, FbSub, FbMul, FbDiv, FbMinNum, FbMaxNum,
+  FpUnOp, FuNeg, FuAbs, FuSqrt,
+  FpCmpCond, FcEq, FcNe, FcLt, FcLe, FcGt, FcGe,
+  ConvOp, CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvU64ToF64, CvU64ToF32, CvF64ToU64, CvF32ToU64,
+  CvI32ToF64, CvF64ToI32, CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
+  SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Ret, Unreachable,
+  Block, Fn, Module
+}
+
+// ============================================================================
+// 1. Spec-First Verified Optimization Soundness Kernels
+// ============================================================================
+
+/// Verified global SSA copy-propagation soundness gate:
+/// replacing all uses of `dst` with `src` across a function is sound iff both
+/// `src` and `dst` have exactly one static definition and identical register class.
+pub verified def optCanCopyProp(srcDefCount: Int, dstDefCount: Int, sameRegClass: Bool): Bool
+  requires srcDefCount >= 0 && dstDefCount >= 0
+  ensures ok ->
+  (ok <==> (srcDefCount == 1 && dstDefCount == 1 && sameRegClass))
+  && ((srcDefCount != 1) ==> !ok)
+  && ((dstDefCount != 1) ==> !ok)
+  && (!sameRegClass ==> !ok)
+  = srcDefCount == 1 && dstDefCount == 1 && sameRegClass
+
+/// Verified adjacent `def(tmp, ...); Mov(dst, tmp)` retargeting gate:
+/// rewriting `tmp` directly into `dst` is sound iff `tmp` has one def, one use
+/// (this `Mov`), `tmp != dst`, and identical register class.
+pub verified def optCanRetargetDefToMov(
+  tmpDefCount: Int,
+  tmpUseCount: Int,
+  tmpEqDst: Bool,
+  sameRegClass: Bool
+): Bool
+  requires tmpDefCount >= 0 && tmpUseCount >= 0
+  ensures ok ->
+  (ok <==> (tmpDefCount == 1 && tmpUseCount == 1 && !tmpEqDst && sameRegClass))
+  && (tmpEqDst ==> !ok)
+  && ((tmpUseCount != 1) ==> !ok)
+  = tmpDefCount == 1 && tmpUseCount == 1 && !tmpEqDst && sameRegClass
+
+/// Verified bounded slide-retargeting gate (`def(tmp, ...); I_1..I_m; Mov(dst, tmp)`):
+/// rewriting `def(tmp)` in-place to `def(dst)` and removing `Mov(dst, tmp)` across
+/// non-interfering intermediate instructions `I_1..I_m` is sound iff `optCanRetargetDefToMov`
+/// holds and none of `I_1..I_m` reads `dst`, writes `dst`, or reads `tmp`.
+pub verified def optCanSlideRetarget(
+  tmpDefCount: Int,
+  tmpUseCount: Int,
+  tmpEqDst: Bool,
+  sameRegClass: Bool,
+  interReadsDst: Bool,
+  interWritesDst: Bool,
+  interReadsTmp: Bool
+): Bool
+  requires tmpDefCount >= 0 && tmpUseCount >= 0
+  ensures ok ->
+  (ok <==> (
+    optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)
+    && !interReadsDst && !interWritesDst && !interReadsTmp
+  ))
+  && (interReadsDst ==> !ok)
+  && (interWritesDst ==> !ok)
+  && (interReadsTmp ==> !ok)
+  = optCanRetargetDefToMov(tmpDefCount, tmpUseCount, tmpEqDst, sameRegClass)
+  && !interReadsDst && !interWritesDst && !interReadsTmp
+
+/// Verified stack-frame byte-range disjointness predicate:
+/// two frame-relative accesses `[offA, offA + sizeA)` and `[offB, offB + sizeB)`
+/// in the same stack frame cannot alias iff one ends at or before the other begins.
+pub verified def optStackRangesDisjoint(
+  offA: Int,
+  sizeA: Int,
+  offB: Int,
+  sizeB: Int
+): Bool
+  requires 0 <= offA && offA <= 1073741824 && 1 <= sizeA && sizeA <= 16
+  requires 0 <= offB && offB <= 1073741824 && 1 <= sizeB && sizeB <= 16
+  ensures disj ->
+  (disj <==> (offA + sizeA <= offB || offB + sizeB <= offA))
+  && ((offA == offB) ==> !disj)
+  && ((offA + sizeA == offB) ==> disj)
+  = offA + sizeA <= offB || offB + sizeB <= offA
+
+/// Verified exact power-of-2 shift exponent extractor (`2 <= v <= 2^62`, or `< 2^31` for 32-bit).
+/// Returns `k >= 1` with `(1 << k) == v` iff `v` is an exact positive power of 2 in range, else `-1`.
+pub verified def optExactPow2Shift(v: Int, is32: Bool): Int
+  ensures k ->
+  (k == -1 || (1 <= k && k <= (if (is32) 30 else 62)))
+  && ((k >= 1) ==> (v > 1 && (v & (v - 1)) == 0 && (1 << k) == v))
+  && ((k == -1) ==> (!(v > 1 && (v & (v - 1)) == 0 && v <= (if (is32) 1073741824 else 4611686018427387904))))
+  = if (v <= 1 || (v & (v - 1)) != 0 || v > (if (is32) 1073741824 else 4611686018427387904)) -1
+  else {
+    let s0 = if ((v >>> 32) != 0) 32 else 0;
+    let v1 = v >>> s0;
+    let s1 = if ((v1 >>> 16) != 0) 16 else 0;
+    let v2 = v1 >>> s1;
+    let s2 = if ((v2 >>> 8) != 0) 8 else 0;
+    let v3 = v2 >>> s2;
+    let s3 = if ((v3 >>> 4) != 0) 4 else 0;
+    let v4 = v3 >>> s3;
+    let s4 = if ((v4 >>> 2) != 0) 2 else 0;
+    let v5 = v4 >>> s4;
+    let s5 = if ((v5 >>> 1) != 0) 1 else 0;
+    s0 + s1 + s2 + s3 + s4 + s5
+  }
+
+/// Verified complete SSOT lowering plan for branchless signed 64-bit power-of-2 division & remainder.
+/// Both `optSignedPow2DivRemModel` (constant folding + Z3 proof) and `emitBinImmOptimized` (IR emission)
+/// execute ONLY the exact ops, shifts, and mask stored in this plan — zero hardcoded op duplication.
+pub data SignedPow2Plan {
+  sppSignShiftOp: IntBinOp, // `IbAShr` (sign-bit broadcast: `s = x >> 63`)
+  sppSignShift: Int, // `63`
+  sppBiasShiftOp: IntBinOp, // `IbLShr` (`bias = s >>> (64 - k)`)
+  sppBiasShift: Int, // `64 - k`
+  sppBiasAdjOp: IntBinOp, // `IbAdd` (`adj = x + bias`)
+  sppDivShiftOp: IntBinOp, // `IbAShr` (`q = adj >> k`)
+  sppShift: Int, // `k`
+  sppRemMaskOp: IntBinOp, // `IbAnd` (`m = adj & ((1 << k) - 1)`)
+  sppMask: Int, // `(1 << k) - 1`
+  sppRemSubOp: IntBinOp, // `IbSub` (`r = m - bias`)
+} : Eq
+
+/// Pure interpreter of a single 64-bit integer binary op in `SignedPow2Plan` (shared by Z3 proof & model).
+def evalSignedPow2Op(op: IntBinOp, a: Int, b: Int): Int = match op {
+  IbAdd -> a + b,
+  IbSub -> a - b,
+  IbAnd -> a & b,
+  IbAShr -> a >> b,
+  IbLShr -> a >>> b,
+  IbMul -> a * b,
+  IbSDiv -> a,
+  IbUDiv -> a,
+  IbSRem -> a,
+  IbURem -> a,
+  IbOr -> a | b,
+  IbXor -> a ^ b,
+  IbShl -> a << b,
+}
+
+/// Compute and verify the full SSOT `SignedPow2Plan` for `1 <= k <= 30`.
+pub verified def optPlanSignedPow2(k: Int): SignedPow2Plan
+  requires 1 <= k && k <= 30
+  ensures p ->
+  p.sppSignShiftOp == IbAShr
+  && p.sppSignShift == 63
+  && p.sppBiasShiftOp == IbLShr
+  && p.sppBiasShift == 64 - k
+  && 34 <= p.sppBiasShift && p.sppBiasShift <= 63
+  && p.sppBiasAdjOp == IbAdd
+  && p.sppDivShiftOp == IbAShr
+  && p.sppShift == k
+  && p.sppRemMaskOp == IbAnd
+  && p.sppMask == (1 << k) - 1
+  && 1 <= p.sppMask && p.sppMask <= 1073741823
+  && p.sppRemSubOp == IbSub
+  = SignedPow2Plan {
+    sppSignShiftOp: IbAShr,
+    sppSignShift: 63,
+    sppBiasShiftOp: IbLShr,
+    sppBiasShift: 64 - k,
+    sppBiasAdjOp: IbAdd,
+    sppDivShiftOp: IbAShr,
+    sppShift: k,
+    sppRemMaskOp: IbAnd,
+    sppMask: (1 << k) - 1,
+    sppRemSubOp: IbSub,
+  }
+
+/// Verified branchless signed 64-bit power-of-2 division & remainder model interpreting EVERY
+/// operation directly from `optPlanSignedPow2(k)` (identical to `emitBinImmOptimized`):
+/// proves strict non-wrapping signed quotient bounds (`i64Min >> k <= q <= i64Max >> k`, with
+/// `q == i64Min >> k ==> r == 0`) together with exact truncating-toward-zero Euclidean identity
+/// `(q << k) + r == x` and `q * (1 << k) + r == x` across ALL 64-bit signed integers `x`.
+pub verified def optSignedPow2DivRemModel(x: Int, k: Int): (Int, Int)
+  requires 1 <= k && k <= 30
+  ensures qr -> match qr {
+    (q, r) -> {
+      let d = 1 << k;
+      let qMin = (-9223372036854775807 - 1) >> k;
+      let qMax = 9223372036854775807 >> k;
+      (qMin <= q && q <= qMax)
+        && ((q == qMin) ==> (r == 0))
+        && ((q << k) + r == x)
+        && (q * d + r == x)
+        && ((x >= 0) ==> (0 <= q && q <= qMax && 0 <= r && r < d))
+        && ((x < 0) ==> (qMin <= q && q <= 0 && (0 - d) < r && r <= 0))
+    }
+  }
+= {
+  let plan = optPlanSignedPow2(k);
+  let sign = evalSignedPow2Op(plan.sppSignShiftOp, x, plan.sppSignShift);
+  let bias = evalSignedPow2Op(plan.sppBiasShiftOp, sign, plan.sppBiasShift);
+  let adj = evalSignedPow2Op(plan.sppBiasAdjOp, x, bias);
+  let q = evalSignedPow2Op(plan.sppDivShiftOp, adj, plan.sppShift);
+  let masked = evalSignedPow2Op(plan.sppRemMaskOp, adj, plan.sppMask);
+  let r = evalSignedPow2Op(plan.sppRemSubOp, masked, bias);
+  (q, r)
+}
+
+/// Verified operand-swap involution for integer comparisons (`(l op r) <==> (r flip(op) l)`).
+pub verified def optFlipIntCmpCond(c: IntCmpCond): IntCmpCond
+  ensures f ->
+  ((c == IcEq) <==> (f == IcEq))
+  && ((c == IcNe) <==> (f == IcNe))
+  && ((c == IcSLt) <==> (f == IcSGt))
+  && ((c == IcSLe) <==> (f == IcSGe))
+  && ((c == IcSGt) <==> (f == IcSLt))
+  && ((c == IcSGe) <==> (f == IcSLe))
+  && ((c == IcULt) <==> (f == IcUGt))
+  && ((c == IcULe) <==> (f == IcUGe))
+  && ((c == IcUGt) <==> (f == IcULt))
+  && ((c == IcUGe) <==> (f == IcULe))
+  = match c {
+    IcEq -> IcEq,
+    IcNe -> IcNe,
+    IcSLt -> IcSGt,
+    IcSLe -> IcSGe,
+    IcSGt -> IcSLt,
+    IcSGe -> IcSLe,
+    IcULt -> IcUGt,
+    IcULe -> IcUGe,
+    IcUGt -> IcULt,
+    IcUGe -> IcULe,
+  }
+
+/// Verified logical negation involution for integer comparisons (`!(l op r) <==> (l inv(op) r)`).
+pub verified def optInvertIntCmpCond(c: IntCmpCond): IntCmpCond
+  ensures inv ->
+  inv != c
+  && ((c == IcEq) <==> (inv == IcNe))
+  && ((c == IcNe) <==> (inv == IcEq))
+  && ((c == IcSLt) <==> (inv == IcSGe))
+  && ((c == IcSLe) <==> (inv == IcSGt))
+  && ((c == IcSGt) <==> (inv == IcSLe))
+  && ((c == IcSGe) <==> (inv == IcSLt))
+  && ((c == IcULt) <==> (inv == IcUGe))
+  && ((c == IcULe) <==> (inv == IcUGt))
+  && ((c == IcUGt) <==> (inv == IcULe))
+  && ((c == IcUGe) <==> (inv == IcULt))
+  = match c {
+    IcEq -> IcNe,
+    IcNe -> IcEq,
+    IcSLt -> IcSGe,
+    IcSLe -> IcSGt,
+    IcSGt -> IcSLe,
+    IcSGe -> IcSLt,
+    IcULt -> IcUGe,
+    IcULe -> IcUGt,
+    IcUGt -> IcULe,
+    IcUGe -> IcULt,
+  }
+
+/// Verified safe displacement folding range for `[base + baseOff + addOff]`:
+/// keeps combined signed offsets well inside signed 32-bit displacement bounds with no wraparound.
+pub verified def optAddrOffsetFits(baseOff: Int, addOff: Int): Bool
+  ensures ok ->
+  (ok <==> (
+    baseOff >= -536870912 && baseOff <= 536870911
+    && addOff >= -536870912 && addOff <= 536870911
+    && (baseOff + addOff) >= -1073741824 && (baseOff + addOff) <= 1073741823
+  ))
+  = baseOff >= -536870912 && baseOff <= 536870911
+  && addOff >= -536870912 && addOff <= 536870911
+  && (baseOff + addOff) >= -1073741824 && (baseOff + addOff) <= 1073741823
+
+/// Verified scaled-index shift exponent (`0..3`) for element stride in `{1, 2, 4, 8}`, else `-1`.
+pub verified def optScaleLog2ForStride(stride: Int): Int
+  ensures s ->
+  (s == -1 || (0 <= s && s <= 3))
+  && ((s == 0) <==> (stride == 1))
+  && ((s == 1) <==> (stride == 2))
+  && ((s == 2) <==> (stride == 4))
+  && ((s == 3) <==> (stride == 8))
+  && ((s >= 0) ==> ((1 << s) == stride))
+  = match stride {
+    1 -> 0,
+    2 -> 1,
+    4 -> 2,
+    8 -> 3,
+    _ -> -1,
+  }
+
+/// Verified store-to-load value forwarding gate:
+/// forwarding a stored register directly to a subsequent load at identical `(base, off)` is
+/// sound iff the widths match and the store writes the full register value (`Lw64`/`LwF64`/`LwF32`),
+/// preventing unmasked upper-bit leakage from truncating narrow integer stores.
+pub verified def optCanForwardStoreToLoad(storeW: LoadWidth, loadW: LoadWidth): Bool
+  ensures ok ->
+  (ok <==> (storeW == loadW && (storeW == Lw64 || storeW == LwF64 || storeW == LwF32)))
+  && ((storeW != loadW) ==> !ok)
+  && ((storeW == Lw8U || storeW == Lw8S || storeW == Lw16U || storeW == Lw16S || storeW == Lw32U || storeW == Lw32S) ==> !ok)
+  = storeW == loadW && match storeW {
+    Lw64 -> true,
+    LwF64 -> true,
+    LwF32 -> true,
+    Lw8S -> false,
+    Lw8U -> false,
+    Lw16S -> false,
+    Lw16U -> false,
+    Lw32S -> false,
+    Lw32U -> false,
+  }
+
+/// Verified redundant zero-extension elimination gate:
+/// if `srcBits` is a tight upper bound on the significant unsigned bits of a value
+/// (`0 <= srcBits <= 64`), zero-extending to `dstBits` (`8 | 16 | 32`) is a no-op iff `srcBits <= dstBits`.
+pub verified def optZextRedundant(srcBits: Int, dstBits: Int): Bool
+  requires 0 <= srcBits && srcBits <= 64
+  requires dstBits == 8 || dstBits == 16 || dstBits == 32
+  ensures ok -> (ok <==> (srcBits <= dstBits))
+= srcBits <= dstBits
+
+/// Verified immediate range for cross-arch `ADD`/`SUB` immediate (`-4095..4095`).
+pub verified def optImmFitsAddSub(imm: Int): Bool
+  ensures ok -> (ok <==> (-4095 <= imm && imm <= 4095))
+= -4095 <= imm && imm <= 4095
+
+/// Verified immediate range for cross-arch `CMP` immediate (`0..4095`).
+pub verified def optImmFitsCmp(imm: Int): Bool
+  ensures ok -> (ok <==> (0 <= imm && imm <= 4095))
+= 0 <= imm && imm <= 4095
+
+/// Verified immediate range for cross-arch `AND` low-ones mask (`2^k - 1`, `1 <= k <= 31`):
+/// fits both ARM64 logical bitmask immediates and x86_64 signed `imm32`.
+pub verified def optImmFitsBitmaskLowOnes(imm: Int): Bool
+  ensures ok ->
+  (ok <==> (imm >= 1 && imm <= 2147483647 && ((imm + 1) & imm) == 0))
+  && (ok ==> ((imm & 1) == 1))
+  = imm >= 1 && imm <= 2147483647 && ((imm + 1) & imm) == 0
+
+/// Verified shift immediate range (`0 <= imm < width`).
+pub verified def optImmFitsShift(imm: Int, is32: Bool): Bool
+  ensures ok -> (ok <==> (0 <= imm && imm < (if (is32) 32 else 64)))
+= 0 <= imm && imm < (if (is32) 32 else 64)
+
+/// Verified immediate range for `IMUL` signed 32-bit immediate (`-2^31..2^31-1`,
+/// natively encoded as single-instruction `imul r, r, imm32` on x86_64).
+pub verified def optImmFitsMul(imm: Int): Bool
+  ensures ok -> (ok <==> (-2147483648 <= imm && imm <= 2147483647))
+= -2147483648 <= imm && imm <= 2147483647
+
+/// Closed branch-fusion plan for `d = x ^ 1`:
+///   - `X1FlipBool`: valid ONLY when `x` is statically known to be `0` or `1` (`(x ^ 1) != 0 <==> x == 0`)
+///   - `X1CmpNeOne`: unconditionally exact for all 64-bit `x` (`(x ^ 1) != 0 <==> x != 1`, e.g. `x = 2 => true`)
+pub data Xor1BranchPlan {
+  X1FlipBool,
+  X1CmpNeOne,
+} : Eq
+
+/// Verified `x ^ 1` branch-fusion soundness gate proving that swapping branch targets (`X1FlipBool`)
+/// is permitted iff `x` is known `0/1`, while general integers fuse as `x != 1` (`X1CmpNeOne`,
+/// preserving truthiness on `x = 2` where `2 ^ 1 = 3 != 0`). Universal 64-bit soundness across
+/// all `x: Int` is additionally proved directly over this kernel in `verify/roast_wave_n3_theorems.sdr`.
+pub verified def optXor1BranchPlan(isBool01: Bool): Xor1BranchPlan
+  ensures plan ->
+  (isBool01 <==> (plan == X1FlipBool))
+  && (!isBool01 <==> (plan == X1CmpNeOne))
+  && (!isBool01 ==> ((match plan { X1FlipBool -> 2 == 0, X1CmpNeOne -> 2 != 1 }) <==> ((2 ^ 1) != 0)))
+  && (!isBool01 ==> ((match plan { X1FlipBool -> (-1) == 0, X1CmpNeOne -> (-1) != 1 }) <==> (((-1) ^ 1) != 0)))
+  = if (isBool01) X1FlipBool else X1CmpNeOne
+
+/// Verified short-circuit conditional jump threading gate:
+/// threading `Jump(mergeBlk)` through an empty `mergeBlk` terminating in `Branch(condV, t, f)`
+/// is sound iff `mergeBlk` has zero instructions, `condV` is used exclusively by that `Branch`,
+/// and the predecessor defines the exact same `condV`.
+pub verified def optCanThreadCondJump(
+  mergeInstCount: Int,
+  condUseCount: Int,
+  sameCondVReg: Bool
+): Bool
+  requires mergeInstCount >= 0 && condUseCount >= 0
+  ensures ok ->
+  (ok <==> (mergeInstCount == 0 && condUseCount == 1 && sameCondVReg))
+  && ((mergeInstCount != 0) ==> !ok)
+  && ((condUseCount != 1) ==> !ok)
+  && (!sameCondVReg ==> !ok)
+  = mergeInstCount == 0 && condUseCount == 1 && sameCondVReg
+
+// ============================================================================
+// 2. Closed Internal IR Analysis ADTs & L1 Reader Context
+// ============================================================================
+
+data KnownAddr {
+  KaNone,
+  KaBaseOff(Int, Int), // (baseVReg, byteOff)
+  KaScaled(Int, Int, Int, Int), // (baseVReg, idxVReg, scaleLog2 in 0..3, byteOff)
+}
+
+data KnownMul {
+  KmNone,
+  KmPair(Int, Int, Bool, Int, Int), // (mulL, mulR, is32, verL, verR)
+  KmImm(Int, Int, Bool, Int), // (mulL, mulImm, is32, verL)
+}
+
+data KnownCmp {
+  KcNone,
+  KcIntReg(IntCmpCond, Int, Int, Bool, Int, Int), // (cond, l, r, is32, verL, verR)
+  KcIntImm(IntCmpCond, Int, Int, Bool, Int), // (cond, l, imm, is32, verL)
+  KcFpReg(FpCmpCond, Int, Int, Bool, Int, Int), // (cond, l, r, isF64, verL, verR)
+  KcNot(Int, Int), // (innerVReg, verInner)
+}
+
+data CseEntry {
+  CeVal(Int, Int), // (vreg, version at def)
+}
+
+data FnInfo {
+  ofiDefCount: Vec Int,
+  ofiVRegClasses: Vec RegClass,
+  ofiNextVReg: Cell Int,
+}
+
+def freshOptVReg(rc: RegClass): Int / Ask FnInfo = {
+  let info = Ask.ask();
+  let id = @info.ofiNextVReg;
+  info.ofiNextVReg <- id + 1;
+  info.ofiVRegClasses.push(rc);
+  info.ofiDefCount.push(1);
+  id
+}
+
+def vregClassOf(v: Int): RegClass / Ask FnInfo = {
+  let info = Ask.ask();
+  info.ofiVRegClasses.getOr(v, RcGp)
+}
+
+def defCountOf(v: Int): Int / Ask FnInfo = {
+  let info = Ask.ask();
+  info.ofiDefCount.getOr(v, 0)
+}
+
+def regClassOfLoadWidth(w: LoadWidth): RegClass = match w {
+  Lw8S -> RcGp,
+  Lw8U -> RcGp,
+  Lw16S -> RcGp,
+  Lw16U -> RcGp,
+  Lw32S -> RcGp,
+  Lw32U -> RcGp,
+  Lw64 -> RcGp,
+  LwF32 -> RcFp32,
+  LwF64 -> RcFp64,
+}
+
+def loadWidthKey(w: LoadWidth): Int = match w {
+  Lw8S -> 0,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 3,
+  Lw32S -> 4,
+  Lw32U -> 5,
+  Lw64 -> 6,
+  LwF32 -> 7,
+  LwF64 -> 8,
+}
+
+def loadWidthBytes(w: LoadWidth): Int = match w {
+  Lw8S -> 1,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 2,
+  Lw32S -> 4,
+  Lw32U -> 4,
+  Lw64 -> 8,
+  LwF32 -> 4,
+  LwF64 -> 8,
+}
+
+def intBinOpKey(op: IntBinOp): Int = match op {
+  IbAdd -> 0,
+  IbSub -> 1,
+  IbMul -> 2,
+  IbSDiv -> 3,
+  IbUDiv -> 4,
+  IbSRem -> 5,
+  IbURem -> 6,
+  IbAnd -> 7,
+  IbOr -> 8,
+  IbXor -> 9,
+  IbShl -> 10,
+  IbAShr -> 11,
+  IbLShr -> 12,
+}
+
+def intUnOpKey(op: IntUnOp): Int = match op {
+  IuNeg -> 0,
+  IuNot -> 1,
+  IuClz -> 2,
+  IuCtz -> 3,
+  IuPopCnt -> 4,
+  IuSext32 -> 5,
+  IuZext32 -> 6,
+  IuZext8 -> 7,
+  IuZext16 -> 8,
+  IuSext8 -> 9,
+  IuSext16 -> 10,
+}
+
+def intBinCommutative(op: IntBinOp): Bool = match op {
+  IbAdd -> true,
+  IbMul -> true,
+  IbAnd -> true,
+  IbOr -> true,
+  IbXor -> true,
+  IbSub -> false,
+  IbSDiv -> false,
+  IbUDiv -> false,
+  IbSRem -> false,
+  IbURem -> false,
+  IbShl -> false,
+  IbAShr -> false,
+  IbLShr -> false,
+}
+
+// ============================================================================
+// 3. Exhaustive Instruction/Terminator Inspection & Rewriting Helpers
+// ============================================================================
+
+def instDefOpt(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  Store(_, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _) -> None,
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  Conv(d, _, _) -> Some(d),
+  CallDir(dOpt, _, _, _, _, _) -> dOpt,
+  CallInd(dOpt, _, _, _, _, _) -> dOpt,
+  Select(d, _, _, _, _) -> Some(d),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+}
+
+def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, base, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _) -> { f(base); f(idx) },
+  LoadAcquire(_, base, _) -> f(base),
+  Store(v, base, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _) -> { f(v); f(base); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  SimdCmp128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdShift128(dst, s, amt, _, _, _) -> { f(dst); f(s); f(amt) },
+  SimdTer128(dst, a, b, c, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  SimdDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  SimdTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def instChecksReadsPair(inst: Inst, vA: Int, vB: Int): (Bool, Bool) = {
+  let u1 = (x: Int) -> (x == vA, x == vB);
+  let u2 = (x: Int, y: Int) -> (x == vA || y == vA, x == vB || y == vB);
+  let u3 = (x: Int, y: Int, z: Int) -> (x == vA || y == vA || z == vA, x == vB || y == vB || z == vB);
+  let u4 = (w: Int, x: Int, y: Int, z: Int) -> (w == vA || x == vA || y == vA || z == vA, w == vB || x == vB || y == vB || z == vB);
+  let argsHit = (args, initA: Bool, initB: Bool, retBufOpt: Option Int) -> {
+    let (a1, b1) = for (cur = args, hA = initA, hB = initB) {
+      match cur {
+        Nil -> (hA, hB),
+        Cons((v, _), rest) -> continue(rest, hA || v == vA, hB || v == vB),
+      }
+    };
+    match retBufOpt {
+      Some(rb) -> (a1 || rb == vA, b1 || rb == vB),
+      None -> (a1, b1),
+    }
+  };
+  match inst {
+    Mov(_, s, _) -> u1(s),
+    ConstI64(_, _) -> (false, false),
+    ConstF64(_, _) -> (false, false),
+    ConstF32(_, _) -> (false, false),
+    SymAddr(_, _) -> (false, false),
+    StackAddr(_, _) -> (false, false),
+    Load(_, base, _, _) -> u1(base),
+    LoadIdx(_, base, idx, _, _, _) -> u2(base, idx),
+    LoadAcquire(_, base, _) -> u1(base),
+    Store(v, base, _, _) -> u2(v, base),
+    StoreIdx(v, base, idx, _, _, _) -> u3(v, base, idx),
+    IntBin(_, _, l, r, _) -> u2(l, r),
+    IntBinImm(_, _, l, _, _) -> u1(l),
+    IntMadd(_, ml, mr, acc, _, _) -> u3(ml, mr, acc),
+    IntUn(_, _, s, _) -> u1(s),
+    IntCmp(_, _, l, r, _) -> u2(l, r),
+    IntCmpImm(_, _, l, _, _) -> u1(l),
+    FpBin(_, _, l, r, _) -> u2(l, r),
+    FpUn(_, _, s, _) -> u1(s),
+    FpCmp(_, _, l, r, _) -> u2(l, r),
+    Conv(_, _, s) -> u1(s),
+    CallDir(_, _, args, _, retBufOpt, _) -> argsHit(args, false, false, retBufOpt),
+    CallInd(_, fp, args, _, retBufOpt, _) -> argsHit(args, fp == vA, fp == vB, retBufOpt),
+    Select(_, c, t, fv, _) -> u3(c, t, fv),
+    SimdBin128(dst, l, r, _, _, _, _, _) -> u3(dst, l, r),
+    SimdUn128(dst, s, _, _, _, _) -> u2(dst, s),
+    SimdCmp128(dst, l, r, _, _, _, _, _) -> u3(dst, l, r),
+    SimdShift128(dst, s, amt, _, _, _) -> u3(dst, s, amt),
+    SimdTer128(dst, a, b, c, _, _, _) -> u4(dst, a, b, c),
+    SimdDupGp128(dst, v, _, _) -> u2(dst, v),
+    SimdTbl128(dst, t, idx, _) -> u3(dst, t, idx),
+    SimdReduce128(_, s, _, _, _) -> u1(s),
+  }
+}
+
+def termForEachUse(term: Term, f: Int -> Void): Void = match term {
+  Jump(_) -> (),
+  Branch(c, _, _) -> f(c),
+  BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
+  BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  Ret(Some((v, _))) -> f(v),
+  Ret(None) -> (),
+  Unreachable -> (),
+}
+
+/// Pure, non-trapping instructions eligible for dead-code elimination when `useCount[dst] == 0`.
+/// Preserves all memory reads (`Load`/`LoadIdx`/`LoadAcquire`), memory writes, calls, and SIMD ops.
+/// Also preserves `IntBin` with `SDiv`/`UDiv`/`SRem`/`URem` (potential division traps).
+def instIsEliminablePure(inst: Inst): Bool = match inst {
+  Mov(_, _, _) -> true,
+  ConstI64(_, _) -> true,
+  ConstF64(_, _) -> true,
+  ConstF32(_, _) -> true,
+  SymAddr(_, _) -> true,
+  StackAddr(_, _) -> true,
+  Load(_, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _) -> false,
+  LoadAcquire(_, _, _) -> false,
+  Store(_, _, _, _) -> false,
+  StoreIdx(_, _, _, _, _, _) -> false,
+  IntBin(_, op, _, _, _) -> match op {
+    IbSDiv -> false,
+    IbUDiv -> false,
+    IbSRem -> false,
+    IbURem -> false,
+    IbAdd -> true,
+    IbSub -> true,
+    IbMul -> true,
+    IbAnd -> true,
+    IbOr -> true,
+    IbXor -> true,
+    IbShl -> true,
+    IbAShr -> true,
+    IbLShr -> true,
+  },
+  IntBinImm(_, op, _, _, _) -> match op {
+    IbSDiv -> false,
+    IbUDiv -> false,
+    IbSRem -> false,
+    IbURem -> false,
+    IbAdd -> true,
+    IbSub -> true,
+    IbMul -> true,
+    IbAnd -> true,
+    IbOr -> true,
+    IbXor -> true,
+    IbShl -> true,
+    IbAShr -> true,
+    IbLShr -> true,
+  },
+  IntMadd(_, _, _, _, _, _) -> true,
+  IntUn(_, _, _, _) -> true,
+  IntCmp(_, _, _, _, _) -> true,
+  IntCmpImm(_, _, _, _, _) -> true,
+  FpBin(_, _, _, _, _) -> true,
+  FpUn(_, _, _, _) -> true,
+  FpCmp(_, _, _, _, _) -> true,
+  Conv(_, _, _) -> true,
+  CallDir(_, _, _, _, _, _) -> false,
+  CallInd(_, _, _, _, _, _) -> false,
+  Select(_, _, _, _, _) -> true,
+  SimdBin128(_, _, _, _, _, _, _, _) -> false,
+  SimdUn128(_, _, _, _, _, _) -> false,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> false,
+  SimdShift128(_, _, _, _, _, _) -> false,
+  SimdTer128(_, _, _, _, _, _, _) -> false,
+  SimdDupGp128(_, _, _, _) -> false,
+  SimdTbl128(_, _, _, _) -> false,
+  SimdReduce128(_, _, _, _, _) -> false,
+}
+
+/// Replace the destination vreg of a single-def instruction whose inputs are all read
+/// strictly before its destination is written.
+def instWithDef(inst: Inst, newDst: Int): Option Inst = match inst {
+  Mov(_, s, rc) -> Some(Mov(newDst, s, rc)),
+  ConstI64(_, imm) -> Some(ConstI64(newDst, imm)),
+  ConstF64(_, bits) -> Some(ConstF64(newDst, bits)),
+  ConstF32(_, bits) -> Some(ConstF32(newDst, bits)),
+  SymAddr(_, sym) -> Some(SymAddr(newDst, sym)),
+  StackAddr(_, off) -> Some(StackAddr(newDst, off)),
+  Load(_, base, off, w) -> Some(Load(newDst, base, off, w)),
+  LoadIdx(_, base, idx, sc, off, w) -> Some(LoadIdx(newDst, base, idx, sc, off, w)),
+  LoadAcquire(_, base, is64) -> Some(LoadAcquire(newDst, base, is64)),
+  Store(_, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _) -> None,
+  IntBin(_, op, l, r, is32) -> Some(IntBin(newDst, op, l, r, is32)),
+  IntBinImm(_, op, l, imm, is32) -> Some(IntBinImm(newDst, op, l, imm, is32)),
+  IntMadd(_, ml, mr, acc, isSub, is32) -> Some(IntMadd(newDst, ml, mr, acc, isSub, is32)),
+  IntUn(_, op, s, is32) -> Some(IntUn(newDst, op, s, is32)),
+  IntCmp(_, cond, l, r, is32) -> Some(IntCmp(newDst, cond, l, r, is32)),
+  IntCmpImm(_, cond, l, imm, is32) -> Some(IntCmpImm(newDst, cond, l, imm, is32)),
+  FpBin(_, op, l, r, isF64) -> Some(FpBin(newDst, op, l, r, isF64)),
+  FpUn(_, op, s, isF64) -> Some(FpUn(newDst, op, s, isF64)),
+  FpCmp(_, cond, l, r, isF64) -> Some(FpCmp(newDst, cond, l, r, isF64)),
+  Conv(_, op, s) -> Some(Conv(newDst, op, s)),
+  CallDir(Some(_), sym, args, rk, rb, isC) -> Some(CallDir(Some(newDst), sym, args, rk, rb, isC)),
+  CallDir(None, _, _, _, _, _) -> None,
+  CallInd(Some(_), fp, args, rk, rb, isC) -> Some(CallInd(Some(newDst), fp, args, rk, rb, isC)),
+  CallInd(None, _, _, _, _, _) -> None,
+  Select(_, c, t, fv, rc) -> Some(Select(newDst, c, t, fv, rc)),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(_, s, off, op, eb) -> Some(SimdReduce128(newDst, s, off, op, eb)),
+}
+
+// ============================================================================
+// 4. Exact 64-bit / 32-bit Constant Folding Evaluators
+// ============================================================================
+
+def sext32(v: Int): Int = (v << 32) >> 32
+def zext32(v: Int): Int = v & 4294967295
+def i64SignBit(): Int = -9223372036854775807 - 1
+
+def foldIntBinConst(op: IntBinOp, lRaw: Int, rRaw: Int, is32: Bool): Option Int = {
+  let l = if (is32) sext32(lRaw) else lRaw;
+  let r = if (is32) sext32(rRaw) else rRaw;
+  let wrap = (v: Int) -> if (is32) sext32(v) else v;
+  let shMask = if (is32) 31 else 63;
+  match op {
+    IbAdd -> Some(wrap(l + r)),
+    IbSub -> Some(wrap(l - r)),
+    IbMul -> Some(wrap(l * r)),
+    IbAnd -> Some(wrap(l & r)),
+    IbOr -> Some(wrap(l | r)),
+    IbXor -> Some(wrap(l ^ r)),
+    IbShl -> Some(wrap(l << (r & shMask))),
+    IbAShr -> Some(wrap(l >> (r & shMask))),
+    IbLShr ->
+      if (is32) Some(sext32(zext32(l) >>> (r & 31)))
+      else Some(l >>> (r & 63)),
+    IbSDiv ->
+      if (r == 0 || (r == -1 && (if (is32) l == -2147483648 else l == i64SignBit()))) None
+      else {
+        let p2 = if (!is32) optExactPow2Shift(r, false) else -1;
+        if (p2 >= 1 && p2 <= 30) {
+          let (q, _) = optSignedPow2DivRemModel(l, p2);
+          Some(q)
+        } else Some(wrap(l / r))
+      },
+    IbSRem ->
+      if (r == 0 || (r == -1 && (if (is32) l == -2147483648 else l == i64SignBit()))) None
+      else {
+        let p2 = if (!is32) optExactPow2Shift(r, false) else -1;
+        if (p2 >= 1 && p2 <= 30) {
+          let (_, rem) = optSignedPow2DivRemModel(l, p2);
+          Some(rem)
+        } else Some(wrap(l % r))
+      },
+    IbUDiv ->
+      if (r == 0) None
+      else if (is32) Some(sext32(zext32(l) / zext32(r)))
+      else if (l >= 0 && r > 0) Some(l / r)
+      else None,
+    IbURem ->
+      if (r == 0) None
+      else if (is32) Some(sext32(zext32(l) % zext32(r)))
+      else if (l >= 0 && r > 0) Some(l % r)
+      else None,
+  }
+}
+
+def foldIntUnConst(op: IntUnOp, sRaw: Int, is32: Bool): Option Int = {
+  let s = if (is32) sext32(sRaw) else sRaw;
+  let wrap = (v: Int) -> if (is32) sext32(v) else v;
+  match op {
+    IuNeg -> Some(wrap(0 - s)),
+    IuNot -> Some(wrap(~s)),
+    IuSext32 -> Some(sext32(sRaw)),
+    IuZext32 -> Some(zext32(sRaw)),
+    IuZext8 -> Some(sRaw & 255),
+    IuZext16 -> Some(sRaw & 65535),
+    IuSext8 -> Some((sRaw << 56) >> 56),
+    IuSext16 -> Some((sRaw << 48) >> 48),
+    IuClz -> None,
+    IuCtz -> None,
+    IuPopCnt -> None,
+  }
+}
+
+def foldIntCmpConst(cond: IntCmpCond, lRaw: Int, rRaw: Int, is32: Bool): Int = {
+  let l = if (is32) sext32(lRaw) else lRaw;
+  let r = if (is32) sext32(rRaw) else rRaw;
+  let ul = if (is32) zext32(lRaw) else (lRaw ^ i64SignBit());
+  let ur = if (is32) zext32(rRaw) else (rRaw ^ i64SignBit());
+  let res = match cond {
+    IcEq -> l == r,
+    IcNe -> l != r,
+    IcSLt -> l < r,
+    IcSLe -> l <= r,
+    IcSGt -> l > r,
+    IcSGe -> l >= r,
+    IcULt -> ul < ur,
+    IcULe -> ul <= ur,
+    IcUGt -> ul > ur,
+    IcUGe -> ul >= ur,
+  };
+  if (res) 1 else 0
+}
+
+// ============================================================================
+// 5. CFG Reachability, RPO, and Empty-Block Forwarding
+// ============================================================================
+
+def computeRpoForOpt(blocks: Vec Block): List Int = {
+  let nBlocks = blocks.len();
+  let visited: Vec Bool = vecNew();
+  for (i = 0) {
+    if (i < nBlocks) { visited.push(false); continue(i + 1) }
+  };
+  let postRev: Cell (List Int) = cell Nil;
+  let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  let dfs = (bid: Int) -> {
+    if (bid >= 0 && bid < nBlocks && !visited.getOr(bid, true)) {
+      visited.set(bid, true);
+      let blk = blocks.getOr(bid, dummy);
+      match @blk.lbTerm {
+        Jump(t) -> dfs(t),
+        Branch(_, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchIntCmpImm(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        BranchFpCmp(_, _, _, _, t, f) -> { dfs(f); dfs(t) },
+        Ret(_) -> (),
+        Unreachable -> (),
+      };
+      postRev <- Cons(bid, @postRev)
+    }
+  };
+  if (nBlocks > 0) dfs(0);
+  @postRev
+}
+
+def redirectEmptyJumps(blocks: Vec Block): Void = {
+  let nBlocks = blocks.len();
+  let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  let resolveTarget = (startBid: Int) -> {
+    let cur = cell startBid;
+    let steps = cell 0;
+    for () {
+      if (@steps < 16) {
+        let b = blocks.getOr(@cur, dummy);
+        if (b.lbInsts.len() == 0) {
+          match @b.lbTerm {
+            Jump(nxt) if (nxt != @cur && nxt >= 0 && nxt < nBlocks) -> {
+              cur <- nxt;
+              steps <- @steps + 1;
+              continue()
+            },
+            _ -> (),
+          }
+        }
+      }
+    };
+    @cur
+  };
+  for (bid = 0) {
+    if (bid < nBlocks) {
+      let blk = blocks.getOr(bid, dummy);
+      let nextTerm = match @blk.lbTerm {
+        Jump(t) -> Jump(resolveTarget(t)),
+        Branch(c, t, f) -> {
+          let rt = resolveTarget(t);
+          let rf = resolveTarget(f);
+          if (rt == rf) Jump(rt) else Branch(c, rt, rf)
+        },
+        BranchIntCmp(cond, l, r, is32, t, f) -> {
+          let rt = resolveTarget(t);
+          let rf = resolveTarget(f);
+          if (rt == rf) Jump(rt) else BranchIntCmp(cond, l, r, is32, rt, rf)
+        },
+        BranchIntCmpImm(cond, l, imm, is32, t, f) -> {
+          let rt = resolveTarget(t);
+          let rf = resolveTarget(f);
+          if (rt == rf) Jump(rt) else BranchIntCmpImm(cond, l, imm, is32, rt, rf)
+        },
+        BranchFpCmp(cond, l, r, isF64, t, f) -> {
+          let rt = resolveTarget(t);
+          let rf = resolveTarget(f);
+          if (rt == rf) Jump(rt) else BranchFpCmp(cond, l, r, isF64, rt, rf)
+        },
+        Ret(r) -> Ret(r),
+        Unreachable -> Unreachable,
+      };
+      blk.lbTerm <- nextTerm;
+      continue(bid + 1)
+    }
+  }
+}
+
+// ============================================================================
+// 6. Per-Function Linear-Time Optimizer (`optimizeFn`)
+// ============================================================================
+
+def emitOpt(inst: Inst): Void / Emit Inst = Emit.emit(inst)
+
+def optimizeFn(fn: Fn): Fn = {
+  let nBlocks = fn.lfBlocks.len();
+  let nVRegs0 = fn.lfNextVReg;
+  let dummyBlk = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  if (nBlocks == 0 || nVRegs0 == 0) fn
+  else {
+    // Clone input blocks so `optimizeFn` is pure and never mutates the caller's `Module`/`Fn`/`Block`.
+    let workBlocks: Vec Block = vecNew();
+    for (bi = 0) {
+      if (bi < nBlocks) {
+        let origBlk = fn.lfBlocks.getOr(bi, dummyBlk);
+        let clonedInsts: Vec Inst = vecNew();
+        let nOrigI = origBlk.lbInsts.len();
+        for (ii = 0) {
+          if (ii < nOrigI) {
+            clonedInsts.push(origBlk.lbInsts.getOr(ii, ConstI64(0, 0)));
+            continue(ii + 1)
+          }
+        };
+        workBlocks.push(Block {
+          lbId: origBlk.lbId,
+          lbInsts: clonedInsts,
+          lbTerm: cell @origBlk.lbTerm,
+          lbHasTerm: cell @origBlk.lbHasTerm,
+        });
+        continue(bi + 1)
+      }
+    };
+
+    // Copy vreg classes into a fresh extensible Vec so strength reduction can allocate temp vregs.
+    let vregClasses: Vec RegClass = vecNew();
+    let defCount: Vec Int = vecNew();
+    for (v = 0) {
+      if (v < nVRegs0) {
+        vregClasses.push(fn.lfVRegClasses.getOr(v, RcGp));
+        defCount.push(0);
+        continue(v + 1)
+      }
+    };
+    let bumpDef = (v: Int) ->
+      if (v >= 0 && v < defCount.len()) defCount.set(v, defCount.getOr(v, 0) + 1);
+
+    fn.lfParams.forEach(((pv, _, _)) -> bumpDef(pv));
+    match fn.lfSretVReg { Some(sv) -> bumpDef(sv), None -> () };
+
+    let rpo0 = computeRpoForOpt(workBlocks);
+    rpo0.forEach(bid -> {
+      let blk = workBlocks.getOr(bid, dummyBlk);
+      let nInsts = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nInsts) {
+          match instDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+            Some(d) -> bumpDef(d),
+            None -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+
+    let info = FnInfo {
+      ofiDefCount: defCount,
+      ofiVRegClasses: vregClasses,
+      ofiNextVReg: cell nVRegs0,
+    };
+
+    runAsk(info, () -> {
+      // Global SSA tables for single-def vregs (defCount == 1): valid across all dominated blocks.
+      let globCopy: Map Int Int = mapNew();
+      let globConst: Map Int Int = mapNew();
+      let globStackOff: Map Int Int = mapNew();
+      let globAddr: Map Int KnownAddr = mapNew();
+      let globZextBits: Map Int Int = mapNew();
+      let globSext32: Map Int Bool = mapNew();
+
+      // Pass 1: Forward RPO pass with L1 `Emit Inst` streaming per block.
+      rpo0.forEach(bid -> {
+        let blk = workBlocks.getOr(bid, dummyBlk);
+        let nInsts = blk.lbInsts.len();
+
+        // Block-local tables with O(1) version-stamped invalidation.
+        let curVer: Map Int Int = mapNew();
+        let verOf = (v: Int) -> curVer.get(v) ?? 0;
+        let bumpVer = (v: Int) -> curVer.insert(v, verOf(v) + 1);
+
+        let localCopy: Map Int (Int, Int) = mapNew();
+        let localConst: Map Int Int = mapNew();
+        let localBool01: Map Int Bool = mapNew();
+        let localMul: Map Int KnownMul = mapNew();
+        let localCmp: Map Int KnownCmp = mapNew();
+        let localAddr: Map Int (KnownAddr, Int, Int) = mapNew(); // (addr, verBase, verIdx)
+        let localExprCse: Map String CseEntry = mapNew();
+        let localMem: Map String (Int, Int, LoadWidth, Bool) = mapNew(); // key -> (valVReg, valVer, width, isFromStore)
+        // Frame-relative stack-slot cache indexed by 8-byte buckets (`absOff >>> 3`) for O(1) overlap invalidation.
+        let localStackMem: Map String (Int, Int, Int, Int, LoadWidth, Bool) = mapNew();
+        let localStackBuckets: Map Int (List String) = mapNew();
+        let clearAllMem = () -> {
+          mapClear(localMem);
+          mapClear(localStackMem);
+          mapClear(localStackBuckets)
+        };
+        let addStackKeyToBucket = (bIdx: Int, sKey: String) -> {
+          let cur = localStackBuckets.get(bIdx) ?? Nil;
+          localStackBuckets.insert(bIdx, Cons(sKey, cur))
+        };
+        let registerStackMem = (absOff: Int, stSz: Int, sKey: String, vReg: Int, vVer: Int, w: LoadWidth, isFromStore: Bool) -> {
+          localStackMem.insert(sKey, (absOff, stSz, vReg, vVer, w, isFromStore));
+          let b0 = absOff >>> 3;
+          let b1 = (absOff + stSz - 1) >>> 3;
+          addStackKeyToBucket(b0, sKey);
+          if (b1 != b0) addStackKeyToBucket(b1, sKey)
+        };
+        let invalidateStackBucket = (bIdx: Int, absOff: Int, stSz: Int) -> {
+          match localStackBuckets.get(bIdx) {
+            None -> (),
+            Some(keys) -> {
+              let kept = for (ks = keys, acc = Nil) {
+                match ks {
+                  Nil -> acc,
+                  Cons(ek, rest) -> match localStackMem.get(ek) {
+                    Some((eOff, eSz, _, _, _, _)) if (optStackRangesDisjoint(eOff, eSz, absOff, stSz)) ->
+                      continue(rest, Cons(ek, acc)),
+                    Some(_) -> {
+                      let _ = localStackMem.mapRemove(ek);
+                      continue(rest, acc)
+                    },
+                    None -> continue(rest, acc),
+                  },
+                }
+              };
+              match kept {
+                Nil -> { let _ = localStackBuckets.mapRemove(bIdx); () },
+                _ -> localStackBuckets.insert(bIdx, kept),
+              }
+            },
+          }
+        };
+
+        let resolveVReg = (v0: Int) -> {
+          let cur = cell v0;
+          let steps = cell 0;
+          for () {
+            if (@steps < 8) {
+              match globCopy.get(@cur) {
+                Some(nxt) if (nxt != @cur) -> {
+                  cur <- nxt;
+                  steps <- @steps + 1;
+                  continue()
+                },
+                _ -> match localCopy.get(@cur) {
+                  Some((nxt, sv)) if (nxt != @cur && verOf(nxt) == sv) -> {
+                    cur <- nxt;
+                    steps <- @steps + 1;
+                    continue()
+                  },
+                  _ -> (),
+                },
+              }
+            }
+          };
+          @cur
+        };
+
+        let knownConstOf = (v: Int) ->
+          match globConst.get(v) {
+            Some(c) -> Some(c),
+            None -> localConst.get(v),
+          };
+
+        let knownAddrOf = (v: Int) ->
+          match globAddr.get(v) {
+            Some(ka) -> ka,
+            None -> match localAddr.get(v) {
+              Some((KaBaseOff(b, off), vb, _)) if (verOf(b) == vb) -> KaBaseOff(b, off),
+              Some((KaScaled(b, idx, sc, off), vb, vi)) if (verOf(b) == vb && verOf(idx) == vi) -> KaScaled(b, idx, sc, off),
+              _ -> KaNone,
+            },
+          };
+
+        let isBool01 = (v: Int) ->
+          (globZextBits.get(v) == Some(1)) || (localBool01.get(v) ?? false);
+
+        let recordBool01 = (d: Int) -> {
+          localBool01.insert(d, true);
+          if (defCountOf(d) == 1) globZextBits.insert(d, 1)
+        };
+
+        let recordDefReset = (d: Int) -> {
+          bumpVer(d);
+          let _ = localConst.mapRemove(d);
+          let _ = localBool01.mapRemove(d);
+          let _ = localCopy.mapRemove(d);
+          let _ = localMul.mapRemove(d);
+          let _ = localCmp.mapRemove(d);
+          let _ = localAddr.mapRemove(d);
+          ()
+        };
+
+        let recordConst = (d: Int, imm: Int) -> {
+          localConst.insert(d, imm);
+          if (imm == 0 || imm == 1) localBool01.insert(d, true);
+          if (defCountOf(d) == 1) {
+            globConst.insert(d, imm);
+            if (imm == 0 || imm == 1) globZextBits.insert(d, 1)
+            else if (imm >= 0 && imm <= 255) globZextBits.insert(d, 8)
+            else if (imm >= 0 && imm <= 65535) globZextBits.insert(d, 16)
+            else if (imm >= 0 && imm <= 4294967295) globZextBits.insert(d, 32);
+            if (sext32(imm) == imm) globSext32.insert(d, true)
+          }
+        };
+
+        let recordAddr = (d: Int, ka: KnownAddr) -> match ka {
+          KaNone -> (),
+          KaBaseOff(b, off) -> {
+            localAddr.insert(d, (ka, verOf(b), 0));
+            if (defCountOf(d) == 1 && defCountOf(b) == 1) globAddr.insert(d, ka)
+          },
+          KaScaled(b, idx, sc, off) -> {
+            localAddr.insert(d, (ka, verOf(b), verOf(idx)));
+            if (defCountOf(d) == 1 && defCountOf(b) == 1 && defCountOf(idx) == 1) globAddr.insert(d, ka)
+          },
+        };
+
+        let memKeyOf = (base: Int, off: Int, w: LoadWidth) ->
+          intToStr(base) + ":" + intToStr(verOf(base)) + ":" + intToStr(off) + ":" + intToStr(loadWidthKey(w));
+
+        let emitConstOrCse = (d: Int, imm: Int) -> {
+          recordDefReset(d);
+          recordConst(d, imm);
+          emitOpt(ConstI64(d, imm))
+        };
+
+        let emitMovResolved = (d: Int, s: Int, rc: RegClass) -> {
+          let sr = resolveVReg(s);
+          recordDefReset(d);
+          if (d == sr) ()
+          else {
+            match knownConstOf(sr) {
+              Some(c) if (rc == RcGp) -> recordConst(d, c),
+              _ -> (),
+            };
+            if (optCanCopyProp(defCountOf(sr), defCountOf(d), vregClassOf(sr) == vregClassOf(d))) {
+              globCopy.insert(d, sr);
+              // Keep Mov for now only if needed; DCE eliminates it when global copy-prop replaces all uses.
+              emitOpt(Mov(d, sr, rc))
+            } else {
+              localCopy.insert(d, (sr, verOf(sr)));
+              emitOpt(Mov(d, sr, rc))
+            }
+          }
+        };
+
+        let emitBinImmOptimized = (d: Int, op: IntBinOp, lhs: Int, imm: Int, is32: Bool) -> {
+          let lr = resolveVReg(lhs);
+          match knownConstOf(lr) {
+            Some(lc) -> match foldIntBinConst(op, lc, imm, is32) {
+              Some(fv) -> emitConstOrCse(d, fv),
+              None -> {
+                recordDefReset(d);
+                emitOpt(IntBinImm(d, op, lr, imm, is32))
+              },
+            },
+            None -> {
+              // Algebraic identities for immediate RHS
+              let isId = match op {
+                IbAdd -> imm == 0 && !is32,
+                IbSub -> imm == 0 && !is32,
+                IbOr -> imm == 0 && !is32,
+                IbXor -> imm == 0 && !is32,
+                IbMul -> imm == 1 && !is32,
+                IbAnd -> imm == -1 && !is32,
+                IbShl -> imm == 0 && !is32,
+                IbAShr -> imm == 0 && !is32,
+                IbLShr -> imm == 0 && !is32,
+                IbSDiv -> imm == 1 && !is32,
+                IbUDiv -> imm == 1 && !is32,
+                IbSRem -> false,
+                IbURem -> false,
+              };
+              let isZero = match op {
+                IbMul -> imm == 0,
+                IbAnd -> imm == 0,
+                IbSRem -> imm == 1,
+                IbURem -> imm == 1,
+                IbAdd -> false,
+                IbSub -> false,
+                IbSDiv -> false,
+                IbUDiv -> false,
+                IbOr -> false,
+                IbXor -> false,
+                IbShl -> false,
+                IbAShr -> false,
+                IbLShr -> false,
+              };
+              if (isId) {
+                emitMovResolved(d, lr, RcGp)
+              } else if (isZero) {
+                emitConstOrCse(d, 0)
+              } else {
+                // Strength reduction for power-of-2 multiply / divide / remainder
+                let p2 = optExactPow2Shift(imm, is32);
+                match op {
+                  IbMul if (p2 >= 1 && optImmFitsShift(p2, is32)) -> {
+                    let sc = optScaleLog2ForStride(imm);
+                    recordDefReset(d);
+                    let cseKey = "bi:" + intToStr(intBinOpKey(IbShl)) + ":" + intToStr(lr) + ":" + intToStr(verOf(lr)) + ":" + intToStr(p2) + ":" + (if (is32) "1" else "0");
+                    match localExprCse.get(cseKey) {
+                      Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                      _ -> {
+                        emitOpt(IntBinImm(d, IbShl, lr, p2, is32));
+                        if (!is32 && sc >= 0) recordAddr(d, KaScaled(-1, lr, sc, 0))
+                        else if (!is32 && p2 >= 1 && p2 <= 6) recordAddr(d, KaScaled(-1, lr, p2, 0));
+                        localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                        if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                      },
+                    }
+                  },
+                  IbUDiv if (p2 >= 1 && optImmFitsShift(p2, is32)) -> {
+                    recordDefReset(d);
+                    emitOpt(IntBinImm(d, IbLShr, lr, p2, is32));
+                    if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                  },
+                  IbURem if (p2 >= 1 && optImmFitsBitmaskLowOnes((1 << p2) - 1)) -> {
+                    let mask = (1 << p2) - 1;
+                    recordDefReset(d);
+                    emitOpt(IntBinImm(d, IbAnd, lr, mask, is32));
+                    if (defCountOf(d) == 1) {
+                      if (mask <= 255) globZextBits.insert(d, 8)
+                      else if (mask <= 65535) globZextBits.insert(d, 16)
+                      else globZextBits.insert(d, 32)
+                    }
+                  },
+                  IbAnd if (!is32 && (imm == 255 || imm == 65535 || imm == 4294967295)) -> {
+                    let (zOp, dstBits) =
+                      if (imm == 255) (IuZext8, 8)
+                      else if (imm == 65535) (IuZext16, 16)
+                      else (IuZext32, 32);
+                    match globZextBits.get(lr) {
+                      Some(srcBits) if (srcBits >= 0 && srcBits <= 64 && optZextRedundant(srcBits, dstBits)) ->
+                        emitMovResolved(d, lr, RcGp),
+                      _ -> {
+                        let cseKey = "un:" + intToStr(intUnOpKey(zOp)) + ":" + intToStr(lr) + ":" + intToStr(verOf(lr)) + ":0";
+                        match localExprCse.get(cseKey) {
+                          Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                          _ -> {
+                            recordDefReset(d);
+                            emitOpt(IntUn(d, zOp, lr, false));
+                            localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                            if (defCountOf(d) == 1) globZextBits.insert(d, dstBits)
+                          },
+                        }
+                      },
+                    }
+                  },
+                  IbSDiv if (!is32 && p2 >= 1 && p2 <= 30) -> {
+                    let plan = optPlanSignedPow2(p2);
+                    let sV = freshOptVReg(RcGp);
+                    let bV = freshOptVReg(RcGp);
+                    let adjV = freshOptVReg(RcGp);
+                    recordDefReset(d);
+                    emitOpt(IntBinImm(sV, plan.sppSignShiftOp, lr, plan.sppSignShift, false));
+                    emitOpt(IntBinImm(bV, plan.sppBiasShiftOp, sV, plan.sppBiasShift, false));
+                    emitOpt(IntBin(adjV, plan.sppBiasAdjOp, lr, bV, false));
+                    emitOpt(IntBinImm(d, plan.sppDivShiftOp, adjV, plan.sppShift, false))
+                  },
+                  IbSRem if (!is32 && p2 >= 1 && p2 <= 30) -> {
+                    let plan = optPlanSignedPow2(p2);
+                    let sV = freshOptVReg(RcGp);
+                    let bV = freshOptVReg(RcGp);
+                    let adjV = freshOptVReg(RcGp);
+                    let mV = freshOptVReg(RcGp);
+                    recordDefReset(d);
+                    emitOpt(IntBinImm(sV, plan.sppSignShiftOp, lr, plan.sppSignShift, false));
+                    emitOpt(IntBinImm(bV, plan.sppBiasShiftOp, sV, plan.sppBiasShift, false));
+                    emitOpt(IntBin(adjV, plan.sppBiasAdjOp, lr, bV, false));
+                    emitOpt(IntBinImm(mV, plan.sppRemMaskOp, adjV, plan.sppMask, false));
+                    emitOpt(IntBin(d, plan.sppRemSubOp, mV, bV, false))
+                  },
+                  IbXor if (!is32 && imm == 1) -> match localCmp.get(lr) {
+                    Some(KcIntReg(cond, cl, cr, cIs32, vcl, vcr)) if (verOf(cl) == vcl && verOf(cr) == vcr) -> {
+                      let inv = optInvertIntCmpCond(cond);
+                      recordDefReset(d);
+                      emitOpt(IntCmp(d, inv, cl, cr, cIs32));
+                      localCmp.insert(d, KcIntReg(inv, cl, cr, cIs32, vcl, vcr));
+                      recordBool01(d)
+                    },
+                    Some(KcIntImm(cond, cl, cImm, cIs32, vcl)) if (verOf(cl) == vcl) -> {
+                      let inv = optInvertIntCmpCond(cond);
+                      recordDefReset(d);
+                      emitOpt(IntCmpImm(d, inv, cl, cImm, cIs32));
+                      localCmp.insert(d, KcIntImm(inv, cl, cImm, cIs32, vcl));
+                      recordBool01(d)
+                    },
+                    _ -> {
+                      let lrBool = isBool01(lr);
+                      recordDefReset(d);
+                      emitOpt(IntBinImm(d, IbXor, lr, 1, false));
+                      match optXor1BranchPlan(lrBool) {
+                        X1FlipBool -> {
+                          localCmp.insert(d, KcNot(lr, verOf(lr)));
+                          recordBool01(d)
+                        },
+                        X1CmpNeOne ->
+                          localCmp.insert(d, KcIntImm(IcNe, lr, 1, false, verOf(lr))),
+                      }
+                    },
+                  },
+                  _ -> {
+                    // Check if immediate form is natively profitable across ARM64 & x86_64
+                    let useImm = match op {
+                      IbAdd -> optImmFitsAddSub(imm),
+                      IbSub -> optImmFitsAddSub(imm),
+                      IbAnd -> optImmFitsBitmaskLowOnes(imm),
+                      IbShl -> optImmFitsShift(imm, is32),
+                      IbAShr -> optImmFitsShift(imm, is32),
+                      IbLShr -> optImmFitsShift(imm, is32),
+                      IbXor -> imm == 1,
+                      IbOr -> false,
+                      IbMul -> optImmFitsMul(imm),
+                      IbSDiv -> false,
+                      IbUDiv -> false,
+                      IbSRem -> false,
+                      IbURem -> false,
+                    };
+                    if (useImm) {
+                      // Fold `StackAddr(slotOff) + imm` directly into `StackAddr(slotOff + imm)` so
+                      // local `Cell` shells (`rawSlot + 8`) rematerialize as zero-register `LocStackAddr`!
+                      let foldedStackOpt =
+                        if (!is32 && op == IbAdd) {
+                          match globStackOff.get(lr) {
+                            Some(sOff) if (optAddrOffsetFits(sOff, imm) && sOff + imm >= 0) -> Some(sOff + imm),
+                            _ -> None,
+                          }
+                        } else None;
+                      match foldedStackOpt {
+                        Some(newOff) -> {
+                          let cseKey = "stk:" + intToStr(newOff);
+                          match localExprCse.get(cseKey) {
+                            Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                            _ -> {
+                              recordDefReset(d);
+                              emitOpt(StackAddr(d, newOff));
+                              localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                              if (defCountOf(d) == 1) globStackOff.insert(d, newOff)
+                            },
+                          }
+                        },
+                        None -> {
+                          let cseKey = "bi:" + intToStr(intBinOpKey(op)) + ":" + intToStr(lr) + ":" + intToStr(verOf(lr)) + ":" + intToStr(imm) + ":" + (if (is32) "1" else "0");
+                          match localExprCse.get(cseKey) {
+                            Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                            _ -> {
+                              recordDefReset(d);
+                              emitOpt(IntBinImm(d, op, lr, imm, is32));
+                              localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                              if (op == IbMul) localMul.insert(d, KmImm(lr, imm, is32, verOf(lr)));
+                              // Track affine address patterns
+                              if (!is32) {
+                                match op {
+                                  IbAdd -> match knownAddrOf(lr) {
+                                    KaBaseOff(b, off0) if (optAddrOffsetFits(off0, imm)) -> recordAddr(d, KaBaseOff(b, off0 + imm)),
+                                    KaScaled(b, idx, sc, off0) if (optAddrOffsetFits(off0, imm)) -> recordAddr(d, KaScaled(b, idx, sc, off0 + imm)),
+                                    _ if (optAddrOffsetFits(0, imm)) -> recordAddr(d, KaBaseOff(lr, imm)),
+                                    _ -> (),
+                                  },
+                                  IbSub ->
+                                    if (optAddrOffsetFits(0, 0 - imm)) {
+                                      match knownAddrOf(lr) {
+                                        KaBaseOff(b, off0) if (optAddrOffsetFits(off0, 0 - imm)) -> recordAddr(d, KaBaseOff(b, off0 - imm)),
+                                        KaScaled(b, idx, sc, off0) if (optAddrOffsetFits(off0, 0 - imm)) -> recordAddr(d, KaScaled(b, idx, sc, off0 - imm)),
+                                        _ -> recordAddr(d, KaBaseOff(lr, 0 - imm)),
+                                      }
+                                    },
+                                  IbShl if (imm >= 0 && imm <= 6) -> recordAddr(d, KaScaled(-1, lr, imm, 0)),
+                                  IbAnd ->
+                                    if (imm == 1) recordBool01(d)
+                                    else if (defCountOf(d) == 1) {
+                                      if (imm <= 255) globZextBits.insert(d, 8)
+                                      else if (imm <= 65535) globZextBits.insert(d, 16)
+                                      else globZextBits.insert(d, 32)
+                                    },
+                                  _ -> (),
+                                }
+                              } else {
+                                if (defCountOf(d) == 1) globSext32.insert(d, true)
+                              }
+                            },
+                          }
+                        },
+                      }
+                    } else {
+                      let cV = freshOptVReg(RcGp);
+                      recordDefReset(d);
+                      emitOpt(ConstI64(cV, imm));
+                      emitOpt(IntBin(d, op, lr, cV, is32));
+                      if (op == IbMul) localMul.insert(d, KmPair(lr, cV, is32, verOf(lr), verOf(cV)));
+                      if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                    }
+                  },
+                }
+              }
+            },
+          }
+        };
+
+        let (_, newInstsList) = collectEmit(() -> {
+          for (k = 0) {
+            if (k < nInsts) {
+              let raw = blk.lbInsts.getOr(k, ConstI64(0, 0));
+              match raw {
+                Mov(d, s, rc) -> emitMovResolved(d, s, rc),
+
+                ConstI64(d, imm) -> emitConstOrCse(d, imm),
+
+                ConstF64(d, bits) -> {
+                  recordDefReset(d);
+                  emitOpt(ConstF64(d, bits))
+                },
+
+                ConstF32(d, bits) -> {
+                  recordDefReset(d);
+                  emitOpt(ConstF32(d, bits))
+                },
+
+                SymAddr(d, sym) -> {
+                  let cseKey = "sym:" + sym;
+                  match localExprCse.get(cseKey) {
+                    Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                    _ -> {
+                      recordDefReset(d);
+                      emitOpt(SymAddr(d, sym));
+                      localExprCse.insert(cseKey, CeVal(d, verOf(d)))
+                    },
+                  }
+                },
+
+                StackAddr(d, slotOff) -> {
+                  let cseKey = "stk:" + intToStr(slotOff);
+                  match localExprCse.get(cseKey) {
+                    Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                    _ -> {
+                      recordDefReset(d);
+                      emitOpt(StackAddr(d, slotOff));
+                      localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                      if (defCountOf(d) == 1 && slotOff >= 0) globStackOff.insert(d, slotOff)
+                    },
+                  }
+                },
+
+                Load(d, base0, off0, w) -> {
+                  let br = resolveVReg(base0);
+                  let (effBase, effIdxOpt, effSc, effOff) = match knownAddrOf(br) {
+                    KaBaseOff(b, aOff) if (optAddrOffsetFits(off0, aOff)) -> (b, None, 0, off0 + aOff),
+                    KaScaled(b, idx, sc, aOff) if (b >= 0 && optAddrOffsetFits(off0, aOff)) -> (b, Some(idx), sc, off0 + aOff),
+                    _ -> (br, None, 0, off0),
+                  };
+                  match effIdxOpt {
+                    Some(idx) -> {
+                      recordDefReset(d);
+                      emitOpt(LoadIdx(d, effBase, idx, effSc, effOff, w));
+                      if (defCountOf(d) == 1) {
+                        match w {
+                          Lw8U -> globZextBits.insert(d, 8),
+                          Lw16U -> globZextBits.insert(d, 16),
+                          Lw32U -> globZextBits.insert(d, 32),
+                          Lw32S -> globSext32.insert(d, true),
+                          _ -> (),
+                        }
+                      }
+                    },
+                    None -> {
+                      match globStackOff.get(effBase) {
+                        Some(sBase) if (sBase + effOff >= 0 && sBase + effOff <= 1073741824) -> {
+                          let absOff = sBase + effOff;
+                          let sKey = "S:" + intToStr(absOff) + ":" + intToStr(loadWidthKey(w));
+                          match localStackMem.get(sKey) {
+                            Some((_, _, cachedV, cachedVer, cachedW, isFromStore)) if (
+                              verOf(cachedV) == cachedVer
+                              && (!isFromStore || optCanForwardStoreToLoad(cachedW, w))
+                            ) -> emitMovResolved(d, cachedV, regClassOfLoadWidth(w)),
+                            _ -> {
+                              recordDefReset(d);
+                              emitOpt(Load(d, effBase, effOff, w));
+                              registerStackMem(absOff, loadWidthBytes(w), sKey, d, verOf(d), w, false);
+                              if (defCountOf(d) == 1) {
+                                match w {
+                                  Lw8U -> globZextBits.insert(d, 8),
+                                  Lw16U -> globZextBits.insert(d, 16),
+                                  Lw32U -> globZextBits.insert(d, 32),
+                                  Lw32S -> globSext32.insert(d, true),
+                                  _ -> (),
+                                }
+                              }
+                            },
+                          }
+                        },
+                        _ -> {
+                          let mKey = memKeyOf(effBase, effOff, w);
+                          match localMem.get(mKey) {
+                            Some((cachedV, cachedVer, cachedW, isFromStore)) if (
+                              verOf(cachedV) == cachedVer
+                              && (!isFromStore || optCanForwardStoreToLoad(cachedW, w))
+                            ) -> emitMovResolved(d, cachedV, regClassOfLoadWidth(w)),
+                            _ -> {
+                              recordDefReset(d);
+                              emitOpt(Load(d, effBase, effOff, w));
+                              localMem.insert(mKey, (d, verOf(d), w, false));
+                              if (defCountOf(d) == 1) {
+                                match w {
+                                  Lw8U -> globZextBits.insert(d, 8),
+                                  Lw16U -> globZextBits.insert(d, 16),
+                                  Lw32U -> globZextBits.insert(d, 32),
+                                  Lw32S -> globSext32.insert(d, true),
+                                  _ -> (),
+                                }
+                              }
+                            },
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+
+                LoadIdx(d, base0, idx0, sc, off0, w) -> {
+                  let br = resolveVReg(base0);
+                  let ir = resolveVReg(idx0);
+                  recordDefReset(d);
+                  emitOpt(LoadIdx(d, br, ir, sc, off0, w));
+                  if (defCountOf(d) == 1) {
+                    match w {
+                      Lw8U -> globZextBits.insert(d, 8),
+                      Lw16U -> globZextBits.insert(d, 16),
+                      Lw32U -> globZextBits.insert(d, 32),
+                      Lw32S -> globSext32.insert(d, true),
+                      _ -> (),
+                    }
+                  }
+                },
+
+                LoadAcquire(d, base0, is64) -> {
+                  let br = resolveVReg(base0);
+                  clearAllMem();
+                  recordDefReset(d);
+                  emitOpt(LoadAcquire(d, br, is64))
+                },
+
+                Store(v0, base0, off0, w) -> {
+                  let vr = resolveVReg(v0);
+                  let br = resolveVReg(base0);
+                  let (effBase, effIdxOpt, effSc, effOff) = match knownAddrOf(br) {
+                    KaBaseOff(b, aOff) if (optAddrOffsetFits(off0, aOff)) -> (b, None, 0, off0 + aOff),
+                    KaScaled(b, idx, sc, aOff) if (b >= 0 && optAddrOffsetFits(off0, aOff)) -> (b, Some(idx), sc, off0 + aOff),
+                    _ -> (br, None, 0, off0),
+                  };
+                  match effIdxOpt {
+                    Some(idx) -> {
+                      clearAllMem();
+                      emitOpt(StoreIdx(vr, effBase, idx, effSc, effOff, w))
+                    },
+                    None -> {
+                      mapClear(localMem);
+                      emitOpt(Store(vr, effBase, effOff, w));
+                      match globStackOff.get(effBase) {
+                        Some(sBase) if (sBase + effOff >= 0 && sBase + effOff <= 1073741824) -> {
+                          let absOff = sBase + effOff;
+                          let stSz = loadWidthBytes(w);
+                          let b0 = absOff >>> 3;
+                          let b1 = (absOff + stSz - 1) >>> 3;
+                          invalidateStackBucket(b0, absOff, stSz);
+                          if (b1 != b0) invalidateStackBucket(b1, absOff, stSz);
+                          if (optCanForwardStoreToLoad(w, w)) {
+                            let sKey = "S:" + intToStr(absOff) + ":" + intToStr(loadWidthKey(w));
+                            registerStackMem(absOff, stSz, sKey, vr, verOf(vr), w, true)
+                          }
+                        },
+                        _ -> {
+                          mapClear(localStackMem);
+                          mapClear(localStackBuckets);
+                          if (optCanForwardStoreToLoad(w, w)) {
+                            localMem.insert(memKeyOf(effBase, effOff, w), (vr, verOf(vr), w, true))
+                          }
+                        },
+                      }
+                    },
+                  }
+                },
+
+                StoreIdx(v0, base0, idx0, sc, off0, w) -> {
+                  let vr = resolveVReg(v0);
+                  let br = resolveVReg(base0);
+                  let ir = resolveVReg(idx0);
+                  clearAllMem();
+                  emitOpt(StoreIdx(vr, br, ir, sc, off0, w))
+                },
+
+                IntBin(d, op, l0, r0, is32) -> {
+                  let lr = resolveVReg(l0);
+                  let rr = resolveVReg(r0);
+                  match (knownConstOf(lr), knownConstOf(rr)) {
+                    (Some(lc), Some(rc)) -> match foldIntBinConst(op, lc, rc, is32) {
+                      Some(fv) -> emitConstOrCse(d, fv),
+                      None -> {
+                        recordDefReset(d);
+                        emitOpt(IntBin(d, op, lr, rr, is32))
+                      },
+                    },
+                    (_, Some(rc)) -> emitBinImmOptimized(d, op, lr, rc, is32),
+                    (Some(lc), None) if (intBinCommutative(op)) -> emitBinImmOptimized(d, op, rr, lc, is32),
+                    (_, None) ->
+                      if (lr == rr && (op == IbSub || op == IbXor)) {
+                        emitConstOrCse(d, 0)
+                      } else if (lr == rr && !is32 && (op == IbAnd || op == IbOr)) {
+                        emitMovResolved(d, lr, RcGp)
+                      } else {
+                        // Try bit-exact integer MADD / MSUB fusion (supports both register & immediate multiplies)
+                        let lookupMulForMadd = (mv: Int, wantIs32: Bool) -> match localMul.get(mv) {
+                          Some(KmPair(ml, mr, mIs32, vml, vmr)) if (mIs32 == wantIs32 && verOf(ml) == vml && verOf(mr) == vmr) ->
+                            Some((ml, Some(mr), 0)),
+                          Some(KmImm(ml, mImm, mIs32, vml)) if (mIs32 == wantIs32 && verOf(ml) == vml) ->
+                            Some((ml, None, mImm)),
+                          _ -> None,
+                        };
+                        let fusedMadd = match op {
+                          IbAdd -> match lookupMulForMadd(rr, is32) {
+                            Some((ml, mrOpt, mImm)) -> Some((ml, mrOpt, mImm, lr, false)),
+                            None -> match lookupMulForMadd(lr, is32) {
+                              Some((ml, mrOpt, mImm)) -> Some((ml, mrOpt, mImm, rr, false)),
+                              None -> None,
+                            },
+                          },
+                          IbSub -> match lookupMulForMadd(rr, is32) {
+                            Some((ml, mrOpt, mImm)) -> Some((ml, mrOpt, mImm, lr, true)),
+                            None -> None,
+                          },
+                          _ -> None,
+                        };
+                        match fusedMadd {
+                          Some((ml, mrOpt, mImm, acc, isSub)) -> {
+                            let mr = match mrOpt {
+                              Some(r) -> r,
+                              None -> {
+                                let cV = freshOptVReg(RcGp);
+                                emitOpt(ConstI64(cV, mImm));
+                                cV
+                              },
+                            };
+                            recordDefReset(d);
+                            emitOpt(IntMadd(d, ml, mr, acc, isSub, is32));
+                            if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                          },
+                          None -> {
+                            // Try folding `base + (mul(a, b) + off)` -> `IntMadd(tmp, a, b, base) + KaBaseOff(tmp, off)`
+                            let fusedMulOff =
+                              if (!is32 && op == IbAdd) {
+                                match knownAddrOf(rr) {
+                                  KaBaseOff(mulV, aOff) if (aOff != 0) -> match lookupMulForMadd(mulV, false) {
+                                    Some((ml, mrOpt, mImm)) -> Some((ml, mrOpt, mImm, lr, aOff)),
+                                    None -> None,
+                                  },
+                                  _ -> match knownAddrOf(lr) {
+                                    KaBaseOff(mulV, aOff) if (aOff != 0) -> match lookupMulForMadd(mulV, false) {
+                                      Some((ml, mrOpt, mImm)) -> Some((ml, mrOpt, mImm, rr, aOff)),
+                                      None -> None,
+                                    },
+                                    _ -> None,
+                                  },
+                                }
+                              } else None;
+                            match fusedMulOff {
+                              Some((ml, mrOpt, mImm, baseV, aOff)) -> {
+                                let mr = match mrOpt {
+                                  Some(r) -> r,
+                                  None -> {
+                                    let cV = freshOptVReg(RcGp);
+                                    emitOpt(ConstI64(cV, mImm));
+                                    cV
+                                  },
+                                };
+                                let tmpV = freshOptVReg(RcGp);
+                                recordDefReset(d);
+                                emitOpt(IntMadd(tmpV, ml, mr, baseV, false, false));
+                                emitOpt(IntBinImm(d, IbAdd, tmpV, aOff, false));
+                                if (optAddrOffsetFits(0, aOff)) recordAddr(d, KaBaseOff(tmpV, aOff))
+                              },
+                              None -> {
+                                // Try folding `base + ((idx << sc) + off)` or `base + (idx << sc)`
+                                let scaledAddr =
+                                  if (!is32 && op == IbAdd) {
+                                    match knownAddrOf(rr) {
+                                      KaScaled(-1, idx, sc, aOff) -> KaScaled(lr, idx, sc, aOff),
+                                      _ -> match knownAddrOf(lr) {
+                                        KaScaled(-1, idx, sc, aOff) -> KaScaled(rr, idx, sc, aOff),
+                                        _ -> KaNone,
+                                      },
+                                    }
+                                  } else KaNone;
+                                // Local CSE for pure non-div binary ops
+                                let canCse = instIsEliminablePure(IntBin(d, op, lr, rr, is32));
+                                let (cL, cR) = if (intBinCommutative(op) && lr > rr) (rr, lr) else (lr, rr);
+                                let cseKey = "b:" + intToStr(intBinOpKey(op)) + ":" + intToStr(cL) + ":" + intToStr(verOf(cL)) + ":" + intToStr(cR) + ":" + intToStr(verOf(cR)) + ":" + (if (is32) "1" else "0");
+                                let cseHit = if (canCse) localExprCse.get(cseKey) else None;
+                                match cseHit {
+                                  Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                                  _ -> {
+                                    recordDefReset(d);
+                                    emitOpt(IntBin(d, op, lr, rr, is32));
+                                    if (canCse) localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                                    if (op == IbMul) localMul.insert(d, KmPair(lr, rr, is32, verOf(lr), verOf(rr)));
+                                    recordAddr(d, scaledAddr);
+                                    if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                                  },
+                                }
+                              },
+                            }
+                          },
+                        }
+                      },
+                  }
+                },
+
+                IntBinImm(d, op, l0, imm, is32) -> emitBinImmOptimized(d, op, l0, imm, is32),
+
+                IntMadd(d, ml0, mr0, acc0, isSub, is32) -> {
+                  let ml = resolveVReg(ml0);
+                  let mr = resolveVReg(mr0);
+                  let acc = resolveVReg(acc0);
+                  recordDefReset(d);
+                  emitOpt(IntMadd(d, ml, mr, acc, isSub, is32));
+                  if (is32 && defCountOf(d) == 1) globSext32.insert(d, true)
+                },
+
+                IntUn(d, op, s0, is32) -> {
+                  let sr = resolveVReg(s0);
+                  match knownConstOf(sr) {
+                    Some(sc) -> match foldIntUnConst(op, sc, is32) {
+                      Some(fv) -> emitConstOrCse(d, fv),
+                      None -> {
+                        recordDefReset(d);
+                        emitOpt(IntUn(d, op, sr, is32))
+                      },
+                    },
+                    None -> {
+                      // Redundant zext / sext32 elimination
+                      let srcZBits = globZextBits.get(sr) ?? 64;
+                      let isRedundantExt = match op {
+                        IuZext8 -> optZextRedundant(srcZBits, 8),
+                        IuZext16 -> optZextRedundant(srcZBits, 16),
+                        IuZext32 -> optZextRedundant(srcZBits, 32),
+                        IuSext32 -> globSext32.get(sr) ?? false,
+                        IuNeg -> false,
+                        IuNot -> false,
+                        IuClz -> false,
+                        IuCtz -> false,
+                        IuPopCnt -> false,
+                        IuSext8 -> false,
+                        IuSext16 -> false,
+                      };
+                      if (isRedundantExt) {
+                        emitMovResolved(d, sr, RcGp)
+                      } else {
+                        let cseKey = "u:" + intToStr(intUnOpKey(op)) + ":" + intToStr(sr) + ":" + intToStr(verOf(sr)) + ":" + (if (is32) "1" else "0");
+                        match localExprCse.get(cseKey) {
+                          Some(CeVal(prevV, prevVer)) if (verOf(prevV) == prevVer) -> emitMovResolved(d, prevV, RcGp),
+                          _ -> {
+                            recordDefReset(d);
+                            emitOpt(IntUn(d, op, sr, is32));
+                            localExprCse.insert(cseKey, CeVal(d, verOf(d)));
+                            if (defCountOf(d) == 1) {
+                              match op {
+                                IuZext8 -> globZextBits.insert(d, 8),
+                                IuZext16 -> globZextBits.insert(d, 16),
+                                IuZext32 -> globZextBits.insert(d, 32),
+                                IuSext32 -> globSext32.insert(d, true),
+                                IuClz -> globZextBits.insert(d, 8),
+                                IuCtz -> globZextBits.insert(d, 8),
+                                IuPopCnt -> globZextBits.insert(d, 8),
+                                _ -> if (is32) globSext32.insert(d, true),
+                              }
+                            }
+                          },
+                        }
+                      }
+                    },
+                  }
+                },
+
+                IntCmp(d, cond, l0, r0, is32) -> {
+                  let lr = resolveVReg(l0);
+                  let rr = resolveVReg(r0);
+                  match (knownConstOf(lr), knownConstOf(rr)) {
+                    (Some(lc), Some(rc)) -> emitConstOrCse(d, foldIntCmpConst(cond, lc, rc, is32)),
+                    (_, Some(rc)) if (optImmFitsCmp(rc)) -> {
+                      recordDefReset(d);
+                      emitOpt(IntCmpImm(d, cond, lr, rc, is32));
+                      localCmp.insert(d, KcIntImm(cond, lr, rc, is32, verOf(lr)));
+                      recordBool01(d)
+                    },
+                    (Some(lc), None) if (optImmFitsCmp(lc)) -> {
+                      let fCond = optFlipIntCmpCond(cond);
+                      recordDefReset(d);
+                      emitOpt(IntCmpImm(d, fCond, rr, lc, is32));
+                      localCmp.insert(d, KcIntImm(fCond, rr, lc, is32, verOf(rr)));
+                      recordBool01(d)
+                    },
+                    _ -> {
+                      recordDefReset(d);
+                      emitOpt(IntCmp(d, cond, lr, rr, is32));
+                      localCmp.insert(d, KcIntReg(cond, lr, rr, is32, verOf(lr), verOf(rr)));
+                      recordBool01(d)
+                    },
+                  }
+                },
+
+                IntCmpImm(d, cond, l0, imm, is32) -> {
+                  let lr = resolveVReg(l0);
+                  match knownConstOf(lr) {
+                    Some(lc) -> emitConstOrCse(d, foldIntCmpConst(cond, lc, imm, is32)),
+                    None -> {
+                      recordDefReset(d);
+                      emitOpt(IntCmpImm(d, cond, lr, imm, is32));
+                      localCmp.insert(d, KcIntImm(cond, lr, imm, is32, verOf(lr)));
+                      recordBool01(d)
+                    },
+                  }
+                },
+
+                FpBin(d, op, l0, r0, isF64) -> {
+                  let lr = resolveVReg(l0);
+                  let rr = resolveVReg(r0);
+                  recordDefReset(d);
+                  emitOpt(FpBin(d, op, lr, rr, isF64))
+                },
+
+                FpUn(d, op, s0, isF64) -> {
+                  let sr = resolveVReg(s0);
+                  recordDefReset(d);
+                  emitOpt(FpUn(d, op, sr, isF64))
+                },
+
+                FpCmp(d, cond, l0, r0, isF64) -> {
+                  let lr = resolveVReg(l0);
+                  let rr = resolveVReg(r0);
+                  recordDefReset(d);
+                  emitOpt(FpCmp(d, cond, lr, rr, isF64));
+                  localCmp.insert(d, KcFpReg(cond, lr, rr, isF64, verOf(lr), verOf(rr)));
+                  recordBool01(d)
+                },
+
+                Conv(d, op, s0) -> {
+                  let sr = resolveVReg(s0);
+                  recordDefReset(d);
+                  emitOpt(Conv(d, op, sr))
+                },
+
+                CallDir(dOpt, sym, args, rk, rbOpt, isC) -> {
+                  let rArgs = args.map(((v, k)) -> (resolveVReg(v), k));
+                  let rRb = match rbOpt { Some(rb) -> Some(resolveVReg(rb)), None -> None };
+                  clearAllMem();
+                  match dOpt { Some(d) -> recordDefReset(d), None -> () };
+                  emitOpt(CallDir(dOpt, sym, rArgs, rk, rRb, isC))
+                },
+
+                CallInd(dOpt, fp0, args, rk, rbOpt, isC) -> {
+                  let rFp = resolveVReg(fp0);
+                  let rArgs = args.map(((v, k)) -> (resolveVReg(v), k));
+                  let rRb = match rbOpt { Some(rb) -> Some(resolveVReg(rb)), None -> None };
+                  clearAllMem();
+                  match dOpt { Some(d) -> recordDefReset(d), None -> () };
+                  emitOpt(CallInd(dOpt, rFp, rArgs, rk, rRb, isC))
+                },
+
+                Select(d, c0, t0, f0, rc) -> {
+                  let cr = resolveVReg(c0);
+                  let tr = resolveVReg(t0);
+                  let fr = resolveVReg(f0);
+                  match knownConstOf(cr) {
+                    Some(k) -> emitMovResolved(d, if (k != 0) tr else fr, rc),
+                    None ->
+                      if (tr == fr) emitMovResolved(d, tr, rc)
+                      else {
+                        recordDefReset(d);
+                        emitOpt(Select(d, cr, tr, fr, rc))
+                      },
+                  }
+                },
+
+                SimdBin128(dst, l, r, off, op, isF, isU, eb) -> {
+                  clearAllMem();
+                  emitOpt(SimdBin128(resolveVReg(dst), resolveVReg(l), resolveVReg(r), off, op, isF, isU, eb))
+                },
+                SimdUn128(dst, s, off, op, isF, eb) -> {
+                  clearAllMem();
+                  emitOpt(SimdUn128(resolveVReg(dst), resolveVReg(s), off, op, isF, eb))
+                },
+                SimdCmp128(dst, l, r, off, op, isF, isU, eb) -> {
+                  clearAllMem();
+                  emitOpt(SimdCmp128(resolveVReg(dst), resolveVReg(l), resolveVReg(r), off, op, isF, isU, eb))
+                },
+                SimdShift128(dst, s, amt, off, op, eb) -> {
+                  clearAllMem();
+                  emitOpt(SimdShift128(resolveVReg(dst), resolveVReg(s), resolveVReg(amt), off, op, eb))
+                },
+                SimdTer128(dst, a, b, c, off, isBsl, isF64) -> {
+                  clearAllMem();
+                  emitOpt(SimdTer128(resolveVReg(dst), resolveVReg(a), resolveVReg(b), resolveVReg(c), off, isBsl, isF64))
+                },
+                SimdDupGp128(dst, v, off, eb) -> {
+                  clearAllMem();
+                  emitOpt(SimdDupGp128(resolveVReg(dst), resolveVReg(v), off, eb))
+                },
+                SimdTbl128(dst, t, idx, off) -> {
+                  clearAllMem();
+                  emitOpt(SimdTbl128(resolveVReg(dst), resolveVReg(t), resolveVReg(idx), off))
+                },
+                SimdReduce128(d, s, off, op, eb) -> {
+                  let sr = resolveVReg(s);
+                  recordDefReset(d);
+                  emitOpt(SimdReduce128(d, sr, off, op, eb))
+                },
+              };
+              continue(k + 1)
+            }
+          }
+        });
+
+        let newVec: Vec Inst = vecNew();
+        newInstsList.forEach(inst -> newVec.push(inst));
+        vecClear(blk.lbInsts);
+        newVec.forEach(inst -> blk.lbInsts.push(inst));
+
+        // Fuse terminator comparisons & fold constant branches
+        let recFuseBranch = (c0: Int, tBid: Int, fBid: Int, depth: Int) ->
+          if (tBid == fBid) Jump(tBid)
+          else {
+            let cr = resolveVReg(c0);
+            match knownConstOf(cr) {
+              Some(k) -> Jump(if (k != 0) tBid else fBid),
+              None ->
+                if (depth >= 4) Branch(cr, tBid, fBid)
+                else match localCmp.get(cr) {
+                  Some(KcNot(inner, vIn)) if (verOf(inner) == vIn) ->
+                    recFuseBranch(inner, fBid, tBid, depth + 1),
+                  Some(KcIntImm(cond, l, imm, is32, vl)) if (verOf(l) == vl) ->
+                    BranchIntCmpImm(cond, l, imm, is32, tBid, fBid),
+                  Some(KcIntReg(cond, l, r, is32, vl, vr)) if (verOf(l) == vl && verOf(r) == vr) ->
+                    BranchIntCmp(cond, l, r, is32, tBid, fBid),
+                  Some(KcFpReg(cond, l, r, isF64, vl, vr)) if (verOf(l) == vl && verOf(r) == vr) ->
+                    BranchFpCmp(cond, l, r, isF64, tBid, fBid),
+                  _ -> Branch(cr, tBid, fBid),
+                },
+            }
+          };
+
+        let nextTerm = match @blk.lbTerm {
+          Jump(t) -> Jump(t),
+          Branch(c, t, f) -> recFuseBranch(c, t, f, 0),
+          BranchIntCmp(cond, l, r, is32, t, f) -> {
+            let lr = resolveVReg(l);
+            let rr = resolveVReg(r);
+            match (knownConstOf(lr), knownConstOf(rr)) {
+              (Some(lc), Some(rc)) -> Jump(if (foldIntCmpConst(cond, lc, rc, is32) != 0) t else f),
+              (_, Some(rc)) if (optImmFitsCmp(rc)) -> BranchIntCmpImm(cond, lr, rc, is32, t, f),
+              (Some(lc), None) if (optImmFitsCmp(lc)) -> BranchIntCmpImm(optFlipIntCmpCond(cond), rr, lc, is32, t, f),
+              _ -> if (t == f) Jump(t) else BranchIntCmp(cond, lr, rr, is32, t, f),
+            }
+          },
+          BranchIntCmpImm(cond, l, imm, is32, t, f) -> {
+            let lr = resolveVReg(l);
+            match knownConstOf(lr) {
+              Some(lc) -> Jump(if (foldIntCmpConst(cond, lc, imm, is32) != 0) t else f),
+              None -> if (t == f) Jump(t) else BranchIntCmpImm(cond, lr, imm, is32, t, f),
+            }
+          },
+          BranchFpCmp(cond, l, r, isF64, t, f) ->
+            if (t == f) Jump(t) else BranchFpCmp(cond, resolveVReg(l), resolveVReg(r), isF64, t, f),
+          Ret(Some((v, rk))) -> Ret(Some((resolveVReg(v), rk))),
+          Ret(None) -> Ret(None),
+          Unreachable -> Unreachable,
+        };
+        blk.lbTerm <- nextTerm
+      });
+
+      // Pass 2: Short-circuit `&&`/`||` conditional jump threading + empty-block forwarding.
+      // Recompute exact global use counts across reachable blocks first.
+      let totalVRegs = @info.ofiNextVReg;
+      let rpo1 = computeRpoForOpt(workBlocks);
+      let useCount: Vec Int = vecNew();
+      for (v = 0) {
+        if (v < totalVRegs) { useCount.push(0); continue(v + 1) }
+      };
+      let incUse = (v: Int) -> if (v >= 0 && v < totalVRegs) useCount.set(v, useCount.getOr(v, 0) + 1);
+      let decUse = (v: Int) -> if (v >= 0 && v < totalVRegs) {
+        let cur = useCount.getOr(v, 0);
+        if (cur > 0) useCount.set(v, cur - 1)
+      };
+
+      rpo1.forEach(bid -> {
+        let blk = workBlocks.getOr(bid, dummyBlk);
+        let nInsts = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nInsts) {
+            instForEachUse(blk.lbInsts.getOr(k, ConstI64(0, 0)), incUse);
+            continue(k + 1)
+          }
+        };
+        termForEachUse(@blk.lbTerm, incUse)
+      });
+
+      // Thread predecessors jumping into empty `Branch(condV, t, f)` merge blocks.
+      rpo1.forEach(bid -> {
+        let blk = workBlocks.getOr(bid, dummyBlk);
+        match @blk.lbTerm {
+          Jump(mBid) if (mBid != bid && mBid >= 0 && mBid < nBlocks) -> {
+            let mBlk = workBlocks.getOr(mBid, dummyBlk);
+            match @mBlk.lbTerm {
+              Branch(condV, mT, mF) -> {
+                let nP = blk.lbInsts.len();
+                if (nP >= 1 && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), true)) {
+                  let lastInst = blk.lbInsts.getOr(nP - 1, ConstI64(0, 0));
+                  match lastInst {
+                    ConstI64(d, k) if (optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
+                      blk.lbTerm <- Jump(if (k != 0) mT else mF),
+                    Mov(d, src, _) if (optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) -> {
+                      // Check if `src` is a single-use IntCmp/IntCmpImm right before this Mov
+                      let fusedPrev =
+                        if (nP >= 2 && useCount.getOr(src, 0) == 1) {
+                          match blk.lbInsts.getOr(nP - 2, ConstI64(0, 0)) {
+                            IntCmp(cd, cond, l, r, is32) if (cd == src && cd != l && cd != r) -> Some(BranchIntCmp(cond, l, r, is32, mT, mF)),
+                            IntCmpImm(cd, cond, l, imm, is32) if (cd == src && cd != l) -> Some(BranchIntCmpImm(cond, l, imm, is32, mT, mF)),
+                            FpCmp(cd, cond, l, r, isF64) if (cd == src && cd != l && cd != r) -> Some(BranchFpCmp(cond, l, r, isF64, mT, mF)),
+                            _ -> None,
+                          }
+                        } else None;
+                      match fusedPrev {
+                        Some(bt) -> blk.lbTerm <- bt,
+                        None -> blk.lbTerm <- Branch(src, mT, mF),
+                      }
+                    },
+                    IntCmp(d, cond, l, r, is32) if (d != l && d != r && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
+                      blk.lbTerm <- BranchIntCmp(cond, l, r, is32, mT, mF),
+                    IntCmpImm(d, cond, l, imm, is32) if (d != l && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
+                      blk.lbTerm <- BranchIntCmpImm(cond, l, imm, is32, mT, mF),
+                    FpCmp(d, cond, l, r, isF64) if (d != l && d != r && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
+                      blk.lbTerm <- BranchFpCmp(cond, l, r, isF64, mT, mF),
+                    _ -> (),
+                  }
+                }
+              },
+              _ -> (),
+            }
+          },
+          _ -> (),
+        }
+      });
+
+      // Pass 3: Recompute exact use counts after jump threading, then run backward cascading DCE
+      // + adjacent single-use `def(tmp) + Mov(dst, tmp)` retargeting.
+      let rpo2 = computeRpoForOpt(workBlocks);
+      for (v = 0) {
+        if (v < totalVRegs) { useCount.set(v, 0); continue(v + 1) }
+      };
+      rpo2.forEach(bid -> {
+        let blk = workBlocks.getOr(bid, dummyBlk);
+        let nInsts = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nInsts) {
+            instForEachUse(blk.lbInsts.getOr(k, ConstI64(0, 0)), incUse);
+            continue(k + 1)
+          }
+        };
+        termForEachUse(@blk.lbTerm, incUse)
+      });
+
+      // Pass 3a: Cascading backward DCE first (removes dead parallel-copy temps so
+      // loop-backedge `Mov(param, nextVal)` sees exact post-DCE `useCount == 1`).
+      rpo2.forEach(bid -> {
+        let blk = workBlocks.getOr(bid, dummyBlk);
+        let nInsts = blk.lbInsts.len();
+        let keptList = for (idx = nInsts - 1, acc = Nil) {
+          if (idx >= 0) {
+            let inst = blk.lbInsts.getOr(idx, ConstI64(0, 0));
+            let dropIt = match inst {
+              Mov(d, s, _) if (d == s) -> true,
+              _ -> match instDefOpt(inst) {
+                Some(d) if (useCount.getOr(d, 0) == 0 && instIsEliminablePure(inst)) -> true,
+                _ -> false,
+              },
+            };
+            if (dropIt) {
+              instForEachUse(inst, decUse);
+              continue(idx - 1, acc)
+            } else {
+              continue(idx - 1, Cons(inst, acc))
+            }
+          } else acc
+        };
+        vecClear(blk.lbInsts);
+        keptList.forEach(inst -> blk.lbInsts.push(inst));
+
+        // Pass 3b: Bounded backward slide-retargeting of single-use `def(tmp, ...) ... Mov(dst, tmp)`
+        // directly into `def(dst, ...)` across up to 6 non-interfering intermediate instructions.
+        let n1 = blk.lbInsts.len();
+        if (n1 >= 2) {
+          let dropped: Vec Bool = vecNew();
+          for (di = 0) {
+            if (di < n1) { dropped.push(false); continue(di + 1) }
+          };
+          for (iCur = n1 - 1) {
+            if (iCur >= 1) {
+              if (!dropped.getOr(iCur, false)) {
+                match blk.lbInsts.getOr(iCur, ConstI64(0, 0)) {
+                  Mov(dst, tmp, _) -> {
+                    let minJ = if (iCur > 6) iCur - 6 else 0;
+                    for (jj = iCur - 1, rDst = false, wDst = false, rTmp = false) {
+                      if (jj >= minJ) {
+                        if (dropped.getOr(jj, false)) {
+                          continue(jj - 1, rDst, wDst, rTmp)
+                        } else {
+                          let cand = blk.lbInsts.getOr(jj, ConstI64(0, 0));
+                          match instDefOpt(cand) {
+                            Some(pd) if (pd == tmp) ->
+                              if (optCanSlideRetarget(
+                                defCountOf(tmp),
+                                useCount.getOr(tmp, 0),
+                                tmp == dst,
+                                vregClassOf(tmp) == vregClassOf(dst),
+                                rDst,
+                                wDst,
+                                rTmp
+                              )) {
+                                match instWithDef(cand, dst) {
+                                  Some(rw) -> {
+                                    decUse(tmp);
+                                    dropped.set(iCur, true);
+                                    match rw {
+                                      Mov(rd, rs, _) if (rd == rs) -> dropped.set(jj, true),
+                                      _ -> blk.lbInsts.set(jj, rw),
+                                    }
+                                  },
+                                  None -> (),
+                                }
+                              },
+                            _ -> {
+                              let (readsDst, readsTmp) = instChecksReadsPair(cand, dst, tmp);
+                              let nextRDst = rDst || readsDst;
+                              let nextRTmp = rTmp || readsTmp;
+                              let nextWDst = wDst || match instDefOpt(cand) {
+                                Some(cd) if (cd == dst) -> true,
+                                _ -> false,
+                              };
+                              if (!nextRDst && !nextWDst && !nextRTmp) {
+                                continue(jj - 1, nextRDst, nextWDst, nextRTmp)
+                              }
+                            },
+                          }
+                        }
+                      }
+                    }
+                  },
+                  _ -> (),
+                }
+              };
+              continue(iCur - 1)
+            }
+          };
+          let compact: Vec Inst = vecNew();
+          for (ci = 0) {
+            if (ci < n1) {
+              if (!dropped.getOr(ci, false)) compact.push(blk.lbInsts.getOr(ci, ConstI64(0, 0)));
+              continue(ci + 1)
+            }
+          };
+          vecClear(blk.lbInsts);
+          let nc = compact.len();
+          for (ci = 0) {
+            if (ci < nc) { blk.lbInsts.push(compact.getOr(ci, ConstI64(0, 0))); continue(ci + 1) }
+          }
+        }
+      });
+
+      // Final empty-block jump forwarding so newly emptied blocks (e.g. threaded `OpOr` arms) disappear.
+      redirectEmptyJumps(workBlocks);
+
+      Fn {
+        ..fn,
+        lfBlocks: workBlocks,
+        lfNextVReg: @info.ofiNextVReg,
+        lfVRegClasses: info.ofiVRegClasses,
+      }
+    })
+  }
+}
+
+/// Optimize every function in a Roast `Module` in linear time.
+pub def optimizeModule(m: Module): Module =
+  Module {
+    ..m,
+    lmFns: m.lmFns.map(optimizeFn),
+  }

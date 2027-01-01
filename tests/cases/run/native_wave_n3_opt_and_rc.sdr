@@ -1,0 +1,275 @@
+// @mode: run
+// @flags: --backend=native --no-cache -O2
+// @expect-stdout: NATIVE_WAVE_N3_OK
+
+use std.str.{intToStr}
+use std.vec.{vecNew, vecPush, vecAt, vecSet}
+use std.conc.{spawn, await}
+use sys.ffi.{withStack, byteAt, setByte, readF64Le, writeF64Le}
+
+data Body7 { x: Float, y: Float, z: Float, vx: Float, vy: Float, vz: Float, mass: Float }
+data Tree { Leaf(Int), Node(Int, Tree, Tree) }
+
+def fail(msg: String): Void = panic(msg)
+
+// 1. Signed power-of-2 division & remainder across negative, zero, positive, and i64Min/i64Max edges
+def divBy2(x: Int): Int = x / 2
+def remBy2(x: Int): Int = x % 2
+def divBy8(x: Int): Int = x / 8
+def remBy8(x: Int): Int = x % 8
+def divBy1024(x: Int): Int = x / 1024
+def remBy1024(x: Int): Int = x % 1024
+
+def testSignedPow2DivRem(): Void = {
+  let i64Min = (-9223372036854775807) - 1;
+  let i64Max = 9223372036854775807;
+  let vals = [0, 1, -1, 2, -2, 7, -7, 8, -8, 9, -9, 1023, -1023, 1024, -1024, 1025, -1025, i64Min, i64Max];
+  let check = (xs: List Int) -> {
+    for (cur = xs) {
+      match cur {
+        Nil -> (),
+        Cons(x, rest) -> {
+          let q2 = divBy2(x);
+          let r2 = remBy2(x);
+          if (q2 * 2 + r2 != x) fail("pow2=2 identity: " + intToStr(x));
+          if (x >= 0 && (r2 < 0 || r2 >= 2)) fail("pow2=2 sign+: " + intToStr(x));
+          if (x < 0 && (r2 <= -2 || r2 > 0)) fail("pow2=2 sign-: " + intToStr(x));
+          let q8 = divBy8(x);
+          let r8 = remBy8(x);
+          if (q8 * 8 + r8 != x) fail("pow2=8 identity: " + intToStr(x));
+          if (x >= 0 && (r8 < 0 || r8 >= 8)) fail("pow2=8 sign+: " + intToStr(x));
+          if (x < 0 && (r8 <= -8 || r8 > 0)) fail("pow2=8 sign-: " + intToStr(x));
+          let q1k = divBy1024(x);
+          let r1k = remBy1024(x);
+          if (q1k * 1024 + r1k != x) fail("pow2=1024 identity: " + intToStr(x));
+          if (x >= 0 && (r1k < 0 || r1k >= 1024)) fail("pow2=1024 sign+: " + intToStr(x));
+          if (x < 0 && (r1k <= -1024 || r1k > 0)) fail("pow2=1024 sign-: " + intToStr(x));
+          continue(rest)
+        },
+      }
+    }
+  };
+  check(vals);
+  if (divBy8(-7) != 0 || remBy8(-7) != -7) fail("div/rem -7 by 8");
+  if (divBy8(-9) != -1 || remBy8(-9) != -1) fail("div/rem -9 by 8");
+  if (divBy1024(i64Min) != -9007199254740992 || remBy1024(i64Min) != 0) fail("div/rem i64Min by 1024")
+}
+
+// 2. Integer MADD/MSUB, zext32/16/8 masks, and multi-variable tight loop slide-retargeting
+def testMaddZextAndTightLoop(): Void = {
+  let res = for (i = 0, s = 12345, acc = 0) {
+    if (i < 500) {
+      let nextS = ((s * 1664525 + 1013904223) & 4294967295);
+      let lo8 = nextS & 255;
+      let lo16 = nextS & 65535;
+      let msub = acc - (i * 7);
+      let madd = msub + (i * 9) + lo8 + (lo16 & 255);
+      continue(i + 1, nextS, madd & 4294967295)
+    } else (s, acc)
+  };
+  let (sEnd, accEnd) = res;
+  if (sEnd < 0 || sEnd > 4294967295) fail("zext32 range");
+  if (accEnd <= 0 || accEnd > 4294967295) fail("madd/msub loop range")
+}
+
+// 3. Scaled indexing (8B & 56B stride) + aggregate LDP/STP copies + disjoint stack-slot forwarding
+def testScaledIndexingAndBodyAgg(): Void = {
+  let bodies = vecNew();
+  for (i = 0) {
+    if (i < 6) {
+      let fi = intToFloat(i + 1);
+      bodies.vecPush(Body7 { x: fi, y: fi * 2.0, z: fi * 3.0, vx: 0.5, vy: -0.5, vz: 0.25, mass: fi * 10.0 });
+      continue(i + 1)
+    }
+  };
+  for (i = 0) {
+    if (i < 6) {
+      let b = bodies.vecAt(i);
+      bodies.vecSet(i, Body7 { ..b, x: b.x + b.vx, y: b.y + b.vy, z: b.z + b.vz });
+      continue(i + 1)
+    }
+  };
+  let sum = for (i = 0, acc = 0.0) {
+    if (i < 6) {
+      let b = bodies.vecAt(i);
+      continue(i + 1, acc + b.x + b.y + b.z + b.mass)
+    } else acc
+  };
+  // sum of (i+1)*(1+2+3+10) + 0.25 for i=0..5 => 21*16 + 6*0.25 = 337.5
+  if (floatToInt(sum * 10.0) != 3375) fail("body7 scaled agg sum: " + intToStr(floatToInt(sum * 10.0)))
+}
+
+// 4. IEEE-754 NaN-safe BranchFpCmp across all 6 float comparisons (ARM64 + x86_64)
+def cmpFlags(a: Float, b: Float): Int = {
+  let r0 = if (a == b) 1 else 0;
+  let r1 = if (a != b) 2 else 0;
+  let r2 = if (a < b) 4 else 0;
+  let r3 = if (a <= b) 8 else 0;
+  let r4 = if (a > b) 16 else 0;
+  let r5 = if (a >= b) 32 else 0;
+  r0 + r1 + r2 + r3 + r4 + r5
+}
+
+def testNanSafeFloatBranches(): Void = {
+  let nan = 0.0 / 0.0;
+  if (cmpFlags(nan, 1.0) != 2) fail("nan vs 1.0");
+  if (cmpFlags(1.0, nan) != 2) fail("1.0 vs nan");
+  if (cmpFlags(nan, nan) != 2) fail("nan vs nan");
+  if (cmpFlags(-0.0, 0.0) != (1 + 8 + 32)) fail("-0.0 vs 0.0");
+  if (cmpFlags(1.5, 2.5) != (2 + 4 + 8)) fail("1.5 vs 2.5");
+  if (cmpFlags(2.5, 1.5) != (2 + 16 + 32)) fail("2.5 vs 1.5")
+}
+
+// 5. Inline Perceus RC fast path (immortal, ST unique drop, ST shared dup/drop in loop & recursion, MT shared)
+def buildTree(d: Int, v: Int): Tree =
+  if (d <= 0) Leaf(v)
+  else Node(v, buildTree(d - 1, v * 2 + 1), buildTree(d - 1, v * 2 + 2))
+
+def sumTree(t: Tree): Int = match t {
+  Leaf(v) -> v,
+  Node(v, l, r) -> v + sumTree(l) + sumTree(r),
+}
+
+def testInlineRcFastPath(): Void = {
+  // ST recursive + loop dup/drop + immortal string literals
+  let imm = "immortal_literal";
+  let shared = buildTree(8, 1);
+  let total = for (i = 0, acc = 0) {
+    if (i < 40) {
+      let copy = shared;
+      let tmp = buildTree(5, i);
+      let s = sumTree(copy) + sumTree(tmp) + strLen(imm);
+      continue(i + 1, acc + s)
+    } else acc
+  };
+  if (total <= 0) fail("st rc tree total");
+  // MT shared RC transition (must route negative MT refcounts to atomic slow path)
+  let t1 = spawn(() -> sumTree(shared));
+  let t2 = spawn(() -> sumTree(shared));
+  let expected = sumTree(shared);
+  if (await(t1) != expected || await(t2) != expected) fail("mt shared rc tree")
+}
+
+// 6. P1-1 regression: ARM64 LoadIdx / StoreIdx large-offset fallback (offset=4096 byte, offset=32768 F64)
+//    verifies base address (X8) and large-offset scratch (X17) never alias or clobber each other.
+def testLargeOffsetIndexedAccess(): Void = {
+  withStack(40960, p -> {
+    for (i = 0) {
+      if (i < 8) {
+        let offB = ((i << 3) + 2048) + 2048;
+        setByte(p, offB, (i * 17 + 5) & 255);
+        let offF = ((i << 3) + 16384) + 16384;
+        writeF64Le(p, offF, intToFloat(i + 1) * 1.25);
+        continue(i + 1)
+      }
+    };
+    for (i = 0) {
+      if (i < 8) {
+        let offB = ((i << 3) + 2048) + 2048;
+        let gotB = byteAt(p, offB);
+        let wantB = (i * 17 + 5) & 255;
+        if (gotB != wantB) fail("large-offset byte LoadIdx/StoreIdx mismatch at " + intToStr(i));
+        let offF = ((i << 3) + 16384) + 16384;
+        let gotF = readF64Le(p, offF);
+        if (floatToInt(gotF * 100.0) != (i + 1) * 125) fail("large-offset f64 LoadIdx/StoreIdx mismatch at " + intToStr(i));
+        continue(i + 1)
+      }
+    }
+  })
+}
+
+// 7. P1-4 regression: non-0/1 integer `x ^ 1` branch fusion (`x = 2` -> `2 ^ 1 = 3 != 0` must be truthy)
+def xorOneBranch(x: Int): Int =
+  if ((x ^ 1) != 0) 100 + x else 200 + x
+
+def testXor1NonBoolBranch(): Void = {
+  if (xorOneBranch(0) != 100) fail("xor1(0)");
+  if (xorOneBranch(1) != 201) fail("xor1(1)");
+  if (xorOneBranch(2) != 102) fail("xor1(2)");
+  if (xorOneBranch(3) != 103) fail("xor1(3)");
+  if (xorOneBranch(-1) != 99) fail("xor1(-1)");
+  if (xorOneBranch(42) != 142) fail("xor1(42)")
+}
+
+// 8. P2-3 regression: non-power-of-2 immediate multiply (x86_64 `imul r, r, imm32`) + MADD coexistence
+def mulStandaloneAndMadd(x: Int, y: Int): Int = {
+  let a = x * 7;
+  let b = y * -13;
+  let c = a + x * 56;
+  a + b + c
+}
+
+def testNonPow2ImmMul(): Void = {
+  // x=5, y=3 => a=35, b=-39, c=35+280=315 => 35 - 39 + 315 = 311
+  if (mulStandaloneAndMadd(5, 3) != 311) fail("non-pow2 imm mul + madd")
+}
+
+// 9. P1-1 R2 regression: large stack frame (>= 32768B) + spilled FP values stored via StoreIdx
+//    (both direct `[base, idx, lsl #3]` and shifted-base large-offset `off=32768`).
+//    Forces `loadFp` to use `x16` when reloading spilled FP values at frame offset >= 32768,
+//    verifying `loadFp` completes BEFORE `base` is materialized in `x16`!
+def idFloat(x: Float): Float = x
+
+def testLargeFrameSpilledFpStoreIdx(): Void = {
+  withStack(40960, p -> {
+    // 18 live Floats across a call exceed ARM64's 8 callee-saved FP regs (d8..d15), forcing spills!
+    let f0 = idFloat(1.5);
+    let f1 = idFloat(2.5);
+    let f2 = idFloat(3.5);
+    let f3 = idFloat(4.5);
+    let f4 = idFloat(5.5);
+    let f5 = idFloat(6.5);
+    let f6 = idFloat(7.5);
+    let f7 = idFloat(8.5);
+    let f8 = idFloat(9.5);
+    let f9 = idFloat(10.5);
+    let f10 = idFloat(11.5);
+    let f11 = idFloat(12.5);
+    let f12 = idFloat(13.5);
+    let f13 = idFloat(14.5);
+    let f14 = idFloat(15.5);
+    let f15 = idFloat(16.5);
+    let f16 = idFloat(17.5);
+    let f17 = idFloat(18.5);
+    // Keep all 18 Floats live across another call and store via both direct and large-offset StoreIdx
+    let _sync = idFloat(0.0);
+    let vals = [f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13, f14, f15, f16, f17];
+    let _ = for (i = 0, cur = vals) {
+      match cur {
+        Nil -> (),
+        Cons(fv, rest) -> {
+          // Direct scaled StoreIdx (`off == 0`)
+          writeF64Le(p, i << 3, fv);
+          // Shifted-base large-offset StoreIdx (`off == 32768`)
+          writeF64Le(p, ((i << 3) + 16384) + 16384, fv + f17);
+          continue(i + 1, rest)
+        },
+      }
+    };
+    for (i = 0) {
+      if (i < 18) {
+        let want0 = intToFloat(i) + 1.5;
+        let got0 = readF64Le(p, i << 3);
+        let got1 = readF64Le(p, ((i << 3) + 16384) + 16384);
+        if (floatToInt(got0 * 10.0) != floatToInt(want0 * 10.0)) fail("large-frame fp StoreIdx direct mismatch");
+        if (floatToInt(got1 * 10.0) != floatToInt((want0 + 18.5) * 10.0)) fail("large-frame fp StoreIdx off=32768 mismatch");
+        continue(i + 1)
+      }
+    };
+    // Verify original spilled locals still intact after stores
+    if (floatToInt((f0 + f9 + f10 + f16 + f17) * 10.0) != 595) fail("spilled fp locals corrupted")
+  })
+}
+
+def main(): Void = {
+  testSignedPow2DivRem();
+  testMaddZextAndTightLoop();
+  testScaledIndexingAndBodyAgg();
+  testNanSafeFloatBranches();
+  testInlineRcFastPath();
+  testLargeOffsetIndexedAccess();
+  testXor1NonBoolBranch();
+  testNonPow2ImmMul();
+  testLargeFrameSpilledFpStoreIdx();
+  printLn("NATIVE_WAVE_N3_OK")
+}

@@ -346,10 +346,10 @@ sm = re.search(r"subq\s+\$0x([0-9a-fA-F]+),\s+%rsp", fn_dis)
 assert sm, f"missing subq $imm, %rsp in __sdr_nfn_main:\n{fn_dis}"
 frame_sz = int(sm.group(1), 16)
 assert frame_sz % 16 == 0, f"frame size 0x{frame_sz:x} not 16B aligned"
-# Locate all leaq 0xNN(%rsp) addresses allocated for locals/copies in __sdr_nfn_main
+# Locate the two indirect-copy leaq 0xNN(%rsp) addresses passed to consume_aligned (local Triple may fold directly into 0x30(%rsp))
 leas = [int(x, 16) for x in re.findall(r"leaq\s+0x([0-9a-fA-F]+)\(%rsp\)", fn_dis)]
-assert len(leas) >= 3, f"expected >= 3 stack slot leaq (local + 2 indirect copies), got {leas}\n{fn_dis}"
-copy1, copy2 = leas[1], leas[2]
+assert len(leas) >= 2, f"expected >= 2 stack slot leaq for indirect copies, got {leas}\n{fn_dis}"
+copy1, copy2 = leas[-2], leas[-1]
 assert copy1 >= 48 and copy1 % 16 == 0, f"first 24B indirect copy offset 0x{copy1:x} not 16B aligned (>= 0x30 after 40B out area):\n{fn_dis}"
 assert copy2 >= copy1 + 24 and copy2 % 16 == 0, f"second 24B indirect copy offset 0x{copy2:x} not 16B aligned or overlaps copy1 0x{copy1:x}:\n{fn_dis}"
 print(f"WIN64_INDIRECT_ALIGN_OK frame=0x{frame_sz:x} copy1=0x{copy1:x} copy2=0x{copy2:x}")

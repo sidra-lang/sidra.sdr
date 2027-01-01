@@ -44,7 +44,7 @@ use backend.roast.{
   Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary,
   collectNativeCallbackTargets, buildNativeBootDepSummary,
   nativeBootKeyDepsWord, planNativeModInitVisibility, planCallbackTrampolineEmission,
-  lowerCoreToRoastEx
+  lowerCoreToRoastEx, optimizeModule
 }
 use backend.arm64_codegen.{codegenArm64Module}
 use backend.x86_64_codegen.{codegenX86_64Module}
@@ -59,9 +59,10 @@ pub def emitRoastModuleToObjBytes(roastMod: Module): Result Bytes String = {
   if (!spec.tsSupported) {
     Err("native backend: target '" + nativeTargetKey(roastMod.lmTarget) + "' is not yet enabled")
   } else {
+    let optMod = optimizeModule(roastMod);
     let objInput = match spec.tsArch {
-      TaArm64 -> codegenArm64Module(roastMod),
-      TaX86_64 -> codegenX86_64Module(roastMod),
+      TaArm64 -> codegenArm64Module(optMod),
+      TaX86_64 -> codegenX86_64Module(optMod),
     };
     match spec.tsObjFmt {
       OfMachO64 -> Ok(emitMachOFromObj(objInput)),
@@ -179,6 +180,39 @@ pub verified def planCoreOptForBackend(
     cobEnableInlineCells: doOpt && !isNativeBackend && !isFreestanding,
     cobForceAllSelfTailRec: doOpt && isNativeBackend,
   }
+
+/// Verified fail-closed external linker configuration gate:
+/// any user/package `link_flags`, `LIBRARY_PATH`, or `CCC_OVERRIDE_OPTIONS`
+/// disables whole-project cache skip so replaced external inputs or injected
+/// linker/driver flags can never yield a stale binary.
+pub verified def hasExternalLinkEnvOrFlags(
+  hasLinkFlags: Bool,
+  hasLibraryPath: Bool,
+  hasCccOverrideOptions: Bool
+): Bool
+  ensures ext ->
+  (ext <==> (hasLinkFlags || hasLibraryPath || hasCccOverrideOptions))
+  && (hasLinkFlags ==> ext)
+  && (hasLibraryPath ==> ext)
+  && (hasCccOverrideOptions ==> ext)
+  = hasLinkFlags || hasLibraryPath || hasCccOverrideOptions
+
+/// Verified deterministic parallel CGU error selection:
+/// replaces the currently recorded error iff no error has been recorded yet or
+/// the new candidate comes from a strictly smaller CGU index (`candIdx < bestIdx`),
+/// guaranteeing deterministic first-diagnostic reporting regardless of worker timing.
+pub verified def parErrShouldReplace(
+  hasBest: Bool,
+  bestIdx: Int,
+  candIdx: Int
+): Bool
+  requires candIdx >= 0 && (hasBest ==> bestIdx >= 0)
+  ensures r ->
+  (r <==> (!hasBest || candIdx < bestIdx))
+  && (!hasBest ==> r)
+  && ((hasBest && candIdx < bestIdx) ==> r)
+  && ((hasBest && candIdx >= bestIdx) ==> !r)
+  = !hasBest || candIdx < bestIdx
 
 /// Verified driver whole-project skip and dev-fast cache-gate decisions.
 pub data DriverCacheGates {
@@ -923,6 +957,7 @@ pub def compileNativeCgusCached(
       let dirtyCount = dirtyList.len();
       let workers = planNativeCguWorkers(dirtyCount, resolveWorkerMaxJobs());
       let errCell: Cell (Option String) = cell None;
+      let errBestIdx: Cell Int = cell -1;
 
       // Phase 2: Compile dirty CGUs (hoisting LayoutEnv + callback set once; parallel via par_pool when workers >= 2).
       if (dirtyCount == 0) ()
@@ -1023,7 +1058,13 @@ pub def compileNativeCgusCached(
           runParNativeCguTask,
           (_, _) -> (),
           (r: ParNativeCguResult) -> match r.pncrErr {
-            Some(e) -> if (match @errCell { None -> true, Some(_) -> false }) { errCell <- Some(e) },
+            Some(e) -> {
+              let hasBest = match @errCell { Some(_) -> true, None -> false };
+              if (r.pncrIdx >= 0 && (!hasBest || @errBestIdx >= 0) && parErrShouldReplace(hasBest, @errBestIdx, r.pncrIdx)) {
+                errCell <- Some(e);
+                errBestIdx <- r.pncrIdx
+              }
+            },
             None -> (),
           }
         )

@@ -22,22 +22,29 @@ use core.ir.{
   FunDef, EscapeInfo, CoreProgram
 }
 use backend.target.{
-  NativeTarget, NtDarwinArm64, NtLinuxX86_64, TaArm64, TaX86_64
+  NativeTarget, NtDarwinArm64, NtLinuxX86_64, TaArm64, TaX86_64, defaultMachOBuildVersion
 }
 use backend.roast.{
   RegClass, RcGp,
-  Lw64, IbAdd,
+  Lw64, IbAdd, IbSub, IbMul, IbAnd, IbXor, IbShl, IbSDiv, IbSRem,
+  IuZext32, IcNe, IcSLt,
   SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
-  Inst, ConstI64, StackAddr, Store, SimdReduce128,
-  Ret, RetScalar,
+  Inst, Mov, ConstI64, StackAddr, Load, LoadIdx, Store, IntBin, IntBinImm, IntMadd, IntUn, IntCmp, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, Ret, RetScalar,
   NativeEmitOpts, defaultNativeEmitOpts,
   Block, Fn, Module,
   collectEmit, withTarget, withRoastFn, curTargetSpec, emit,
-  lowerCoreToRoastEx
+  lowerCoreToRoastEx, optimizeModule
 }
+use backend.arm64_enc.{
+  ArmIdxDirectRegOff, ArmIdxShiftedBase, arm64PlanIdxAddr,
+  ArmPairReject, ArmPairEmit, arm64PlanLdpStpPair
+}
+use backend.regalloc.{VRegLoc, LocStackAddr, allocateRegistersForTarget}
+use backend.cgu.{hasExternalLinkEnvOrFlags, parErrShouldReplace}
 use backend.roast.emit.{
   newLowerFnCtx, allocStackSlot, saveLocalStackCursor, restoreLocalStackCursor,
-  ensureDynAllocaHeadSlot, emitConstI64, emitIntBin, emitVoidCall, emitTerm, finishFn
+  ensureDynAllocaHeadSlot, freshVReg, newBlock, setBlock, emitConstI64, emitIntBin, emitVoidCall, emitTerm, finishFn
 }
 
 def tyInt(): Type = TyCon("Int")
@@ -287,5 +294,269 @@ def test_roast_l1_emit_and_ask_standalone(): Void = {
           Cons(SimdReduce128(2, 0, 0, AnyNonZero, 1),
             Cons(SimdReduce128(3, 0, 0, Bitmask, 1), Nil))))) -> (),
     _ -> panic("collectEmit captured unexpected Roast instruction stream"),
+  }
+}
+
+/// Wave N3 unit test for `backend.roast.opt.optimizeModule`:
+/// verifies compare+branch fusion (zero dead `IntCmp`), `IntMadd`, `LoadIdx`, `& 0xffffffff -> IuZext32`,
+/// disjoint stack-slot load-after-store forwarding, and bounded slide-retargeting.
+def test_roast_opt_wave_n3_transforms(): Void = {
+  let fc = newLowerFnCtx("n3_opt_probe");
+  let built = withRoastFn(fc, () -> {
+    let baseV = freshVReg(RcGp);
+    let idxV = freshVReg(RcGp);
+    let accV = freshVReg(RcGp);
+    // 1. Scaled load: base + idx * 8 + 8 -> LoadIdx
+    let c8 = emitConstI64(8);
+    let scaled = emitIntBin(IbMul, idxV, c8, false);
+    let addr0 = emitIntBin(IbAdd, baseV, scaled, false);
+    let elem = freshVReg(RcGp);
+    emit(Load(elem, addr0, 8, Lw64));
+    // 2. Integer MADD: acc + idx * 3 -> IntMadd
+    let c3 = emitConstI64(3);
+    let prod3 = emitIntBin(IbMul, idxV, c3, false);
+    let maddOut = emitIntBin(IbAdd, accV, prod3, false);
+    // 3. Mask & 0xffffffff -> IuZext32
+    let cMask = emitConstI64(4294967295);
+    let masked = emitIntBin(IbAnd, maddOut, cMask, false);
+    // 4. Disjoint stack-slot store + forwarding
+    let sa0 = allocStackSlot(16);
+    let s0Ptr = freshVReg(RcGp);
+    let s8Ptr = freshVReg(RcGp);
+    let fwdVal = freshVReg(RcGp);
+    emit(StackAddr(s0Ptr, sa0));
+    emit(StackAddr(s8Ptr, sa0 + 8));
+    emit(Store(elem, s0Ptr, 0, Lw64));
+    emit(Store(masked, s8Ptr, 0, Lw64));
+    emit(Load(fwdVal, s0Ptr, 0, Lw64));
+    // 5. Compare + Branch -> fused BranchIntCmpImm (zero IntCmp left)
+    let cmpV = freshVReg(RcGp);
+    emit(IntCmp(cmpV, IcSLt, fwdVal, c8, false));
+    let sumV = emitIntBin(IbAdd, fwdVal, masked, false);
+    let b1 = newBlock();
+    let b2 = newBlock();
+    emitTerm(Branch(cmpV, b1, b2));
+    setBlock(b1);
+    emitTerm(Ret(Some((sumV, RetScalar(RcGp)))));
+    setBlock(b2);
+    emitTerm(Ret(Some((masked, RetScalar(RcGp)))));
+    finishFn(false, [(baseV, RcGp), (idxV, RcGp), (accV, RcGp)], Some(RcGp))
+  });
+  let optMod = optimizeModule(Module {
+    lmTarget: NtDarwinArm64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [built],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  });
+  let optFn = match optMod.lmFns {
+    Cons(f, _) -> f,
+    Nil -> panic("optimizeModule returned empty fn list"),
+  };
+  let b0 = match vecGet(optFn.lfBlocks, 0) {
+    Some(b) -> b,
+    None -> panic("missing entry block"),
+  };
+  let sawLoadIdx = cell false;
+  let sawMadd = cell false;
+  let sawZext32 = cell false;
+  let sawDeadCmp = cell false;
+  let sawStackReload = cell false;
+  let nI = vecLen(b0.lbInsts);
+  for (i = 0) {
+    if (i < nI) {
+      match vecGet(b0.lbInsts, i) {
+        Some(LoadIdx(_, _, _, 3, 8, Lw64)) -> sawLoadIdx <- true,
+        Some(IntMadd(_, _, _, _, false, false)) -> sawMadd <- true,
+        Some(IntUn(_, IuZext32, _, false)) -> sawZext32 <- true,
+        Some(IntCmp(_, _, _, _, _)) -> sawDeadCmp <- true,
+        Some(Load(_, _, 0, Lw64)) -> sawStackReload <- true,
+        _ -> (),
+      };
+      continue(i + 1)
+    }
+  };
+  if (!@sawLoadIdx) panic("expected LoadIdx with scale=3 off=8");
+  if (!@sawMadd) panic("expected IntMadd fusion for acc + idx * 3");
+  if (!@sawZext32) panic("expected IuZext32 for & 0xffffffff");
+  if (@sawDeadCmp) panic("expected dead IntCmp to be fused and eliminated");
+  if (@sawStackReload) panic("expected disjoint stack-slot store-to-load forwarding to eliminate Load(13)");
+  match @b0.lbTerm {
+    BranchIntCmpImm(IcSLt, _, 8, false, 1, 2) -> (),
+    _ -> panic("expected fused BranchIntCmpImm(IcSLt, _, 8, false, 1, 2)"),
+  }
+}
+
+/// Wave N3 unit test for `LocStackAddr` zero-register rematerialization in `allocateFnRegs`
+/// and Wave N3.4 verified follow-up kernels (`hasExternalLinkEnvOrFlags`, `parErrShouldReplace`).
+def test_roast_regalloc_stack_addr_and_n3_followups(): Void = {
+  let fc = newLowerFnCtx("n3_stack_remat");
+  let built = withRoastFn(fc, () -> {
+    let slot = allocStackSlot(16);
+    let addrV = freshVReg(RcGp);
+    let valV = emitConstI64(99);
+    let outV = freshVReg(RcGp);
+    emit(StackAddr(addrV, slot));
+    emit(Store(valV, addrV, 0, Lw64));
+    emit(Load(outV, addrV, 0, Lw64));
+    emitTerm(Ret(Some((outV, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let allocArm = allocateRegistersForTarget(built, NtDarwinArm64);
+  match vecGet(allocArm.raLocs, 0) {
+    Some(LocStackAddr(0)) -> (),
+    _ -> panic("expected single-def StackAddr vreg 0 to rematerialize as LocStackAddr(0)"),
+  };
+  if (allocArm.raFrame.flSpillsOff != allocArm.raFrame.flSavedGpOff) {
+    panic("expected zero spill bytes for trivial StackAddr function")
+  };
+
+  // Wave N3.4 follow-ups: CCC_OVERRIDE_OPTIONS fail-closed & deterministic min pncrIdx
+  if (hasExternalLinkEnvOrFlags(false, false, false)) panic("expected false when all link configs absent");
+  if (!hasExternalLinkEnvOrFlags(false, false, true)) panic("expected true when CCC_OVERRIDE_OPTIONS is set");
+  if (!hasExternalLinkEnvOrFlags(false, true, false)) panic("expected true when LIBRARY_PATH is set");
+  if (!hasExternalLinkEnvOrFlags(true, false, false)) panic("expected true when link_flags is non-empty");
+  if (!parErrShouldReplace(false, 99, 5)) panic("expected first error to always be recorded");
+  if (!parErrShouldReplace(true, 5, 2)) panic("expected smaller pncrIdx to replace larger");
+  if (parErrShouldReplace(true, 2, 5)) panic("expected larger pncrIdx not to replace smaller");
+  if (parErrShouldReplace(true, 2, 2)) panic("expected equal pncrIdx not to replace");
+
+  // Wave N3 R1/R2 P1-1: ARM64 indexed addressing full-sequence scratch disjointness & FP load-before-base
+  match arm64PlanIdxAddr(3, 4096, 0, true) {
+    ArmIdxShiftedBase(bScr, iScr, aReg, oReg, loadFirst)
+    if (bScr == 16 && iScr == 17 && aReg == 8 && oReg == 17 && aReg != oReg && loadFirst) -> (),
+    _ -> panic("expected ArmIdxShiftedBase(16, 17, 8, 17, true) for offset=4096 FP StoreIdx"),
+  };
+  match arm64PlanIdxAddr(3, 0, 3, false) {
+    ArmIdxDirectRegOff(16, 17, false, true) -> (),
+    _ -> panic("expected ArmIdxDirectRegOff(16, 17, false, true) for scale=3 off=0 64-bit LoadIdx"),
+  };
+
+  // Wave N3 R2 P1-4: ARM64 LDP/STP pair-folding SSOT kernel rejects duplicate targets & base clobber
+  match arm64PlanLdpStpPair(true, false, true, true, true, 0, 8, 0, false, 19, 20, 20, false, false) {
+    ArmPairReject -> (),
+    ArmPairEmit(_, _, _, _, _, _) -> panic("expected LDP with duplicate target regs (20, 20) to be rejected"),
+  };
+  match arm64PlanLdpStpPair(true, false, true, true, true, 0, 8, 0, false, 19, 19, 20, false, false) {
+    ArmPairReject -> (),
+    ArmPairEmit(_, _, _, _, _, _) -> panic("expected LDP clobbering base reg (rt1==19==baseReg) to be rejected"),
+  };
+  match arm64PlanLdpStpPair(true, false, true, true, true, 0, 8, 0, false, 19, 20, 21, false, false) {
+    ArmPairEmit(isL, isFp, r1, r2, b, o) ->
+      if (!isL || isFp || r1 != 20 || r2 != 21 || b != 19 || o != 0) {
+        panic("unexpected ArmPairEmit fields for valid disjoint 64-bit LDP pair")
+      },
+    ArmPairReject -> panic("expected valid disjoint 64-bit LDP pair to be accepted"),
+  }
+}
+
+/// Wave N3 R1 regressions:
+///   - P1-4: non-0/1 parameter `x ^ 1` must fuse as `BranchIntCmpImm(IcNe, x, 1)` (NOT `Branch(x, f, t)`)!
+///   - P2-3: standalone non-pow2 immediate multiply stays `IntBinImm(_, IbMul, _, 7, false)` for x86_64 `imul imm32`.
+def test_roast_opt_r1_xor1_nonbool_and_imm_mul(): Void = {
+  let fc = newLowerFnCtx("n3_r1_xor1_mul");
+  let built = withRoastFn(fc, () -> {
+    let xV = freshVReg(RcGp);
+    let c1 = emitConstI64(1);
+    let xorV = emitIntBin(IbXor, xV, c1, false);
+    let c7 = emitConstI64(7);
+    let mul7 = emitIntBin(IbMul, xV, c7, false);
+    let b1 = newBlock();
+    let b2 = newBlock();
+    emitTerm(Branch(xorV, b1, b2));
+    setBlock(b1);
+    emitTerm(Ret(Some((mul7, RetScalar(RcGp)))));
+    setBlock(b2);
+    emitTerm(Ret(Some((xV, RetScalar(RcGp)))));
+    finishFn(false, [(xV, RcGp)], Some(RcGp))
+  });
+  let optMod = optimizeModule(Module {
+    lmTarget: NtDarwinArm64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [built],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  });
+  let optFn = match optMod.lmFns {
+    Cons(f, _) -> f,
+    Nil -> panic("empty fn list"),
+  };
+  let b0 = match vecGet(optFn.lfBlocks, 0) {
+    Some(b) -> b,
+    None -> panic("missing blk0"),
+  };
+  match @b0.lbTerm {
+    BranchIntCmpImm(IcNe, 0, 1, false, 1, 2) -> (),
+    _ -> panic("expected non-bool `x ^ 1` branch to fuse as BranchIntCmpImm(IcNe, x, 1, false, 1, 2)"),
+  };
+  let sawMulImm7 = cell false;
+  let nI = vecLen(b0.lbInsts);
+  for (i = 0) {
+    if (i < nI) {
+      match vecGet(b0.lbInsts, i) {
+        Some(IntBinImm(_, IbMul, 0, 7, false)) -> sawMulImm7 <- true,
+        _ -> (),
+      };
+      continue(i + 1)
+    }
+  };
+  if (!@sawMulImm7) panic("expected standalone `x * 7` to remain IntBinImm(IbMul, x, 7) for x86_64 imul imm32")
+}
+
+/// Wave N3 R2 P1-2 regression: `optimizeModule` must be pure/immutable on input `Module`/`Fn`/`Block`
+/// so running `optimizeModule` twice on the exact same original `Module` (which allocates fresh opt
+/// vregs during signed pow2 division strength reduction) leaves the original intact and produces two
+/// identical valid functions whose vregs all lie within `lfNextVReg` / `lfVRegClasses.len()`.
+def test_roast_opt_immutable_double_run(): Void = {
+  let fc = newLowerFnCtx("n3_r2_immut_div8");
+  let built = withRoastFn(fc, () -> {
+    let xV = freshVReg(RcGp);
+    let c8 = emitConstI64(8);
+    let qV = emitIntBin(IbSDiv, xV, c8, false);
+    let rV = emitIntBin(IbSRem, xV, c8, false);
+    let sumV = emitIntBin(IbAdd, qV, rV, false);
+    emitTerm(Ret(Some((sumV, RetScalar(RcGp)))));
+    finishFn(false, [(xV, RcGp)], Some(RcGp))
+  });
+  let origBlk0 = match vecGet(built.lfBlocks, 0) {
+    Some(b) -> b,
+    None -> panic("missing original blk0"),
+  };
+  let origInstCount = vecLen(origBlk0.lbInsts);
+  let origNextVReg = built.lfNextVReg;
+  let rawMod = Module {
+    lmTarget: NtDarwinArm64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [built],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  };
+  let opt1 = optimizeModule(rawMod);
+  let opt2 = optimizeModule(rawMod);
+
+  // 1. Original module must be completely untouched.
+  if (vecLen(origBlk0.lbInsts) != origInstCount) {
+    panic("optimizeModule mutated input Block.lbInsts in place")
+  };
+  if (built.lfNextVReg != origNextVReg) {
+    panic("optimizeModule mutated input Fn.lfNextVReg")
+  };
+
+  let f1 = match opt1.lmFns { Cons(f, _) -> f, Nil -> panic("opt1 empty") };
+  let f2 = match opt2.lmFns { Cons(f, _) -> f, Nil -> panic("opt2 empty") };
+  let b1 = match vecGet(f1.lfBlocks, 0) { Some(b) -> b, None -> panic("opt1 missing blk0") };
+  let b2 = match vecGet(f2.lfBlocks, 0) { Some(b) -> b, None -> panic("opt2 missing blk0") };
+
+  // 2. Both runs must allocate fresh vregs (> origNextVReg) and agree identically.
+  if (f1.lfNextVReg <= origNextVReg) panic("expected signed pow2 strength reduction to allocate fresh opt vregs");
+  if (f1.lfNextVReg != f2.lfNextVReg) panic("second optimizeModule run diverged on lfNextVReg");
+  if (vecLen(f1.lfVRegClasses) != f1.lfNextVReg || vecLen(f2.lfVRegClasses) != f2.lfNextVReg) {
+    panic("lfVRegClasses length out of sync with lfNextVReg")
+  };
+  if (vecLen(b1.lbInsts) != vecLen(b2.lbInsts) || vecLen(b1.lbInsts) < 6) {
+    panic("second optimizeModule run corrupted or dropped strength-reduced instructions")
   }
 }
