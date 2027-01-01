@@ -1019,11 +1019,12 @@ def main(): Void = {
     let inner = cell 0;
     let mid = cell inner;
     let outer = cell mid;
-    let k = cell 0;
-    while (@k < 2) {
-        if (true)
-            @@outer <- @inner + 1;
-        k <- @k + 1
+    for (k = 0) {
+        if (k < 2) {
+            if (true)
+                @@outer <- @inner + 1;
+            continue(k + 1)
+        }
     };
     let r6 = if (true)
         -@c else 9;
