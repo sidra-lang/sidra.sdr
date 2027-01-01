@@ -38,7 +38,7 @@ use core.escape.{
 }
 use codegen.shared.termReturnsFreshUnescapedPtrIn
 use core.purity.{
-  isCellNewName, isCellGetName, isCellSetName, isSafeNonCellWriteIntrinsic
+  isCellNewName, isCellGetName, isCellSetName
 }
 use codegen.purity_kernel.{
   llvmMemEffectIsPure,
@@ -46,7 +46,11 @@ use codegen.purity_kernel.{
   interprocEntryBoundEligible,
   paramReadOnlyAttrEligible,
   paramNoAliasAttrEligible,
-  originSwapBackEdgeBijective
+  originSwapBackEdgeBijective,
+  BuiltinArgEffect, BaePureReadOnly, BaeWriteArg0StoreRest, BaeUnknown,
+  builtinParamEffectDecision,
+  allocOriginsDisjoint,
+  doublingLoopBackEdgeSafe
 }
 
 // ============================================================================
@@ -261,27 +265,36 @@ def scanCallSetTerm(
 }
 
 // ============================================================================
-// Phase 2: Fixed-Point Per-Parameter `readonly` Analysis
+// Phase 2: Fixed-Point Per-Parameter `readonly` & `nocapture` Analysis
 // ============================================================================
 
-def isKnownReadOnlyBuiltin(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-  !isShadowedBuiltin(nm, fns, externs)
-  && (nm == "arrayGet" || nm == "arrayLen"
+/// Single-source-of-truth builtin effect classifier shared by Phase 2 (`readonly`/`nocapture`)
+/// and Phase 3 (`scanAliasedOriginVars`). Dispatched strictly through verified
+/// `builtinParamEffectDecision` so mutating intrinsics (including `arraySet`, `cellSet`,
+/// `__arrayClearSlot`, and all `simdStore*` writes) can never be shadowed by read-only paths.
+def classifyBuiltinArgEffect(nm: String, fns: Map String FunDef, externs: Map String ExternDef): BuiltinArgEffect =
+  if (isShadowedBuiltin(nm, fns, externs)) BaeUnknown
+  else if (nm == "arraySet" || nm == "__arrayClearSlot" || isCellSetName(nm, fns, externs)
+    || strStartsWith(nm, "__simdStore") || strStartsWith(nm, "simdStore"))
+    BaeWriteArg0StoreRest
+  else if (nm == "arrayGet" || nm == "arrayLen"
     || nm == "immArrayGet" || nm == "immArrayLen"
     || nm == "strByteAt" || nm == "strLen" || nm == "strSlice"
     || nm == "strEq" || nm == "strCmp" || nm == "strHash"
+    || nm == "strFindByte" || nm == "strFindByteSet16"
+    || nm == "bitClz" || nm == "bitCtz" || nm == "bitPopcnt"
+    || nm == "i32ToInt" || nm == "intToI32" || nm == "intToFloat" || nm == "floatToInt"
+    || nm == "charToInt" || nm == "intToChar"
     || isCellGetName(nm, fns, externs)
-    || isSafeNonCellWriteIntrinsic(nm, fns, externs))
+    || strStartsWith(nm, "__simdLoad") || strStartsWith(nm, "simdLoad"))
+    BaePureReadOnly
+  else BaeUnknown
 
-def isMemWriteBuiltinOnArg0(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
-  !isShadowedBuiltin(nm, fns, externs)
-  && (nm == "arraySet" || nm == "__arrayClearSlot" || isCellSetName(nm, fns, externs))
-
-/// Checks whether a value expression `valTm` may evaluate to (or embed) a tracked pointer
-/// when stored into a heap slot or returned. Reading an element from a flat-value
-/// container (`arrayGet(arr, idx)` / `immArrayGet` / `strByteAt` / `arrayLen` / `cellGet`)
-/// yields a pure non-pointer scalar/struct, so `arr` itself does not escape!
-def exprValueEscapesTracked(
+/// Checks whether a value expression `tm` may evaluate to (or embed) a tracked pointer.
+/// Flat no-pointer scalar/struct results can never carry a tracked pointer.
+/// Recursively propagates through `TmVar`, `TmBlock` tail, `TmIf` branches, `TmLet`,
+/// `TmMatch` arms, and `TmJoin`, and fails closed on non-flat calls/constructors.
+def exprMayEvalToTracked(
   tm: TaggedTerm,
   tracked: Map String Bool,
   fns: Map String FunDef,
@@ -290,16 +303,78 @@ def exprValueEscapesTracked(
 ): Bool = {
   let raw = stripRcDup(tm);
   if (isFlatNoPtrValueTy(layoutEnv, schemeBody(raw.tscm))) false
-  else {
-    let hit = cell false;
-    let rec = (x: TaggedTerm) -> match x.tnode {
-      TmVar(v) -> if (mapContains(tracked, v)) hit <- true,
-      _ -> eachChild(x, c -> if (!@hit) rec(c)),
-    };
-    rec(raw);
-    @hit
+  else match raw.tnode {
+    TmLit(_) -> false,
+    TmGlobalVar(_) -> false,
+    TmVar(v) -> mapContains(tracked, v),
+    TmBlock(es) -> {
+      let lastOpt: Cell (Option TaggedTerm) = cell None;
+      forEach(es, e -> lastOpt <- Some(e));
+      match @lastOpt {
+        Some(last) -> exprMayEvalToTracked(last, tracked, fns, externs, layoutEnv),
+        None -> false,
+      }
+    },
+    TmIf(_, t, e) ->
+      exprMayEvalToTracked(t, tracked, fns, externs, layoutEnv)
+      || exprMayEvalToTracked(e, tracked, fns, externs, layoutEnv),
+    TmLet(vd, val, body) -> {
+      let valTr = exprMayEvalToTracked(val, tracked, fns, externs, layoutEnv);
+      let nextTracked = if (valTr || mapContains(tracked, vd.vname)) {
+        let m: Map String Bool = mapNew();
+        forEach(mapKeys(tracked), k -> if (k != vd.vname) mapInsert(m, k, true));
+        if (valTr) mapInsert(m, vd.vname, true);
+        m
+      } else tracked;
+      exprMayEvalToTracked(body, nextTracked, fns, externs, layoutEnv)
+    },
+    TmMatch(scrut, arms) -> {
+      let scrutTr = exprMayEvalToTracked(scrut, tracked, fns, externs, layoutEnv);
+      any(arms, (arm: CoreArm) -> {
+        let pNames = patBoundNames(arm.caPat, Nil);
+        let armTracked: Map String Bool = mapNew();
+        forEach(mapKeys(tracked), k -> if (!listContainsStr(pNames, k)) mapInsert(armTracked, k, true));
+        if (scrutTr) {
+          forEach(pNames, pn -> mapInsert(armTracked, pn, true))
+        };
+        exprMayEvalToTracked(arm.caBody, armTracked, fns, externs, layoutEnv)
+      })
+    },
+    TmJoin(js, entry) -> {
+      let pNames = map(js.jsParams, (p: VarDecl) -> p.vname);
+      let bodyTracked: Map String Bool = mapNew();
+      forEach(mapKeys(tracked), k -> if (!listContainsStr(pNames, k)) mapInsert(bodyTracked, k, true));
+      let jumpTr = cell false;
+      let scanJ = (x: TaggedTerm) -> match x.tnode {
+        TmJump(lbl, jargs) if (lbl == js.jsName) ->
+          if (any(jargs, a -> exprMayEvalToTracked(a, tracked, fns, externs, layoutEnv))) jumpTr <- true,
+        _ -> eachChild(x, c -> if (!@jumpTr) scanJ(c)),
+      };
+      scanJ(entry);
+      scanJ(js.jsBody);
+      if (@jumpTr) forEach(pNames, pn -> mapInsert(bodyTracked, pn, true));
+      exprMayEvalToTracked(entry, tracked, fns, externs, layoutEnv)
+      || exprMayEvalToTracked(js.jsBody, bodyTracked, fns, externs, layoutEnv)
+    },
+    _ -> {
+      let hit = cell false;
+      let rec = (x: TaggedTerm) -> match x.tnode {
+        TmVar(v) -> if (mapContains(tracked, v)) hit <- true,
+        _ -> eachChild(x, c -> if (!@hit) rec(c)),
+      };
+      rec(raw);
+      @hit
+    },
   }
 }
+
+def exprValueEscapesTracked(
+  tm: TaggedTerm,
+  tracked: Map String Bool,
+  fns: Map String FunDef,
+  externs: Map String ExternDef,
+  layoutEnv: LayoutEnv
+): Bool = exprMayEvalToTracked(tm, tracked, fns, externs, layoutEnv)
 
 /// Scans `tm` to detect whether any tracked variable (representing a flat-value pointer
 /// parameter) is either:
@@ -385,75 +460,65 @@ def scanParamEffectsInTerm(
       },
       TmApplyDir(vd, args) -> {
         let nm = vd.vname;
-        if (isMemWriteBuiltinOnArg0(nm, fns, externs)) {
-          match args {
-            Cons(a0, rest) -> {
-              if (checkWrites && isTrackedVar(a0)) foundBad <- true
-              else if (!isTrackedVar(a0) && mentionsTrackedRaw(a0)) foundBad <- true
-              else {
-                // Recurse into index/value sub-expressions (e.g. `arrayGet(src, i)` inside
-                // `arraySet(dst, k, arrayGet(src, i))`), rejecting only values that capture tracked ptrs.
-                forEach(rest, r -> {
-                  if (exprValueEscapesTracked(r, tracked, fns, externs, layoutEnv)) foundBad <- true
-                  else scanParamEffectsInTerm(r, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
-                })
-              }
-            },
-            Nil -> (),
-          }
-        } else if (isKnownReadOnlyBuiltin(nm, fns, externs)) {
-          forEach(args, a -> scanParamEffectsInTerm(a, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad))
-        } else if (mapContains(fns, nm)) {
+        if (mapContains(fns, nm)) {
           let argIdx = cell 0;
           forEach(args, a -> {
             let i = @argIdx;
             argIdx <- i + 1;
             if (!@foundBad) {
-              if (isTrackedVar(a)) {
+              if (exprMayEvalToTracked(a, tracked, fns, externs, layoutEnv)) {
                 let noCap = calleeParamIsNoCap(nm, i);
                 let calleeWrites = match mapGet(paramWrites, nm) {
                   Some(arr) if (i >= 0 && i < arrayLen(arr)) -> arrayGet(arr, i),
                   _ -> true,
                 };
                 if (!noCap || (checkWrites && calleeWrites)) foundBad <- true
-              } else if (exprValueEscapesTracked(a, tracked, fns, externs, layoutEnv)) {
-                foundBad <- true
+                else scanParamEffectsInTerm(a, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
               } else {
                 scanParamEffectsInTerm(a, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
               }
             }
           })
         } else {
-          // Extern or unknown builtin: fail-closed if any argument mentions tracked parameter.
-          if (any(args, a -> exprValueEscapesTracked(a, tracked, fns, externs, layoutEnv) || isTrackedVar(a))) foundBad <- true
-          else forEach(args, a -> scanParamEffectsInTerm(a, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad))
+          let bae = classifyBuiltinArgEffect(nm, fns, externs);
+          let argIdx = cell 0;
+          forEach(args, a -> {
+            let i = @argIdx;
+            argIdx <- i + 1;
+            if (!@foundBad) {
+              let flatArg = isFlatNoPtrValueTy(layoutEnv, schemeBody((stripRcDup(a)).tscm));
+              let (mayWr, mayCap) = builtinParamEffectDecision(bae, i == 0, flatArg);
+              let argTr = exprMayEvalToTracked(a, tracked, fns, externs, layoutEnv);
+              if (mayWr && checkWrites && argTr) foundBad <- true
+              else if (mayCap && argTr) foundBad <- true
+              else if (mayWr && !isTrackedVar(a) && mentionsTrackedRaw(a)) foundBad <- true
+              else scanParamEffectsInTerm(a, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
+            }
+          })
         }
       },
       TmLet(vd, val, body) -> {
         scanParamEffectsInTerm(val, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad);
         if (!@foundBad) {
-          let nextTracked = if (isTrackedVar(val)) {
-            let m: Map String Bool = mapNew();
-            forEach(mapKeys(tracked), k -> mapInsert(m, k, true));
-            mapInsert(m, vd.vname, true);
-            m
-          } else if (mapContains(tracked, vd.vname)) {
+          let valTracked = exprMayEvalToTracked(val, tracked, fns, externs, layoutEnv);
+          let nextTracked = if (valTracked || mapContains(tracked, vd.vname)) {
             let m: Map String Bool = mapNew();
             forEach(mapKeys(tracked), k -> if (k != vd.vname) mapInsert(m, k, true));
+            if (valTracked) mapInsert(m, vd.vname, true);
             m
           } else tracked;
           scanParamEffectsInTerm(body, nextTracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, inReturnPos, foundBad)
         }
       },
       TmBin(_, l, r) ->
-        if (!checkWrites && (isTrackedVar(l) || isTrackedVar(r))) foundBad <- true
+        if (!checkWrites && (exprMayEvalToTracked(l, tracked, fns, externs, layoutEnv) || exprMayEvalToTracked(r, tracked, fns, externs, layoutEnv))) foundBad <- true
         else {
           scanParamEffectsInTerm(l, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad);
           if (!@foundBad) scanParamEffectsInTerm(r, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad)
         },
       TmMatch(scrut, arms) -> {
         scanParamEffectsInTerm(scrut, tracked, fns, externs, layoutEnv, paramEscapes, paramNoCap, paramWrites, checkWrites, false, foundBad);
-        let scrutTracked = isTrackedVar(scrut);
+        let scrutTracked = exprMayEvalToTracked(scrut, tracked, fns, externs, layoutEnv);
         let isTrackedContainerUnpack = scrutTracked && all(arms, (arm: CoreArm) -> match arm.caPat {
           PatCtor("std.vec.Vec", _) -> true,
           PatCtor("std.bytes.Bytes", _) -> true,
@@ -520,8 +585,23 @@ def scanParamEffectsInTerm(
 
 data AllocOrigin {
   AoFresh(Int),
+  AoSwapSlot(Int, Int, Int, Int), // (groupId, slot 0|1, initIdA, initIdB)
   AoUnknown,
 } : Eq
+
+def originsAreDisjoint(o1: AllocOrigin, o2: AllocOrigin): Bool = {
+  let (k1, g1, s1, a1, b1) = match o1 {
+    AoFresh(id) -> (1, 0, 0, id, 0),
+    AoSwapSlot(g, s, ia, ib) -> (2, g, s, ia, ib),
+    AoUnknown -> (0, 0, 0, 0, 0),
+  };
+  let (k2, g2, s2, a2, b2) = match o2 {
+    AoFresh(id) -> (1, 0, 0, id, 0),
+    AoSwapSlot(g, s, ia, ib) -> (2, g, s, ia, ib),
+    AoUnknown -> (0, 0, 0, 0, 0),
+  };
+  allocOriginsDisjoint(k1, g1, s1, a1, b1, k2, g2, s2, a2, b2)
+}
 
 data CallerEnv {
   ceOrigins: Map String AllocOrigin,
@@ -554,6 +634,48 @@ def cloneCallerEnv(e: CallerEnv): CallerEnv = CallerEnv {
   ceVarMin: cloneStrMap(e.ceVarMin),
   ceVarLe: e.ceVarLe,
   ceVarLt: e.ceVarLt,
+}
+
+def filterPairNotMentioning(xs: List (String, String), dead: List String): List (String, String) = {
+  let rev: Cell (List (String, String)) = cell Nil;
+  forEach(xs, ((a, b)) ->
+    if (!listContainsStr(dead, a) && !listContainsStr(dead, b)) rev <- Cons((a, b), @rev)
+  );
+  listRev(@rev)
+}
+
+/// Removes all stale facts referencing any rebound/shadowed lexical name in `names`
+/// from `ceOrigins`, `ceArrLenVar` (both keys and length-variable values), `ceArrLenConst`,
+/// `ceVarMin`, `ceVarLe`, and `ceVarLt`.
+def killCallerEnvVars(e: CallerEnv, names: List String): CallerEnv = match names {
+  Nil -> cloneCallerEnv(e),
+  _ -> {
+    let orig: Map String AllocOrigin = mapNew();
+    forEach(mapKeys(e.ceOrigins), k ->
+      if (!listContainsStr(names, k)) forEach(mapGet(e.ceOrigins, k), v -> mapInsert(orig, k, v))
+    );
+    let alv: Map String String = mapNew();
+    forEach(mapKeys(e.ceArrLenVar), k ->
+      if (!listContainsStr(names, k))
+        forEach(mapGet(e.ceArrLenVar, k), lv -> if (!listContainsStr(names, lv)) mapInsert(alv, k, lv))
+    );
+    let alc: Map String Int64 = mapNew();
+    forEach(mapKeys(e.ceArrLenConst), k ->
+      if (!listContainsStr(names, k)) forEach(mapGet(e.ceArrLenConst, k), v -> mapInsert(alc, k, v))
+    );
+    let vmin: Map String Int64 = mapNew();
+    forEach(mapKeys(e.ceVarMin), k ->
+      if (!listContainsStr(names, k)) forEach(mapGet(e.ceVarMin, k), v -> mapInsert(vmin, k, v))
+    );
+    CallerEnv {
+      ceOrigins: orig,
+      ceArrLenVar: alv,
+      ceArrLenConst: alc,
+      ceVarMin: vmin,
+      ceVarLe: filterPairNotMentioning(e.ceVarLe, names),
+      ceVarLt: filterPairNotMentioning(e.ceVarLt, names),
+    }
+  },
 }
 
 def isFreshAllocTerm(
@@ -642,29 +764,7 @@ def scanAliasedOriginVars(
       },
     TmApplyDir(vd, args) -> {
       let nm = vd.vname;
-      if (isKnownReadOnlyBuiltin(nm, fns, externs)) {
-        forEach(args, a -> match (stripRcDup(a)).tnode {
-          TmVar(_) -> (),
-          _ -> scanAliasedOriginVars(a, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased),
-        })
-      } else if (isMemWriteBuiltinOnArg0(nm, fns, externs)) {
-        match args {
-          Cons(a0, rest) -> {
-            match (stripRcDup(a0)).tnode {
-              TmVar(_) -> (),
-              _ -> scanAliasedOriginVars(a0, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased),
-            };
-            // Flat-value expressions (e.g. `arrayGet(src, i)` returning scalar/struct) cannot capture `src`;
-            // recurse normally on flat-value args, mark all vars aliased on pointer-bearing stored values.
-            forEach(rest, r -> {
-              if (isFlatNoPtrValueTy(layoutEnv, schemeBody(r.tscm)))
-                scanAliasedOriginVars(r, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased)
-              else markAliasedVarsIn(r)
-            })
-          },
-          Nil -> (),
-        }
-      } else if (mapContains(fns, nm)) {
+      if (mapContains(fns, nm)) {
         let idx = cell 0;
         forEach(args, a -> {
           let i = @idx;
@@ -677,11 +777,28 @@ def scanAliasedOriginVars(
             };
           match (stripRcDup(a)).tnode {
             TmVar(v) -> if (!noCap) mapInsert(aliased, v, true),
-            _ -> scanAliasedOriginVars(a, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased),
+            _ ->
+              if (noCap) scanAliasedOriginVars(a, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased)
+              else markAliasedVarsIn(a),
           }
         })
       } else {
-        forEach(args, a -> markAliasedVarsIn(a))
+        let bae = classifyBuiltinArgEffect(nm, fns, externs);
+        let idx = cell 0;
+        forEach(args, a -> {
+          let i = @idx;
+          idx <- i + 1;
+          let flatArg = isFlatNoPtrValueTy(layoutEnv, schemeBody((stripRcDup(a)).tscm));
+          let (_, mayAlias) = builtinParamEffectDecision(bae, i == 0, flatArg);
+          if (mayAlias) {
+            markAliasedVarsIn(a)
+          } else {
+            match (stripRcDup(a)).tnode {
+              TmVar(_) -> (),
+              _ -> scanAliasedOriginVars(a, fns, externs, layoutEnv, paramEscapes, paramNoCap, swapJoinNames, false, aliased),
+            }
+          }
+        })
       }
     },
     TmMatch(scrut, arms) -> {
@@ -744,15 +861,59 @@ def collectSimpleJumps(tm: TaggedTerm, jName: String, out: Cell (List (List Tagg
     _ -> eachChild(tm, c -> collectSimpleJumps(c, jName, out)),
   }
 
+def termHasJumpTo(tm: TaggedTerm, jName: String): Bool = match tm.tnode {
+  TmJump(lbl, args) -> lbl == jName || any(args, a -> termHasJumpTo(a, jName)),
+  TmJoin(js, entry) ->
+    if (js.jsName == jName) termHasJumpTo(entry, jName)
+    else termHasJumpTo(entry, jName) || termHasJumpTo(js.jsBody, jName),
+  _ -> {
+    let hit = cell false;
+    eachChild(tm, c -> if (!@hit && termHasJumpTo(c, jName)) hit <- true);
+    @hit
+  },
+}
+
+/// Checks whether every back-edge in `backJumps` maps `(paNm, pbNm)` bijectively via
+/// the single-source-of-truth verified kernel `originSwapBackEdgeBijective`.
+def backEdgesAreSwapBijective(
+  backJumps: List (List TaggedTerm),
+  aIdx: Int,
+  bIdx: Int,
+  paNm: String,
+  pbNm: String,
+  aFresh: Bool,
+  bFresh: Bool,
+  aDistinctB: Bool
+): Bool =
+  all(backJumps, ba ->
+    match (nthTagged(ba, aIdx), nthTagged(ba, bIdx)) {
+      (Some(baA), Some(baB)) -> {
+        let fromA = match (stripRcDup(baA)).tnode {
+          TmVar(v) if (v == paNm) -> 0,
+          TmVar(v) if (v == pbNm) -> 1,
+          _ -> -1,
+        };
+        let fromB = match (stripRcDup(baB)).tnode {
+          TmVar(v) if (v == paNm) -> 0,
+          TmVar(v) if (v == pbNm) -> 1,
+          _ -> -1,
+        };
+        originSwapBackEdgeBijective(aFresh, bFresh, aDistinctB, fromA, fromB)
+      },
+      _ -> false,
+    }
+  )
+
 /// Detects whether a recursive `TmJoin` contains a 2-way allocation swap pair `(idxA, idxB)`
 /// over its parameters (e.g. `for (w = 1, src = a, dst = b) { ... continue(w * 2, dst, src) }`)
-/// validated strictly via verified `originSwapBackEdgeBijective`.
+/// validated strictly via verified `originSwapBackEdgeBijective`, preserving the initial
+/// fresh site IDs `(idA, idB)` so outer aliases (`copy(s, a)`) remain visible.
 def detectSwapJoinPair(
   js: core.JoinSpec,
   entryJumps: List (List TaggedTerm),
   backJumps: List (List TaggedTerm),
   env: CallerEnv
-): Option (Int, Int, String, String) =
+): Option (Int, Int, String, String, Int, Int) =
   match (entryJumps, backJumps) {
     (Cons(eArgs, Nil), Cons(_, _)) -> {
       let nParams = len(js.jsParams);
@@ -761,7 +922,7 @@ def detectSwapJoinPair(
         let pNames: MutArray String = arrayNew(nParams, "");
         let pi = cell 0;
         forEach(js.jsParams, (vd: VarDecl) -> { arraySet(pNames, @pi, vd.vname); pi <- @pi + 1 });
-        let found: Cell (Option (Int, Int, String, String)) = cell None;
+        let found: Cell (Option (Int, Int, String, String, Int, Int)) = cell None;
         for (i = 0) {
           if (i < nParams && match @found { None -> true, Some(_) -> false }) {
             let aIdx = i;
@@ -775,25 +936,9 @@ def detectSwapJoinPair(
                       let (bFresh, bId) = match mapGet(env.ceOrigins, vb) { Some(AoFresh(id)) -> (true, id), _ -> (false, -2) };
                       let paNm = arrayGet(pNames, aIdx);
                       let pbNm = arrayGet(pNames, bIdx);
-                      let allBijective = all(backJumps, ba ->
-                        match (nthTagged(ba, aIdx), nthTagged(ba, bIdx)) {
-                          (Some(baA), Some(baB)) -> {
-                            let fromA = match (stripRcDup(baA)).tnode {
-                              TmVar(v) if (v == paNm) -> 0,
-                              TmVar(v) if (v == pbNm) -> 1,
-                              _ -> -1,
-                            };
-                            let fromB = match (stripRcDup(baB)).tnode {
-                              TmVar(v) if (v == paNm) -> 0,
-                              TmVar(v) if (v == pbNm) -> 1,
-                              _ -> -1,
-                            };
-                            originSwapBackEdgeBijective(aFresh, bFresh, aId != bId, fromA, fromB)
-                          },
-                          _ -> false,
-                        }
-                      );
-                      if (allBijective) found <- Some((aIdx, bIdx, va, vb))
+                      if (backEdgesAreSwapBijective(backJumps, aIdx, bIdx, paNm, pbNm, aFresh, bFresh, aId != bId)) {
+                        found <- Some((aIdx, bIdx, va, vb, aId, bId))
+                      }
                     },
                     _ -> (),
                   },
@@ -812,8 +957,7 @@ def detectSwapJoinPair(
   }
 
 /// Pre-collects names of recursive `TmJoin`s that have a candidate 2-way parameter swap
-/// (so `scanAliasedOriginVars` permits bare `TmVar` jump args into those joins without
-/// marking the swapped fresh allocations as aliased).
+/// validated through `backEdgesAreSwapBijective` (`originSwapBackEdgeBijective`).
 def collectCandidateSwapJoins(tm: TaggedTerm, out: Map String Bool): Void = match tm.tnode {
   TmJoin(js, entry) -> {
     if (js.jsIsRec && len(js.jsParams) >= 2 && len(js.jsParams) <= 32) {
@@ -835,16 +979,9 @@ def collectCandidateSwapJoins(tm: TaggedTerm, out: Map String Bool): Void = matc
                 for (j = ai + 1) {
                   if (j < nP && !@hasPair) {
                     let bi = j;
-                    let pa = arrayGet(pNames, ai);
-                    let pb = arrayGet(pNames, bi);
-                    let ok = all(@bJumps, ba -> match (nthTagged(ba, ai), nthTagged(ba, bi)) {
-                      (Some(baA), Some(baB)) -> match ((stripRcDup(baA)).tnode, (stripRcDup(baB)).tnode) {
-                        (TmVar(va), TmVar(vb)) -> (va == pa && vb == pb) || (va == pb && vb == pa),
-                        _ -> false,
-                      },
-                      _ -> false,
-                    });
-                    if (ok) hasPair <- true;
+                    if (backEdgesAreSwapBijective(@bJumps, ai, bi, arrayGet(pNames, ai), arrayGet(pNames, bi), true, true, true)) {
+                      hasPair <- true
+                    };
                     continue(bi + 1)
                   } else ()
                 };
@@ -924,7 +1061,7 @@ def recordCallSiteFacts(
     let pi = cell 0;
     forEach(calleeFd.fnParams, (vd: VarDecl) -> { arraySet(paramTys, @pi, schemeBody(vd.vscm)); pi <- @pi + 1 });
 
-    // 1. Disjoint-fresh origin check per parameter.
+    // 1. Disjoint-fresh origin check per parameter gated strictly through verified `allocOriginsDisjoint`.
     for (i = 0) {
       if (i < nParams) {
         let idx = i;
@@ -932,7 +1069,7 @@ def recordCallSiteFacts(
           let a = stripRcDup(arrayGet(argArr, idx));
           let okHere = match a.tnode {
             TmVar(v) -> match mapGet(env.ceOrigins, v) {
-              Some(AoFresh(myId)) -> {
+              Some(myOrig) if (myOrig != AoUnknown) -> {
                 let conflict = cell false;
                 for (j = 0) {
                   if (j < nParams && !@conflict) {
@@ -943,14 +1080,21 @@ def recordCallSiteFacts(
                         TmVar(ov) -> {
                           if (ov == v) conflict <- true
                           else match mapGet(env.ceOrigins, ov) {
-                            Some(AoFresh(oid)) if (oid == myId) -> conflict <- true,
+                            Some(otherOrig) if (otherOrig != AoUnknown) ->
+                              if (!originsAreDisjoint(myOrig, otherOrig)) conflict <- true,
                             _ -> (),
                           }
                         },
                         _ -> {
-                          // Check if `v` appears anywhere inside another compound argument.
+                          // Reject if any variable inside a compound argument equals `v` or has
+                          // a non-disjoint fresh/swap origin.
                           let scan = (t: TaggedTerm) -> match t.tnode {
-                            TmVar(xv) if (xv == v) -> conflict <- true,
+                            TmVar(xv) ->
+                              if (xv == v) conflict <- true
+                              else match mapGet(env.ceOrigins, xv) {
+                                Some(xo) if (xo != AoUnknown && !originsAreDisjoint(myOrig, xo)) -> conflict <- true,
+                                _ -> (),
+                              },
                             _ -> eachChild(t, c -> if (!@conflict) scan(c)),
                           };
                           scan(oa)
@@ -1113,9 +1257,10 @@ def walkCallerBody(
   },
   TmLet(vd, val, body) -> {
     walkCallerBody(curFn, val, env, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums);
-    let nextEnv = cloneCallerEnv(env);
     let vNm = vd.vname;
     let rawVal = stripRcDup(val);
+    // Kill every stale fact referencing `vNm` before recording facts for the new lexical binding.
+    let nextEnv = killCallerEnvVars(env, [vNm]);
     // Track fresh non-escaping allocation origin.
     if (!mapContains(aliased, vNm) && isFreshAllocTerm(rawVal, fns, externs, escape, layoutEnv)) {
       let sid = @nextSiteId;
@@ -1124,7 +1269,7 @@ def walkCallerBody(
     } else {
       mapInsert(nextEnv.ceOrigins, vNm, AoUnknown)
     };
-    // Track immutable container lengths & scalar lower bounds.
+    // Track immutable container lengths & scalar lower bounds (evaluated in outer `env`).
     match rawVal.tnode {
       TmLit(LitStr(s)) -> mapInsert(nextEnv.ceArrLenConst, vNm, strLen(s)),
       TmApplyDir(fvd, Cons(lenArg, _)) if (!isShadowedBuiltin(fvd.vname, fns, externs)
@@ -1132,7 +1277,7 @@ def walkCallerBody(
         match extractInt64Lit(lenArg) {
           Some(k) if (k >= 0) -> mapInsert(nextEnv.ceArrLenConst, vNm, k),
           _ -> match (stripRcDup(lenArg)).tnode {
-            TmVar(lenVar) -> {
+            TmVar(lenVar) if (lenVar != vNm) -> {
               mapInsert(nextEnv.ceArrLenVar, vNm, lenVar);
               // Since `arrayNew` succeeded, `lenVar >= 0`.
               let prev = mapGet(nextEnv.ceVarMin, lenVar) ?? -1;
@@ -1146,7 +1291,7 @@ def walkCallerBody(
         && (fvd.vname == "arrayLen" || fvd.vname == "immArrayLen" || fvd.vname == "strLen")) -> {
         mapInsert(nextEnv.ceVarMin, vNm, 0);
         match (stripRcDup(arrArg)).tnode {
-          TmVar(arrVar) -> mapInsert(nextEnv.ceArrLenVar, arrVar, vNm),
+          TmVar(arrVar) if (arrVar != vNm) -> mapInsert(nextEnv.ceArrLenVar, arrVar, vNm),
           _ -> (),
         }
       },
@@ -1162,33 +1307,46 @@ def walkCallerBody(
     walkCallerBody(curFn, t, narrowCallerEnvCond(env, c, true), aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums);
     walkCallerBody(curFn, e, narrowCallerEnvCond(env, c, false), aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums)
   },
+  TmMatch(scrut, arms) -> {
+    walkCallerBody(curFn, scrut, env, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums);
+    forEach(arms, (arm: CoreArm) -> {
+      let armEnv = killCallerEnvVars(env, patBoundNames(arm.caPat, Nil));
+      forEach(arm.caGuard, g -> walkCallerBody(curFn, g, armEnv, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums));
+      walkCallerBody(curFn, arm.caBody, armEnv, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums)
+    })
+  },
+  TmMakeCls(param, _, body) -> {
+    let clsEnv = killCallerEnvVars(env, [param.vname]);
+    walkCallerBody(curFn, body, clsEnv, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums)
+  },
   TmJoin(js, entry) -> {
     walkCallerBody(curFn, entry, env, aliased, nextSiteId, fns, externs, escape, layoutEnv, closedFns, accums);
-    let bodyEnv = cloneCallerEnv(env);
+    let joinParamNames = map(js.jsParams, (p: VarDecl) -> p.vname);
+    let bodyEnv = killCallerEnvVars(env, joinParamNames);
     forEach(js.jsParams, (p: VarDecl) -> mapInsert(bodyEnv.ceOrigins, p.vname, AoUnknown));
     if (js.jsIsRec) {
       let eJumps: Cell (List (List TaggedTerm)) = cell Nil;
       let bJumps: Cell (List (List TaggedTerm)) = cell Nil;
       collectSimpleJumps(entry, js.jsName, eJumps);
       collectSimpleJumps(js.jsBody, js.jsName, bJumps);
-      // 1. Verified 2-way allocation swap pair (`originSwapBackEdgeBijective`).
+      // 1. Verified 2-way allocation swap pair (`originSwapBackEdgeBijective`), preserving
+      //    initial fresh allocation IDs `(idA, idB)` via `AoSwapSlot` so outer aliases remain visible.
       match detectSwapJoinPair(js, @eJumps, @bJumps, env) {
-        Some((aIdx, bIdx, initVarA, initVarB)) -> {
+        Some((aIdx, bIdx, initVarA, initVarB, idA, idB)) -> {
           let pArr: MutArray String = arrayNew(len(js.jsParams), "");
           let pi = cell 0;
           forEach(js.jsParams, (p: VarDecl) -> { arraySet(pArr, @pi, p.vname); pi <- @pi + 1 });
           let pA = arrayGet(pArr, aIdx);
           let pB = arrayGet(pArr, bIdx);
           if (!mapContains(aliased, pA) && !mapContains(aliased, pB)) {
-            let sidA = @nextSiteId;
-            let sidB = sidA + 1;
-            nextSiteId <- sidB + 1;
-            mapInsert(bodyEnv.ceOrigins, pA, AoFresh(sidA));
-            mapInsert(bodyEnv.ceOrigins, pB, AoFresh(sidB))
+            let gid = @nextSiteId;
+            nextSiteId <- gid + 1;
+            mapInsert(bodyEnv.ceOrigins, pA, AoSwapSlot(gid, 0, idA, idB));
+            mapInsert(bodyEnv.ceOrigins, pB, AoSwapSlot(gid, 1, idA, idB))
           };
-          // If both swapped arrays share the same length variable (e.g. `n`), preserve it!
+          // If both swapped arrays share the same non-shadowed length variable (e.g. `n`), preserve it!
           match (mapGet(env.ceArrLenVar, initVarA), mapGet(env.ceArrLenVar, initVarB)) {
-            (Some(la), Some(lb)) if (la == lb) -> {
+            (Some(la), Some(lb)) if (la == lb && !listContainsStr(joinParamNames, la)) -> {
               mapInsert(bodyEnv.ceArrLenVar, pA, la);
               mapInsert(bodyEnv.ceArrLenVar, pB, lb)
             },
@@ -1220,19 +1378,12 @@ def walkCallerBody(
                   let bIdx = j;
                   let pa = arrayGet(pArr, aIdx);
                   let pb = arrayGet(pArr, bIdx);
-                  let permOk = all(@bJumps, ba -> match (nthTagged(ba, aIdx), nthTagged(ba, bIdx)) {
-                    (Some(baA), Some(baB)) -> match ((stripRcDup(baA)).tnode, (stripRcDup(baB)).tnode) {
-                      (TmVar(va), TmVar(vb)) -> (va == pa && vb == pb) || (va == pb && vb == pa),
-                      _ -> false,
-                    },
-                    _ -> false,
-                  });
-                  if (permOk) {
+                  if (backEdgesAreSwapBijective(@bJumps, aIdx, bIdx, pa, pb, true, true, true)) {
                     match (nthTagged(eArgs, aIdx), nthTagged(eArgs, bIdx)) {
                       (Some(ea), Some(eb)) -> match ((stripRcDup(ea)).tnode, (stripRcDup(eb)).tnode) {
                         (TmVar(initA), TmVar(initB)) -> {
                           match (mapGet(env.ceArrLenVar, initA), mapGet(env.ceArrLenVar, initB)) {
-                            (Some(la), Some(lb)) if (la == lb) -> {
+                            (Some(la), Some(lb)) if (la == lb && !listContainsStr(joinParamNames, la)) -> {
                               mapInsert(bodyEnv.ceArrLenVar, pa, la);
                               mapInsert(bodyEnv.ceArrLenVar, pb, lb)
                             },
@@ -1258,8 +1409,9 @@ def walkCallerBody(
             } else ()
           };
           // 2. Preserve loop-invariant array length & scalar lower bounds on unchanged params,
-          //    and monotonic `w = k >= 1, continue(w * 2)` bounded by `w < len` of an array
-          //    whose element size >= 2 bytes (`arrayMaxSafeLen <= i64Max / 2`, zero wrap).
+          //    and monotonic `w = k >= 1, continue(w * 2)` gated strictly by verified
+          //    `doublingLoopBackEdgeSafe` (every back-edge in TRUE branch of `w < bound`,
+          //    zero back-edges outside TRUE branch, array element size >= 2 bytes).
           let idx = cell 0;
           forEach(js.jsParams, (p: VarDecl) -> {
             let k = @idx;
@@ -1272,7 +1424,9 @@ def walkCallerBody(
               match nthTagged(eArgs, k) {
                 Some(ea) -> match (stripRcDup(ea)).tnode {
                   TmVar(ov) -> {
-                    forEach(mapGet(env.ceArrLenVar, ov), lv -> mapInsert(bodyEnv.ceArrLenVar, p.vname, lv));
+                    forEach(mapGet(env.ceArrLenVar, ov), lv ->
+                      if (!listContainsStr(joinParamNames, lv)) mapInsert(bodyEnv.ceArrLenVar, p.vname, lv)
+                    );
                     forEach(mapGet(env.ceArrLenConst, ov), lc -> mapInsert(bodyEnv.ceArrLenConst, p.vname, lc));
                     forEach(mapGet(env.ceVarMin, ov), mn -> mapInsert(bodyEnv.ceVarMin, p.vname, mn))
                   },
@@ -1281,8 +1435,6 @@ def walkCallerBody(
                 None -> (),
               }
             } else {
-              // Check `p` initialized to `c >= 1`, back-edge `p * 2`, guarded by `if (p < boundVar) ...`
-              // where `boundVar` is the length of an array with element size >= 2 bytes (max len <= i64Max / 2).
               let initMinOpt = match nthTagged(eArgs, k) {
                 Some(ea) -> extractInt64Lit(stripRcDup(ea)),
                 None -> None,
@@ -1302,27 +1454,38 @@ def walkCallerBody(
                 None -> false,
               });
               match (initMinOpt, allDouble, js.jsBody.tnode) {
-                (Some(imn), true, TmIf(cond, _, _)) if (imn >= 1) -> match cond.tnode {
-                  TmBin(OpLt, cl, cr) -> match ((stripRcDup(cl)).tnode, (stripRcDup(cr)).tnode) {
-                    (TmVar(cv), TmVar(bv)) if (cv == p.vname) -> {
-                      // Verify `bv` is length of an array with element size >= 2 bytes so `w < bv ==> 2 * w <= i64Max`.
-                      let boundFitsHalf = any(js.jsParams, (jp: VarDecl) ->
-                        match mapGet(bodyEnv.ceArrLenVar, jp.vname) {
-                          Some(lv) if (lv == bv) -> match unwrapTransparentTypeIn(layoutEnv, schemeBody(jp.vscm)) {
-                            TyComp(_, et) -> {
-                              let (sz, _, ov) = typeSizeAndAlignIn(layoutEnv, et, 4);
-                              sz >= 2 && match ov { LoNone -> true, _ -> false }
-                            },
-                            _ -> false,
-                          },
-                          _ -> false,
-                        }
-                      );
-                      if (boundFitsHalf) mapInsert(bodyEnv.ceVarMin, p.vname, imn)
+                (Some(imn), true, TmIf(cond, thenTm, elseTm)) -> {
+                  let hasInTrue = termHasJumpTo(thenTm, js.jsName);
+                  let hasOutsideTrue = termHasJumpTo(cond, js.jsName) || termHasJumpTo(elseTm, js.jsName);
+                  let bvOpt = match cond.tnode {
+                    TmBin(OpLt, cl, cr) -> match ((stripRcDup(cl)).tnode, (stripRcDup(cr)).tnode) {
+                      (TmVar(cv), TmVar(bv)) if (cv == p.vname && !listContainsStr(joinParamNames, bv)) -> Some(bv),
+                      _ -> None,
                     },
-                    _ -> (),
-                  },
-                  _ -> (),
+                    TmBin(OpGt, cl, cr) -> match ((stripRcDup(cl)).tnode, (stripRcDup(cr)).tnode) {
+                      (TmVar(bv), TmVar(cv)) if (cv == p.vname && !listContainsStr(joinParamNames, bv)) -> Some(bv),
+                      _ -> None,
+                    },
+                    _ -> None,
+                  };
+                  forEach(bvOpt, bv -> {
+                    let maxElemSz: Cell Int64 = cell 0;
+                    forEach(js.jsParams, (jp: VarDecl) ->
+                      match mapGet(bodyEnv.ceArrLenVar, jp.vname) {
+                        Some(lv) if (lv == bv) -> match unwrapTransparentTypeIn(layoutEnv, schemeBody(jp.vscm)) {
+                          TyComp(_, et) -> {
+                            let (sz, _, ov) = typeSizeAndAlignIn(layoutEnv, et, 4);
+                            if (match ov { LoNone -> true, _ -> false } && sz > @maxElemSz) maxElemSz <- sz
+                          },
+                          _ -> (),
+                        },
+                        _ -> (),
+                      }
+                    );
+                    if (doublingLoopBackEdgeSafe(imn, @maxElemSz, hasInTrue, !hasOutsideTrue, allDouble)) {
+                      mapInsert(bodyEnv.ceVarMin, p.vname, imn)
+                    }
+                  })
                 },
                 _ -> (),
               }
@@ -1338,43 +1501,66 @@ def walkCallerBody(
 }
 
 /// Checks whether every self-recursive call inside `fd` preserves `rel` inductively
-/// (by passing the referenced parameter(s) unchanged).
+/// (by passing the referenced, non-shadowed parameter(s) unchanged).
 def selfCallsPreserveRel(fd: FunDef, rel: InterprocParamRel): Bool = {
   let nP = len(fd.fnParams);
   let pNames: MutArray String = arrayNew(nP, "");
   let pi = cell 0;
   forEach(fd.fnParams, (vd: VarDecl) -> { arraySet(pNames, @pi, vd.vname); pi <- @pi + 1 });
   let preserved = cell true;
-  let checkArgEqParam = (args: List TaggedTerm, idx: Int) ->
+  let checkArgEqParam = (args: List TaggedTerm, idx: Int, shadowed: List String) ->
     if (idx < 0 || idx >= nP) false
-    else match nthTagged(args, idx) {
-      Some(a) -> match (stripRcDup(a)).tnode {
-        TmVar(v) -> v == arrayGet(pNames, idx),
-        _ -> false,
-      },
-      None -> false,
+    else {
+      let pn = arrayGet(pNames, idx);
+      if (listContainsStr(shadowed, pn)) false
+      else match nthTagged(args, idx) {
+        Some(a) -> match (stripRcDup(a)).tnode {
+          TmVar(v) -> v == pn,
+          _ -> false,
+        },
+        None -> false,
+      }
     };
-  let scan = (tm: TaggedTerm) -> if (@preserved) {
+  let scan = (tm: TaggedTerm, shadowed: List String) -> if (@preserved) {
     match tm.tnode {
       TmApplyDir(vd, args) if (vd.vname == fd.fnName) -> {
         let ok = match rel {
-          IprLeParamLen(vi, ai) -> checkArgEqParam(args, vi) && checkArgEqParam(args, ai),
-          IprParamLt(ai, bi) -> checkArgEqParam(args, ai) && checkArgEqParam(args, bi),
-          IprParamLe(ai, bi) -> checkArgEqParam(args, ai) && checkArgEqParam(args, bi),
-          IprParamMin(vi, _) -> checkArgEqParam(args, vi),
+          IprLeParamLen(vi, ai) -> checkArgEqParam(args, vi, shadowed) && checkArgEqParam(args, ai, shadowed),
+          IprParamLt(ai, bi) -> checkArgEqParam(args, ai, shadowed) && checkArgEqParam(args, bi, shadowed),
+          IprParamLe(ai, bi) -> checkArgEqParam(args, ai, shadowed) && checkArgEqParam(args, bi, shadowed),
+          IprParamMin(vi, _) -> checkArgEqParam(args, vi, shadowed),
         };
         if (!ok) preserved <- false;
-        forEach(args, scan)
+        forEach(args, a -> scan(a, shadowed))
       },
-      _ -> eachChild(tm, scan),
+      TmLet(vd, val, body) -> {
+        scan(val, shadowed);
+        scan(body, Cons(vd.vname, shadowed))
+      },
+      TmMatch(scrut, arms) -> {
+        scan(scrut, shadowed);
+        forEach(arms, (arm: CoreArm) -> {
+          let armSh = patBoundNames(arm.caPat, shadowed);
+          forEach(arm.caGuard, g -> scan(g, armSh));
+          scan(arm.caBody, armSh)
+        })
+      },
+      TmJoin(js, entry) -> {
+        scan(entry, shadowed);
+        let jSh = cell shadowed;
+        forEach(js.jsParams, (p: VarDecl) -> jSh <- Cons(p.vname, @jSh));
+        scan(js.jsBody, @jSh)
+      },
+      TmMakeCls(param, _, body) -> scan(body, Cons(param.vname, shadowed)),
+      _ -> eachChild(tm, c -> scan(c, shadowed)),
     }
   };
-  scan(fd.fnBody);
+  scan(fd.fnBody, Nil);
   @preserved
 }
 
 /// Checks whether every self-recursive call inside `fd` preserves parameter `pIdx`
-/// without aliasing it with another parameter position.
+/// without shadowing or aliasing it with another parameter position.
 def selfCallsPreserveDisjointParam(fd: FunDef, pIdx: Int): Bool = {
   let nP = len(fd.fnParams);
   let pNames: MutArray String = arrayNew(nP, "");
@@ -1382,33 +1568,54 @@ def selfCallsPreserveDisjointParam(fd: FunDef, pIdx: Int): Bool = {
   forEach(fd.fnParams, (vd: VarDecl) -> { arraySet(pNames, @pi, vd.vname); pi <- @pi + 1 });
   let myNm = if (pIdx >= 0 && pIdx < nP) arrayGet(pNames, pIdx) else "";
   let ok = cell true;
-  let scan = (tm: TaggedTerm) -> if (@ok) {
+  let scan = (tm: TaggedTerm, shadowed: List String) -> if (@ok) {
     match tm.tnode {
       TmApplyDir(vd, args) if (vd.vname == fd.fnName) -> {
-        // Only allow self-call if `pIdx` receives `myNm` and NO other arg mentions `myNm`.
-        let i = cell 0;
-        forEach(args, a -> {
-          let k = @i;
-          i <- k + 1;
-          if (k == pIdx) {
-            match (stripRcDup(a)).tnode {
-              TmVar(v) if (v == myNm) -> (),
-              _ -> ok <- false,
+        if (listContainsStr(shadowed, myNm)) ok <- false
+        else {
+          let i = cell 0;
+          forEach(args, a -> {
+            let k = @i;
+            i <- k + 1;
+            if (k == pIdx) {
+              match (stripRcDup(a)).tnode {
+                TmVar(v) if (v == myNm) -> (),
+                _ -> ok <- false,
+              }
+            } else {
+              let chk = (x: TaggedTerm) -> match x.tnode {
+                TmVar(v) if (v == myNm) -> ok <- false,
+                _ -> eachChild(x, c -> if (@ok) chk(c)),
+              };
+              chk(a)
             }
-          } else {
-            let chk = (x: TaggedTerm) -> match x.tnode {
-              TmVar(v) if (v == myNm) -> ok <- false,
-              _ -> eachChild(x, c -> if (@ok) chk(c)),
-            };
-            chk(a)
-          }
-        });
-        forEach(args, scan)
+          })
+        };
+        forEach(args, a -> scan(a, shadowed))
       },
-      _ -> eachChild(tm, scan),
+      TmLet(vd, val, body) -> {
+        scan(val, shadowed);
+        scan(body, Cons(vd.vname, shadowed))
+      },
+      TmMatch(scrut, arms) -> {
+        scan(scrut, shadowed);
+        forEach(arms, (arm: CoreArm) -> {
+          let armSh = patBoundNames(arm.caPat, shadowed);
+          forEach(arm.caGuard, g -> scan(g, armSh));
+          scan(arm.caBody, armSh)
+        })
+      },
+      TmJoin(js, entry) -> {
+        scan(entry, shadowed);
+        let jSh = cell shadowed;
+        forEach(js.jsParams, (p: VarDecl) -> jSh <- Cons(p.vname, @jSh));
+        scan(js.jsBody, @jSh)
+      },
+      TmMakeCls(param, _, body) -> scan(body, Cons(param.vname, shadowed)),
+      _ -> eachChild(tm, c -> scan(c, shadowed)),
     }
   };
-  scan(fd.fnBody);
+  scan(fd.fnBody, Nil);
   @ok
 }
 
