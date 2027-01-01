@@ -32442,7 +32442,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY
 PASS=$((PASS + 1))
 
 # 139d. Raw SMT-LIB2 content-addressed verify CAS v2 (cross-binary/worktree/timeout reuse, per-fn vcNextSym reset, same-wave SAT model preservation)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/verify_smt2_cas.sdr
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/verify_smt2_cas.sh
 PASS=$((PASS + 1))
 
 # 140. Algebraic Effects PR 3 (Layer 3 Native Fiber Resume/discontinue, Option A $ev$heap$, GC safety, 5 invariants)
