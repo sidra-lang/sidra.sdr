@@ -100,6 +100,12 @@ You **MUST** in the same commit / PR:
   - Verifies every CLI subcommand in `src/sidra.sdr` (`isSubcommandWord`) is documented in `printUsage()` and `AGENT_GUIDE.md`.
   - On Pull Requests (`--diff`), requires `AGENT_GUIDE.md` to be updated whenever language-surface files change, unless the commit/PR message explicitly contains `[docs-exempt]` for pure internal refactors or bugfixes with no user-visible change.
 
+## Sidra Taste (Idiom Iron Laws)
+
+- **Prefer zero-overhead L1 `std.eff` over hand-threaded mutable `Ctx`**: Use `std.eff.{Emit, Fresh, Ask, State}` (`collectVec`/`collectList`, `withFresh`/`runFresh`, `runAsk`/`localAsk`, `runState`) instead of threading mutable god-context structs through helpers.
+- **Closed ADTs + exhaustive `match`**: Model finite tags/states/opcodes as closed ADTs and match every constructor explicitly — no magic `Int`/string tags and no catch-all `_` swallowing new variants.
+- **Clean module-scoped nouns & `for` loops**: Let module paths namespace types (avoid redundant module-prefix stutter like `ir.RoastInst` and never use `Mk*` constructor prefixes), and use `for (i = 0, acc = seed) { ... continue(...) }` / `for x in items { ... }` instead of `while` + `Cell` counters.
+
 ## State loops
 
 Use `for (i = 0, acc = seed) { ... }` with a tail `continue(nextI, nextAcc)` for local induction variables and accumulators. Ordinary branches return the loop result. Reserve `for ()` for loops driven by external state, and `for pat in items` for traversal. Keep `while` compatibility during the locked dependency migration. Stage-0 bootstrap seeds are locked to immutable prebuilt GitHub Release archives in `bootstrap/stage0.json` (fetched and SHA-256 verified automatically to `build/stage0/` by `scripts/fetch_stage0.py`; override with `STAGE0=/path/to/sidra`). Refresh `bootstrap/stage0.json` via `make update-bootstrap BOOTSTRAP_TAG=vX.Y.Z` after cutting a release and verify a clean bootstrap from the new lockfile (`rm -rf build/stage0 && make runtime bootstrap`).
