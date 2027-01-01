@@ -20331,7 +20331,7 @@ def test_verify_native_wave_n0_kernels(sidra: str, z3_bin: str, repo_root: Path)
     macho_bv_src = slice_between("src/backend/macho.sdr", "/// Verified Mach-O `LC_BUILD_VERSION` platform", "// 3. Little-Endian", prefix=plat_decl)
     cli_apple_src = slice_between("src/sidra.sdr", "/// Verified target compatibility predicate", "def cliTargetToCode", prefix=plat_decl)
     x64_simd_src = slice_between("src/backend/x86_64_enc.sdr", "/// Hardware x86_64 128-bit binary SIMD", "/// Emit unaligned 128-bit load")
-    rewind_src = slice_between("src/backend/lir/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
+    rewind_src = slice_between("src/backend/roast/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
 
     groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
         ("macho_bv", macho_bv_src, [

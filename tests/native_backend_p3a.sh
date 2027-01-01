@@ -322,7 +322,7 @@ verify_mutants("x64_enc", x64_pure, [
 ])
 
 # Group 4: SysV AMD64 struct classifier + placement + sret init SSOT
-abi_sysv = slice_between("src/backend/lir/abi.sdr", "/// SysV AMD64", "/// Unified `Cell T`")
+abi_sysv = slice_between("src/backend/roast/abi.sdr", "/// SysV AMD64", "/// Unified `Cell T`")
 verify_mutants("abi_sysv", abi_sysv, [
     ("eb_int_dom", "mergeSysVAmd64EightbyteClass", "else if (acc == 1 || leaf == 1) 1", "else if (acc == 2 || leaf == 2) 2"),
     ("struct_gt16_mem", "classifySysVAmd64Struct", "if (byteSz > 16) SacMemory(byteSz, align)", "if (byteSz > 32) SacMemory(byteSz, align)"),
@@ -337,7 +337,7 @@ verify_mutants("ra_sysv", ra_sysv, [
 ])
 
 # Group 5: SIMD scalar unary load, roundeven sign-bit masks, and scalar-to-lane cast
-simd_p3a = slice_between("src/backend/lir/simd.sdr", "/// Verified load-width selector for scalar SIMD unary", "/// Mutually exclusive destination-initialization")
+simd_p3a = slice_between("src/backend/roast/simd.sdr", "/// Verified load-width selector for scalar SIMD unary", "/// Mutually exclusive destination-initialization")
 verify_mutants("simd_p3a", simd_p3a, [
     ("simd_abs_raw_load", "planSimdScalarUnaryLoad", "if (elemBytes == 1) SsulSigned8", "if (elemBytes == 1) SsulRaw8"),
     ("simd_round_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: -9223372036854775807 - 1,", "fsbmSignMask: 0,"),
