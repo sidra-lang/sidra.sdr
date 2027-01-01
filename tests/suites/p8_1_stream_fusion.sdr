@@ -1,0 +1,298 @@
+// Migrated from tests/p8_1_stream_fusion.sh (Wave 5C, non-platform).
+// P8.1 Core IR Stream Fusion & Deforestation, panic ordering, zero-alloc, Lean 4 check & extLink collision.
+
+use std.option.{Some, None}
+use std.result.{Ok}
+use std.bytes.{bytesNew, bytesPushStr, bytesPushByte, bytesToString}
+use std.list.{listAppend}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strSplitChar, strTrim, strStartsWith, strEndsWith}
+use std.regex.{compile as reCompile, find as reFind, matchGroup as reGroup}
+use sys.fs.{mkdirAll, fileExists}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath,
+  findRepoSidraCheck, hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged,
+  verifyLlvmIrOrFail, linkLlvmIr, parseStatsLastWinsAfterTag, statsLookupLast,
+  assertEqInt, assertEqCmdSubst, assertTrue, assertContains, assertNotContains,
+}
+
+def fusionOkSrc(): String =
+  "use std.control.{Foldable, forEach, foldl, any, all, findMap, map, filter, len}\n"
+  + "use std.list.listRev\n"
+  + "use std.vec.{Vec, vecNew, vecPush, vecLen, vecToList}\n"
+  + "use std.map.{Map, mapNew, mapInsert, mapKeys, mapValues}\n"
+  + "use std.option.{Option, Some, None}\n"
+  + "use std.str.intToStr\n"
+  + "use sys.gc.{trim as gcTrim, heapLiveBytes as gcHeapLiveBytes}\n\n"
+  + "def buildList(n: Int): List Int = for (i = (n - 1), acc = Nil) {\n"
+  + "    if (i >= 0) continue(i - 1, Cons(i, acc)) else acc\n"
+  + "}\n\n"
+  + "def testMapKeysPushOut(): Int = {\n"
+  + "    let m: Map Int Int = mapNew(); mapInsert(m, 10, 1); mapInsert(m, 20, 2);\n"
+  + "    let out: Vec Int = vecNew(); forEach(mapKeys(m), k -> vecPush(out, k)); vecLen(out)\n"
+  + "}\n\n"
+  + "def testMapKeysForEach(): Int = {\n"
+  + "    let m: Map Int Int = mapNew(); mapInsert(m, 10, 1); mapInsert(m, 20, 2); mapInsert(m, 30, 3);\n"
+  + "    let sum = cell 0; forEach(vecToList(mapKeys(m)), k -> sum <- @sum + k); @sum\n"
+  + "}\n\n"
+  + "def testPureMapEffectForEach(xs: List Int): Int = {\n"
+  + "    let acc = cell 0; forEach(map(xs, x -> x * 3 + 1), y -> acc <- @acc + y); @acc\n"
+  + "}\n\n"
+  + "def testMapMapSum(xs: List Int): Int = foldl(map(map(xs, x -> x + 1), y -> y * 2), 0, (a, b) -> a + b)\n"
+  + "def testLenFilter(xs: List Int): Int = len(filter(xs, x -> (x & 1) == 0))\n"
+  + "def testLenMap(xs: List Int): Int = len(map(xs, x -> intToStr(x)))\n\n"
+  + "def testFoldFilterMapEffect(xs: List Int): Int = {\n"
+  + "    let ticks = cell 0;\n"
+  + "    let res = foldl(filter(map(xs, x -> x + 1), y -> y > 2), 0, (acc, z) -> { ticks <- @ticks + 1; acc + z });\n"
+  + "    res * 100 + @ticks\n"
+  + "}\n\n"
+  + "def testAnyAllFindMap(xs: List Int): String = {\n"
+  + "    let a1 = any(map(xs, x -> x * 2), y -> y == 6);\n"
+  + "    let a2 = all(filter(xs, x -> x > 1), y -> y >= 2);\n"
+  + "    let fm = findMap(map(xs, x -> x + 10), y -> if (y == 13) Some(y) else None);\n"
+  + "    let fv = match fm { Some(v) -> v, None -> -1 };\n"
+  + "    (if (a1) \"1\" else \"0\") + \":\" + (if (a2) \"1\" else \"0\") + \":\" + intToStr(fv)\n"
+  + "}\n\n"
+  + "def testAnfSingleUse(xs: List Int): Int = {\n"
+  + "    let tmp = map(xs, x -> x * 5); let sum = cell 0; forEach(tmp, y -> sum <- @sum + y); @sum\n"
+  + "}\n\n"
+  + "def testVecMapFilter(): String = {\n"
+  + "    let v: Vec Int = vecNew(); vecPush(v, 1); vecPush(v, 2); vecPush(v, 3); vecPush(v, 4);\n"
+  + "    let ms = foldl(map(vecToList(v), x -> x * 10), 0, (a, b) -> a + b);\n"
+  + "    let fs = foldl(filter(vecToList(v), x -> x >= 3), 0, (a, b) -> a + b);\n"
+  + "    intToStr(ms) + \":\" + intToStr(fs)\n"
+  + "}\n\n"
+  + "def makeMappedList(xs: List Int): List Int = map(map(xs, x -> x + 1), y -> y * 10)\n\n"
+  + "def testListPipeReturn(xs: List Int): String = {\n"
+  + "    let ys = makeMappedList(xs);\n"
+  + "    let n = len(listRev(ys));\n"
+  + "    let has40 = any(listRev(ys), x -> x == 40);\n"
+  + "    let headVal = match ys { Cons(v, _) -> v, Nil -> -1 };\n"
+  + "    intToStr(n) + \":\" + (if (has40) \"1\" else \"0\") + \":\" + intToStr(headVal)\n"
+  + "}\n\n"
+  + "def testZeroAllocPipeline(): String = {\n"
+  + "    let xs = buildList(200);\n"
+  + "    let m: Map Int Int = mapNew();\n"
+  + "    for (j = 0) { if (j < 50) { mapInsert(m, j, j * 2); continue(j + 1) } };\n"
+  + "    gcTrim();\n"
+  + "    let liveBefore = gcHeapLiveBytes();\n"
+  + "    let total = for (total = 0, r = 0) {\n"
+  + "        if (r < 200) {\n"
+  + "            let s1 = foldl(filter(map(xs, x -> x + 1), y -> (y & 1) == 0), 0, (a, b) -> a + b);\n"
+  + "            let s2 = len(filter(xs, x -> x < 100));\n"
+  + "            let s3 = cell 0;\n"
+  + "            forEach(vecToList(mapKeys(m)), k -> s3 <- @s3 + k);\n"
+  + "            continue(total + s1 + s2 + @s3, r + 1)\n"
+  + "        } else total\n"
+  + "    };\n"
+  + "    let delta = gcHeapLiveBytes() - liveBefore;\n"
+  + "    intToStr(total) + \":\" + (if (delta <= 4096) \"zero_alloc\" else \"grew:\" + intToStr(delta))\n"
+  + "}\n\n"
+  + "def main(): Void = {\n"
+  + "    let xs = [1, 2, 3, 4];\n"
+  + "    printLn(intToStr(testMapKeysForEach()));\n"
+  + "    printLn(intToStr(testMapKeysPushOut()));\n"
+  + "    printLn(intToStr(testPureMapEffectForEach(xs)));\n"
+  + "    printLn(intToStr(testMapMapSum(xs)));\n"
+  + "    printLn(intToStr(testLenFilter(xs)));\n"
+  + "    printLn(intToStr(testLenMap(xs)));\n"
+  + "    printLn(intToStr(testFoldFilterMapEffect(xs)));\n"
+  + "    printLn(testAnyAllFindMap(xs));\n"
+  + "    printLn(intToStr(testAnfSingleUse(xs)));\n"
+  + "    printLn(testVecMapFilter());\n"
+  + "    printLn(testListPipeReturn(xs));\n"
+  + "    printLn(testZeroAllocPipeline())\n"
+  + "}\n"
+
+def replaceAllStr(s: String, from: String, to: String): String = {
+  let fl = strLen(from);
+  let n = strLen(s);
+  let b = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      if (i + fl <= n && strSlice(s, i, i + fl) == from) {
+        bytesPushStr(b, to);
+        continue(i + fl)
+      } else {
+        bytesPushByte(b, strByteAt(s, i));
+        continue(i + 1)
+      }
+    }
+  };
+  bytesToString(b)
+}
+
+def regexFirstGroup(pat: String, txt: String): String / TestFail = match reCompile(pat) {
+  Ok(re) -> match reFind(re, txt) {
+    Some(m) -> match reGroup(m, 1) {
+      Some(g) -> g,
+      None -> failTest("regex missing group 1 for: " + pat),
+    },
+    None -> failTest("regex did not match: " + pat),
+  },
+  _ -> failTest("regex compile failed: " + pat),
+}
+
+def regexMatches(pat: String, txt: String): Bool / TestFail = match reCompile(pat) {
+  Ok(re) -> match reFind(re, txt) { Some(_) -> true, None -> false },
+  _ -> failTest("regex compile failed: " + pat),
+}
+
+def isIrWordByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+def requireLlvmFnPrefixWord(irText: String, symPrefix: String): String / TestFail = {
+  let blocks = extractLlvmFnBlocks(irText);
+  let plen = strLen(symPrefix);
+  let found: Cell (Option String) = cell None;
+  for (sym, body) in blocks {
+    if (match @found { None -> true, Some(_) -> false }) {
+      if (sym == symPrefix || (strStartsWith(sym, symPrefix) && !isIrWordByte(strByteAt(sym, plen)))) {
+        found <- Some(body)
+      }
+    }
+  };
+  match @found {
+    Some(b) -> b,
+    None -> failTest("LLVM IR missing function matching word-bounded '@" + symPrefix + "\\b'"),
+  }
+}
+
+def test_p8_1_stream_fusion(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  let advSrc = "tests/cases/migrated/p8_1_stream_fusion/adversarial_o2.sdr";
+
+  withTempDir("p8_1", tmp -> {
+    // 1b. Panic-before-consumer adversarial tests
+    let panicCases = [
+      ("panic_div", "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = forEach(map([1, 2, 0], x -> 10 / x), y -> printLn(\"G:\" + intToStr(y)))\n"),
+      ("panic_bounds", "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = { let arr = arrayNewZeroed(2); arraySet(arr, 0, 10); arraySet(arr, 1, 20); forEach(map([0, 1, 5], i -> arrayGet(arr, i)), y -> printLn(\"G:\" + intToStr(y))) }\n"),
+      ("panic_explicit", "use std.control.{Foldable, forEach, map}\nuse std.str.intToStr\ndef main(): Void = forEach(map([1, 2, 3], x -> if (x == 2) panic(\"boom\") else x), y -> printLn(\"G:\" + intToStr(y)))\n"),
+    ];
+    for (cname, src) in panicCases {
+      let sPath = pathJoin(tmp, cname + ".sdr");
+      let exe = exePath(tmp, cname);
+      writeFileOrFail(sPath, src);
+      assertEqInt(cname + "_b", 0, runCmd(sidra, ["-O2", "--runtime", rt, "-o", exe, sPath], None, InheritEnv).rc);
+      let r = runCmdMerged(exe, Nil, None, InheritEnv);
+      assertTrue(cname + "_traps", r.rc != 0, "expected panic/trap");
+      assertNotContains(cname + "_no_consumer", r.output, "G:")
+    };
+
+    // 2. Fusion showcase, stats, LLVM IR, native execution & optional Lean 4 sidra-check
+    let fokSrc = pathJoin(tmp, "fusion_ok.sdr");
+    let fokLl = pathJoin(tmp, "fusion_ok.ll");
+    writeFileOrFail(fokSrc, fusionOkSrc());
+    let statsRun = runCmdMerged(sidra, ["-O2", "-e", "-o", fokLl, fokSrc], None, OverrideEnv([("SIDRA_FUSION_STATS", "1")]));
+    assertEqInt("fok_emit_rc", 0, statsRun.rc);
+    assertContains("fok_stats_tag", statsRun.output, "[sidra-fusion]");
+    let fusionKvs = match parseStatsLastWinsAfterTag(statsRun.output, "[sidra-fusion]") {
+      Ok(kvs) -> kvs,
+      Err(e) -> failTest("FAIL [p8_1_stats_parse]: " + e + "\noutput:\n" + statsRun.output),
+    };
+    for k in ["vec_to_list", "map_iter", "list_map", "list_filter", "list_len", "foldl", "any_all", "find_map", "list_rev", "anf_let"] {
+      let v = match statsLookupLast(fusionKvs, k) { Some(n) -> n, None -> 0 };
+      assertTrue("fok_stat_" + k, v > 0, "expected " + k + " > 0 in first [sidra-fusion] line:\n" + statsRun.output)
+    };
+
+    verifyLlvmIrOrFail(fokLl);
+    let llTxt = readFileOrFail(fokLl);
+    for fnName in ["testMapKeysForEach", "testMapKeysPushOut", "testPureMapEffectForEach", "testLenFilter", "testFoldFilterMapEffect", "makeMappedList", "testZeroAllocPipeline"] {
+      let fnIr = requireLlvmFnPrefixWord(llTxt, "__sdr_fn_" + fnName);
+      assertNotContains(fnName + "_no_vecToList", fnIr, "vecToList");
+      assertNotContains(fnName + "_no_mapKeys", fnIr, "mapKeys");
+      assertNotContains(fnName + "_no_mappable_map", fnIr, "Mappable_List_std.control.map");
+      assertTrue(
+        fnName + "_no_filterable_filter",
+        !regexMatches("Filterable_[^( ]*List[^( ]*std[._]control[._]filter", fnIr),
+        fnName + " still calls Filterable List filter"
+      )
+    };
+
+    let fokExe = exePath(tmp, "fusion_ok");
+    linkLlvmIr(["-O2"], fokLl, fokExe);
+    let rf = runCmd(fokExe, Nil, None, InheritEnv);
+    assertEqInt("fok_run_rc", 0, rf.rc);
+    assertEqCmdSubst(
+      "p8_1_fusion_ok_native",
+      "60\n2\n34\n28\n2\n4\n1203\n1:1:13\n50\n100:7\n4:1:20\n2285000:zero_alloc",
+      rf.stdout
+    );
+
+    let fokCore = pathJoin(tmp, "fusion_ok.sdrcore");
+    let fokCoreLl = pathJoin(tmp, "fusion_ok_core.ll");
+    assertEqInt("fok_core_rc", 0, runCmd(sidra, ["-O2", "-e", "--dump-core", fokCore, "-o", fokCoreLl, fokSrc], None, InheritEnv).rc);
+    match findRepoSidraCheck() {
+      Some(scBin) -> {
+        assertEqInt("lean_fok", 0, runCmd(scBin, [fokCore], None, InheritEnv).rc);
+        let advCore = pathJoin(tmp, "adversarial.sdrcore");
+        let advLl = pathJoin(tmp, "adversarial_chk.ll");
+        assertEqInt("adv_core_rc", 0, runCmd(sidra, ["-O2", "-e", "--dump-core", advCore, "-o", advLl, advSrc], None, InheritEnv).rc);
+        assertEqInt("lean_adv", 0, runCmd(scBin, [advCore], None, InheritEnv).rc)
+      },
+      None -> (),
+    };
+
+    // 4. `$fus$` / `$gs$region$` / C `extLink` symbol collision avoidance
+    let clashDir = pathJoin(tmp, "ext_clash");
+    let _ = mkdirAll(clashDir);
+    let probeSrc =
+      "use std.control.{map, filter, len}\nuse std.str.intToStr\n\n"
+      + "def sample(xs: List Int): List Int = filter(map(xs, x -> x + 1), x -> x > 1)\n"
+      + "extern \"ordinaryRegion\" def externalValue(): Int\n\n"
+      + "def main(): Void = {\n"
+      + "    let sink: Cell (List Int) = cell [];\n"
+      + "    sink <- sample([1, 2, 3]);\n"
+      + "    printLn(intToStr(len(sample([1, 2, 3])) + len(@sink) - 3 + externalValue()))\n"
+      + "}\n";
+    let probePath = pathJoin(clashDir, "probe.sdr");
+    let probeLl = pathJoin(clashDir, "probe.ll");
+    writeFileOrFail(probePath, probeSrc);
+    assertEqInt("clash_probe_emit", 0, runCmd(sidra, ["-O2", "--no-cache", "-e", "-o", probeLl, probePath], None, InheritEnv).rc);
+    let probeIr = readFileOrFail(probeLl);
+    let fusSym = regexFirstGroup("define [^\\n]*@\"(__sdr_fn_sample\\$fus\\$[0-9]+)\"\\(", probeIr);
+    let regSym = regexFirstGroup("define [^\\n]*@\"(__sdr_fn_\\$gs\\$region\\$[0-9]+\\$sample\\$fus\\$[0-9]+)\"\\(", probeIr);
+
+    for clashSym in [fusSym, regSym] {
+      let tag = replaceAllStr(clashSym, "$", "_");
+      let cSrc = pathJoin(clashDir, tag + ".c");
+      let cObj = pathJoin(clashDir, tag + ".o");
+      let sPath = pathJoin(clashDir, tag + ".sdr");
+      let llPath = pathJoin(clashDir, tag + ".ll");
+      let exe = exePath(clashDir, tag);
+      writeFileOrFail(sPath, replaceAllStr(probeSrc, "\"ordinaryRegion\"", "\"" + clashSym + "\""));
+      writeFileOrFail(cSrc, "#include <stdint.h>\nint64_t " + clashSym + "(void) { return 39; }\n");
+
+      let ccArgs = listAppend(hostCcTargetFlags(), ["-O2", "-c", cSrc, "-o", cObj]);
+      assertEqInt("clash_cc_" + tag, 0, runCmd(cc, ccArgs, None, InheritEnv).rc);
+      assertEqInt("clash_emit_" + tag, 0, runCmd(sidra, ["-O2", "--no-cache", "-e", "-o", llPath, sPath], None, InheritEnv).rc);
+      verifyLlvmIrOrFail(llPath);
+      let cir = readFileOrFail(llPath);
+      let escSym = replaceAllStr(clashSym, "$", "\\$");
+      assertTrue("clash_declare_" + tag, regexMatches("declare [^\\n]*@\"" + escSym + "\"\\(", cir), "missing extern declare for " + clashSym);
+      assertTrue("clash_no_define_" + tag, !regexMatches("define [^\\n]*@\"" + escSym + "\"\\(", cir), "synthesized symbol collided with " + clashSym);
+      assertTrue("clash_fus_ok_" + tag, regexMatches("define [^\\n]*@\"__sdr_fn(?:_|\\$[0-9]+\\$)sample\\$fus\\$[0-9]+\"\\(", cir), "missing non-colliding sample$fus");
+      assertTrue("clash_reg_ok_" + tag, regexMatches("define [^\\n]*@\"__sdr_fn(?:_|\\$[0-9]+\\$)\\$gs\\$region\\$[0-9]+\\$sample\\$fus\\$[0-9]+\"\\(", cir), "missing non-colliding region clone");
+
+      let linkArgs = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-O2", "-Wno-override-module"],
+          listAppend(
+            hostCcPthreadFlags(),
+            listAppend(["-x", "ir", llPath, "-x", "none", cObj, rt], listAppend(hostCcLibsFlags(), ["-o", exe]))
+          )
+        )
+      );
+      assertEqInt("clash_link_" + tag, 0, runCmd(cc, linkArgs, None, InheritEnv).rc);
+      let rc = runCmd(exe, Nil, None, InheritEnv);
+      assertEqInt("clash_run_rc_" + tag, 0, rc.rc);
+      assertEqCmdSubst("p8_1_extlink_collision_" + tag, "42", rc.stdout)
+    }
+  })
+}
