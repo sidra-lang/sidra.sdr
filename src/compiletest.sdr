@@ -26,6 +26,7 @@ use std.vec.{Vec, vecNew, vecLen, vecPush, vecAt, vecSet, vecToList}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.bytes.{bytesNew, bytesZeroed, bytesClear, bytesLen, bytesGet, bytesFromString, bytesPushByte, bytesPushStr, bytesPushSlice, bytesToString}
 use compiletest.regex.{Regex, compile as regexCompile, isMatch as regexIsMatch}
+use compiletest.ir_blocks.{stripCrBytes, extractLlvmFnBlocks}
 use std.path.{isWinHost, isAbsPath, hasDrivePrefix, pathJoin, pathDirname, pathBasename, trimTrailingSlashStyle}
 use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSend, chanRecv}
 use sys.env.{getEnv, hostOs, hostArch}
@@ -57,7 +58,7 @@ use compiletest.kernel.{
   ModeCheck, ModeCheckFail, ModeCliCheckOk, ModeCliCheckFail, ModeBuildFail, ModeIr, ModeIrRun,
   ModeVerifyOk, ModeVerifyFail,
   ParsePhase, DpHeader, DpFiles,
-  LineAction, LaIgnore, LaParseHeaderDirective, LaStartFixtureFile, LaAppendFixtureLine,
+  LineAction, LaIgnore, LaParseHeaderDirective, LaStartFixtureFile, LaSwitchFixtureFile, LaAppendFixtureLine,
   DirectiveKind, DkMode, DkFlags, DkEnv, DkFile, DkExpectStdout, DkExpectStdoutFile, DkExpectExactStdout,
   DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkExpectStderrLine, DkForbidStderr,
   DkExpectIr, DkForbidIr, DkExpectIrLine, DkForbidIrLine, DkIrVerify, DkIrFnHas, DkIrFnNot,
@@ -80,11 +81,12 @@ use compiletest.kernel.{
   isAllowedDoubleQuoteEscape,
   FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
   classifyFlagPathKind, directiveErrLabel,
-  stepDirectiveLine, applyDirective, finishDirectiveParse,
+  stepDirectiveLine, finalizeDirectiveScan, applyDirective, finishDirectiveParse,
   stepPathDepth, isValidFixtureRelPath,
-  IrBlockEvent, IbeNone, IbeStart, IbeEnd, IbeSingleLine,
-  stepIrBlockScan, extractSliceBoundsValid, stepIrFnCheckAccum, evalIrPreLinkVerdict,
-  evalMaxBytesCheck, isValidDeterministicJobPair, classifyLinkOptFlag,
+  stepIrFnCheckAccum, evalIrPreLinkVerdict,
+  evalMaxBytesCheck, isValidDeterministicJobPair,
+  OptFlagEffect, OfeNone, OfeSetLevel, OfeSetDebug, OfeNeedNextArg,
+  normalizeOptLevelTok, classifyOptFlagToken, finalizeLinkOptFlag,
   stripTrailingLf, unquoteLiteralToken,
   isAsciiDigitByte, isAsciiWsByte,
   isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
@@ -982,29 +984,33 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
               let (nextPhase, act) =
                 stepDirectiveLine(@phase, isBlank || isComment, isDirective, isFileDirective);
               phase <- nextPhase;
+              let startFixtureSection = () -> {
+                let fval = strTrim(strSlice(dirBody, dirColon + 1, strLen(dirBody)));
+                let (nextFlags, derr) = applyDirective(@flags, DkFile, fval != "", None);
+                if (derr != DeOk) {
+                  errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@file')"
+                } else if (!isValidFixtureRelPath(fval)) {
+                  errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidFixturePath)}: '{fval}'"
+                } else {
+                  let foldKey = strToLowerAscii(fval);
+                  match mapGet(seenFiles, foldKey) {
+                    Some(prevPath) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDuplicateFixturePath)}: '{fval}' conflicts with '{prevPath}'",
+                    None -> {
+                      flags <- nextFlags;
+                      mapInsert(seenFiles, foldKey, fval);
+                      activeFilePath <- Some(fval);
+                      activeFileLinesRev <- Nil
+                    },
+                  }
+                }
+              };
               match act {
                 LaIgnore -> (),
                 LaAppendFixtureLine -> activeFileLinesRev <- Cons(rawLine, @activeFileLinesRev),
-                LaStartFixtureFile -> {
+                LaStartFixtureFile -> startFixtureSection(),
+                LaSwitchFixtureFile -> {
                   flushActiveFile();
-                  let fval = strTrim(strSlice(dirBody, dirColon + 1, strLen(dirBody)));
-                  let (nextFlags, derr) = applyDirective(@flags, DkFile, fval != "", None);
-                  if (derr != DeOk) {
-                    errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@file')"
-                  } else if (!isValidFixtureRelPath(fval)) {
-                    errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidFixturePath)}: '{fval}'"
-                  } else {
-                    let foldKey = strToLowerAscii(fval);
-                    match mapGet(seenFiles, foldKey) {
-                      Some(prevPath) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDuplicateFixturePath)}: '{fval}' conflicts with '{prevPath}'",
-                      None -> {
-                        flags <- nextFlags;
-                        mapInsert(seenFiles, foldKey, fval);
-                        activeFilePath <- Some(fval);
-                        activeFileLinesRev <- Nil
-                      },
-                    }
-                  }
+                  startFixtureSection()
                 },
                 LaParseHeaderDirective -> {
                   let (key, val, hasColon) =
@@ -1124,7 +1130,7 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
           continue()
         }
       };
-      flushActiveFile();
+      if (finalizeDirectiveScan(@phase)) flushActiveFile();
 
       if (@errMsg != "") Err(@errMsg)
       else {
@@ -2669,126 +2675,6 @@ def compareStdout(hasStdout: Bool, exact: Bool, expected: String, actual: String
     else (false, f"  stdout diff:\n{formatLineDiff(expected, normOut, 20)}")
   }
 
-def parseDefineFnSymbol(defineLine: String): Option String = {
-  let atIdx = findByte(defineLine, 64);
-  let n = strLen(defineLine);
-  if (atIdx < 0 || atIdx + 1 >= n) None
-  else if (strByteAt(defineLine, atIdx + 1) == 34) {
-    let qStart = atIdx + 2;
-    let qEnd = for (i = qStart) {
-      if (i < n && strByteAt(defineLine, i) != 34) continue(i + 1) else i
-    };
-    if (qEnd > qStart && qEnd < n) Some(strSlice(defineLine, qStart, qEnd)) else None
-  } else {
-    let sStart = atIdx + 1;
-    let sEnd = for (i = sStart) {
-      if (i < n && strByteAt(defineLine, i) != 40 && !isAsciiWsByte(strByteAt(defineLine, i))) continue(i + 1)
-      else i
-    };
-    if (sEnd > sStart) Some(strSlice(defineLine, sStart, sEnd)) else None
-  }
-}
-
-def stripCrBytes(s: String): String = {
-  let n = strLen(s);
-  let hasCr = for (i = 0) {
-    if (i < n) {
-      if (strByteAt(s, i) == 13) true else continue(i + 1)
-    } else false
-  };
-  if (!hasCr) s
-  else {
-    let b = bytesNew();
-    for (i = 0) {
-      if (i < n) {
-        let ch = strByteAt(s, i);
-        if (ch != 13) bytesPushByte(b, ch);
-        continue(i + 1)
-      }
-    };
-    bytesToString(b)
-  }
-}
-
-def countIrLineBraces(line: String): (Int, Int) = {
-  let n = strLen(line);
-  for (i = 0, inStr = false, opens = 0, closes = 0) {
-    if (i >= n) (opens, closes)
-    else {
-      let b = strByteAt(line, i);
-      if (inStr) {
-        if (b == 92 && i + 1 < n) continue(i + 2, true, opens, closes)
-        else if (b == 34) continue(i + 1, false, opens, closes)
-        else continue(i + 1, true, opens, closes)
-      } else if (b == 59) {
-        (opens, closes)
-      } else if (b == 34) {
-        continue(i + 1, true, opens, closes)
-      } else if (b == 123) {
-        continue(i + 1, false, opens + 1, closes)
-      } else if (b == 125) {
-        continue(i + 1, false, opens, closes + 1)
-      } else {
-        continue(i + 1, false, opens, closes)
-      }
-    }
-  }
-}
-
-def extractLlvmFnBlocks(irTextRaw: String): List (String, String) = {
-  let irText = stripCrBytes(irTextRaw);
-  let n = strLen(irText);
-  let blocksRev: Cell (List (String, String)) = cell Nil;
-  let inBlock = cell false;
-  let braceDepth = cell 0;
-  let sawOpen = cell false;
-  let curSym = cell "";
-  let curStart = cell 0;
-  let lineStart = cell 0;
-
-  let emitBlock = (sym: String, sOff: Int, endOff: Int) -> {
-    if (sym != "" && extractSliceBoundsValid(n, sOff, endOff)) {
-      blocksRev <- Cons((sym, strSlice(irText, sOff, endOff)), @blocksRev)
-    }
-  };
-
-  for (pos = 0) {
-    if (pos <= n) {
-      if (pos == n || strByteAt(irText, pos) == 10) {
-        let ls = @lineStart;
-        let line = strSlice(irText, ls, pos);
-        let isDef = strStartsWith(line, "define ");
-        let (openCnt, closeCnt) = countIrLineBraces(line);
-        let (nextIn, nextDepth, nextSaw, ev) =
-          stepIrBlockScan(@inBlock, @braceDepth, @sawOpen, isDef, openCnt, closeCnt);
-        inBlock <- nextIn;
-        braceDepth <- nextDepth;
-        sawOpen <- nextSaw;
-        let blockEnd = if (pos < n) pos + 1 else n;
-        match ev {
-          IbeNone -> (),
-          IbeSingleLine -> {
-            let sym = match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" };
-            emitBlock(sym, ls, blockEnd);
-            curSym <- ""
-          },
-          IbeStart -> {
-            curStart <- ls;
-            curSym <- match parseDefineFnSymbol(line) { Some(nm) -> nm, None -> "" }
-          },
-          IbeEnd -> {
-            emitBlock(@curSym, @curStart, blockEnd);
-            curSym <- ""
-          },
-        };
-        lineStart <- pos + 1
-      };
-      continue(pos + 1)
-    }
-  };
-  listRev(@blocksRev)
-}
-
 def stripSdrFnPrefix(sym: String): String =
   if (strStartsWith(sym, "__sdr_fn_$root.")) strSlice(sym, 15, strLen(sym))
   else if (strStartsWith(sym, "__sdr_fn_")) strSlice(sym, 9, strLen(sym))
@@ -2964,13 +2850,27 @@ def runOptVerify(
     },
   }
 
-def selectLinkOptFlag(flags: List String): String = {
-  let chosen = cell "-O2";
-  forEach(flags, tok -> match classifyLinkOptFlag(tok) {
-    Some(o) -> chosen <- o,
-    None -> (),
+def selectLinkOptAndDebug(flags: List String): (String, Bool) = {
+  let explicitOpt: Cell (Option String) = cell None;
+  let debugInfo = cell false;
+  let pendingOpt = cell false;
+  forEach(flags, tok -> {
+    if (@pendingOpt) {
+      match normalizeOptLevelTok(tok) {
+        Some(o) -> explicitOpt <- Some(o),
+        None -> (),
+      };
+      pendingOpt <- false
+    } else {
+      match classifyOptFlagToken(tok) {
+        OfeNone -> (),
+        OfeSetLevel(o) -> explicitOpt <- Some(o),
+        OfeSetDebug -> debugInfo <- true,
+        OfeNeedNextArg -> pendingOpt <- true,
+      }
+    }
   });
-  @chosen
+  (finalizeLinkOptFlag(@explicitOpt, @debugInfo), @debugInfo)
 }
 
 def linkLlvmIrToBin(
@@ -2985,7 +2885,8 @@ def linkLlvmIrToBin(
     Some(c) if (strTrim(c) != "") -> strTrim(c),
     _ -> "clang",
   };
-  let optArg = selectLinkOptFlag(flags);
+  let (optArg, debugInfo) = selectLinkOptAndDebug(flags);
+  let debugArgs = if (debugInfo) ["-g"] else Nil;
   let os = hostOs();
   let arch = hostArch();
   let targetArgs =
@@ -3001,10 +2902,13 @@ def linkLlvmIrToBin(
   let linkArgs = listAppend(
     targetArgs,
     listAppend(
-      [optArg, "-Wno-override-module"],
+      listAppend([optArg], debugArgs),
       listAppend(
-        pthreadArgs,
-        listAppend(["-x", "ir", llPath, "-x", "none", runtime], listAppend(sysLibArgs, ["-o", outBin]))
+        ["-Wno-override-module"],
+        listAppend(
+          pthreadArgs,
+          listAppend(["-x", "ir", llPath, "-x", "none", runtime], listAppend(sysLibArgs, ["-o", outBin]))
+        )
       )
     )
   );
@@ -3049,6 +2953,36 @@ def overrideJobAndCacheEnv(baseEnv: List (String, String), jobs: Int, cacheDir: 
   Cons(("SIDRA_JOBS", intToStr(jobs)), Cons(("SIDRA_CACHE_DIR", cacheDir), listRev(@filteredRev)))
 }
 
+def dirHasAnySdr(dir: String): Bool =
+  if (!isDir(dir)) false
+  else match readDir(dir) {
+    Err(_) -> false,
+    Ok(entries) -> any(entries, name -> {
+      let full = pathJoin(dir, name);
+      if (isDir(full)) dirHasAnySdr(full)
+      else strEndsWith(name, ".sdr")
+    }),
+  }
+
+/// Compute the JSON `"file"` label emitted by `sidra check --json` for a manifest project
+/// directory (matching `src/sidra.sdr`), without ever pre-aborting missing-entry or malformed
+/// manifests so the real CLI produces its actual exit status and diagnostics.
+def expectedManifestCheckTarget(projDir: String, toml: String): String =
+  match parseManifestToml(toml, pathBasename(projDir)) {
+    Err(_) -> projDir,
+    Ok(mf) -> match resolveDefaultEntryFile(projDir, mf) {
+      Ok(entryFile) -> entryFile,
+      Err(_) -> match mf.mfEntry {
+        Some(_) -> projDir,
+        None -> {
+          let srcDir = pathJoin(projDir, mf.mfSrcDir);
+          if (isDir(srcDir) && dirHasAnySdr(srcDir)) srcDir
+          else projDir
+        },
+      },
+    },
+  }
+
 def materializeFixtureProject(tmpDir: String, files: List (String, String)): Result (String, Bool, String) String = {
   let projDir = pathJoin(tmpDir, "proj");
   match mkdirAll(projDir) {
@@ -3086,13 +3020,7 @@ def materializeFixtureProject(tmpDir: String, files: List (String, String)): Res
       });
       if (@writeErr != "") Err(@writeErr)
       else match @manifestSrc {
-        Some(toml) -> match parseManifestToml(toml, "fixture") {
-          Err(pe) -> Err(f"invalid fixture sidra.toml: {pe}"),
-          Ok(mf) -> match resolveDefaultEntryFile(projDir, mf) {
-            Err(re) -> Err(f"failed to resolve fixture manifest entry: {re}"),
-            Ok(targetEntry) -> Ok((projDir, true, targetEntry)),
-          },
-        },
+        Some(toml) -> Ok((projDir, true, expectedManifestCheckTarget(projDir, toml))),
         None ->
           if (@hasSrcMain) Ok((projDir, false, pathJoin(projDir, "src/main.sdr")))
           else if (@hasRootMain) Ok((projDir, false, pathJoin(projDir, "main.sdr")))
@@ -3104,6 +3032,42 @@ def materializeFixtureProject(tmpDir: String, files: List (String, String)): Res
     },
   }
 }
+
+def expectedJsArtifacts(effFlags: List String): List String =
+  if (any(effFlags, f -> f == "--no-dts")) ["out.mjs"]
+  else ["out.mjs", "out.d.ts"]
+
+def expectedWasmGcArtifacts(effFlags: List String): List String =
+  if (any(effFlags, f -> f == "--no-dts")) ["out.wasm", "out.mjs"]
+  else ["out.wasm", "out.mjs", "out.d.ts", "out.d.mts"]
+
+def compareArtifactManifest(
+  targetLabel: String,
+  dir1: String,
+  dir2: String,
+  artifacts: List String,
+  j1: Int,
+  j2: Int
+): (FailReason, Bool, String) =
+  for (cur = artifacts) {
+    match cur {
+      Nil -> (FrNone, true, ""),
+      Cons(relName, rest) -> {
+        let p1 = pathJoin(dir1, relName);
+        let p2 = pathJoin(dir2, relName);
+        if (!fileExists(p1) || !fileExists(p2)) {
+          (FrCompileFailed, false, f"  {targetLabel} determinism build missing expected artifact '{relName}' in one or both runs\n")
+        } else {
+          match filesByteEqual(p1, p2) {
+            Err(fe) -> (FrSpawnErr, false, f"  {fe}\n"),
+            Ok((false, dMsg)) ->
+              (FrNone, false, f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different {targetLabel} artifact '{relName}':\n{dMsg}"),
+            Ok((true, _)) -> continue(rest),
+          }
+        }
+      },
+    }
+  }
 
 def modeTargetFlags(hasManifest: Bool, entryPath: String): (List String, List String) =
   if (hasManifest) (Nil, Nil)
@@ -3299,31 +3263,41 @@ def runSingleTestSubprocess(
               }
             },
             ModeRunJs -> {
-              let outMjs = pathJoin(tmpDir, "out.mjs");
               let buildArgsFor = (dst: String) -> listAppend(
                 listAppend(["build"], noProjArgs),
                 listAppend(["--target", "js"], listAppend(effFlags, listAppend(["-o", dst], posArgs)))
               );
-              let (bVerdict, detOk, detDetail, bOut, bErr) = match spec.tsDetJobs {
+              let (bVerdict, detOk, detDetail, outMjs, bOut, bErr) = match spec.tsDetJobs {
                 None -> {
-                  let (be, bo, berr) = execWithTimeout(compiler, buildArgsFor(outMjs), spec.tsEnv, workDir, timeoutMs);
-                  (evalCompileStepVerdict(be), true, "", bo, berr)
+                  let m = pathJoin(tmpDir, "out.mjs");
+                  let (be, bo, berr) = execWithTimeout(compiler, buildArgsFor(m), spec.tsEnv, workDir, timeoutMs);
+                  (evalCompileStepVerdict(be), true, "", m, bo, berr)
                 },
                 Some((j1, j2)) -> {
-                  let outMjs2 = pathJoin(tmpDir, "out_j2.mjs");
-                  let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
-                  let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
-                  let (be1, bo1, berr1) = execWithTimeout(compiler, buildArgsFor(outMjs), env1, workDir, timeoutMs);
-                  let v1 = evalCompileStepVerdict(be1);
-                  if (v1 != FrNone) (v1, true, "", bo1, berr1)
-                  else {
-                    let (be2, bo2, berr2) = execWithTimeout(compiler, buildArgsFor(outMjs2), env2, workDir, timeoutMs);
-                    let v2 = evalCompileStepVerdict(be2);
-                    if (v2 != FrNone) (v2, true, "", bo2, berr2)
-                    else match filesByteEqual(outMjs, outMjs2) {
-                      Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", bo1, berr1),
-                      Ok((eq, dMsg)) -> (FrNone, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different JS:\n{dMsg}", bo1, berr1),
-                    }
+                  let dir1 = pathJoin(tmpDir, "js_j1");
+                  let dir2 = pathJoin(tmpDir, "js_j2");
+                  match (mkdirAll(dir1), mkdirAll(dir2)) {
+                    (Err(me), _) -> (FrSpawnErr, false, f"  failed to create '{dir1}': {me}\n", "", "", ""),
+                    (_, Err(me)) -> (FrSpawnErr, false, f"  failed to create '{dir2}': {me}\n", "", "", ""),
+                    (Ok(()), Ok(())) -> {
+                      let outMjs1 = pathJoin(dir1, "out.mjs");
+                      let outMjs2 = pathJoin(dir2, "out.mjs");
+                      let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
+                      let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
+                      let (be1, bo1, berr1) = execWithTimeout(compiler, buildArgsFor(outMjs1), env1, workDir, timeoutMs);
+                      let v1 = evalCompileStepVerdict(be1);
+                      if (v1 != FrNone) (v1, true, "", outMjs1, bo1, berr1)
+                      else {
+                        let (be2, bo2, berr2) = execWithTimeout(compiler, buildArgsFor(outMjs2), env2, workDir, timeoutMs);
+                        let v2 = evalCompileStepVerdict(be2);
+                        if (v2 != FrNone) (v2, true, "", outMjs1, bo2, berr2)
+                        else {
+                          let (cv, eq, dMsg) =
+                            compareArtifactManifest("js", dir1, dir2, expectedJsArtifacts(effFlags), j1, j2);
+                          (cv, eq, dMsg, outMjs1, bo1, berr1)
+                        }
+                      }
+                    },
                   }
                 },
               };
@@ -3372,7 +3346,6 @@ def runSingleTestSubprocess(
                       let outWasm1 = pathJoin(dir1, "out.wasm");
                       let outMjs1 = pathJoin(dir1, "out.mjs");
                       let outWasm2 = pathJoin(dir2, "out.wasm");
-                      let outMjs2 = pathJoin(dir2, "out.mjs");
                       let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
                       let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
                       let (be1, bo1, berr1) = execWithTimeout(compiler, buildArgsFor(outWasm1), env1, workDir, timeoutMs);
@@ -3382,17 +3355,10 @@ def runSingleTestSubprocess(
                         let (be2, bo2, berr2) = execWithTimeout(compiler, buildArgsFor(outWasm2), env2, workDir, timeoutMs);
                         let v2 = evalCompileStepVerdict(be2);
                         if (v2 != FrNone) (v2, true, "", outWasm1, outMjs1, bo2, berr2)
-                        else if (!fileExists(outWasm1) || !fileExists(outWasm2)) {
-                          (FrCompileFailed, false, "  wasm-gc determinism build missing expected .wasm artifact\n", outWasm1, outMjs1, bo1, berr1)
-                        } else if (!fileExists(outMjs1) || !fileExists(outMjs2)) {
-                          (FrCompileFailed, false, "  wasm-gc determinism build missing companion .mjs glue in one or both runs\n", outWasm1, outMjs1, bo1, berr1)
-                        } else match filesByteEqual(outWasm1, outWasm2) {
-                          Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", outWasm1, outMjs1, bo1, berr1),
-                          Ok((false, dMsg)) -> (FrNone, false, f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .wasm:\n{dMsg}", outWasm1, outMjs1, bo1, berr1),
-                          Ok((true, _)) -> match filesByteEqual(outMjs1, outMjs2) {
-                            Err(fe) -> (FrSpawnErr, false, f"  {fe}\n", outWasm1, outMjs1, bo1, berr1),
-                            Ok((eq, dMsg)) -> (FrNone, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different .mjs glue:\n{dMsg}", outWasm1, outMjs1, bo1, berr1),
-                          },
+                        else {
+                          let (cv, eq, dMsg) =
+                            compareArtifactManifest("wasm-gc", dir1, dir2, expectedWasmGcArtifacts(effFlags), j1, j2);
+                          (cv, eq, dMsg, outWasm1, outMjs1, bo1, berr1)
                         }
                       }
                     },
@@ -3655,6 +3621,13 @@ def runSingleTestSubprocess(
               let irArgsFor = (dst: String) ->
                 if (hasManifest) listAppend(["build", "-e"], listAppend(effFlags, ["-o", dst]))
                 else listAppend(["--no-project", "-e"], listAppend(effFlags, ["-o", dst, targetPath]));
+              let exIsOk = (ex: ExecOutcome) -> match ex {
+                ExExited(0) -> true,
+                ExExited(_) -> false,
+                ExSignaled(_) -> false,
+                ExTimedOut -> false,
+                ExSpawnErr -> false,
+              };
               let (exec, out, err, detOk, detDetail) = match spec.tsDetJobs {
                 None -> {
                   let (ex, o, r) = execWithTimeout(compiler, irArgsFor(outLl), spec.tsEnv, workDir, timeoutMs);
@@ -3665,40 +3638,31 @@ def runSingleTestSubprocess(
                   let env1 = overrideJobAndCacheEnv(spec.tsEnv, j1, pathJoin(tmpDir, "det_cache_1"));
                   let env2 = overrideJobAndCacheEnv(spec.tsEnv, j2, pathJoin(tmpDir, "det_cache_2"));
                   let (ex1, o1, r1) = execWithTimeout(compiler, irArgsFor(outLl), env1, workDir, timeoutMs);
-                  match ex1 {
-                    ExExited(0) -> {
-                      let (ex2, o2, r2) = execWithTimeout(compiler, irArgsFor(outLl2), env2, workDir, timeoutMs);
-                      match ex2 {
-                        ExExited(0) -> match filesByteEqual(outLl, outLl2) {
-                          Err(fe) -> (ExSpawnErr, o1, fe, false, f"  {fe}\n"),
-                          Ok((eq, dMsg)) -> (ex1, o1, r1, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different IR:\n{dMsg}"),
-                        },
-                        _ -> (ex2, o2, r2, true, ""),
-                      }
-                    },
-                    _ -> (ex1, o1, r1, true, ""),
+                  if (!exIsOk(ex1)) (ex1, o1, r1, true, "")
+                  else {
+                    let (ex2, o2, r2) = execWithTimeout(compiler, irArgsFor(outLl2), env2, workDir, timeoutMs);
+                    if (!exIsOk(ex2)) (ex2, o2, r2, true, "")
+                    else match filesByteEqual(outLl, outLl2) {
+                      Err(fe) -> (ExSpawnErr, o1, fe, false, f"  {fe}\n"),
+                      Ok((eq, dMsg)) -> (ex1, o1, r1, eq, if (eq) "" else f"  SIDRA_JOBS={j1} vs SIDRA_JOBS={j2} emitted different IR:\n{dMsg}"),
+                    }
                   }
                 },
               };
-              let irRead = match exec {
-                ExExited(0) -> readFile(outLl),
-                _ -> Ok(""),
-              };
+              let execOk = exIsOk(exec);
+              let irRead = if (execOk) readFile(outLl) else Ok("");
               match irRead {
                 Err(re) -> (FrSpawnErr, f"  failed to read emitted IR '{outLl}': {re}\n"),
                 Ok(irText) -> {
-                  let (irVerOk, irVerDet) = match exec {
-                    ExExited(0) -> runOptVerify(spec.tsIrVerify, irVerifier, outLl, tmpDir, workDir, timeoutMs),
-                    _ -> (true, ""),
-                  };
-                  let (fnFound, irExpectOk, irForbidOk, irDet) = match exec {
-                    ExExited(0) -> checkAllIrConstraints(irText, spec),
-                    _ -> (true, true, true, ""),
-                  };
-                  let (sizeOk, sizeDetail) = match exec {
-                    ExExited(0) -> checkArtifactMaxBytes(spec.tsHasMaxBytes, spec.tsMaxBytes, outLl),
-                    _ -> (true, ""),
-                  };
+                  let (irVerOk, irVerDet) =
+                    if (execOk) runOptVerify(spec.tsIrVerify, irVerifier, outLl, tmpDir, workDir, timeoutMs)
+                    else (true, "");
+                  let (fnFound, irExpectOk, irForbidOk, irDet) =
+                    if (execOk) checkAllIrConstraints(irText, spec)
+                    else (true, true, true, "");
+                  let (sizeOk, sizeDetail) =
+                    if (execOk) checkArtifactMaxBytes(spec.tsHasMaxBytes, spec.tsMaxBytes, outLl)
+                    else (true, "");
                   let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
                   let verdict = evalModeVerdict(
                     ModeIr, exec, false, stderrOk, forbidClean,

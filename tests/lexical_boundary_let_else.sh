@@ -79,7 +79,7 @@ assert not re.search(r'^%[^=\n]*(EffRes|EffSlot)', ll, re.M), "Compiler IR unexp
 m_str = re.search(r'(@[A-Za-z0-9_.$]+)\s*=\s*private[^\n]*Freestanding layout validation exceeded concrete expansion limit', ll)
 assert m_str is not None, "Could not find validateTypeLayoutRec error string in compiler IR"
 sym = m_str.group(1)
-fn_matches = [m.group(0) for m in re.finditer(r'define\b[^\n]*\{.*?\n\}', ll, re.S) if sym in m.group(0)]
+fn_matches = [m.group(0) for m in re.finditer(r'^define\b[^\n]*\{.*?\n\}', ll, re.S | re.M) if sym in m.group(0)]
 assert len(fn_matches) >= 1, f"Could not find LLVM definition referencing {sym}"
 for body in fn_matches:
     assert "EffRes" not in body, "validateTypeLayoutRec LLVM IR unexpectedly mentions EffRes!"

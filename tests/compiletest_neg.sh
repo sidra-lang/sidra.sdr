@@ -1964,5 +1964,169 @@ EOF
 // @expect-stdout: ok
 def main(): Void = ()
 EOF
-    expect_fail_case w5a_wgc_missing_mjs2 "missing companion .mjs glue" "$TMP_DIR/fake_wgc_missing_second_mjs.sh"
+    expect_fail_case w5a_wgc_missing_mjs2 "missing expected artifact 'out.mjs'" "$TMP_DIR/fake_wgc_missing_second_mjs.sh"
+fi
+
+# 20i. Wave 5A R2 regressions: aggregate return type multi-line IR, CLI opt/debug link parity,
+#      zero-cost nested repeat budget, and JS/WasmGC .d.ts determinism manifest + --no-dts.
+cat > "$TMP_DIR/fake_agg_ret_ir.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+done
+cat > "$out" <<'IR'
+define { i64, i64 } @pair()
+{
+entry:
+  ret { i64, i64 } zeroinitializer
+}
+IR
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_agg_ret_ir.sh"
+mkdir -p "$TMP_DIR/w5a_ir_agg_ret_ok"
+cat > "$TMP_DIR/w5a_ir_agg_ret_ok/ok.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: pair ret
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w5a_ir_agg_ret_ok" --compiler "$TMP_DIR/fake_agg_ret_ir.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_ir_agg_ret_ok.out"
+echo "PASS [w5a_ir_agg_ret_ok]: aggregate return type { i64, i64 } with next-line body extracted cleanly"
+
+mkdir -p "$TMP_DIR/w5a_ir_agg_ret_not"
+cat > "$TMP_DIR/w5a_ir_agg_ret_not/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-not: pair ret
+def main(): Void = ()
+EOF
+expect_fail_case w5a_ir_agg_ret_not "forbidden-ir-present" "$TMP_DIR/fake_agg_ret_ir.sh"
+
+mkdir -p "$TMP_DIR/w5a_regex_empty_repeat"
+cat > "$TMP_DIR/w5a_regex_empty_repeat/bad.sdr" <<'EOF'
+// @mode: ir
+// @ir-fn-has: main /(((){128}){128}){128}/
+def main(): Void = ()
+EOF
+expect_fail_case w5a_regex_empty_repeat "invalid regex pattern"
+
+REAL_CC="${CC:-clang}"
+cat > "$TMP_DIR/cc_record.sh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$TMP_DIR/cc_args.log"
+exec "$REAL_CC" "\$@"
+EOF
+chmod +x "$TMP_DIR/cc_record.sh"
+check_ir_run_cc_flags() {
+    _tag="$1"
+    _flags="$2"
+    _want_opt="$3"
+    _want_dbg="$4"
+    _dir="$TMP_DIR/w5a_cc_$_tag"
+    mkdir -p "$_dir"
+    rm -f "$TMP_DIR/cc_args.log"
+    cat > "$_dir/ok.sdr" <<EOF
+// @mode: ir-run
+// @flags: $_flags
+// @expect-stdout: ok
+def main(): Void = printLn("ok")
+EOF
+    (CC="$TMP_DIR/cc_record.sh" run_ct --dir "$_dir" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w5a_cc_${_tag}.out")
+    if ! grep -Fq -- "$_want_opt" "$TMP_DIR/cc_args.log"; then
+        echo "FAIL [w5a_cc_$_tag]: expected '$_want_opt' in clang argv, got: $(cat "$TMP_DIR/cc_args.log")" >&2
+        exit 1
+    fi
+    if [ "$_want_dbg" = "1" ] && ! grep -Eq '(^| )-g( |$)' "$TMP_DIR/cc_args.log"; then
+        echo "FAIL [w5a_cc_$_tag]: expected '-g' in clang argv, got: $(cat "$TMP_DIR/cc_args.log")" >&2
+        exit 1
+    fi
+}
+check_ir_run_cc_flags opt_space_0 "--opt 0" "-O0" "0"
+check_ir_run_cc_flags opt_eq_1 "--opt=1" "-O1" "0"
+check_ir_run_cc_flags dbg_default "-g" "-O0" "1"
+check_ir_run_cc_flags dbg_with_o2 "-g -O2" "-O2" "1"
+check_ir_run_cc_flags opt_override "--opt 0 --release" "-O2" "0"
+echo "PASS [w5a_link_opt_flags]: --opt 0, --opt=1, -g, -g -O2, and --opt 0 --release forward exact clang flags"
+
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/fake_js_dts_diverge.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+no_dts=0
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    if [ "$a" = "--no-dts" ]; then no_dts=1; fi
+    prev="$a"
+done
+printf 'console.log("ok");\n' > "$out"
+if [ "$no_dts" = "0" ]; then
+    dts="${out%.mjs}.d.ts"
+    printf 'export declare const j: %s;\n' "${SIDRA_JOBS:-1}" > "$dts"
+fi
+exit 0
+EOF
+    chmod +x "$TMP_DIR/fake_js_dts_diverge.sh"
+    mkdir -p "$TMP_DIR/w5a_js_dts_diverge"
+    cat > "$TMP_DIR/w5a_js_dts_diverge/bad.sdr" <<'EOF'
+// @mode: run-js
+// @expect-deterministic: jobs=1,4
+// @expect-stdout: ok
+def main(): Void = ()
+EOF
+    expect_fail_case w5a_js_dts_diverge "non-deterministic" "$TMP_DIR/fake_js_dts_diverge.sh"
+    grep -Fq "out.d.ts" "$TMP_DIR/w5a_js_dts_diverge.out"
+
+    mkdir -p "$TMP_DIR/w5a_js_nodts_ok"
+    cat > "$TMP_DIR/w5a_js_nodts_ok/ok.sdr" <<'EOF'
+// @mode: run-js
+// @flags: --no-dts
+// @expect-deterministic: jobs=1,4
+// @expect-stdout: ok
+def main(): Void = ()
+EOF
+    run_ct --dir "$TMP_DIR/w5a_js_nodts_ok" --compiler "$TMP_DIR/fake_js_dts_diverge.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_js_nodts_ok.out"
+    echo "PASS [w5a_js_dts_manifest]: JS determinism checks out.d.ts and respects --no-dts"
+
+    cat > "$TMP_DIR/fake_wgc_dts_diverge.sh" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+no_dts=0
+for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    if [ "$a" = "--no-dts" ]; then no_dts=1; fi
+    prev="$a"
+done
+printf '\000asm\001\000\000\000' > "$out"
+printf 'console.log("ok");\n' > "${out%.wasm}.mjs"
+if [ "$no_dts" = "0" ]; then
+    printf 'export declare const j: %s;\n' "${SIDRA_JOBS:-1}" > "${out%.wasm}.d.ts"
+    printf 'export declare const m: 1;\n' > "${out%.wasm}.d.mts"
+fi
+exit 0
+EOF
+    chmod +x "$TMP_DIR/fake_wgc_dts_diverge.sh"
+    mkdir -p "$TMP_DIR/w5a_wgc_dts_diverge"
+    cat > "$TMP_DIR/w5a_wgc_dts_diverge/bad.sdr" <<'EOF'
+// @mode: run-wasmgc
+// @expect-deterministic: jobs=1,4
+// @expect-stdout: ok
+def main(): Void = ()
+EOF
+    expect_fail_case w5a_wgc_dts_diverge "non-deterministic" "$TMP_DIR/fake_wgc_dts_diverge.sh"
+    grep -Fq "out.d.ts" "$TMP_DIR/w5a_wgc_dts_diverge.out"
+
+    mkdir -p "$TMP_DIR/w5a_wgc_nodts_ok"
+    cat > "$TMP_DIR/w5a_wgc_nodts_ok/ok.sdr" <<'EOF'
+// @mode: run-wasmgc
+// @flags: --no-dts
+// @expect-deterministic: jobs=1,4
+// @expect-stdout: ok
+def main(): Void = ()
+EOF
+    run_ct --dir "$TMP_DIR/w5a_wgc_nodts_ok" --compiler "$TMP_DIR/fake_wgc_dts_diverge.sh" --runtime "$ABS_RT" > "$TMP_DIR/w5a_wgc_nodts_ok.out"
+    echo "PASS [w5a_wgc_dts_manifest]: WasmGC determinism checks out.d.ts/.d.mts and respects --no-dts"
 fi
