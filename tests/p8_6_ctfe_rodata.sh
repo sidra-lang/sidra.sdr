@@ -932,45 +932,7 @@ assert_eq "rodata_clash_o2" "107" "$("$TMP_DIR/rodata_clash$EXE_EXT")"
 # ---------------------------------------------------------------------------
 # 10. P0-3 Regression: JS Bool Bitwise (`&`/`|`/`^`) Parity (`-O0` vs `-O2` vs WasmGC)
 # ---------------------------------------------------------------------------
-cat > "$TMP_DIR/bool_bit.sdr" << 'EOF'
-use std.str.{boolToStr, intToStr}
-
-def gBitAnd: Bool = ((true & true) == true)
-def gBitOr: Bool = ((true | false) == true)
-def gBitXor: Bool = ((true ^ false) == true)
-def gBitXorEq: Bool = ((true ^ true) == false)
-
-def stepEval(log: Cell Int, code: Int, v: Bool): Bool = {
-    log <- @log * 10 + code;
-    v
-}
-
-def runRt(a: Bool, b: Bool): String = {
-    let log = cell 0;
-    let r1 = (stepEval(log, 1, a) & stepEval(log, 2, b)) == true;
-    let r2 = (stepEval(log, 3, a) | stepEval(log, 4, b)) == false;
-    let r3 = (stepEval(log, 5, a) ^ stepEval(log, 6, b)) == true;
-    boolToStr(r1) + ":" + boolToStr(r2) + ":" + boolToStr(r3) + ":" + intToStr(@log)
-}
-
-def main(): Void = {
-    printLn(boolToStr(gBitAnd) + ":" + boolToStr(gBitOr) + ":" + boolToStr(gBitXor) + ":" + boolToStr(gBitXorEq)
-        + "|" + runRt(true, true) + "|" + runRt(true, false))
-}
-EOF
-EXP_BOOLBIT="true:true:true:true|true:false:false:123456|false:false:true:123456"
-"$ABS_SIDRA_BIN" -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/bool_bit.sdr" -o "$TMP_DIR/bool_bit_o2$EXE_EXT"
-"$ABS_SIDRA_BIN" -O0 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/bool_bit.sdr" -o "$TMP_DIR/bool_bit_o0$EXE_EXT"
-assert_eq "bool_bit_o2" "$EXP_BOOLBIT" "$("$TMP_DIR/bool_bit_o2$EXE_EXT")"
-assert_eq "bool_bit_o0" "$EXP_BOOLBIT" "$("$TMP_DIR/bool_bit_o0$EXE_EXT")"
-if command -v node >/dev/null 2>&1; then
-    "$ABS_SIDRA_BIN" -O2 --target js -o "$TMP_DIR/bool_bit_o2.mjs" "$TMP_DIR/bool_bit.sdr"
-    "$ABS_SIDRA_BIN" -O0 --target js -o "$TMP_DIR/bool_bit_o0.mjs" "$TMP_DIR/bool_bit.sdr"
-    assert_eq "bool_bit_js_o2" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_o2.mjs")"
-    assert_eq "bool_bit_js_o0" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_o0.mjs")"
-    "$ABS_SIDRA_BIN" -O2 --target wasm-gc -o "$TMP_DIR/bool_bit_wgc.wasm" "$TMP_DIR/bool_bit.sdr"
-    assert_eq "bool_bit_wasmgc" "$EXP_BOOLBIT" "$(node "$TMP_DIR/bool_bit_wgc.mjs")"
-fi
+# Migrated bool_bit (-O2, -O0, js -O2/-O0, wasmgc -O2) to tests/cases/migrated/p8_6_ctfe_rodata/
 
 # ---------------------------------------------------------------------------
 # 11. P1-1 Regression: Incremental CGU Pre-Cache Invalidation on Global Baked <-> Runtime Flip

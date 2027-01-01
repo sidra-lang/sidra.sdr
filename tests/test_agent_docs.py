@@ -49,6 +49,34 @@ def main():
         (docs.ROOT / "AGENT_GUIDE.md").touch()
         check_commit("document new module")
 
+    # Fail-closed prelude ceiling checks (migrated from tests/builtins_registry_parity.sh)
+    cur_b = (docs.ROOT / "src/builtins.sdr").read_text(encoding="utf-8")
+    unify_src = (docs.ROOT / "src/infer/unify.sdr").read_text(encoding="utf-8")
+
+    def run_ceiling(builtins_text):
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src" / "infer").mkdir(parents=True)
+            (root / "src" / "builtins.sdr").write_text(builtins_text, encoding="utf-8")
+            (root / "src" / "infer" / "unify.sdr").write_text(unify_src, encoding="utf-8")
+            with patch.object(docs, "ROOT", root):
+                errs = []
+                docs.check_prelude_ceiling(errs)
+                return errs
+
+    assert run_ceiling(cur_b) == [], run_ceiling(cur_b)
+
+    desc_anchor = "def builtinDescs(): List BuiltinDesc = [\n"
+    e_expr = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "probe", "Int -> Int", 0, 1 + 32),\n', 1))
+    assert any("Unrecognized `builtinDescs()`" in e and "1 + 32" in e for e in e_expr), e_expr
+
+    e_lit = run_ceiling(cur_b.replace(desc_anchor, desc_anchor + '    bd(BiProbe, "probe", "Int -> Int", 0, 33),\n', 1))
+    assert any("232" in e for e in e_lit) and any("38" in e for e in e_lit), e_lit
+
+    alias_anchor = "def builtinAliases(): List (String, String) = [\n"
+    e_alias = run_ceiling(cur_b.replace(alias_anchor, alias_anchor + "    badAliasEntry(),\n", 1))
+    assert any("Unrecognized `builtinAliases()`" in e for e in e_alias), e_alias
+
 
 if __name__ == "__main__":
     main()

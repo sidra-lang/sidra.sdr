@@ -436,6 +436,7 @@ EOF
 if "$ABS_SIDRA_BIN" check --no-cache "$TMPDIR_TEST/t13_check_bad.sdr" >"$TMPDIR_TEST/t13_check.out" 2>&1; then
     fail "T13 sidra check must reject checkPos(Bad)"
 fi
+assert_contains "$TMPDIR_TEST/t13_check.out" "MyAuto" "T13 sidra check diagnostic must mention MyAuto"
 
 cat <<'EOF' > "$TMPDIR_TEST/t13_repl.in"
 auto concept MyAuto a {}

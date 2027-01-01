@@ -3,7 +3,10 @@
 set -eu
 unset XDG_CACHE_HOME
 
-if [ -n "${SIDRA_TEST_SHARD:-}" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; }; then
+SIDRA_TEST_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+export SIDRA_TEST_SUBSET
+
+if [ -n "${SIDRA_TEST_SHARD:-}" ] || [ "$SIDRA_TEST_SUBSET" = "platform" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; }; then
     _PY="${PYTHON:-}"
     if [ -z "$_PY" ]; then
         if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
@@ -17,8 +20,8 @@ if [ -n "${SIDRA_TEST_SHARD:-}" ] || { [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "$
             export SIDRA_TEST_JOBS=1
         fi
         exec "$_PY" tests/run_tests_parallel.py
-    elif [ -n "${SIDRA_TEST_SHARD:-}" ]; then
-        echo "FAIL [SIDRA_TEST_SHARD]: sharding ('$SIDRA_TEST_SHARD') requires Python and tests/run_tests_parallel.py" >&2
+    elif [ -n "${SIDRA_TEST_SHARD:-}" ] || [ "$SIDRA_TEST_SUBSET" = "platform" ]; then
+        echo "FAIL [SIDRA_TEST_SUBSET/SHARD]: mode requires Python and tests/run_tests_parallel.py" >&2
         exit 1
     fi
 fi
@@ -27,8 +30,6 @@ CC="${CC:-clang}"
 SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
 export SIDRA_RUNTIME
-SIDRA_TEST_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-export SIDRA_TEST_SUBSET
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
@@ -112,6 +113,14 @@ PY
 PARSEC_PKG_SRC="$(resolve_locked_pkg_src parsec)"
 JSON_PKG_SRC="$(resolve_locked_pkg_src json)"
 TOML_PKG_SRC="$(resolve_locked_pkg_src toml)"
+
+CT_ARGS=""
+if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
+    CT_ARGS="$CT_ARGS --skip-verify"
+fi
+if ! command -v node >/dev/null 2>&1; then
+    CT_ARGS="$CT_ARGS --skip-node"
+fi
 
 PASS=0
 
@@ -36894,7 +36903,7 @@ none' "$opt" "--contracts=$mode"
     done
 done
 
-# 120. Agent docs diff guard
+# 120. Agent docs diff guard & fail-closed prelude ceiling checks
 "$PYTHON" tests/test_agent_docs.py
 echo "PASS [agent_docs_diff_guard]"
 PASS=$((PASS + 1))
@@ -39317,7 +39326,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_par_perf.sh
 PASS=$((PASS + 1))
 
-# 163. Declarative builtin registry: eval fallback, query/suffix parity & fail-closed prelude ceiling
+# 163. Declarative builtin registry: eval fallback & query/suffix parity
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/builtins_registry_parity.sh
 PASS=$((PASS + 1))
 
@@ -40025,13 +40034,6 @@ PASS=$((PASS + 1))
 
 # 187. Pure-Sidra compiletest suite (built-in in-process `sidra compiletest` + neg regressions)
 if [ "${SIDRA_TEST_SUBSET:-}" != "platform" ]; then
-    CT_ARGS=""
-    if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
-        CT_ARGS="$CT_ARGS --skip-verify"
-    fi
-    if ! command -v node >/dev/null 2>&1; then
-        CT_ARGS="$CT_ARGS --skip-node"
-    fi
     CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     if [ "$IS_WIN" != "1" ]; then
         CC="$CC" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" CASES_DIR=tests/cases sh tests/compiletest_neg.sh
@@ -40041,17 +40043,12 @@ else
     echo "INFO [compiletest_full_skipped_in_platform_subset]"
 fi
 
-# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, stdout_file)
-_CT_SUBSET="$(printf '%s' "${SIDRA_TEST_SUBSET:-}" | tr '[:upper:]' '[:lower:]' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-if [ "$_CT_SUBSET" = "platform" ]; then
-    CT_SKIP_ARG=""
-    if [ "${SIDRA_SKIP_VERIFY:-0}" = "1" ]; then
-        CT_SKIP_ARG="--skip-verify"
-    fi
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop; do
-        CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
+# 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, stdout_file)
+if [ "${SIDRA_TEST_SUBSET:-}" = "platform" ]; then
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf; do
+        CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     done
-    CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_SKIP_ARG
+    CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     echo "PASS [compiletest_platform_subset]: all platform compiletest suites passed"
     PASS=$((PASS + 1))
 else

@@ -38,6 +38,7 @@ printf '__ENV__SIDRA_TEST_PYTHON=%s\n' "$SIDRA_TEST_PYTHON"
 printf '__ENV__PARSEC_PKG_SRC=%s\n' "$PARSEC_PKG_SRC"
 printf '__ENV__JSON_PKG_SRC=%s\n' "$JSON_PKG_SRC"
 printf '__ENV__TOML_PKG_SRC=%s\n' "$TOML_PKG_SRC"
+printf '__ENV__CT_ARGS=%s\n' "$CT_ARGS"
 '''
 
 SECTION_HEADER = r'''#!/bin/sh
@@ -109,6 +110,7 @@ def run_preamble(setup_lines, work_dir):
     preamble_env = os.environ.copy()
     preamble_env["SIDRA_TEST_SERIAL"] = "1"
     preamble_env.pop("SIDRA_TEST_SHARD", None)
+    preamble_env.pop("SIDRA_TEST_SUBSET", None)
     res = subprocess.run(["sh", script_path], env=preamble_env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)

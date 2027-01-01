@@ -128,58 +128,9 @@ if command -v z3 >/dev/null 2>&1; then
 fi
 
 # Order independence (field swap + instance swap with asymmetric label weights) and user-defined Prod/Field shadowing + negative instance.
-cat > "$TMP_DIR/pf_order_a.sdr" <<'EOF'
-use std.generic.{Prod, Field, fieldName}
-use std.str.intToStr
-data Pair { a: Int, b: Int }
-concept Sum2 a { def sum2(x: a): Int }
-instance Sum2 Int { def sum2(x) = x }
-instance (KnownLabel l, Sum2 a) => Sum2 (Field l a) {
-    def sum2(f) = match f { Field(v) -> (if (fieldName(f) == "a") 100 else 1) * sum2(v) }
-}
-instance (Sum2 a, Sum2 b) => Sum2 (Prod a b) { def sum2(Prod(x, y)) = sum2(x) + sum2(y) }
-instance Sum2 Pair
-def main(): Void = printLn(intToStr(sum2(Pair { a: 17, b: 25 })))
-EOF
-cat > "$TMP_DIR/pf_order_b.sdr" <<'EOF'
-use std.generic.{Prod, Field, fieldName}
-use std.str.intToStr
-data Pair { b: Int, a: Int }
-concept Sum2 a { def sum2(x: a): Int }
-instance (Sum2 a, Sum2 b) => Sum2 (Prod a b) { def sum2(Prod(x, y)) = sum2(x) + sum2(y) }
-instance (KnownLabel l, Sum2 a) => Sum2 (Field l a) {
-    def sum2(f) = match f { Field(v) -> (if (fieldName(f) == "a") 100 else 1) * sum2(v) }
-}
-instance Sum2 Int { def sum2(x) = x }
-instance Sum2 Pair
-def main(): Void = printLn(intToStr(sum2(Pair { a: 17, b: 25 })))
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_order_a.sdr" -o "$TMP_DIR/pf_order_a$EXE_EXT"
-"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_order_b.sdr" -o "$TMP_DIR/pf_order_b$EXE_EXT"
-assert_eq prod_flatten_order_a "1725" "$("$TMP_DIR/pf_order_a$EXE_EXT")"
-assert_eq prod_flatten_order_b "1725" "$("$TMP_DIR/pf_order_b$EXE_EXT")"
+# Migrated pf_order_a & pf_order_b (run -O2) to tests/cases/migrated/aggregate_anf_phi/
 
-cat > "$TMP_DIR/pf_shadow_neg.sdr" <<'EOF'
-use std.str.intToStr
-data Prod a b { Prod(a, b) }
-data Field a { Field(a) }
-data NoPod { NoPod(Int) }
-auto concept TagAuto a {}
-instance !TagAuto NoPod {}
-def trace: Cell Int = cell 0
-def step(k: Int, v: Int): Int = { trace <- @trace * 10 + k; v }
-def runProd(p: Prod (Field Int) (Field Int)): Int = match p {
-    Prod(Field(a), Field(b)) -> a * 100 + b
-}
-def main(): Void = {
-    let np = NoPod(9);
-    let r = runProd(Prod(Field(step(1, 3)), Field(step(2, 4))));
-    let n = match np { NoPod(v) -> v };
-    printLn(intToStr(r) + ":" + intToStr(@trace) + ":" + intToStr(n))
-}
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_shadow_neg.sdr" -o "$TMP_DIR/pf_shadow_neg$EXE_EXT"
-assert_eq prod_flatten_shadow_neg "304:12:9" "$("$TMP_DIR/pf_shadow_neg$EXE_EXT")"
+# Migrated pf_shadow_neg (run -O2) to tests/cases/migrated/aggregate_anf_phi/
 
 # Duplicate parameter name fallback: single-use function with repeated param name
 # must preserve exact -O0 semantics on native and JS without contraction.
@@ -214,28 +165,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Non-regular recursive ADT with nested product payload (native + JS).
-cat > "$TMP_DIR/pf_nonreg.sdr" <<'EOF'
-use std.generic.Prod
-use std.str.intToStr
-data Nest a {
-    NBase(a),
-    NStep(Nest (Prod a a)),
-}
-def sumNest(n: Nest Int): Int = match n {
-    NBase(x) -> x,
-    NStep(inner) -> match inner {
-        NBase(Prod(a, b)) -> a + b,
-        NStep(_) -> 0,
-    },
-}
-def main(): Void = printLn(intToStr(sumNest(NStep(NBase(Prod(11, 13))))))
-EOF
-"$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --runtime "$SIDRA_RUNTIME" "$TMP_DIR/pf_nonreg.sdr" -o "$TMP_DIR/pf_nonreg$EXE_EXT"
-assert_eq prod_flatten_nonreg_native "24" "$("$TMP_DIR/pf_nonreg$EXE_EXT")"
-if command -v node >/dev/null 2>&1; then
-    "$ABS_SIDRA_BIN" build --no-project --no-cache -O2 --target js "$TMP_DIR/pf_nonreg.sdr" -o "$TMP_DIR/pf_nonreg.mjs"
-    assert_eq prod_flatten_nonreg_js "24" "$(node "$TMP_DIR/pf_nonreg.mjs")"
-fi
+# Migrated pf_nonreg (run -O2, js -O2) to tests/cases/migrated/aggregate_anf_phi/
 
 # Direct Core-level transaction consistency test for product flattening:
 # 1) Declined round (pfInlined == 0) with single-arm peel cloning a capturing
