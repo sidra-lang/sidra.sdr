@@ -2878,6 +2878,13 @@ def _submit_d1_tasks(
             ["--fn", "interpBytesPushCanFuse"],
         ),
         (
+            "interpBytesPushPlan_ignore_zero_len_guard",
+            repo_root / "src" / "loader" / "stdlib_sdri_kernel.sdr",
+            "  else if (guaranteedNonEmpty) IbppDirectPreReserved",
+            "  else if (true) IbppDirectPreReserved",
+            ["--fn", "interpBytesPushPlan"],
+        ),
+        (
             "cellIntrinsicArgEscapeLevel_borrow_cell_set_val",
             repo_root / "src" / "core" / "escape.sdr",
             "    CioCellSet -> if (argIdx == 0) Borrowed else Unrestricted,",

@@ -264,7 +264,7 @@ fi
 #     custom Show capturing buf, user-shadowed bytesPushStr, L1/L2/L3 effects)
 # ==============================================================================
 cat > "$TMP_DIR/w3b_interp_sem.sdr" << 'EOF'
-use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesClear, bytesLen, bytesPushStr, bytesPushLine, bytesToString, bytesWithPtr, bytesFillFrom}
+use std.bytes.{Bytes, bytesNew, bytesZeroed, bytesClear, bytesReserve, bytesLen, bytesPushStr, bytesPushLine, bytesToString, bytesWithPtr, bytesFillFrom}
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecIsSortedBy}
 use std.fmt.{Display, fmt}
 use std.show.{Show, show}
@@ -469,27 +469,46 @@ def main(): Void = {
     });
     if (isSorted) panic("vecIsSortedBy reentrant vecPop must return false");
 
-    printLn(bytesToString(b1) + "|" + bytesToString(b2) + "|" + bytesToString(gLogBuf) + "|" + shadowRes + "|" + bytesToString(b5) + "|" + bytesToString(effAbort) + "|" + bytesToString(effOut) + "|" + bytesToString(bf1) + "," + bytesToString(bf2) + "," + bytesToString(bf3) + "|" + intToStr(oldB0) + ":" + bytesToString(bwHex) + ":" + (if (isSorted) "T" else "F"))
+    // 10. Zero-length fused `bytesPushStr(buf, f"{a}{b}")` & `bytesReserve(buf, 0)` on
+    //     `arrayNewZeroed` `BdkZeroNull` `Bytes`: must perform zero destination reads
+    //     (matching unfused `bytesPushStr(buf, "")`).
+    let zeroBytesArr: MutArray Bytes = arrayNewZeroed(1);
+    let zb = arrayGet(zeroBytesArr, 0);
+    let emptyA = "";
+    let emptyB = "";
+    bytesReserve(zb, 0);
+    bytesPushStr(zb, f"{emptyA}{emptyB}");
+    let emptyRef = f"{emptyA}{emptyB}";
+    bytesPushStr(zb, emptyRef);
+    let bn = bytesNew();
+    bytesPushStr(bn, f"{emptyA}{"ok"}");
+    bytesPushLine(bn, f"{emptyA}{emptyB}");
+    if (bytesToString(bn) != "ok\n") panic("zero-len guarded non-empty mismatch");
+
+    printLn(bytesToString(b1) + "|" + bytesToString(b2) + "|" + bytesToString(gLogBuf) + "|" + shadowRes + "|" + bytesToString(b5) + "|" + bytesToString(effAbort) + "|" + bytesToString(effOut) + "|" + bytesToString(bf1) + "," + bytesToString(bf2) + "," + bytesToString(bf3) + "|" + intToStr(oldB0) + ":" + bytesToString(bwHex) + ":" + (if (isSorted) "T" else "F") + "|" + intToStr(bytesLen(bn)))
 }
 EOF
 
-EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456|0:002a:F"
+EXPECTED_SEM="[AB2-3-[AB|HEAD:L=0:7!|P:PRE-S=2:9-POST|SHADOW(v=0012)|   42|00FF|  hi  |INIT|H1H2(10,20)T2T1|v=7,n=-42,v=123456|0:002a:F|3"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/w3b_sem_o2$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
 assert_eq "w3b_sem_o2" "$EXPECTED_SEM" "$("$TMP_DIR/w3b_sem_o2$EXE_EXT")"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --dev --no-cache -o "$TMP_DIR/w3b_sem_dev$EXE_EXT" "$TMP_DIR/w3b_interp_sem.sdr"
 assert_eq "w3b_sem_dev" "$EXPECTED_SEM" "$("$TMP_DIR/w3b_sem_dev$EXE_EXT")"
 
 # Cross-backend parity (JS + WasmGC) for pure semantic test
+CROSS_STATUS="SKIP"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/w3b_sem.mjs" "$TMP_DIR/w3b_interp_sem.sdr"
     assert_eq "w3b_sem_js" "$EXPECTED_SEM" "$(node "$TMP_DIR/w3b_sem.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/w3b_sem_wgc.wasm" "$TMP_DIR/w3b_interp_sem.sdr"
     assert_eq "w3b_sem_wasmgc" "$EXPECTED_SEM" "$(node "$TMP_DIR/w3b_sem_wgc.mjs")"
+    CROSS_STATUS="PASS"
 fi
 
 # ==============================================================================
 # 3. Cold Z3 Verification + Negative Mutant Refutation for All Wave 3B Kernels
 # ==============================================================================
+VERIFY_STATUS="SKIP"
 if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ] && command -v z3 >/dev/null 2>&1; then
     "$PYTHON" - "$SIDRA_BIN" "$TMP_DIR" << 'PYEOF'
 import os, pathlib, shutil, subprocess, sys
@@ -505,7 +524,7 @@ def run_verify(args, cwd=repo):
 positive_checks = [
     (["--fn", "boxedAdtDefaultDecision", "--fn", "gcPointerIsNonNull", "src/core/layout.sdr"], repo),
     (["--fn", "inlineCellAdtEligible", "src/core/escape/inline_cell.sdr"], repo),
-    (["--fn", "interpPartCanFuseDirectToBytes", "--fn", "interpBytesPushCanFuse", "src/loader/stdlib_sdri_kernel.sdr"], repo),
+    (["--fn", "interpPartCanFuseDirectToBytes", "--fn", "interpBytesPushCanFuse", "--fn", "interpBytesPushPlan", "src/loader/stdlib_sdri_kernel.sdr"], repo),
     (["--fn", "cellIntrinsicArgEscapeLevel", "src/core/escape.sdr"], repo),
     (["--fn", "coCapturePropDataEligible", "src/core/hof.sdr"], repo),
     (["--fn", "rcBytesPushStrFusionAllowed", "src/core/rc/kernel.sdr"], repo),
@@ -541,6 +560,10 @@ mutants = [
      "  = isBuiltinPushFn && needsBuf && allPartsSafe && hasPreReserve",
      "  = isBuiltinPushFn && needsBuf && allPartsSafe",
      ["--fn", "interpBytesPushCanFuse"]),
+    ("interpBytesPushPlan_ignore_zero_len_guard", "src/loader/stdlib_sdri_kernel.sdr",
+     "  else if (guaranteedNonEmpty) IbppDirectPreReserved",
+     "  else if (true) IbppDirectPreReserved",
+     ["--fn", "interpBytesPushPlan"]),
     ("cellIntrinsicArgEscapeLevel_borrow_cell_set_val", "src/core/escape.sdr",
      "    CioCellSet -> if (argIdx == 0) Borrowed else Unrestricted,",
      "    CioCellSet -> Borrowed,",
@@ -576,6 +599,10 @@ bytes_prod_src = (repo / "stdlib" / "std" / "bytes.sdr").read_text()
 bytes_prod_src = bytes_prod_src.replace("instance Send ImmBytes\n", "// stripped for standalone verify\n", 1)
 bytes_mut = tmp_dir / "bytes_prod_mut.sdr"
 bytes_mutants = [
+    ("bytesAppendPlan_grow_len_off_by_one",
+     "    (BaaGrow, bytesNextCap(safeCap, curLen, needed), curLen + needed)",
+     "    (BaaGrow, bytesNextCap(safeCap, curLen, needed), curLen + needed - 1)",
+     ["--fn", "bytesAppendPlan"]),
     ("bytesCanAppendInPlace_drop_max_cap",
      "  = curLen >= 0 && needed >= 0 && curCap <= 4611686018427387903 && curLen <= curCap && needed <= curCap - curLen",
      "  = curLen >= 0 && needed >= 0 && curLen <= curCap && needed <= curCap - curLen",
@@ -588,6 +615,10 @@ bytes_mutants = [
      "    if (mag < 100) { if (mag < 10) 1 else 2 }",
      "    if (mag < 100) { if (mag < 11) 1 else 2 }",
      ["--fn", "bytesPosDecimalDigits"]),
+    ("bytesIntDecimalLen_drop_neg_sign",
+     "  else if (n < 0) 1 + bytesPosDecimalDigits(-n)",
+     "  else if (n < 0) bytesPosDecimalDigits(-n)",
+     ["--fn", "bytesIntDecimalLen"]),
     ("bytesPosBitWidth_wrong_shift",
      "    let (v4, b4) = if (v3 >= 16) (v3 >>> 4, b3 + 4) else (v3, b3);",
      "    let (v4, b4) = if (v3 >= 16) (v3 >>> 4, b3 + 3) else (v3, b3);",
@@ -595,6 +626,22 @@ bytes_mutants = [
     ("bytesIntRadixLen_ignore_zero_pad",
      "  if (zeroPadWidth > rawUsed) zeroPadWidth else rawUsed",
      "  rawUsed",
+     ["--fn", "bytesIntRadixLen"]),
+    ("bytesIntRadixLen_hex_carry_16",
+     "        else (bits + 3) / 4",
+     "        else bits / 4",
+     ["--fn", "bytesIntRadixLen"]),
+    ("bytesIntRadixLen_oct_carry_8",
+     "        else if (r == 8) (bits + 2) / 3",
+     "        else if (r == 8) bits / 3",
+     ["--fn", "bytesIntRadixLen"]),
+    ("bytesIntRadixLen_bin_carry_2",
+     "        if (r == 2) bits",
+     "        if (r == 2) bits - 1",
+     ["--fn", "bytesIntRadixLen"]),
+    ("bytesIntRadixLen_drop_neg_sign",
+     "  let signLen = if (n < 0) 1 else 0;",
+     "  let signLen = 0;",
      ["--fn", "bytesIntRadixLen"]),
 ]
 for name, old, new, fn_args in bytes_mutants:
@@ -604,8 +651,9 @@ for name, old, new, fn_args in bytes_mutants:
     combined_b = r.stdout + "\n" + r.stderr
     assert r.returncode != 0 and "error[verify]" in combined_b and "0 unknown" in combined_b, f"std.bytes mutant {name} was not refuted:\n{combined_b}"
 
-print(f"Z3_WAVE3B_MUTANTS_OK (15 kernels, {len(mutants) + len(bytes_mutants)} mutants refuted, unknown=0)")
+print(f"Z3_WAVE3B_MUTANTS_OK (16 kernels, {len(mutants) + len(bytes_mutants)} mutants refuted, unknown=0)")
 PYEOF
+    VERIFY_STATUS="PASS"
 fi
 
-echo "PASS [wave3b_containers_perf]: ir=PASS semantic=PASS cross=PASS verify=PASS"
+echo "PASS [wave3b_containers_perf]: ir=PASS semantic=PASS cross=$CROSS_STATUS verify=$VERIFY_STATUS"

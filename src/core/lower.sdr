@@ -11,8 +11,9 @@ use std.str.{intToStr, strStartsWith}
 use core.modes.kernel.localAllocConstStackBound
 use loader.stdlib_sdri_kernel.{
   IfdDisplay, IfdDebugShow, IfdFmtInt, IfdFmtFloat, IfdFmtZeroPad,
+  IbppFallback, IbppDirectPreReserved, IbppGuardedNonEmptyPreReserved,
   interpStrNeedsBuffer, classifyInterpSpecDispatch, interpSpecNeedsAlign, interpSpecNeedsDefaultAlign,
-  interpPartCanFuseDirectToBytes, interpBytesPushCanFuse
+  interpPartCanFuseDirectToBytes, interpBytesPushCanFuse, interpBytesPushPlan
 }
 use stdlib_sdri.types.{interpFmtKindTag, interpFmtAlignIsNone}
 use ast.{
@@ -2287,7 +2288,18 @@ def tryLowerBytesPushInterpStr(
           )
         },
       });
-      if (!interpBytesPushCanFuse(isBuiltinPushFn, needsBuf, allPartsSafe, hasPreReserve)) None
+      let guaranteedNonEmpty = any(parts, (p: InterpPart) -> match p {
+        IpLit(s) -> strLen(s) > 0,
+        IpExpr(e, _) -> match schemeBody(e.ty) {
+          TyCon("Char") -> true,
+          TyCon("Bool") -> true,
+          TyCon("Int") -> true,
+          TyCon("Int32") -> true,
+          _ -> false,
+        },
+      });
+      let pushPlan = interpBytesPushPlan(isBuiltinPushFn, needsBuf, allPartsSafe, hasPreReserve, guaranteedNonEmpty);
+      if (pushPlan == IbppFallback) None
       else {
         let bytesTy = TyCon("std.bytes.Bytes");
         let strTy = TyCon("String");
@@ -2409,24 +2421,35 @@ def tryLowerBytesPushInterpStr(
             }
           },
         });
-        // Phase 2: reserve exact total byte count of the formatted string ONCE before any write
-        // so growth happens strictly before byte 0 is written (matching single `bytesPushStr(buf, s)`).
+        // Phase 2 & 3: reserve exact total byte count ONCE before any write, guarding with
+        // `0 < tot` whenever `IbppGuardedNonEmptyPreReserved` applies so zero-length writes
+        // perform zero destination reads (matching unfused `bytesPushStr(buf, "")`).
+        // For `bytesPushLine`, append `'\n'` after the string writes (matching `bytesPushLine`).
         let baseLenOpt: Option TaggedTerm =
           if (@staticBytes > 0) Some(tmIntLit(sp, @staticBytes)) else None;
         let totalLenOpt = foldl(listRev(@dynLensRev), baseLenOpt, (accOpt, lenTm) -> match accOpt {
           None -> Some(lenTm),
           Some(accTm) -> Some(tmDirArr(sp, "std.bytes.bytesCheckedAddLen", [intTy, intTy], intTy, [accTm, lenTm])),
         });
-        let preReserveStmts = match totalLenOpt {
-          None -> Nil,
-          Some(totTm) -> [tmDirVoid(sp, "std.bytes.bytesReserve", [bytesTy, intTy], [bufVar, totTm])],
+        let partWrites = listRev(@writeStmtsRev);
+        let strWritesStmts = match (pushPlan, totalLenOpt) {
+          (IbppGuardedNonEmptyPreReserved, Some(totTm)) -> {
+            let totName = ".fstr_tot_" + intToStr(kUnique(ctx));
+            let totVar = tmVar(sp, intTy, totName);
+            let reserveCall = tmDirVoid(sp, "std.bytes.bytesReserve", [bytesTy, intTy], [bufVar, totVar]);
+            let guardedBody = tmBlockVoid(sp, Cons(reserveCall, partWrites));
+            let guarded = tmLet(sp, totName, intTy, totTm, tmIfVoid(sp, tmBoolBin(sp, OpLt, tmIntLit(sp, 0), totVar), guardedBody, tmUnit(sp)));
+            [guarded]
+          },
+          (IbppGuardedNonEmptyPreReserved, None) -> Nil,
+          (_, Some(totTm)) ->
+            Cons(tmDirVoid(sp, "std.bytes.bytesReserve", [bytesTy, intTy], [bufVar, totTm]), partWrites),
+          (_, None) -> partWrites,
         };
-        // Phase 3: write all formatted parts left-to-right, then trailing newline for `bytesPushLine`
-        // (matching `bytesPushLine(b, s) = { bytesPushStr(b, s); bytesPushByte(b, 10) }` identically).
-        if (target == "std.bytes.bytesPushLine") {
-          writeStmtsRev <- Cons(tmDirVoid(sp, "std.bytes.bytesPushByte", [bytesTy, intTy], [bufVar, tmIntLit(sp, 10)]), @writeStmtsRev)
-        };
-        let allStmts = listAppend(preReserveStmts, listRev(@writeStmtsRev));
+        let allStmts =
+          if (target == "std.bytes.bytesPushLine") {
+            listAppend(strWritesStmts, [tmDirVoid(sp, "std.bytes.bytesPushByte", [bytesTy, intTy], [bufVar, tmIntLit(sp, 10)])])
+          } else strWritesStmts;
         let writes = match allStmts {
           Nil -> tmUnit(sp),
           Cons(single, Nil) -> single,
