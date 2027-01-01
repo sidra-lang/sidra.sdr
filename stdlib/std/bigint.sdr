@@ -1,0 +1,1780 @@
+/// Arbitrary-precision signed integers (`std.bigint`) backed by compact
+/// little-endian base-2^64 unsigned limbs (`ImmArray Int`, immutable and `Send`).
+///
+/// Highlights:
+///   - Zero intermediate `String`/`Bytes` allocations during decimal formatting:
+///     extracts 19-digit chunks (`10^19`) via Möller-Granlund reciprocal division
+///     (`div2by1`, zero hardware divisions) and emits ASCII directly into a single
+///     pre-sized `Bytes` buffer, with divide-and-conquer splitting above 64 limbs.
+///   - High-speed base-2^64 multiplication combining hoisted-half schoolbook and
+///     Karatsuba recursion above 32 limbs (`>= 2048` bits).
+///   - Exact arbitrary-precision division via normalized Knuth Algorithm D with
+///     Möller-Granlund `div2by1` trial-quotient estimation.
+///   - Chunked base-10 / base-2..36 parsing with in-place limb accumulation.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bits.{leadingZeros, trailingZeros}
+use std.bytes.{
+  Bytes, bytesWithCap, bytesPushByte, bytesPushStr, bytesPushInt, bytesToString
+}
+use std.fmt.{ToStr, Display}
+use std.hash.Hash
+use std.show.Show
+
+// ============================================================================
+// Public Opaque Representation (Immutable, Canonical, Send)
+// ============================================================================
+
+/// Arbitrary-precision signed integer stored in canonical little-endian base-2^64 form.
+///
+/// Canonical invariants maintained by every constructor:
+///   - Zero is represented uniquely as `neg == false` and `immArrayLen(limbs) == 0`.
+///   - Any non-zero value has `immArrayLen(limbs) >= 1` and its most significant
+///     limb `immArrayGet(limbs, len - 1) != 0`.
+pub opaque data BigInt {
+  neg: Bool,
+  limbs: ImmArray Int,
+}
+
+// ============================================================================
+// Spec-First Verified 64-bit Unsigned Arithmetic & Decision Kernels
+// ============================================================================
+
+/// Verified unsigned 64-bit strict less-than (`a <_u b`) via sign-bit flip.
+pub verified def uLt(a: Int, b: Int): Bool
+  ensures r ->
+  ((a == b) ==> !r)
+  && ((a >= 0 && b >= 0) ==> (r <==> a < b))
+  && ((a < 0 && b < 0) ==> (r <==> a < b))
+  && ((a >= 0 && b < 0) ==> r)
+  && ((a < 0 && b >= 0) ==> !r)
+  = {
+    let signBit = 1 << 63;
+    (a ^ signBit) < (b ^ signBit)
+  }
+
+/// Verified unsigned 64-bit less-than-or-equal (`a <=_u b`).
+pub verified def uLe(a: Int, b: Int): Bool
+  ensures r ->
+  (r <==> (a == b || uLt(a, b)))
+  && ((a == b) ==> r)
+  && (r <==> !uLt(b, a))
+  = !uLt(b, a)
+
+/// Verified unsigned 64-bit three-way comparison (`-1`, `0`, or `1`).
+pub verified def uCmp(a: Int, b: Int): Int
+  ensures r ->
+  (r == -1 || r == 0 || r == 1)
+  && ((r == 0) <==> (a == b))
+  && ((r == -1) <==> uLt(a, b))
+  && ((r == 1) <==> uLt(b, a))
+  = if (a == b) 0 else if (uLt(a, b)) -1 else 1
+
+/// Verified 64-bit unsigned addition with carry-in `cin in {0, 1}`.
+/// Returns `(sum, cout)` where `a + b + cin == cout * 2^64 + sum` (unsigned).
+pub verified def uAddCarry(a: Int, b: Int, cin: Int): (Int, Int)
+  requires cin == 0 || cin == 1
+  ensures res -> match res {
+    (sum, cout) ->
+      (cout == 0 || cout == 1)
+      && sum == a + b + cin
+      && ((a == 0 && b == 0) ==> (sum == cin && cout == 0))
+      && ((b == 0 && cin == 0) ==> (sum == a && cout == 0))
+      && ((a == -1 && b == -1 && cin == 1) ==> (sum == -1 && cout == 1))
+      && ((cout == 1) <==> (uLt(a + b, a) || (cin == 1 && (a + b) == -1))),
+  }
+= {
+  let s1 = a + b;
+  let c1 = if (uLt(s1, a)) 1 else 0;
+  let s2 = s1 + cin;
+  let c2 = if (uLt(s2, s1)) 1 else 0;
+  (s2, c1 + c2)
+}
+
+/// Verified 64-bit unsigned subtraction with borrow-in `bin in {0, 1}`.
+/// Returns `(diff, bout)` satisfying the exact inverse identity
+/// `uAddCarry(diff, b, bin) == (a, bout)` across all 2^129 inputs.
+pub verified def uSubBorrow(a: Int, b: Int, bin: Int): (Int, Int)
+  requires bin == 0 || bin == 1
+  ensures res -> match res {
+    (diff, bout) ->
+      (bout == 0 || bout == 1)
+      && diff == a - b - bin
+      && match uAddCarry(diff, b, bin) {
+        (s, c) -> s == a && c == bout,
+      },
+  }
+= {
+  let d1 = a - b;
+  let b1 = if (uLt(a, b)) 1 else 0;
+  let d2 = d1 - bin;
+  let b2 = if (uLt(d1, bin)) 1 else 0;
+  (d2, b1 + b2)
+}
+
+/// Verified unsigned 64x64 -> 128-bit widening multiplication returning `(lo, hi)`
+/// where `a * b == hi * 2^64 + lo` (unsigned).
+pub verified def uMulWide(a: Int, b: Int): (Int, Int)
+  ensures res -> match res {
+    (lo, hi) ->
+      lo == a * b
+      && ((a == 0 || b == 0) ==> (lo == 0 && hi == 0))
+      && ((a == 1) ==> (lo == b && hi == 0))
+      && ((b == 1) ==> (lo == a && hi == 0))
+      && ((a == -1 && b == -1) ==> (lo == 1 && hi == -2))
+      && ((b == 2) ==> (lo == (a << 1) && hi == (a >>> 63)))
+      && ((b == (1 << 32)) ==> (lo == (a << 32) && hi == (a >>> 32))),
+  }
+= {
+  let mask32 = 4294967295;
+  let aLo = a & mask32;
+  let aHi = a >>> 32;
+  let bLo = b & mask32;
+  let bHi = b >>> 32;
+  let p00 = aLo * bLo;
+  let p01 = aLo * bHi;
+  let p10 = aHi * bLo;
+  let p11 = aHi * bHi;
+  let mid = (p00 >>> 32) + (p01 & mask32) + (p10 & mask32);
+  let lo = a * b;
+  let hi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);
+  (lo, hi)
+}
+
+/// Verified fused unsigned 64x64 + 64 + 64 -> 128-bit multiply-accumulate:
+/// computes `a * b + acc + cin == hi * 2^64 + lo` without 128-bit overflow
+/// (since `(2^64 - 1)^2 + 2*(2^64 - 1) == 2^128 - 1`).
+pub verified def uMulAddCarry(a: Int, b: Int, acc: Int, cin: Int): (Int, Int)
+  ensures res -> match res {
+    (lo, hi) ->
+      lo == a * b + acc + cin
+      && ((a == 0 || b == 0) ==> match uAddCarry(acc, cin, 0) {
+        (s, c) -> lo == s && hi == c,
+      })
+      && ((a == -1 && b == -1 && acc == -1 && cin == -1) ==> (lo == -1 && hi == -1)),
+  }
+= {
+  let (pLo, pHi) = uMulWide(a, b);
+  let s1 = pLo + acc;
+  let c1 = if (uLt(s1, pLo)) 1 else 0;
+  let s2 = s1 + cin;
+  let c2 = if (uLt(s2, s1)) 1 else 0;
+  (s2, pHi + c1 + c2)
+}
+
+/// Closed dispatch plan for signed addition/subtraction given signs and magnitude ordering.
+pub data AddSubPlan {
+  PlanSameSignAdd(Bool),
+  PlanSubAB(Bool),
+  PlanSubBA(Bool),
+  PlanZero,
+} : Eq
+
+/// Verified signed comparison decision from operand signs and unsigned magnitude ordering.
+pub verified def bigCompareSign(aNeg: Bool, bNeg: Bool, magCmp: Int): Int
+  requires magCmp == -1 || magCmp == 0 || magCmp == 1
+  ensures r ->
+  (r == -1 || r == 0 || r == 1)
+  && ((aNeg && !bNeg) ==> r == -1)
+  && ((!aNeg && bNeg) ==> r == 1)
+  && ((!aNeg && !bNeg) ==> r == magCmp)
+  && ((aNeg && bNeg) ==> r == -magCmp)
+  = if (aNeg != bNeg) {
+    if (aNeg) -1 else 1
+  } else if (aNeg) {
+    -magCmp
+  } else {
+    magCmp
+  }
+
+/// Verified signed addition dispatch kernel: chooses exact magnitude operation and result sign
+/// so subtraction always computes `larger - smaller` and equal opposing operands produce `PlanZero`.
+pub verified def bigAddSubPlan(aNeg: Bool, bNeg: Bool, magCmp: Int): AddSubPlan
+  requires magCmp == -1 || magCmp == 0 || magCmp == 1
+  ensures p ->
+  ((aNeg == bNeg) <==> (p == PlanSameSignAdd(aNeg)))
+  && ((aNeg != bNeg && magCmp == 0) <==> (p == PlanZero))
+  && ((aNeg != bNeg && magCmp > 0) <==> (p == PlanSubAB(aNeg)))
+  && ((aNeg != bNeg && magCmp < 0) <==> (p == PlanSubBA(bNeg)))
+  = if (aNeg == bNeg) PlanSameSignAdd(aNeg)
+  else if (magCmp == 0) PlanZero
+  else if (magCmp > 0) PlanSubAB(aNeg)
+  else PlanSubBA(bNeg)
+
+/// Verified truncated division sign decision (`a == q * b + r`, `q` toward zero, `r` matches `a`):
+/// guarantees neither quotient nor remainder can ever become negative zero.
+pub verified def bigDivSign(aNeg: Bool, bNeg: Bool, qZero: Bool, rZero: Bool): (Bool, Bool)
+  ensures res -> match res {
+    (qNeg, rNeg) ->
+      (qZero ==> !qNeg)
+      && (rZero ==> !rNeg)
+      && (!qZero ==> (qNeg <==> (aNeg != bNeg)))
+      && (!rZero ==> (rNeg <==> aNeg)),
+  }
+= (!qZero && (aNeg != bNeg), !rZero && aNeg)
+
+/// Verified exact bit length of a canonical non-zero magnitude from limb count and top limb.
+pub verified def bigBitLenFromTop(nLimbs: Int, topLimb: Int): Int
+  requires nLimbs >= 0 && nLimbs <= 100000000
+  requires nLimbs == 0 || topLimb != 0
+  ensures r ->
+  r >= 0
+  && (nLimbs == 0 ==> r == 0)
+  && (nLimbs >= 1 ==> (
+    r > (nLimbs - 1) * 64
+    && r <= nLimbs * 64
+    && r == (nLimbs - 1) * 64 + (64 - leadingZeros(topLimb))
+  ))
+  = if (nLimbs == 0) 0
+  else (nLimbs - 1) * 64 + (64 - leadingZeros(topLimb))
+
+/// Verified decomposition of a non-negative bit shift count into `(wordShift, bitShift)`.
+pub verified def bigShiftDecompose(bits: Int): (Int, Int)
+  requires bits >= 0
+  ensures res -> match res {
+    (words, remBits) ->
+      words >= 0
+      && remBits >= 0
+      && remBits < 64
+      && words * 64 + remBits == bits,
+  }
+= (bits >>> 6, bits & 63)
+
+/// Verified radix bounds check (`2 <= radix <= 36`).
+pub verified def bigRadixValid(radix: Int): Bool
+  ensures r -> r <==> (radix >= 2 && radix <= 36)
+= radix >= 2 && radix <= 36
+
+/// Verified Karatsuba split point: given `na >= 2` and `nb >= 2`, returns `half` strictly
+/// smaller than `max(na, nb)` and `>= 1` so recursive subproblems strictly shrink.
+pub verified def bigKaratsubaSplit(na: Int, nb: Int): Int
+  requires na >= 2 && nb >= 2 && na <= 100000000 && nb <= 100000000
+  ensures h ->
+  h >= 1
+  && h < (if (na >= nb) na else nb)
+  && h == ((if (na >= nb) na else nb) >>> 1)
+  = {
+    let mx = if (na >= nb) na else nb;
+    mx >>> 1
+  }
+
+/// Verified decimal ASCII buffer capacity upper bound for `nLimbs` base-2^64 limbs
+/// (each 64-bit limb contributes at most `log10(2^64) < 19.27 < 20` decimal digits).
+pub verified def bigDecimalBufCap(nLimbs: Int, neg: Bool): Int
+  requires nLimbs >= 0 && nLimbs <= 100000000
+  ensures cap ->
+  cap >= 1
+  && (nLimbs == 0 ==> cap == 1)
+  && (nLimbs >= 1 ==> cap == nLimbs * 20 + (if (neg) 1 else 0))
+  = if (nLimbs == 0) 1
+  else nLimbs * 20 + (if (neg) 1 else 0)
+
+/// Verified split of an unsigned 64-bit remainder `v <_u 10^19` into
+/// `(topDigit, rem18)` with `0 <= topDigit <= 9`, `0 <= rem18 < 10^18`,
+/// and `topDigit * 10^18 + rem18 == v` (mod 2^64, exact unsigned).
+pub verified def bigSplitChunk19(v: Int): (Int, Int)
+  requires uLt(v, -8446744073709551616)
+  ensures res -> match res {
+    (d18, rem18) ->
+      0 <= d18 && d18 <= 9
+      && 0 <= rem18 && rem18 < 1000000000000000000
+      && d18 * 1000000000000000000 + rem18 == v,
+  }
+= {
+  let ten18 = 1000000000000000000;
+  let nine18 = 9000000000000000000;
+  if (v >= 0 && v < ten18) (0, v)
+  else if (uLe(nine18, v)) (9, v - nine18)
+  else (v / ten18, v % ten18)
+}
+
+/// Verified digit decode for bases `2..36`: returns `0..radix-1` on valid ASCII digit, `-1` otherwise.
+pub verified def bigDecodeDigit(b: Int, radix: Int): Int
+  requires bigRadixValid(radix)
+  ensures d ->
+  (d == -1 || (0 <= d && d < radix))
+  && ((b >= 48 && b <= 57 && b - 48 < radix) <==> (d >= 0 && d <= 9 && b >= 48 && b <= 57))
+  && ((b < 48 || b > 122) ==> d == -1)
+  = {
+    let raw =
+      if (b >= 48 && b <= 57) b - 48
+      else if (b >= 65 && b <= 90) b - 55
+      else if (b >= 97 && b <= 122) b - 87
+      else -1;
+    if (raw >= 0 && raw < radix) raw else -1
+  }
+
+// ============================================================================
+// Internal Canonical Limb Constructors & Low-Level Magnitude Primitives
+// ============================================================================
+
+def emptyLimbs(): ImmArray Int = arrayFreeze(arrayNew(0, 0))
+
+def trimLen(arr: MutArray Int, rawLen: Int): Int =
+  for (n = rawLen) {
+    if (n > 0 && arrayGet(arr, n - 1) == 0) continue(n - 1) else n
+  }
+
+def trimImmLen(arr: ImmArray Int, rawLen: Int): Int =
+  for (n = rawLen) {
+    if (n > 0 && immArrayGet(arr, n - 1) == 0) continue(n - 1) else n
+  }
+
+def freezeTrimmed(neg: Bool, arr: MutArray Int, rawLen: Int): BigInt = {
+  let n = trimLen(arr, rawLen);
+  if (n <= 0) BigInt { neg: false, limbs: emptyLimbs() }
+  else if (n == arrayLen(arr)) BigInt { neg: neg, limbs: arrayFreeze(arr) }
+  else {
+    let out = arrayNew(n, 0);
+    for (i = 0) {
+      if (i < n) {
+        arraySet(out, i, arrayGet(arr, i));
+        continue(i + 1)
+      } else ()
+    };
+    BigInt { neg: neg, limbs: arrayFreeze(out) }
+  }
+}
+
+def compareMags(a: ImmArray Int, b: ImmArray Int): Int = {
+  let na = immArrayLen(a);
+  let nb = immArrayLen(b);
+  if (na < nb) -1
+  else if (na > nb) 1
+  else for (i = na - 1) {
+    if (i >= 0) {
+      let c = uCmp(immArrayGet(a, i), immArrayGet(b, i));
+      if (c != 0) c else continue(i - 1)
+    } else 0
+  }
+}
+
+def addMags(a: ImmArray Int, b: ImmArray Int): MutArray Int = {
+  let na = immArrayLen(a);
+  let nb = immArrayLen(b);
+  let (big, nBig, small, nSmall) = if (na >= nb) (a, na, b, nb) else (b, nb, a, na);
+  let out = arrayNew(nBig + 1, 0);
+  let carry1 = for (i = 0, c = 0) {
+    if (i < nSmall) {
+      let (s, nc) = uAddCarry(immArrayGet(big, i), immArrayGet(small, i), c);
+      arraySet(out, i, s);
+      continue(i + 1, nc)
+    } else c
+  };
+  let carry2 = for (i = nSmall, c = carry1) {
+    if (i < nBig) {
+      let (s, nc) = uAddCarry(immArrayGet(big, i), 0, c);
+      arraySet(out, i, s);
+      continue(i + 1, nc)
+    } else c
+  };
+  arraySet(out, nBig, carry2);
+  out
+}
+
+// Requires `|a| >= |b|`.
+def subMags(a: ImmArray Int, b: ImmArray Int): MutArray Int = {
+  let na = immArrayLen(a);
+  let nb = immArrayLen(b);
+  let out = arrayNew(na, 0);
+  let borrow1 = for (i = 0, bw = 0) {
+    if (i < nb) {
+      let (d, nbw) = uSubBorrow(immArrayGet(a, i), immArrayGet(b, i), bw);
+      arraySet(out, i, d);
+      continue(i + 1, nbw)
+    } else bw
+  };
+  let _ = for (i = nb, bw = borrow1) {
+    if (i < na) {
+      let (d, nbw) = uSubBorrow(immArrayGet(a, i), 0, bw);
+      arraySet(out, i, d);
+      continue(i + 1, nbw)
+    } else bw
+  };
+  out
+}
+
+// ============================================================================
+// Base-2^64 Multiplication: Hoisted-Half Schoolbook + Karatsuba
+// ============================================================================
+
+def mulSliceSchoolbook(
+  a: ImmArray Int, aOff: Int, na: Int,
+  b: ImmArray Int, bOff: Int, nb: Int
+): MutArray Int = {
+  let outLen = na + nb;
+  let out = arrayNew(outLen, 0);
+  let mask32 = 4294967295;
+  for (i = 0) {
+    if (i < na) {
+      let ai = immArrayGet(a, aOff + i);
+      if (ai != 0) {
+        let aLo = ai & mask32;
+        let aHi = ai >>> 32;
+        let carry = for (j = 0, c = 0) {
+          if (j < nb) {
+            let bj = immArrayGet(b, bOff + j);
+            let bLo = bj & mask32;
+            let bHi = bj >>> 32;
+            let p00 = aLo * bLo;
+            let p01 = aLo * bHi;
+            let p10 = aHi * bLo;
+            let p11 = aHi * bHi;
+            let mid = (p00 >>> 32) + (p01 & mask32) + (p10 & mask32);
+            let pLo = ai * bj;
+            let pHi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);
+            let cur = arrayGet(out, i + j);
+            let s1 = pLo + cur;
+            let c1 = if (uLt(s1, pLo)) 1 else 0;
+            let s2 = s1 + c;
+            let c2 = if (uLt(s2, s1)) 1 else 0;
+            arraySet(out, i + j, s2);
+            continue(j + 1, pHi + c1 + c2)
+          } else c
+        };
+        if (carry != 0) {
+          let _ = for (k = i + nb, c = carry) {
+            if (c != 0 && k < outLen) {
+              let cur = arrayGet(out, k);
+              let s = cur + c;
+              arraySet(out, k, s);
+              continue(k + 1, if (uLt(s, cur)) 1 else 0)
+            } else c
+          };
+          ()
+        } else ()
+      } else ();
+      continue(i + 1)
+    } else ()
+  };
+  out
+}
+
+def sliceTrimLen(a: ImmArray Int, off: Int, len: Int): Int =
+  for (n = len) {
+    if (n > 0 && immArrayGet(a, off + n - 1) == 0) continue(n - 1) else n
+  }
+
+def addSlices(
+  a: ImmArray Int, aOff: Int, na: Int,
+  b: ImmArray Int, bOff: Int, nb: Int
+): ImmArray Int = {
+  let maxN = if (na >= nb) na else nb;
+  let out = arrayNew(maxN + 1, 0);
+  let carry = for (i = 0, c = 0) {
+    if (i < maxN) {
+      let av = if (i < na) immArrayGet(a, aOff + i) else 0;
+      let bv = if (i < nb) immArrayGet(b, bOff + i) else 0;
+      let (s, nc) = uAddCarry(av, bv, c);
+      arraySet(out, i, s);
+      continue(i + 1, nc)
+    } else c
+  };
+  arraySet(out, maxN, carry);
+  arrayFreeze(out)
+}
+
+def addMutAt(dst: MutArray Int, dstOff: Int, src: MutArray Int, srcLen: Int): Void = {
+  let dLen = arrayLen(dst);
+  let carry = for (i = 0, c = 0) {
+    if (i < srcLen) {
+      let (s, nc) = uAddCarry(arrayGet(dst, dstOff + i), arrayGet(src, i), c);
+      arraySet(dst, dstOff + i, s);
+      continue(i + 1, nc)
+    } else c
+  };
+  let _ = for (k = dstOff + srcLen, c = carry) {
+    if (c != 0 && k < dLen) {
+      let cur = arrayGet(dst, k);
+      let s = cur + c;
+      arraySet(dst, k, s);
+      continue(k + 1, if (uLt(s, cur)) 1 else 0)
+    } else c
+  };
+  ()
+}
+
+def subMutInPlace(dst: MutArray Int, dstLen: Int, src: MutArray Int, srcLen: Int): Void = {
+  let borrow = for (i = 0, bw = 0) {
+    if (i < srcLen) {
+      let (d, nbw) = uSubBorrow(arrayGet(dst, i), arrayGet(src, i), bw);
+      arraySet(dst, i, d);
+      continue(i + 1, nbw)
+    } else bw
+  };
+  let _ = for (k = srcLen, bw = borrow) {
+    if (bw != 0 && k < dstLen) {
+      let (d, nbw) = uSubBorrow(arrayGet(dst, k), 0, bw);
+      arraySet(dst, k, d);
+      continue(k + 1, nbw)
+    } else bw
+  };
+  ()
+}
+
+def mulSliceKaratsuba(
+  a: ImmArray Int, aOff: Int, na0: Int,
+  b: ImmArray Int, bOff: Int, nb0: Int
+): MutArray Int = {
+  let na = sliceTrimLen(a, aOff, na0);
+  let nb = sliceTrimLen(b, bOff, nb0);
+  if (na == 0 || nb == 0) {
+    arrayNew(0, 0)
+  } else if (na < 32 || nb < 32) {
+    mulSliceSchoolbook(a, aOff, na, b, bOff, nb)
+  } else {
+    let half = bigKaratsubaSplit(na, nb);
+    let aLoLen = if (na < half) na else half;
+    let aHiLen = if (na > half) na - half else 0;
+    let bLoLen = if (nb < half) nb else half;
+    let bHiLen = if (nb > half) nb - half else 0;
+
+    let z0 = mulSliceKaratsuba(a, aOff, aLoLen, b, bOff, bLoLen);
+    let z2 = if (aHiLen > 0 && bHiLen > 0) {
+      mulSliceKaratsuba(a, aOff + half, aHiLen, b, bOff + half, bHiLen)
+    } else arrayNew(0, 0);
+
+    let aSum = addSlices(a, aOff, aLoLen, a, aOff + half, aHiLen);
+    let bSum = addSlices(b, bOff, bLoLen, b, bOff + half, bHiLen);
+    let z1 = mulSliceKaratsuba(aSum, 0, immArrayLen(aSum), bSum, 0, immArrayLen(bSum));
+
+    let z0Len = trimLen(z0, arrayLen(z0));
+    let z2Len = trimLen(z2, arrayLen(z2));
+    let z1Cap = arrayLen(z1);
+    if (z0Len > 0) subMutInPlace(z1, z1Cap, z0, z0Len) else ();
+    if (z2Len > 0) subMutInPlace(z1, z1Cap, z2, z2Len) else ();
+    let z1Len = trimLen(z1, z1Cap);
+
+    let out = arrayNew(na + nb, 0);
+    for (i = 0) {
+      if (i < z0Len) {
+        arraySet(out, i, arrayGet(z0, i));
+        continue(i + 1)
+      } else ()
+    };
+    if (z1Len > 0) addMutAt(out, half, z1, z1Len) else ();
+    if (z2Len > 0) addMutAt(out, half * 2, z2, z2Len) else ();
+    out
+  }
+}
+
+// ============================================================================
+// Möller-Granlund 2-by-1 Reciprocal Division & Knuth Algorithm D
+// ============================================================================
+
+// Compute `v = floor((2^128 - 1) / d) - 2^64` for normalized `d` (`d >= 2^63`, i.e. signed `d < 0`).
+// Runs once per `bigDivMod` call (64 iterations, ~40 ns); for base-10^19 formatting we use a constant.
+def reciprocalWord(d: Int): Int =
+  for (i = 0, rem = ~d, q = 0) {
+    if (i < 64) {
+      let msb = rem >>> 63;
+      let rem1 = (rem << 1) | 1;
+      let q1 = q << 1;
+      if (msb != 0 || uLe(d, rem1)) {
+        continue(i + 1, rem1 - d, q1 | 1)
+      } else {
+        continue(i + 1, rem1, q1)
+      }
+    } else q
+  }
+
+// Möller-Granlund Algorithm 4: exact unsigned `(u1 * 2^64 + u0) / d` -> `(q, r)`
+// Requires `d >= 2^63` (`d < 0` as signed Int), `uLt(u1, d)`, and `v == reciprocalWord(d)`.
+// Zero hardware division instructions!
+def div2by1(u1: Int, u0: Int, d: Int, v: Int): (Int, Int) = {
+  let (pLo, pHi) = uMulWide(v, u1);
+  let q0 = pLo + u0;
+  let c0 = if (uLt(q0, pLo)) 1 else 0;
+  let q1 = pHi + u1 + c0 + 1;
+  let r1 = u0 - q1 * d;
+  let (q2, r2) = if (uLt(q0, r1)) (q1 - 1, r1 + d) else (q1, r1);
+  if (uLe(d, r2)) (q2 + 1, r2 - d) else (q2, r2)
+}
+
+// Divide mutable magnitude `u[0 .. n)` in place by normalized `d` (`d >= 2^63`) with reciprocal `v`.
+// Hoists 32-bit halves of `v` out of the loop; returns unsigned remainder `< d`.
+def divModMutByNormU64(u: MutArray Int, n: Int, d: Int, v: Int): Int = {
+  let mask32 = 4294967295;
+  let vLo = v & mask32;
+  let vHi = v >>> 32;
+  for (i = n - 1, rem = 0) {
+    if (i >= 0) {
+      let ui = arrayGet(u, i);
+      let rLo = rem & mask32;
+      let rHi = rem >>> 32;
+      let p00 = vLo * rLo;
+      let p01 = vLo * rHi;
+      let p10 = vHi * rLo;
+      let p11 = vHi * rHi;
+      let mid = (p00 >>> 32) + (p01 & mask32) + (p10 & mask32);
+      let pLo = v * rem;
+      let pHi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);
+      let q0 = pLo + ui;
+      let c0 = if (uLt(q0, pLo)) 1 else 0;
+      let q1 = pHi + rem + c0 + 1;
+      let r1 = ui - q1 * d;
+      let (q2, r2) = if (uLt(q0, r1)) (q1 - 1, r1 + d) else (q1, r1);
+      let (qf, rf) = if (uLe(d, r2)) (q2 + 1, r2 - d) else (q2, r2);
+      arraySet(u, i, qf);
+      continue(i - 1, rf)
+    } else rem
+  }
+}
+
+// Divide immutable magnitude `a` by unsigned 64-bit `d != 0`. Returns `(qArr, remU64)`.
+def divModMagU64(a: ImmArray Int, d: Int): (MutArray Int, Int) = {
+  let n = immArrayLen(a);
+  if (n == 0) (arrayNew(0, 0), 0)
+  else if (d == 1) {
+    let q = arrayNew(n, 0);
+    for (i = 0) {
+      if (i < n) {
+        arraySet(q, i, immArrayGet(a, i));
+        continue(i + 1)
+      } else ()
+    };
+    (q, 0)
+  } else {
+    let shift = leadingZeros(d);
+    let dNorm = d << shift;
+    let inv = reciprocalWord(dNorm);
+    let q = arrayNew(n, 0);
+    if (shift == 0) {
+      let rem = for (i = n - 1, r = 0) {
+        if (i >= 0) {
+          let (qi, nr) = div2by1(r, immArrayGet(a, i), dNorm, inv);
+          arraySet(q, i, qi);
+          continue(i - 1, nr)
+        } else r
+      };
+      (q, rem)
+    } else {
+      let rShift = 64 - shift;
+      let initRem = immArrayGet(a, n - 1) >>> rShift;
+      let rem = for (i = n - 1, r = initRem) {
+        if (i >= 0) {
+          let hiPart = immArrayGet(a, i) << shift;
+          let loPart = if (i > 0) (immArrayGet(a, i - 1) >>> rShift) else 0;
+          let (qi, nr) = div2by1(r, hiPart | loPart, dNorm, inv);
+          arraySet(q, i, qi);
+          continue(i - 1, nr)
+        } else r
+      };
+      (q, rem >>> shift)
+    }
+  }
+}
+
+// Knuth Algorithm D: unsigned division of `a` (`na >= nb >= 2`) by `b` (`nb >= 2`).
+// Returns `(qMut, rMut)` where `a == q * b + r` and `r < b`.
+def divModMagsKnuth(a: ImmArray Int, b: ImmArray Int): (MutArray Int, MutArray Int) = {
+  let na = immArrayLen(a);
+  let nb = immArrayLen(b);
+  let shift = leadingZeros(immArrayGet(b, nb - 1));
+  let rShift = 64 - shift;
+
+  // Normalize divisor `v` (length `nb`) and dividend `u` (length `na + 1`).
+  let v = arrayNew(nb, 0);
+  if (shift == 0) {
+    for (i = 0) {
+      if (i < nb) {
+        arraySet(v, i, immArrayGet(b, i));
+        continue(i + 1)
+      } else ()
+    }
+  } else {
+    for (i = nb - 1) {
+      if (i >= 0) {
+        let hiPart = immArrayGet(b, i) << shift;
+        let loPart = if (i > 0) (immArrayGet(b, i - 1) >>> rShift) else 0;
+        arraySet(v, i, hiPart | loPart);
+        continue(i - 1)
+      } else ()
+    }
+  };
+
+  let u = arrayNew(na + 1, 0);
+  if (shift == 0) {
+    for (i = 0) {
+      if (i < na) {
+        arraySet(u, i, immArrayGet(a, i));
+        continue(i + 1)
+      } else ()
+    }
+  } else {
+    arraySet(u, na, immArrayGet(a, na - 1) >>> rShift);
+    for (i = na - 1) {
+      if (i >= 0) {
+        let hiPart = immArrayGet(a, i) << shift;
+        let loPart = if (i > 0) (immArrayGet(a, i - 1) >>> rShift) else 0;
+        arraySet(u, i, hiPart | loPart);
+        continue(i - 1)
+      } else ()
+    }
+  };
+
+  let vn1 = arrayGet(v, nb - 1);
+  let vn2 = arrayGet(v, nb - 2);
+  let inv = reciprocalWord(vn1);
+  let qLen = na - nb + 1;
+  let q = arrayNew(qLen, 0);
+
+  for (j = qLen - 1) {
+    if (j >= 0) {
+      let u2 = arrayGet(u, j + nb);
+      let u1 = arrayGet(u, j + nb - 1);
+      let u0 = arrayGet(u, j + nb - 2);
+
+      // Estimate trial quotient `qhat` using `div2by1`.
+      let (qh0, rh0, rhOv0) =
+        if (u2 == vn1) {
+          let rSum = u1 + vn1;
+          (-1, rSum, uLt(rSum, vn1))
+        } else {
+          let (qt, rt) = div2by1(u2, u1, vn1, inv);
+          (qt, rt, false)
+        };
+
+      // Refine `qhat` against the second most significant limb `vn2` (at most 2 steps).
+      let qhat = for (qh = qh0, rh = rh0, rhOv = rhOv0) {
+        if (!rhOv) {
+          let (pLo, pHi) = uMulWide(qh, vn2);
+          if (uLt(rh, pHi) || (pHi == rh && uLt(u0, pLo))) {
+            let nrh = rh + vn1;
+            continue(qh - 1, nrh, uLt(nrh, vn1))
+          } else qh
+        } else qh
+      };
+
+      // Multiply and subtract: `u[j .. j + nb] -= qhat * v[0 .. nb - 1]` (hoisting 32-bit halves of `qhat`).
+      let mask32 = 4294967295;
+      let qLo = qhat & mask32;
+      let qHi = qhat >>> 32;
+      let mulCarry = for (i = 0, c = 0) {
+        if (i < nb) {
+          let vi = arrayGet(v, i);
+          let vLo = vi & mask32;
+          let vHi = vi >>> 32;
+          let p00 = qLo * vLo;
+          let p01 = qLo * vHi;
+          let p10 = qHi * vLo;
+          let p11 = qHi * vHi;
+          let mid = (p00 >>> 32) + (p01 & mask32) + (p10 & mask32);
+          let pLo = qhat * vi;
+          let pHi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);
+          let cur = arrayGet(u, j + i);
+          let (d1, bw1) = uSubBorrow(cur, pLo, 0);
+          let (d2, bw2) = uSubBorrow(d1, c, 0);
+          arraySet(u, j + i, d2);
+          continue(i + 1, pHi + bw1 + bw2)
+        } else c
+      };
+      let topCur = arrayGet(u, j + nb);
+      let (topDiff, underflow) = uSubBorrow(topCur, mulCarry, 0);
+      arraySet(u, j + nb, topDiff);
+
+      // Add back if `qhat` was 1 too large (probability <= 2 / 2^64).
+      let finalQ =
+        if (underflow != 0) {
+          let addCarry = for (i = 0, c = 0) {
+            if (i < nb) {
+              let (s, nc) = uAddCarry(arrayGet(u, j + i), arrayGet(v, i), c);
+              arraySet(u, j + i, s);
+              continue(i + 1, nc)
+            } else c
+          };
+          arraySet(u, j + nb, arrayGet(u, j + nb) + addCarry);
+          qhat - 1
+        } else qhat;
+
+      arraySet(q, j, finalQ);
+      continue(j - 1)
+    } else ()
+  };
+
+  // Unnormalize remainder `u[0 .. nb - 1]` right by `shift`.
+  let rem = arrayNew(nb, 0);
+  if (shift == 0) {
+    for (i = 0) {
+      if (i < nb) {
+        arraySet(rem, i, arrayGet(u, i));
+        continue(i + 1)
+      } else ()
+    }
+  } else {
+    for (i = 0) {
+      if (i < nb) {
+        let loPart = arrayGet(u, i) >>> shift;
+        let hiPart = if (i + 1 < nb) (arrayGet(u, i + 1) << rShift) else 0;
+        arraySet(rem, i, loPart | hiPart);
+        continue(i + 1)
+      } else ()
+    }
+  };
+  (q, rem)
+}
+
+// ============================================================================
+// Public Constructors & Conversions
+// ============================================================================
+
+/// The canonical `BigInt` value `0`.
+pub def bigZero(): BigInt = BigInt { neg: false, limbs: emptyLimbs() }
+
+/// The canonical `BigInt` value `1`.
+pub def bigOne(): BigInt = {
+  let arr = arrayNew(1, 1);
+  BigInt { neg: false, limbs: arrayFreeze(arr) }
+}
+
+/// Construct a `BigInt` from a signed 64-bit `Int` (including `i64Min = -2^63`).
+pub def bigFromInt(n: Int): BigInt =
+  if (n == 0) bigZero()
+  else if (n == (1 << 63)) {
+    let arr = arrayNew(1, 1 << 63);
+    BigInt { neg: true, limbs: arrayFreeze(arr) }
+  } else if (n < 0) {
+    let arr = arrayNew(1, -n);
+    BigInt { neg: true, limbs: arrayFreeze(arr) }
+  } else {
+    let arr = arrayNew(1, n);
+    BigInt { neg: false, limbs: arrayFreeze(arr) }
+  }
+
+/// Construct a non-negative `BigInt` interpreting raw 64-bit `u` as unsigned `0 .. 2^64 - 1`.
+pub def bigFromU64(u: Int): BigInt =
+  if (u == 0) bigZero()
+  else {
+    let arr = arrayNew(1, u);
+    BigInt { neg: false, limbs: arrayFreeze(arr) }
+  }
+
+/// Convert `a` back to a signed 64-bit `Int`, returning `None` if out of `[-2^63, 2^63 - 1]`.
+pub def bigToInt(a: BigInt): Option Int = {
+  let n = immArrayLen(a.limbs);
+  if (n == 0) Some(0)
+  else if (n > 1) None
+  else {
+    let w = immArrayGet(a.limbs, 0);
+    let minInt = 1 << 63;
+    if (a.neg) {
+      if (w == minInt) Some(minInt)
+      else if (w >= 0) Some(-w)
+      else None
+    } else {
+      if (w >= 0) Some(w)
+      else None
+    }
+  }
+}
+
+/// Convert a non-negative `BigInt` fitting in 64 bits to its unsigned 64-bit bit pattern.
+pub def bigToU64(a: BigInt): Option Int =
+  if (a.neg) None
+  else {
+    let n = immArrayLen(a.limbs);
+    if (n == 0) Some(0)
+    else if (n == 1) Some(immArrayGet(a.limbs, 0))
+    else None
+  }
+
+// ============================================================================
+// Inspection & Sign Predicates
+// ============================================================================
+
+/// Return `true` iff `a == 0`.
+pub def bigIsZero(a: BigInt): Bool = immArrayLen(a.limbs) == 0
+
+/// Return `true` iff `a < 0`.
+pub def bigIsNeg(a: BigInt): Bool = a.neg && immArrayLen(a.limbs) > 0
+
+/// Return `true` iff `a > 0`.
+pub def bigIsPos(a: BigInt): Bool = !a.neg && immArrayLen(a.limbs) > 0
+
+/// Return `-1` if `a < 0`, `0` if `a == 0`, and `1` if `a > 0`.
+pub def bigSign(a: BigInt): Int =
+  if (immArrayLen(a.limbs) == 0) 0
+  else if (a.neg) -1
+  else 1
+
+/// Return `true` iff `a` is even (`a % 2 == 0`).
+pub def bigIsEven(a: BigInt): Bool =
+  if (immArrayLen(a.limbs) == 0) true
+  else (immArrayGet(a.limbs, 0) & 1) == 0
+
+/// Return `true` iff `a` is odd (`a % 2 != 0`).
+pub def bigIsOdd(a: BigInt): Bool = !bigIsEven(a)
+
+/// Return the number of canonical base-2^64 limbs (`0` for zero).
+pub def bigLimbCount(a: BigInt): Int = immArrayLen(a.limbs)
+
+/// Return the exact binary bit length of `|a|` (`0` for zero).
+pub def bigBitLen(a: BigInt): Int = {
+  let n = immArrayLen(a.limbs);
+  if (n == 0) 0
+  else bigBitLenFromTop(n, immArrayGet(a.limbs, n - 1))
+}
+
+/// Return the number of trailing zero bits in `|a|` (`0` for zero).
+pub def bigTrailingZeros(a: BigInt): Int = {
+  let n = immArrayLen(a.limbs);
+  for (i = 0) {
+    if (i < n) {
+      let w = immArrayGet(a.limbs, i);
+      if (w != 0) i * 64 + trailingZeros(w)
+      else continue(i + 1)
+    } else 0
+  }
+}
+
+/// Return `-a` (preserving canonical zero with `neg == false`).
+pub def bigNeg(a: BigInt): BigInt =
+  if (immArrayLen(a.limbs) == 0) a
+  else BigInt { neg: !a.neg, limbs: a.limbs }
+
+/// Return `|a|`.
+pub def bigAbs(a: BigInt): BigInt =
+  if (!a.neg) a
+  else BigInt { neg: false, limbs: a.limbs }
+
+// ============================================================================
+// Comparison, Addition, Subtraction, Multiplication & Division
+// ============================================================================
+
+/// Three-way signed comparison returning `-1`, `0`, or `1`.
+pub def bigCmp(a: BigInt, b: BigInt): Int = {
+  let aZero = immArrayLen(a.limbs) == 0;
+  let bZero = immArrayLen(b.limbs) == 0;
+  if (aZero && bZero) 0
+  else if (aZero) { if (b.neg) 1 else -1 }
+  else if (bZero) { if (a.neg) -1 else 1 }
+  else bigCompareSign(a.neg, b.neg, compareMags(a.limbs, b.limbs))
+}
+
+/// Compute `a + b`.
+pub def bigAdd(a: BigInt, b: BigInt): BigInt =
+  if (immArrayLen(a.limbs) == 0) b
+  else if (immArrayLen(b.limbs) == 0) a
+  else {
+    let magCmp = if (a.neg == b.neg) 0 else compareMags(a.limbs, b.limbs);
+    match bigAddSubPlan(a.neg, b.neg, magCmp) {
+      PlanSameSignAdd(resNeg) -> {
+        let sum = addMags(a.limbs, b.limbs);
+        freezeTrimmed(resNeg, sum, arrayLen(sum))
+      },
+      PlanZero -> bigZero(),
+      PlanSubAB(resNeg) -> {
+        let diff = subMags(a.limbs, b.limbs);
+        freezeTrimmed(resNeg, diff, arrayLen(diff))
+      },
+      PlanSubBA(resNeg) -> {
+        let diff = subMags(b.limbs, a.limbs);
+        freezeTrimmed(resNeg, diff, arrayLen(diff))
+      },
+    }
+  }
+
+/// Compute `a - b`.
+pub def bigSub(a: BigInt, b: BigInt): BigInt =
+  if (immArrayLen(b.limbs) == 0) a
+  else if (immArrayLen(a.limbs) == 0) bigNeg(b)
+  else bigAdd(a, bigNeg(b))
+
+/// Fast addition of a signed 64-bit `Int` without allocating an intermediate `BigInt`.
+pub def bigAddInt(a: BigInt, k: Int): BigInt =
+  if (k == 0) a
+  else if (immArrayLen(a.limbs) == 0) bigFromInt(k)
+  else bigAdd(a, bigFromInt(k))
+
+/// Fast subtraction of a signed 64-bit `Int`.
+pub def bigSubInt(a: BigInt, k: Int): BigInt =
+  if (k == 0) a
+  else if (k == (1 << 63)) bigSub(a, bigFromInt(k))
+  else bigAddInt(a, -k)
+
+/// Fast multiplication of `a` by an unsigned 64-bit factor `u` (keeping `a`'s sign).
+pub def bigMulU64(a: BigInt, u: Int): BigInt = {
+  let na = immArrayLen(a.limbs);
+  if (na == 0 || u == 0) bigZero()
+  else if (u == 1) a
+  else {
+    let out = arrayNew(na + 1, 0);
+    let mask32 = 4294967295;
+    let uLo = u & mask32;
+    let uHi = u >>> 32;
+    let carry = for (i = 0, c = 0) {
+      if (i < na) {
+        let ai = immArrayGet(a.limbs, i);
+        let aLo = ai & mask32;
+        let aHi = ai >>> 32;
+        let p00 = aLo * uLo;
+        let p01 = aLo * uHi;
+        let p10 = aHi * uLo;
+        let p11 = aHi * uHi;
+        let mid = (p00 >>> 32) + (p01 & mask32) + (p10 & mask32);
+        let pLo = ai * u;
+        let pHi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);
+        let s = pLo + c;
+        let c1 = if (uLt(s, pLo)) 1 else 0;
+        arraySet(out, i, s);
+        continue(i + 1, pHi + c1)
+      } else c
+    };
+    arraySet(out, na, carry);
+    freezeTrimmed(a.neg, out, na + 1)
+  }
+}
+
+/// Fast multiplication of `a` by a signed 64-bit `Int` (`k`).
+pub def bigMulInt(a: BigInt, k: Int): BigInt =
+  if (k == 0 || immArrayLen(a.limbs) == 0) bigZero()
+  else if (k == 1) a
+  else if (k == -1) bigNeg(a)
+  else if (k == (1 << 63)) {
+    let mag = bigMulU64(bigAbs(a), 1 << 63);
+    if (a.neg) mag else bigNeg(mag)
+  } else if (k < 0) {
+    let mag = bigMulU64(bigAbs(a), -k);
+    if (a.neg) mag else bigNeg(mag)
+  } else {
+    bigMulU64(a, k)
+  }
+
+/// Multiply two `BigInt` values using hoisted-half base-2^64 schoolbook and
+/// Karatsuba recursion (`>= 32` limbs).
+pub def bigMul(a: BigInt, b: BigInt): BigInt = {
+  let na = immArrayLen(a.limbs);
+  let nb = immArrayLen(b.limbs);
+  if (na == 0 || nb == 0) bigZero()
+  else if (nb == 1) {
+    let r = bigMulU64(a, immArrayGet(b.limbs, 0));
+    if (b.neg) bigNeg(r) else r
+  } else if (na == 1) {
+    let r = bigMulU64(b, immArrayGet(a.limbs, 0));
+    if (a.neg) bigNeg(r) else r
+  } else {
+    let prod = mulSliceKaratsuba(a.limbs, 0, na, b.limbs, 0, nb);
+    freezeTrimmed(a.neg != b.neg, prod, arrayLen(prod))
+  }
+}
+
+/// Truncated division with remainder `(q, r)` satisfying `a == q * b + r`,
+/// `|r| < |b|`, `q` truncated toward zero, and `r` carrying `a`'s sign (or `0`).
+/// Returns `None` iff `b == 0`.
+pub def bigDivMod(a: BigInt, b: BigInt): Option (BigInt, BigInt) = {
+  let nb = immArrayLen(b.limbs);
+  if (nb == 0) None
+  else {
+    let na = immArrayLen(a.limbs);
+    if (na == 0) Some((bigZero(), bigZero()))
+    else {
+      let cmp = compareMags(a.limbs, b.limbs);
+      if (cmp < 0) Some((bigZero(), a))
+      else if (cmp == 0) {
+        let (qNeg, _) = bigDivSign(a.neg, b.neg, false, true);
+        let q = if (qNeg) bigNeg(bigOne()) else bigOne();
+        Some((q, bigZero()))
+      } else if (nb == 1) {
+        let (qMut, rU64) = divModMagU64(a.limbs, immArrayGet(b.limbs, 0));
+        let qLen = trimLen(qMut, arrayLen(qMut));
+        let (qNeg, rNeg) = bigDivSign(a.neg, b.neg, qLen == 0, rU64 == 0);
+        let q = freezeTrimmed(qNeg, qMut, qLen);
+        let r = if (rU64 == 0) bigZero() else {
+          let rArr = arrayNew(1, rU64);
+          BigInt { neg: rNeg, limbs: arrayFreeze(rArr) }
+        };
+        Some((q, r))
+      } else {
+        let (qMut, rMut) = divModMagsKnuth(a.limbs, b.limbs);
+        let qLen = trimLen(qMut, arrayLen(qMut));
+        let rLen = trimLen(rMut, arrayLen(rMut));
+        let (qNeg, rNeg) = bigDivSign(a.neg, b.neg, qLen == 0, rLen == 0);
+        Some((freezeTrimmed(qNeg, qMut, qLen), freezeTrimmed(rNeg, rMut, rLen)))
+      }
+    }
+  }
+}
+
+/// Fast truncated division and remainder by a signed 64-bit `Int` (`k`).
+/// Returns `None` iff `k == 0`.
+pub def bigDivModInt(a: BigInt, k: Int): Option (BigInt, Int) =
+  if (k == 0) None
+  else if (immArrayLen(a.limbs) == 0) Some((bigZero(), 0))
+  else {
+    let kNeg = k < 0;
+    let kU64 = if (k == (1 << 63)) (1 << 63) else if (kNeg) -k else k;
+    let (qMut, rU64) = divModMagU64(a.limbs, kU64);
+    let qLen = trimLen(qMut, arrayLen(qMut));
+    let (qNeg, rNeg) = bigDivSign(a.neg, kNeg, qLen == 0, rU64 == 0);
+    let q = freezeTrimmed(qNeg, qMut, qLen);
+    let r = if (rU64 == 0) 0 else if (rNeg) -rU64 else rU64;
+    Some((q, r))
+  }
+
+/// Truncated quotient `a / b`, returning `None` iff `b == 0`.
+pub def bigDiv(a: BigInt, b: BigInt): Option BigInt = match bigDivMod(a, b) {
+  Some((q, _)) -> Some(q),
+  None -> None,
+}
+
+/// Truncated remainder `a % b`, returning `None` iff `b == 0`.
+pub def bigRem(a: BigInt, b: BigInt): Option BigInt = match bigDivMod(a, b) {
+  Some((_, r)) -> Some(r),
+  None -> None,
+}
+
+// ============================================================================
+// Shifts, Exponentiation & GCD
+// ============================================================================
+
+/// Shift `a` left by `bits` (`bits >= 0`; negative shifts delegate to `bigShr`).
+pub def bigShl(a: BigInt, bits: Int): BigInt =
+  if (bits == 0 || immArrayLen(a.limbs) == 0) a
+  else if (bits < 0) bigShr(a, -bits)
+  else {
+    let (wordShift, bitShift) = bigShiftDecompose(bits);
+    let na = immArrayLen(a.limbs);
+    let outLen = na + wordShift + (if (bitShift == 0) 0 else 1);
+    let out = arrayNew(outLen, 0);
+    if (bitShift == 0) {
+      for (i = 0) {
+        if (i < na) {
+          arraySet(out, i + wordShift, immArrayGet(a.limbs, i));
+          continue(i + 1)
+        } else ()
+      }
+    } else {
+      let rShift = 64 - bitShift;
+      let topCarry = for (i = 0, c = 0) {
+        if (i < na) {
+          let w = immArrayGet(a.limbs, i);
+          arraySet(out, i + wordShift, (w << bitShift) | c);
+          continue(i + 1, w >>> rShift)
+        } else c
+      };
+      arraySet(out, na + wordShift, topCarry)
+    };
+    freezeTrimmed(a.neg, out, outLen)
+  }
+
+/// Arithmetic (floor) right shift `floor(a / 2^bits)` (`bits >= 0`; negative shifts delegate to `bigShl`).
+pub def bigShr(a: BigInt, bits: Int): BigInt =
+  if (bits == 0 || immArrayLen(a.limbs) == 0) a
+  else if (bits < 0) bigShl(a, -bits)
+  else {
+    let (wordShift, bitShift) = bigShiftDecompose(bits);
+    let na = immArrayLen(a.limbs);
+    if (wordShift >= na) {
+      if (a.neg) bigNeg(bigOne()) else bigZero()
+    } else {
+      // Check if any shifted-out bit is non-zero (for floor rounding on negative inputs).
+      let lostLowWords =
+        if (!a.neg) false
+        else for (i = 0) {
+          if (i < wordShift) {
+            if (immArrayGet(a.limbs, i) != 0) true else continue(i + 1)
+          } else false
+        };
+      let lostBits =
+        if (!a.neg || bitShift == 0) lostLowWords
+        else lostLowWords || ((immArrayGet(a.limbs, wordShift) & ((1 << bitShift) - 1)) != 0);
+      let outLen = na - wordShift;
+      let out = arrayNew(outLen, 0);
+      if (bitShift == 0) {
+        for (i = 0) {
+          if (i < outLen) {
+            arraySet(out, i, immArrayGet(a.limbs, i + wordShift));
+            continue(i + 1)
+          } else ()
+        }
+      } else {
+        let lShift = 64 - bitShift;
+        for (i = 0) {
+          if (i < outLen) {
+            let loPart = immArrayGet(a.limbs, i + wordShift) >>> bitShift;
+            let hiPart = if (i + wordShift + 1 < na) (immArrayGet(a.limbs, i + wordShift + 1) << lShift) else 0;
+            arraySet(out, i, loPart | hiPart);
+            continue(i + 1)
+          } else ()
+        }
+      };
+      let shifted = freezeTrimmed(a.neg, out, outLen);
+      if (lostBits) bigSubInt(shifted, 1) else shifted
+    }
+  }
+
+/// Compute `base^exp` via binary exponentiation (`exp >= 0`; panics if `exp < 0`).
+pub def bigPow(base: BigInt, exp: Int): BigInt =
+  if (exp < 0) panic("std.bigint.bigPow: negative exponent")
+  else if (exp == 0) bigOne()
+  else if (exp == 1) base
+  else for (e = exp, b = base, acc = bigOne()) {
+    if (e > 0) {
+      let nextAcc = if ((e & 1) != 0) bigMul(acc, b) else acc;
+      let nextE = e >>> 1;
+      let nextB = if (nextE > 0) bigMul(b, b) else b;
+      continue(nextE, nextB, nextAcc)
+    } else acc
+  }
+
+/// Compute non-negative modular exponentiation `(base^exp) mod modulus` (`exp >= 0`, `modulus > 0`).
+/// Returns `None` if `exp < 0` or `modulus <= 0`.
+pub def bigPowMod(base: BigInt, exp: Int, modulus: BigInt): Option BigInt =
+  if (exp < 0 || !bigIsPos(modulus)) None
+  else if (bigCmp(modulus, bigOne()) == 0) Some(bigZero())
+  else {
+    let b0 = match bigRem(base, modulus) {
+      Some(r) -> if (bigIsNeg(r)) bigAdd(r, modulus) else r,
+      None -> bigZero(),
+    };
+    let res = for (e = exp, b = b0, acc = bigOne()) {
+      if (e > 0) {
+        let nextAcc =
+          if ((e & 1) != 0) {
+            match bigRem(bigMul(acc, b), modulus) {
+              Some(r) -> r,
+              None -> acc,
+            }
+          } else acc;
+        let nextE = e >>> 1;
+        let nextB =
+          if (nextE > 0) {
+            match bigRem(bigMul(b, b), modulus) {
+              Some(r) -> r,
+              None -> b,
+            }
+          } else b;
+        continue(nextE, nextB, nextAcc)
+      } else acc
+    };
+    Some(res)
+  }
+
+/// Compute the non-negative greatest common divisor `gcd(|a|, |b|)`.
+pub def bigGcd(a: BigInt, b: BigInt): BigInt =
+  for (x = bigAbs(a), y = bigAbs(b)) {
+    if (bigIsZero(y)) x
+    else match bigRem(x, y) {
+      Some(r) -> continue(y, r),
+      None -> x,
+    }
+  }
+
+// ============================================================================
+// High-Speed Decimal & General-Radix Formatting (Zero Intermediate Allocations)
+// ============================================================================
+
+// `10^19 = 0x8ac7230489e80000` (already normalized: MSB == 1) and its exact
+// Möller-Granlund reciprocal `floor((2^128 - 1) / 10^19) - 2^64 = 0xd83c94fb6d2ac34a`.
+def tenPow19(): Int = -8446744073709551616
+def tenPow19Recip(): Int = -2865251455325256886
+
+def digitPairTable(): String =
+  "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+// Format an unsigned 64-bit value `v < 10^19` directly into `buf` as:
+//   - exact 19 zero-padded ASCII digits when `pad19 == true`
+//   - minimal unpadded decimal digits when `pad19 == false` (assumes `v > 0`).
+def pushChunk19(buf: Bytes, v: Int, pad19: Bool): Void = {
+  let (d18, rem18) = bigSplitChunk19(v);
+  // Now `0 <= rem18 < 10^18` is strictly non-negative! Split into two 9-digit halves (`< 10^9`).
+  let ten9 = 1000000000;
+  let hi9 = rem18 / ten9;
+  let lo9 = rem18 % ten9;
+  let tbl = digitPairTable();
+
+  if (pad19) {
+    bytesPushByte(buf, 48 + d18);
+    // Emit `hi9` as 9 digits: 1 top digit + 4 two-digit pairs.
+    let hTop = hi9 / 100000000;
+    let hRem = hi9 % 100000000;
+    let hA = hRem / 10000;
+    let hB = hRem % 10000;
+    let h0 = hA / 100;
+    let h1 = hA % 100;
+    let h2 = hB / 100;
+    let h3 = hB % 100;
+    bytesPushByte(buf, 48 + hTop);
+    bytesPushByte(buf, strByteAt(tbl, h0 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h0 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h1 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h1 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h2 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h2 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h3 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h3 * 2 + 1));
+    // Emit `lo9` as 9 digits: 1 top digit + 4 two-digit pairs.
+    let lTop = lo9 / 100000000;
+    let lRem = lo9 % 100000000;
+    let lA = lRem / 10000;
+    let lB = lRem % 10000;
+    let l0 = lA / 100;
+    let l1 = lA % 100;
+    let l2 = lB / 100;
+    let l3 = lB % 100;
+    bytesPushByte(buf, 48 + lTop);
+    bytesPushByte(buf, strByteAt(tbl, l0 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l0 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l1 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l1 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l2 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l2 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l3 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l3 * 2 + 1))
+  } else if (d18 > 0) {
+    bytesPushByte(buf, 48 + d18);
+    // Emit full 18 remaining digits
+    let hTop = hi9 / 100000000;
+    let hRem = hi9 % 100000000;
+    let hA = hRem / 10000;
+    let hB = hRem % 10000;
+    let h0 = hA / 100;
+    let h1 = hA % 100;
+    let h2 = hB / 100;
+    let h3 = hB % 100;
+    bytesPushByte(buf, 48 + hTop);
+    bytesPushByte(buf, strByteAt(tbl, h0 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h0 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h1 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h1 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h2 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h2 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, h3 * 2));
+    bytesPushByte(buf, strByteAt(tbl, h3 * 2 + 1));
+    let lTop = lo9 / 100000000;
+    let lRem = lo9 % 100000000;
+    let lA = lRem / 10000;
+    let lB = lRem % 10000;
+    let l0 = lA / 100;
+    let l1 = lA % 100;
+    let l2 = lB / 100;
+    let l3 = lB % 100;
+    bytesPushByte(buf, 48 + lTop);
+    bytesPushByte(buf, strByteAt(tbl, l0 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l0 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l1 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l1 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l2 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l2 * 2 + 1));
+    bytesPushByte(buf, strByteAt(tbl, l3 * 2));
+    bytesPushByte(buf, strByteAt(tbl, l3 * 2 + 1))
+  } else {
+    bytesPushInt(buf, rem18)
+  }
+}
+
+// Base-case decimal formatting for non-negative `a` (`<= 64` limbs):
+// divides in-place by `10^19` using `div2by1` (zero hardware division) and writes
+// directly into `buf`. When `exactChunks > 0`, zero-pads to exact `exactChunks * 19` digits.
+def pushMagDecimalBase(buf: Bytes, a: BigInt, exactChunks: Int): Void = {
+  let n0 = immArrayLen(a.limbs);
+  if (n0 == 0) {
+    if (exactChunks > 0) {
+      for (k = 0) {
+        if (k < exactChunks) {
+          bytesPushStr(buf, "0000000000000000000");
+          continue(k + 1)
+        } else ()
+      }
+    } else {
+      bytesPushByte(buf, 48)
+    }
+  } else if (n0 == 1 && exactChunks == 0) {
+    let w = immArrayGet(a.limbs, 0);
+    if (w >= 0) {
+      bytesPushInt(buf, w)
+    } else {
+      let d19 = tenPow19();
+      if (uLt(w, d19)) {
+        pushChunk19(buf, w, false)
+      } else {
+        bytesPushByte(buf, 49); // leading '1' (since 10^19 <= w < 2 * 10^19)
+        pushChunk19(buf, w - d19, true)
+      }
+    }
+  } else {
+    let work = arrayNew(n0, 0);
+    for (i = 0) {
+      if (i < n0) {
+        arraySet(work, i, immArrayGet(a.limbs, i));
+        continue(i + 1)
+      } else ()
+    };
+    let maxChunks = if (exactChunks > n0 * 2 + 2) exactChunks else n0 * 2 + 2;
+    let chunks = arrayNew(maxChunks, 0);
+    let d19 = tenPow19();
+    let v19 = tenPow19Recip();
+    let count = for (len = n0, cnt = 0) {
+      if (len > 0) {
+        let rem = divModMutByNormU64(work, len, d19, v19);
+        arraySet(chunks, cnt, rem);
+        let nextLen = trimLen(work, len);
+        continue(nextLen, cnt + 1)
+      } else cnt
+    };
+    if (exactChunks > 0) {
+      for (z = count) {
+        if (z < exactChunks) {
+          bytesPushStr(buf, "0000000000000000000");
+          continue(z + 1)
+        } else ()
+      };
+      for (i = count - 1) {
+        if (i >= 0) {
+          pushChunk19(buf, arrayGet(chunks, i), true);
+          continue(i - 1)
+        } else ()
+      }
+    } else {
+      pushChunk19(buf, arrayGet(chunks, count - 1), false);
+      for (i = count - 2) {
+        if (i >= 0) {
+          pushChunk19(buf, arrayGet(chunks, i), true);
+          continue(i - 1)
+        } else ()
+      }
+    }
+  }
+}
+
+// Divide-and-conquer decimal formatting using a precomputed squaring ladder
+// `pows[k] = (10^19)^(2^k)` (`O(log n)` squarings computed once per `bigPushDecimal`).
+def buildTen19Ladder(nLimbs: Int): (MutArray BigInt, Int) = {
+  // Largest power-of-2 chunk count `2^k <= max(16, (nLimbs + 1) / 2)`.
+  let target = (nLimbs + 1) >>> 1;
+  let levels = for (span = 16, lvl = 1) {
+    if (span < target) continue(span * 2, lvl + 1) else lvl
+  };
+  let base16 = bigPow(bigFromU64(tenPow19()), 16);
+  let pows = arrayNew(levels, base16);
+  for (k = 1) {
+    if (k < levels) {
+      let prev = arrayGet(pows, k - 1);
+      arraySet(pows, k, bigMul(prev, prev));
+      continue(k + 1)
+    } else ()
+  };
+  (pows, levels)
+}
+
+def pushMagDecimalDcRec(buf: Bytes, a: BigInt, pows: MutArray BigInt, lvl: Int, exactChunks: Int): Void = {
+  let n = immArrayLen(a.limbs);
+  if (n <= 24 || lvl < 0) {
+    pushMagDecimalBase(buf, a, exactChunks)
+  } else {
+    let splitChunks = 16 << lvl;
+    if (exactChunks > 0 && splitChunks >= exactChunks) {
+      pushMagDecimalDcRec(buf, a, pows, lvl - 1, exactChunks)
+    } else {
+      let splitBase = arrayGet(pows, lvl);
+      if (exactChunks == 0 && compareMags(a.limbs, splitBase.limbs) < 0) {
+        pushMagDecimalDcRec(buf, a, pows, lvl - 1, 0)
+      } else {
+        match bigDivMod(a, splitBase) {
+          Some((hi, lo)) -> {
+            if (exactChunks > 0) {
+              pushMagDecimalDcRec(buf, hi, pows, lvl - 1, exactChunks - splitChunks);
+              pushMagDecimalDcRec(buf, lo, pows, lvl - 1, splitChunks)
+            } else if (bigIsZero(hi)) {
+              pushMagDecimalDcRec(buf, lo, pows, lvl - 1, 0)
+            } else {
+              pushMagDecimalDcRec(buf, hi, pows, lvl - 1, 0);
+              pushMagDecimalDcRec(buf, lo, pows, lvl - 1, splitChunks)
+            }
+          },
+          None -> pushMagDecimalBase(buf, a, exactChunks),
+        }
+      }
+    }
+  }
+}
+
+def pushMagDecimalDc(buf: Bytes, a: BigInt, exactChunks: Int): Void = {
+  let n = immArrayLen(a.limbs);
+  if (n <= 24) {
+    pushMagDecimalBase(buf, a, exactChunks)
+  } else {
+    let (pows, levels) = buildTen19Ladder(n);
+    pushMagDecimalDcRec(buf, a, pows, levels - 1, exactChunks)
+  }
+}
+
+/// Append the canonical base-10 ASCII representation of `a` directly into `buf`
+/// without allocating intermediate `String` or `Bytes` objects.
+pub def bigPushDecimal(buf: Bytes, a: BigInt): Void =
+  if (immArrayLen(a.limbs) == 0) bytesPushByte(buf, 48)
+  else {
+    if (a.neg) bytesPushByte(buf, 45) else ();
+    pushMagDecimalDc(buf, bigAbs(a), 0)
+  }
+
+/// Format `a` in base 10 into a single pre-sized `Bytes` buffer.
+pub def bigToBytes(a: BigInt): Bytes = {
+  let n = immArrayLen(a.limbs);
+  let buf = bytesWithCap(bigDecimalBufCap(n, a.neg));
+  bigPushDecimal(buf, a);
+  buf
+}
+
+/// Format `a` as a canonical base-10 decimal `String`.
+pub def bigToStr(a: BigInt): String = {
+  let n = immArrayLen(a.limbs);
+  if (n == 0) "0"
+  else bytesToString(bigToBytes(a))
+}
+
+def radixDigitAscii(d: Int): Int =
+  if (d < 10) 48 + d else 87 + d
+
+def pushPow2Radix(buf: Bytes, a: BigInt, bitsPerDigit: Int): Void = {
+  let totalBits = bigBitLen(a);
+  let numDigits = (totalBits + bitsPerDigit - 1) / bitsPerDigit;
+  let mask = (1 << bitsPerDigit) - 1;
+  for (d = numDigits - 1) {
+    if (d >= 0) {
+      let bitPos = d * bitsPerDigit;
+      let (wIdx, bOff) = bigShiftDecompose(bitPos);
+      let lo = immArrayGet(a.limbs, wIdx) >>> bOff;
+      let val =
+        if (bOff + bitsPerDigit <= 64 || wIdx + 1 >= immArrayLen(a.limbs)) {
+          lo & mask
+        } else {
+          let hi = immArrayGet(a.limbs, wIdx + 1) << (64 - bOff);
+          (lo | hi) & mask
+        };
+      bytesPushByte(buf, radixDigitAscii(val));
+      continue(d - 1)
+    } else ()
+  }
+}
+
+/// Format `a` in `radix` (`2 <= radix <= 36`, lowercase `a-z`); panics on invalid radix.
+pub def bigToRadix(a: BigInt, radix: Int): String =
+  if (!bigRadixValid(radix)) panic("std.bigint.bigToRadix: radix must be in 2..36")
+  else if (radix == 10) bigToStr(a)
+  else if (immArrayLen(a.limbs) == 0) "0"
+  else if (radix == 2 || radix == 8 || radix == 16) {
+    let bitsPerDigit = match radix {
+      2 -> 1,
+      8 -> 3,
+      _ -> 4,
+    };
+    let buf = bytesWithCap(bigBitLen(a) / bitsPerDigit + 2);
+    if (a.neg) bytesPushByte(buf, 45) else ();
+    pushPow2Radix(buf, bigAbs(a), bitsPerDigit);
+    bytesToString(buf)
+  } else {
+    // Compute largest power of `radix` fitting in 63 bits (`<= 2^62`).
+    let (chunkBase, chunkDigits) = for (p = radix, d = 1) {
+      if (p <= (4611686018427387903 / radix)) continue(p * radix, d + 1)
+      else (p, d)
+    };
+    let n0 = immArrayLen(a.limbs);
+    let work = arrayNew(n0, 0);
+    for (i = 0) {
+      if (i < n0) {
+        arraySet(work, i, immArrayGet(a.limbs, i));
+        continue(i + 1)
+      } else ()
+    };
+    let shift = leadingZeros(chunkBase);
+    let dNorm = chunkBase << shift;
+    let inv = reciprocalWord(dNorm);
+    let rShift = 64 - shift;
+    let chunks = arrayNew(n0 * 2 + 2, 0);
+    let count = for (len = n0, cnt = 0) {
+      if (len > 0) {
+        let rem =
+          if (shift == 0) {
+            divModMutByNormU64(work, len, dNorm, inv)
+          } else {
+            let initRem = arrayGet(work, len - 1) >>> rShift;
+            let rawRem = for (i = len - 1, r = initRem) {
+              if (i >= 0) {
+                let hiPart = arrayGet(work, i) << shift;
+                let loPart = if (i > 0) (arrayGet(work, i - 1) >>> rShift) else 0;
+                let (qi, nr) = div2by1(r, hiPart | loPart, dNorm, inv);
+                arraySet(work, i, qi);
+                continue(i - 1, nr)
+              } else r
+            };
+            rawRem >>> shift
+          };
+        arraySet(chunks, cnt, rem);
+        continue(trimLen(work, len), cnt + 1)
+      } else cnt
+    };
+    let buf = bytesWithCap(count * chunkDigits + 2);
+    if (a.neg) bytesPushByte(buf, 45) else ();
+    let scratch = arrayNew(chunkDigits, 0);
+    // Emit top chunk without leading zeros.
+    let topVal = arrayGet(chunks, count - 1);
+    let topLen = for (v = topVal, k = 0) {
+      if (v > 0) {
+        arraySet(scratch, k, radixDigitAscii(v % radix));
+        continue(v / radix, k + 1)
+      } else k
+    };
+    for (k = topLen - 1) {
+      if (k >= 0) {
+        bytesPushByte(buf, arrayGet(scratch, k));
+        continue(k - 1)
+      } else ()
+    };
+    // Emit remaining chunks padded to exact `chunkDigits`.
+    for (ci = count - 2) {
+      if (ci >= 0) {
+        let _ = for (v = arrayGet(chunks, ci), k = 0) {
+          if (k < chunkDigits) {
+            arraySet(scratch, k, radixDigitAscii(v % radix));
+            continue(v / radix, k + 1)
+          } else ()
+        };
+        for (k = chunkDigits - 1) {
+          if (k >= 0) {
+            bytesPushByte(buf, arrayGet(scratch, k));
+            continue(k - 1)
+          } else ()
+        };
+        continue(ci - 1)
+      } else ()
+    };
+    bytesToString(buf)
+  }
+
+// ============================================================================
+// Chunked Base-10 & General-Radix Parsing (In-Place Limb Accumulation)
+// ============================================================================
+
+def isSpaceByte(b: Int): Bool = b == 32 || b == 9 || b == 10 || b == 13
+
+// Multiply `work[0 .. len)` in place by unsigned 64-bit `mul` and add `add`, returning new length.
+def mulAddMutInPlace(work: MutArray Int, len: Int, mul: Int, add: Int): Int =
+  if (len == 0) {
+    if (add == 0) 0
+    else {
+      arraySet(work, 0, add);
+      1
+    }
+  } else {
+    let carry = for (i = 0, c = add) {
+      if (i < len) {
+        let (lo, hi) = uMulAddCarry(arrayGet(work, i), mul, 0, c);
+        arraySet(work, i, lo);
+        continue(i + 1, hi)
+      } else c
+    };
+    if (carry != 0) {
+      arraySet(work, len, carry);
+      len + 1
+    } else len
+  }
+
+/// Parse a signed `BigInt` in `radix` (`2 <= radix <= 36`), allowing leading/trailing
+/// ASCII whitespace and optional `+`/`-` sign. Rejects empty strings and invalid digits.
+pub def bigFromRadix(raw: String, radix: Int): Result BigInt String =
+  if (!bigRadixValid(radix)) Err("bigint: radix must be in 2..36")
+  else {
+    let sLen = strLen(raw);
+    let lo = for (i = 0) {
+      if (i < sLen && isSpaceByte(strByteAt(raw, i))) continue(i + 1) else i
+    };
+    let hi = for (i = sLen) {
+      if (i > lo && isSpaceByte(strByteAt(raw, i - 1))) continue(i - 1) else i
+    };
+    if (lo >= hi) Err("bigint: empty integer string")
+    else {
+      let b0 = strByteAt(raw, lo);
+      let (neg, start) =
+        if (b0 == 45) (true, lo + 1)
+        else if (b0 == 43) (false, lo + 1)
+        else (false, lo);
+      if (start >= hi) Err("bigint: missing digits")
+      else {
+        // Compute max digits per chunk so `radix^chunkDigits <= 2^62 - 1`.
+        let (chunkMaxPow, chunkDigits) = for (p = radix, d = 1) {
+          if (p <= (4611686018427387903 / radix)) continue(p * radix, d + 1)
+          else (p, d)
+        };
+        let nDigits = hi - start;
+        // Over-approximate required limbs: at most `nDigits / chunkDigits + 2` (since chunk < 2^62).
+        let capLimbs = nDigits / chunkDigits + 3;
+        let work = arrayNew(capLimbs, 0);
+        let (bad, usedLen) = for (pos = start, wLen = 0) {
+          if (pos < hi) {
+            let chunkEnd = if (pos + chunkDigits < hi) pos + chunkDigits else hi;
+            let (errFlag, acc, mul) = for (i = pos, a = 0, m = 1) {
+              if (i < chunkEnd) {
+                let dig = bigDecodeDigit(strByteAt(raw, i), radix);
+                if (dig < 0) (true, 0, 1)
+                else continue(i + 1, a * radix + dig, m * radix)
+              } else (false, a, m)
+            };
+            if (errFlag) (true, 0)
+            else {
+              let nextLen = mulAddMutInPlace(work, wLen, if (chunkEnd - pos == chunkDigits) chunkMaxPow else mul, acc);
+              continue(chunkEnd, nextLen)
+            }
+          } else (false, wLen)
+        };
+        if (bad) Err("bigint: invalid digit for radix")
+        else Ok(freezeTrimmed(neg, work, usedLen))
+      }
+    }
+  }
+
+/// Parse a signed base-10 decimal `BigInt` (allows surrounding whitespace and optional `+`/`-`).
+pub def bigFromStr(raw: String): Result BigInt String = bigFromRadix(raw, 10)
+
+// ============================================================================
+// Standard Concept Instances (`Eq`, `Ord`, `Hash`, `ToStr`, `Display`, `Show`)
+// ============================================================================
+
+instance Eq BigInt {
+  def (==)(a: BigInt, b: BigInt): Bool = {
+    let na = immArrayLen(a.limbs);
+    let nb = immArrayLen(b.limbs);
+    if (na != nb) false
+    else if (na == 0) true
+    else if (a.neg != b.neg) false
+    else for (i = 0) {
+      if (i < na) {
+        if (immArrayGet(a.limbs, i) != immArrayGet(b.limbs, i)) false
+        else continue(i + 1)
+      } else true
+    }
+  }
+}
+
+instance Ord BigInt {
+  def compare(a: BigInt, b: BigInt): Int = bigCmp(a, b)
+}
+
+instance Hash BigInt {
+  def hash(a: BigInt): Int = {
+    let n = immArrayLen(a.limbs);
+    let h0 = if (a.neg) 1469598103934665603 else 1099511628211;
+    let h1 = for (i = 0, h = h0 ^ n) {
+      if (i < n) {
+        let w = immArrayGet(a.limbs, i);
+        let mixed = ((h ^ w) * -7046029254386353131);
+        continue(i + 1, mixed ^ (mixed >>> 33))
+      } else h
+    };
+    h1 & 2147483647
+  }
+}
+
+instance ToStr BigInt {
+  def toStr(a: BigInt): String = bigToStr(a)
+}
+
+instance Display BigInt {
+  def fmt(a: BigInt, buf: Bytes): Void = bigPushDecimal(buf, a)
+  def fmtDefaultAlign(_: BigInt): Int = 1
+}
+
+instance Show BigInt {
+  def show(a: BigInt): String = bigToStr(a)
+}

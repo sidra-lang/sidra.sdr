@@ -39,6 +39,8 @@ MODULES = [
     ("std.codec", "std/codec.sdr"),
     ("std.sha256", "std/sha256.sdr"),
     ("std.crc32", "std/crc32.sdr"),
+    ("std.bigint", "std/bigint.sdr"),
+    ("std.regex", "std/regex.sdr"),
     ("std.bench", "std/bench.sdr"),
     ("sys.io", "sys/io.sdr"),
     ("sys.fs", "sys/fs.sdr"),

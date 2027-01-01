@@ -1,0 +1,2170 @@
+/// High-performance, linear-time regular expression engine (`std.regex`) with
+/// SIMD literal/byte-set prefiltering, bounded leftmost-first DFA, Lazy DFA,
+/// and guaranteed `O(M * N)` PikeVM fallback (zero catastrophic backtracking).
+///
+/// Architecture:
+///   1. **Immutable & `Send` compiled `Regex`**: Safe to share across threads/fibers
+///      with zero locks or mutable shared state.
+///   2. **SIMD Prefilter (`std.simd`)**: General AST analyzer extracts exact literal
+///      prefixes (`strFindByte`/`strFindBytes`), inner required literals (`Prefix · Lit · Suffix`
+///      with reverse-prefix DFA + forward-suffix DFA), or 1/2/3-byte / `SimdByteSet`
+///      first-byte filters (`strFindAny2`/`strFindAny3`/`strFindByteSet16`).
+///   3. **Alphabet Compression + Bounded Leftmost-First DFA**: Compresses the 256-byte
+///      alphabet into minimal equivalence classes and compiles compact flat `ImmArray Int`
+///      transition tables when within compile-time state/cell budgets.
+///   4. **Bounded Lazy DFA + PikeVM Fallback**: Patterns exceeding the compile-time
+///      state budget use a per-search bounded Lazy DFA (`<= 512` states) and safely
+///      fall back to PikeVM if the active state frontier exceeds the budget.
+///   5. **Exact Leftmost-First Semantics**: Ordered-NFA epsilon closure matches PikeVM
+///      leftmost-first semantics (including alternations and lazy quantifiers), and
+///      capture extraction runs PikeVM only on the narrow matched window `[start, end)`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.listRev
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecAt, vecSet}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{Bytes, bytesNew, bytesWithCap, bytesPushByte, bytesPushStr, bytesToString}
+use std.str.isDigitByte
+use std.simd.{
+  SimdByteSet, byteSetEmpty, byteSetAdd,
+  findByte, findAny2, findAny3, findBytes, findByteSet
+}
+
+// ============================================================================
+// Spec-First Verified Kernels (Indexing, Budgets, Flags & Search Progress)
+// ============================================================================
+
+/// Verified word index (`0..7`) into an 8-word 256-bit byte-class bitmap.
+pub verified def regexClassWord(b: Int): Int
+  ensures w -> 0 <= w && w < 8 && w == ((b & 255) >>> 5)
+= (b & 255) >>> 5
+
+/// Verified single-bit mask (`1 << (b & 31)`) into an 8-word 256-bit bitmap.
+pub verified def regexClassBit(b: Int): Int
+  ensures m -> m != 0 && m == (1 << (b & 31))
+= 1 << (b & 31)
+
+/// Verified flat 2D transition table index `stateId * stride + cls` (overflow-free).
+pub verified def dfaTransIndex(stateId: Int, stride: Int, cls: Int): Int
+  requires 0 <= stateId && stateId < 10000 && 1 <= stride && stride <= 256 && 0 <= cls && cls < stride
+  ensures idx ->
+  0 <= idx
+  && idx == stateId * stride + cls
+  && idx < (stateId + 1) * stride
+  && idx < 10000 * stride
+  = stateId * stride + cls
+
+/// Verified DFA state/cell budget gate preventing unbounded state expansion.
+pub verified def dfaBudgetAllows(stateCount: Int, stride: Int, maxStates: Int, maxCells: Int): Bool
+  requires 0 <= stateCount && 1 <= stride && stride <= 256
+  requires 0 <= maxStates && maxStates <= 10000
+  requires 0 <= maxCells && maxCells <= 10000000
+  ensures ok ->
+  (ok <==> (stateCount < maxStates && (stateCount + 1) * stride <= maxCells))
+  && (ok ==> ((stateCount + 1) <= maxStates && (stateCount + 1) * stride <= maxCells))
+  = stateCount < maxStates && (stateCount + 1) * stride <= maxCells
+
+/// Closed decoding of a flat DFA transition table cell.
+pub data DfaStep {
+  DfaDead,
+  DfaUncomputed,
+  DfaNext(Int),
+} : Eq
+
+/// Verified decoding of raw DFA transition cell (`-2` uncomputed, `-1` dead, `>= 0` state ID).
+pub verified def dfaDecodeStep(raw: Int): DfaStep
+  ensures step -> match step {
+    DfaUncomputed -> raw == -2,
+    DfaDead -> raw == -1 || raw < -2,
+    DfaNext(id) -> raw >= 0 && id == raw,
+  }
+= if (raw >= 0) DfaNext(raw)
+  else if (raw == -2) DfaUncomputed
+  else DfaDead
+
+/// Verified packing of DFA state match flags (bit 0 = normal match, bit 1 = EOI match).
+/// Normal match implies EOI match, so `(flags & 1) != 0 ==> (flags & 2) != 0`.
+pub verified def dfaPackFlags(matchNormal: Bool, matchEoi: Bool): Int
+  ensures fl ->
+  0 <= fl && fl <= 3
+  && (((fl & 1) != 0) <==> matchNormal)
+  && (((fl & 2) != 0) <==> (matchNormal || matchEoi))
+  && (matchNormal ==> ((fl & 2) != 0))
+  = {
+    let b0 = if (matchNormal) 1 else 0;
+    let b1 = if (matchNormal || matchEoi) 2 else 0;
+    b0 | b1
+  }
+
+/// Verified clamping of search start offset into `[0, inputLen]`.
+pub verified def regexClampStart(inputLen: Int, startPos: Int): Int
+  requires inputLen >= 0
+  ensures s ->
+  0 <= s && s <= inputLen
+  && (startPos < 0 ==> s == 0)
+  && (startPos > inputLen ==> s == inputLen)
+  && ((0 <= startPos && startPos <= inputLen) ==> s == startPos)
+  = if (startPos < 0) 0
+  else if (startPos > inputLen) inputLen
+  else startPos
+
+/// Verified match span bounds predicate: `0 <= startPos <= mStart <= mEnd <= inputLen`.
+pub verified def regexSpanValid(inputLen: Int, startPos: Int, mStart: Int, mEnd: Int): Bool
+  ensures ok ->
+  ok <==> (inputLen >= 0 && 0 <= startPos && startPos <= mStart && mStart <= mEnd && mEnd <= inputLen)
+  = inputLen >= 0 && 0 <= startPos && startPos <= mStart && mStart <= mEnd && mEnd <= inputLen
+
+/// Verified UTF-8 lead-byte width (`1..4`) for empty-match cursor advancement.
+pub verified def regexUtf8Width(b0: Int): Int
+  ensures w -> 1 <= w && w <= 4
+= {
+  let b = b0 & 255;
+  if (b < 128) 1
+  else if ((b & 224) == 192) 2
+  else if ((b & 240) == 224) 3
+  else if ((b & 248) == 240) 4
+  else 1
+}
+
+/// Verified strict-progress next search offset after matching `[mStart, mEnd)`:
+/// advances to `mEnd` for non-empty matches, or steps past one UTF-8 character on empty matches.
+pub verified def regexNextSearchPos(inputLen: Int, mStart: Int, mEnd: Int, nextByte: Int): Int
+  requires 0 <= mStart && mStart <= mEnd && mEnd <= inputLen
+  ensures nxt ->
+  mEnd <= nxt && nxt <= inputLen
+  && (mEnd > mStart ==> nxt == mEnd)
+  && ((mEnd == mStart && mEnd < inputLen) ==> (mEnd < nxt && nxt - mEnd <= 4))
+  && ((mEnd == mStart && mEnd == inputLen) ==> nxt == inputLen)
+  = if (mEnd > mStart) mEnd
+  else if (mEnd < inputLen) {
+    let step = regexUtf8Width(nextByte);
+    if (mEnd > inputLen - step) inputLen else mEnd + step
+  } else inputLen
+
+/// Verified strict-progress inner-literal prefilter advancement on candidate mismatch.
+pub verified def regexPrefilterAdvance(inputLen: Int, curPos: Int, litPos: Int): Int
+  requires 0 <= curPos && curPos <= litPos && litPos < inputLen
+  ensures nxt -> curPos < nxt && nxt <= inputLen && nxt == litPos + 1
+= litPos + 1
+
+/// Verified capture-group slot pair `(2 * groupIdx, 2 * groupIdx + 1)` within `(groupCount + 1) * 2`.
+pub verified def regexGroupSlotRange(groupCount: Int, groupIdx: Int): Option (Int, Int)
+  requires 0 <= groupCount && groupCount <= 1000000
+  ensures res -> match res {
+    Some((s0, s1)) ->
+      0 <= groupIdx && groupIdx <= groupCount
+      && s0 == groupIdx * 2 && s1 == groupIdx * 2 + 1
+      && 0 <= s0 && s1 < (groupCount + 1) * 2,
+    None -> groupIdx < 0 || groupIdx > groupCount,
+  }
+= if (groupIdx < 0 || groupIdx > groupCount) None
+  else Some((groupIdx * 2, groupIdx * 2 + 1))
+
+// ============================================================================
+// Public Types (Immutable & Send)
+// ============================================================================
+
+/// A regex match with byte offsets `[start, end)`, matched substring `text`,
+/// and parenthesized capture groups `groups` (`1..N`).
+pub data Match {
+  start: Int,
+  end: Int,
+  text: String,
+  groups: List (Option String),
+} : Eq
+
+/// Compiled regular expression (immutable and `Send`).
+pub opaque data Regex {
+  pat: String,
+  numGroups: Int,
+  insts: ImmArray Inst,
+  classes: ImmArray (ImmArray Int),
+  hasStartAnchor: Bool,
+  hasEndAnchor: Bool,
+  anchoredStart: Bool,
+  canMatchEmpty: Bool,
+  prefilter: Prefilter,
+  fwdDfa: Option CompiledDfa,
+  searchDfa: Option CompiledDfa,
+  revDfa: Option CompiledDfa,
+}
+
+// ============================================================================
+// Internal AST, Bytecode, DFA & Prefilter Representations
+// ============================================================================
+
+data Ast {
+  AEmpty,
+  ALit(Int),
+  AAny,
+  AClass(ImmArray Int),
+  AAnchorStart,
+  AAnchorEnd,
+  ASeq(Ast, Ast),
+  AAlt(Ast, Ast),
+  ARepeat {
+    body: Ast,
+    minRep: Int,
+    maxRep: Option Int,
+    greedy: Bool,
+  },
+  AGroup(Int, Ast),
+}
+
+data Inst {
+  IChar(Int),
+  IAny,
+  IClass(Int),
+  IAnchorStart,
+  IAnchorEnd,
+  ISave(Int),
+  IJmp(Int),
+  ISplit(Int, Int),
+  IMatch,
+}
+
+data CompiledDfa {
+  startAnchored: Int,
+  startUnanchored: Int,
+  stride: Int,
+  byteClass: ImmArray Int,
+  trans: ImmArray Int,
+  flags: ImmArray Int,
+  prunedAny: Bool,
+}
+
+data Prefilter {
+  PfNone,
+  PfExactLit(String),
+  PfPrefixLit(String),
+  PfInnerLit {
+    lit: String,
+    revPrefixDfa: CompiledDfa,
+    fwdSuffixDfa: CompiledDfa,
+  },
+  PfByte1(Int),
+  PfByte2(Int, Int),
+  PfByte3(Int, Int, Int),
+  PfByteSet(SimdByteSet),
+}
+
+// ============================================================================
+// 256-bit Character Class Helpers
+// ============================================================================
+
+def classNew(): MutArray Int = arrayNew(8, 0)
+
+def classSetByte(bm: MutArray Int, b0: Int): Void = {
+  let w = regexClassWord(b0);
+  let bit = regexClassBit(b0);
+  arraySet(bm, w, arrayGet(bm, w) | bit)
+}
+
+def classSetRange(bm: MutArray Int, lo: Int, hi: Int): Void =
+  for (c = lo) {
+    if (c <= hi) {
+      classSetByte(bm, c);
+      continue(c + 1)
+    } else ()
+  }
+
+def classInvert(bm: MutArray Int): Void =
+  for (i = 0) {
+    if (i < 8) {
+      arraySet(bm, i, ~(arrayGet(bm, i)) & 4294967295);
+      continue(i + 1)
+    } else ()
+  }
+
+def classHasByteImm(bm: ImmArray Int, b0: Int): Bool = {
+  let w = regexClassWord(b0);
+  let bit = regexClassBit(b0);
+  (immArrayGet(bm, w) & bit) != 0
+}
+
+def classAddDigit(bm: MutArray Int): Void = classSetRange(bm, 48, 57)
+
+def classAddWord(bm: MutArray Int): Void = {
+  classSetRange(bm, 48, 57);
+  classSetRange(bm, 65, 90);
+  classSetRange(bm, 97, 122);
+  classSetByte(bm, 95)
+}
+
+def classAddSpace(bm: MutArray Int): Void = {
+  classSetByte(bm, 32);
+  classSetByte(bm, 9);
+  classSetByte(bm, 10);
+  classSetByte(bm, 13);
+  classSetByte(bm, 11);
+  classSetByte(bm, 12)
+}
+
+def classUnionInverted(dst: MutArray Int, sub: MutArray Int): Void =
+  for (i = 0) {
+    if (i < 8) {
+      arraySet(dst, i, arrayGet(dst, i) | ((~(arrayGet(sub, i))) & 4294967295));
+      continue(i + 1)
+    } else ()
+  }
+
+def addShorthandToClass(bm: MutArray Int, esc: Int): Bool = match esc {
+  100 -> { classAddDigit(bm); true }, // \d
+  68 -> { let t = classNew(); classAddDigit(t); classUnionInverted(bm, t); true }, // \D
+  119 -> { classAddWord(bm); true }, // \w
+  87 -> { let t = classNew(); classAddWord(t); classUnionInverted(bm, t); true }, // \W
+  115 -> { classAddSpace(bm); true }, // \s
+  83 -> { let t = classNew(); classAddSpace(t); classUnionInverted(bm, t); true }, // \S
+  _ -> false,
+}
+
+def hexNibble(b: Int): Int =
+  if (b >= 48 && b <= 57) b - 48
+  else if (b >= 65 && b <= 70) b - 55
+  else if (b >= 97 && b <= 102) b - 87
+  else -1
+
+def escapeLiteralByte(esc: Int): Int = match esc {
+  110 -> 10, // \n
+  114 -> 13, // \r
+  116 -> 9, // \t
+  _ -> esc,
+}
+
+// ============================================================================
+// Pure Functional Recursive-Descent Regex Parser (Zero Cells, Zero `while`)
+// ============================================================================
+
+def peekByte(src: String, len: Int, pos: Int): Int =
+  if (pos >= len) -1 else strByteAt(src, pos) & 255
+
+def parseHexEscape(src: String, len: Int, pos: Int): Result (Int, Int) String =
+  if (pos + 2 > len) Err("regex: truncated \\xHH escape")
+  else {
+    let h1 = hexNibble(strByteAt(src, pos) & 255);
+    let h2 = hexNibble(strByteAt(src, pos + 1) & 255);
+    if (h1 < 0 || h2 < 0) Err("regex: invalid hex digit in \\xHH escape")
+    else Ok((h1 * 16 + h2, pos + 2))
+  }
+
+def parseClassAtom(src: String, len: Int, pos: Int, bm: MutArray Int): Result (Option Int, Int) String =
+  if (pos >= len) Err("regex: unterminated character class '['")
+  else {
+    let b = strByteAt(src, pos) & 255;
+    if (b == 92) {
+      if (pos + 1 >= len) Err("regex: trailing backslash in character class")
+      else {
+        let esc = strByteAt(src, pos + 1) & 255;
+        if (esc == 120) {
+          let (lit, np) = parseHexEscape(src, len, pos + 2)?;
+          classSetByte(bm, lit);
+          Ok((Some(lit), np))
+        } else if (addShorthandToClass(bm, esc)) {
+          Ok((None, pos + 2))
+        } else {
+          let lit = escapeLiteralByte(esc);
+          classSetByte(bm, lit);
+          Ok((Some(lit), pos + 2))
+        }
+      }
+    } else {
+      classSetByte(bm, b);
+      Ok((Some(b), pos + 1))
+    }
+  }
+
+def parseCharClass(src: String, len: Int, pos0: Int): Result (Ast, Int) String = {
+  let bm = classNew();
+  let (negated, pos1) =
+    if (peekByte(src, len, pos0) == 94) (true, pos0 + 1)
+    else (false, pos0);
+  let res = for (pos = pos1, first = true) {
+    let c = peekByte(src, len, pos);
+    if (c < 0) Err("regex: unterminated character class '['")
+    else if (c == 93 && !first) Ok(pos + 1)
+    else match parseClassAtom(src, len, pos, bm) {
+      Err(e) -> Err(e),
+      Ok((startOpt, p1)) ->
+        if (p1 < len - 1 && (strByteAt(src, p1) & 255) == 45 && (strByteAt(src, p1 + 1) & 255) != 93) {
+          match startOpt {
+            None -> Err("regex: invalid range after shorthand class"),
+            Some(lo) -> match parseClassAtom(src, len, p1 + 1, bm) {
+              Err(e) -> Err(e),
+              Ok((endOpt, p2)) -> match endOpt {
+                None -> Err("regex: invalid range endpoint in character class"),
+                Some(hi) ->
+                  if (hi < lo) Err("regex: reversed character range in '[...]'")
+                  else {
+                    classSetRange(bm, lo, hi);
+                    continue(p2, false)
+                  },
+              },
+            },
+          }
+        } else {
+          continue(p1, false)
+        },
+    }
+  };
+  let endPos = res?;
+  if (negated) classInvert(bm) else ();
+  Ok((AClass(arrayFreeze(bm)), endPos))
+}
+
+def parseUint(src: String, len: Int, pos0: Int): Result (Int, Int) String =
+  for (pos = pos0, acc = 0, count = 0, overflow = false) {
+    let c = peekByte(src, len, pos);
+    if (c >= 0 && isDigitByte(c)) {
+      let d = c - 48;
+      if (count >= 1000000) Err("regex: repetition count too large")
+      else {
+        let (na, no) = if (overflow || acc > 100000) (acc, true) else (acc * 10 + d, false);
+        continue(pos + 1, na, count + 1, no)
+      }
+    } else if (count == 0) {
+      Err("regex: expected integer in repetition quantifier")
+    } else if (overflow) {
+      Err("regex: repetition count too large")
+    } else {
+      Ok((acc, pos))
+    }
+  }
+
+def parseBraceQuant(src: String, len: Int, pos: Int): Result (Int, Option Int, Int) String = {
+  let (minVal, pos2) = parseUint(src, len, pos + 1)?;
+  if (minVal > 1000) Err("regex: repetition count exceeds limit (1000)")
+  else {
+    let c = peekByte(src, len, pos2);
+    if (c == 125) Ok((minVal, Some(minVal), pos2 + 1))
+    else if (c == 44) {
+      let pos3 = pos2 + 1;
+      if (peekByte(src, len, pos3) == 125) Ok((minVal, None, pos3 + 1))
+      else {
+        let (maxVal, pos4) = parseUint(src, len, pos3)?;
+        if (maxVal > 1000) Err("regex: repetition upper bound exceeds limit (1000)")
+        else if (maxVal < minVal) Err("regex: repetition upper bound smaller than lower bound")
+        else if (peekByte(src, len, pos4) != 125) Err("regex: expected '}' closing repetition quantifier")
+        else Ok((minVal, Some(maxVal), pos4 + 1))
+      }
+    } else Err("regex: expected ',' or '}' in repetition quantifier")
+  }
+}
+
+def parseAtom(src: String, len: Int, pos: Int, groups: Int): Result (Ast, Int, Int) String = {
+  let c = peekByte(src, len, pos);
+  match c {
+    46 -> Ok((AAny, pos + 1, groups)),
+    94 -> Ok((AAnchorStart, pos + 1, groups)),
+    36 -> Ok((AAnchorEnd, pos + 1, groups)),
+    91 -> {
+      let (clsAst, np) = parseCharClass(src, len, pos + 1)?;
+      Ok((clsAst, np, groups))
+    },
+    40 -> {
+      let p1 = pos + 1;
+      let isNonCap = p1 < len - 1 && (strByteAt(src, p1) & 255) == 63 && (strByteAt(src, p1 + 1) & 255) == 58;
+      if (isNonCap) {
+        let (inner, p2, g2) = parseAlt(src, len, p1 + 2, groups)?;
+        if (peekByte(src, len, p2) != 41) Err("regex: unclosed group '('")
+        else Ok((inner, p2 + 1, g2))
+      } else if (groups >= 1000000) {
+        Err("regex: too many capturing groups")
+      } else {
+        let gid = groups + 1;
+        let (inner, p2, g2) = parseAlt(src, len, p1, gid)?;
+        if (peekByte(src, len, p2) != 41) Err("regex: unclosed group '('")
+        else Ok((AGroup(gid, inner), p2 + 1, g2))
+      }
+    },
+    92 -> {
+      if (pos + 1 >= len) Err("regex: trailing backslash '\\'")
+      else {
+        let esc = strByteAt(src, pos + 1) & 255;
+        if (esc == 120) {
+          let (lit, np) = parseHexEscape(src, len, pos + 2)?;
+          Ok((ALit(lit), np, groups))
+        } else {
+          let bm = classNew();
+          if (addShorthandToClass(bm, esc)) Ok((AClass(arrayFreeze(bm)), pos + 2, groups))
+          else Ok((ALit(escapeLiteralByte(esc)), pos + 2, groups))
+        }
+      }
+    },
+    42 -> Err("regex: quantifier has nothing to repeat"),
+    43 -> Err("regex: quantifier has nothing to repeat"),
+    63 -> Err("regex: quantifier has nothing to repeat"),
+    123 -> Err("regex: quantifier has nothing to repeat"),
+    41 -> Err("regex: unmatched closing ')'"),
+    _ -> Ok((ALit(c), pos + 1, groups)),
+  }
+}
+
+def parseQuant(src: String, len: Int, pos: Int, groups: Int): Result (Ast, Int, Int) String = {
+  let (atom, p1, g1) = parseAtom(src, len, pos, groups)?;
+  let c = peekByte(src, len, p1);
+  match c {
+    42 -> {
+      let (greedy, p2) = if (peekByte(src, len, p1 + 1) == 63) (false, p1 + 2) else (true, p1 + 1);
+      Ok((ARepeat { body: atom, minRep: 0, maxRep: None, greedy: greedy }, p2, g1))
+    },
+    43 -> {
+      let (greedy, p2) = if (peekByte(src, len, p1 + 1) == 63) (false, p1 + 2) else (true, p1 + 1);
+      Ok((ARepeat { body: atom, minRep: 1, maxRep: None, greedy: greedy }, p2, g1))
+    },
+    63 -> {
+      let (greedy, p2) = if (peekByte(src, len, p1 + 1) == 63) (false, p1 + 2) else (true, p1 + 1);
+      Ok((ARepeat { body: atom, minRep: 0, maxRep: Some(1), greedy: greedy }, p2, g1))
+    },
+    123 -> {
+      let (lo, hiOpt, p2) = parseBraceQuant(src, len, p1)?;
+      let (greedy, p3) = if (peekByte(src, len, p2) == 63) (false, p2 + 1) else (true, p2);
+      Ok((ARepeat { body: atom, minRep: lo, maxRep: hiOpt, greedy: greedy }, p3, g1))
+    },
+    _ -> Ok((atom, p1, g1)),
+  }
+}
+
+def parseSeq(src: String, len: Int, pos0: Int, groups0: Int): Result (Ast, Int, Int) String =
+  for (pos = pos0, groups = groups0, acc = AEmpty, first = true) {
+    let c = peekByte(src, len, pos);
+    if (c < 0 || c == 124 || c == 41) {
+      Ok((acc, pos, groups))
+    } else match parseQuant(src, len, pos, groups) {
+      Err(e) -> Err(e),
+      Ok((part, np, ng)) -> {
+        let nextAcc = if (first) part else ASeq(acc, part);
+        continue(np, ng, nextAcc, false)
+      },
+    }
+  }
+
+def parseAlt(src: String, len: Int, pos0: Int, groups0: Int): Result (Ast, Int, Int) String =
+  for (pos = pos0, groups = groups0, acc = AEmpty, first = true) {
+    let c = peekByte(src, len, pos);
+    if (!first && c != 124) {
+      Ok((acc, pos, groups))
+    } else {
+      let pStart = if (first) pos else pos + 1;
+      match parseSeq(src, len, pStart, groups) {
+        Err(e) -> Err(e),
+        Ok((part, np, ng)) -> {
+          let nextAcc = if (first) part else AAlt(acc, part);
+          continue(np, ng, nextAcc, false)
+        },
+      }
+    }
+  }
+
+// ============================================================================
+// AST Analysis (Anchors, Reversal, Empty Match, First-Byte Set, Prefilter)
+// ============================================================================
+
+def astHasStartAnchor(ast: Ast): Bool = match ast {
+  AEmpty -> false,
+  ALit(_) -> false,
+  AAny -> false,
+  AClass(_) -> false,
+  AAnchorStart -> true,
+  AAnchorEnd -> false,
+  ASeq(a, b) -> astHasStartAnchor(a) || astHasStartAnchor(b),
+  AAlt(a, b) -> astHasStartAnchor(a) || astHasStartAnchor(b),
+  ARepeat { body, minRep: _, maxRep: _, greedy: _ } -> astHasStartAnchor(body),
+  AGroup(_, inner) -> astHasStartAnchor(inner),
+}
+
+def astHasEndAnchor(ast: Ast): Bool = match ast {
+  AEmpty -> false,
+  ALit(_) -> false,
+  AAny -> false,
+  AClass(_) -> false,
+  AAnchorStart -> false,
+  AAnchorEnd -> true,
+  ASeq(a, b) -> astHasEndAnchor(a) || astHasEndAnchor(b),
+  AAlt(a, b) -> astHasEndAnchor(a) || astHasEndAnchor(b),
+  ARepeat { body, minRep: _, maxRep: _, greedy: _ } -> astHasEndAnchor(body),
+  AGroup(_, inner) -> astHasEndAnchor(inner),
+}
+
+def astAlwaysAnchoredStart(ast: Ast): Bool = match ast {
+  AAnchorStart -> true,
+  ASeq(a, _) -> astAlwaysAnchoredStart(a),
+  AAlt(a, b) -> astAlwaysAnchoredStart(a) && astAlwaysAnchoredStart(b),
+  ARepeat { body, minRep, maxRep: _, greedy: _ } -> minRep > 0 && astAlwaysAnchoredStart(body),
+  AGroup(_, inner) -> astAlwaysAnchoredStart(inner),
+  _ -> false,
+}
+
+def astCanMatchEmpty(ast: Ast): Bool = match ast {
+  AEmpty -> true,
+  ALit(_) -> false,
+  AAny -> false,
+  AClass(_) -> false,
+  AAnchorStart -> true,
+  AAnchorEnd -> true,
+  ASeq(a, b) -> astCanMatchEmpty(a) && astCanMatchEmpty(b),
+  AAlt(a, b) -> astCanMatchEmpty(a) || astCanMatchEmpty(b),
+  ARepeat { body, minRep, maxRep: _, greedy: _ } -> minRep == 0 || astCanMatchEmpty(body),
+  AGroup(_, inner) -> astCanMatchEmpty(inner),
+}
+
+// Return `true` iff any byte-consuming atom in `ast` can match byte `target`.
+def astMayConsumeByte(ast: Ast, target: Int): Bool = match ast {
+  AEmpty -> false,
+  ALit(b) -> b == target,
+  AAny -> target != 10,
+  AClass(bm) -> classHasByteImm(bm, target),
+  AAnchorStart -> false,
+  AAnchorEnd -> false,
+  ASeq(a, b) -> astMayConsumeByte(a, target) || astMayConsumeByte(b, target),
+  AAlt(a, b) -> astMayConsumeByte(a, target) || astMayConsumeByte(b, target),
+  ARepeat { body, minRep: _, maxRep, greedy: _ } ->
+    match maxRep {
+      Some(0) -> false,
+      _ -> astMayConsumeByte(body, target),
+    },
+  AGroup(_, inner) -> astMayConsumeByte(inner, target),
+}
+
+// Reverse an AST so `reverseAst(ast)` matches the reverse of every string matched by `ast`.
+// Swaps `AAnchorStart` <-> `AAnchorEnd` and strips capture groups (only used for span finding).
+def reverseAst(ast: Ast): Ast = match ast {
+  AEmpty -> AEmpty,
+  ALit(b) -> ALit(b),
+  AAny -> AAny,
+  AClass(bm) -> AClass(bm),
+  AAnchorStart -> AAnchorEnd,
+  AAnchorEnd -> AAnchorStart,
+  ASeq(a, b) -> ASeq(reverseAst(b), reverseAst(a)),
+  AAlt(a, b) -> AAlt(reverseAst(a), reverseAst(b)),
+  ARepeat { body, minRep, maxRep, greedy } ->
+    ARepeat { body: reverseAst(body), minRep: minRep, maxRep: maxRep, greedy: greedy },
+  AGroup(_, inner) -> reverseAst(inner),
+}
+
+// Collect exact set of bytes that can appear as the first byte of a match of `ast`.
+// Returns `true` if `ast` is nullable (may match empty without consuming a byte).
+def collectFirstBytes(ast: Ast, out: MutArray Int): Bool = match ast {
+  AEmpty -> true,
+  AAnchorStart -> true,
+  AAnchorEnd -> true,
+  ALit(b) -> { classSetByte(out, b); false },
+  AAny -> {
+    for (b = 0) {
+      if (b < 256) {
+        if (b != 10) classSetByte(out, b) else ();
+        continue(b + 1)
+      } else ()
+    };
+    false
+  },
+  AClass(bm) -> {
+    for (w = 0) {
+      if (w < 8) {
+        arraySet(out, w, arrayGet(out, w) | immArrayGet(bm, w));
+        continue(w + 1)
+      } else ()
+    };
+    false
+  },
+  ASeq(a, b) ->
+    if (collectFirstBytes(a, out)) collectFirstBytes(b, out) else false,
+  AAlt(a, b) -> {
+    let n1 = collectFirstBytes(a, out);
+    let n2 = collectFirstBytes(b, out);
+    n1 || n2
+  },
+  ARepeat { body, minRep, maxRep, greedy: _ } -> match maxRep {
+    Some(0) -> true,
+    _ -> {
+      let bodyNull = collectFirstBytes(body, out);
+      minRep == 0 || bodyNull
+    },
+  },
+  AGroup(_, inner) -> collectFirstBytes(inner, out),
+}
+
+// Flatten top-level `ASeq` (unwrapping `AGroup` for span-only prefilter analysis).
+def flattenSeqFactors(ast: Ast, out: Vec Ast): Void = match ast {
+  AEmpty -> (),
+  ASeq(a, b) -> {
+    flattenSeqFactors(a, out);
+    flattenSeqFactors(b, out)
+  },
+  AGroup(_, inner) -> flattenSeqFactors(inner, out),
+  other -> vecPush(out, other),
+}
+
+def concatFactors(factors: Vec Ast, lo: Int, hi: Int): Ast =
+  for (i = lo, acc = AEmpty, first = true) {
+    if (i < hi) {
+      let f = vecAt(factors, i);
+      continue(i + 1, if (first) f else ASeq(acc, f), false)
+    } else acc
+  }
+
+// ============================================================================
+// AST -> PikeVM Bytecode Compiler (Iterative, Zero `while`)
+// ============================================================================
+
+data CompileTask {
+  CTNode(Ast),
+  CTEmit(Inst),
+  CTAltMid(Int, Int, Ast),
+  CTAltEnd(Int, Int, Int, Int),
+  CTStarStart(Ast, Bool),
+  CTStarEnd(Int, Int, Bool),
+  CTOptEnd(Int, Int, Bool),
+  CTRepeatMin(Ast, Int),
+  CTRepeatExtra(Ast, Int, Bool),
+}
+
+def emitInst(insts: Vec Inst, inst: Inst): Int = {
+  let pc = vecLen(insts);
+  vecPush(insts, inst);
+  pc
+}
+
+def compileAstToVecs(ast: Ast, withSaves: Bool, insts: Vec Inst, classes: Vec (ImmArray Int)): Void = {
+  let _ = for (stack = Cons(CTNode(ast), Nil)) {
+    match stack {
+      Nil -> (),
+      Cons(task, rest) -> match task {
+        CTEmit(inst) -> {
+          let _ = emitInst(insts, inst);
+          continue(rest)
+        },
+        CTAltMid(splitPc, leftStart, rhs) -> {
+          let jmpPc = emitInst(insts, IJmp(0));
+          let rightStart = vecLen(insts);
+          continue(Cons(CTNode(rhs), Cons(CTAltEnd(splitPc, leftStart, jmpPc, rightStart), rest)))
+        },
+        CTAltEnd(splitPc, leftStart, jmpPc, rightStart) -> {
+          let after = vecLen(insts);
+          vecSet(insts, splitPc, ISplit(leftStart, rightStart));
+          vecSet(insts, jmpPc, IJmp(after));
+          continue(rest)
+        },
+        CTStarStart(body, greedy) -> {
+          let splitPc = emitInst(insts, ISplit(0, 0));
+          let bodyStart = vecLen(insts);
+          continue(Cons(CTNode(body), Cons(CTStarEnd(splitPc, bodyStart, greedy), rest)))
+        },
+        CTStarEnd(splitPc, bodyStart, greedy) -> {
+          let _ = emitInst(insts, IJmp(splitPc));
+          let after = vecLen(insts);
+          if (greedy) vecSet(insts, splitPc, ISplit(bodyStart, after))
+          else vecSet(insts, splitPc, ISplit(after, bodyStart));
+          continue(rest)
+        },
+        CTOptEnd(splitPc, bodyStart, greedy) -> {
+          let after = vecLen(insts);
+          if (greedy) vecSet(insts, splitPc, ISplit(bodyStart, after))
+          else vecSet(insts, splitPc, ISplit(after, bodyStart));
+          continue(rest)
+        },
+        CTRepeatMin(body, rem) ->
+          if (rem > 0) continue(Cons(CTNode(body), Cons(CTRepeatMin(body, rem - 1), rest)))
+          else continue(rest),
+        CTRepeatExtra(body, rem, greedy) ->
+          if (rem > 0) {
+            let splitPc = emitInst(insts, ISplit(0, 0));
+            let bodyStart = vecLen(insts);
+            continue(Cons(CTNode(body), Cons(CTOptEnd(splitPc, bodyStart, greedy), Cons(CTRepeatExtra(body, rem - 1, greedy), rest))))
+          } else continue(rest),
+        CTNode(node) -> match node {
+          AEmpty -> continue(rest),
+          ALit(b) -> {
+            let _ = emitInst(insts, IChar(b));
+            continue(rest)
+          },
+          AAny -> {
+            let _ = emitInst(insts, IAny);
+            continue(rest)
+          },
+          AClass(bm) -> {
+            let cid = vecLen(classes);
+            vecPush(classes, bm);
+            let _ = emitInst(insts, IClass(cid));
+            continue(rest)
+          },
+          AAnchorStart -> {
+            let _ = emitInst(insts, IAnchorStart);
+            continue(rest)
+          },
+          AAnchorEnd -> {
+            let _ = emitInst(insts, IAnchorEnd);
+            continue(rest)
+          },
+          ASeq(a, b) -> continue(Cons(CTNode(a), Cons(CTNode(b), rest))),
+          AAlt(a, b) -> {
+            let splitPc = emitInst(insts, ISplit(0, 0));
+            let leftStart = vecLen(insts);
+            continue(Cons(CTNode(a), Cons(CTAltMid(splitPc, leftStart, b), rest)))
+          },
+          AGroup(idx, inner) ->
+            if (withSaves) {
+              let _ = emitInst(insts, ISave(idx * 2));
+              continue(Cons(CTNode(inner), Cons(CTEmit(ISave(idx * 2 + 1)), rest)))
+            } else continue(Cons(CTNode(inner), rest)),
+          ARepeat { body, minRep, maxRep, greedy } -> {
+            let tailTask = match maxRep {
+              None -> CTStarStart(body, greedy),
+              Some(hi) -> CTRepeatExtra(body, hi - minRep, greedy),
+            };
+            continue(Cons(CTRepeatMin(body, minRep), Cons(tailTask, rest)))
+          },
+        },
+      },
+    }
+  };
+  ()
+}
+
+def freezeInstVec(v: Vec Inst): ImmArray Inst = {
+  let n = vecLen(v);
+  let arr = arrayNew(n, IMatch);
+  for (i = 0) {
+    if (i < n) {
+      arraySet(arr, i, vecAt(v, i));
+      continue(i + 1)
+    } else ()
+  };
+  arrayFreeze(arr)
+}
+
+def freezeClassVec(v: Vec (ImmArray Int)): ImmArray (ImmArray Int) = {
+  let n = vecLen(v);
+  let empty = arrayFreeze(classNew());
+  let arr = arrayNew(n, empty);
+  for (i = 0) {
+    if (i < n) {
+      arraySet(arr, i, vecAt(v, i));
+      continue(i + 1)
+    } else ()
+  };
+  arrayFreeze(arr)
+}
+
+def compileProgram(ast: Ast, withSaves: Bool, unanchoredPrefix: Bool): (ImmArray Inst, ImmArray (ImmArray Int)) = {
+  let insts: Vec Inst = vecNew();
+  let classes: Vec (ImmArray Int) = vecNew();
+  if (unanchoredPrefix) {
+    // Non-greedy unanchored prefix `(?s:.)*?`: prioritizes starting `ast` immediately
+    // over consuming another byte, giving exact leftmost-first unanchored search.
+    let splitPc = emitInst(insts, ISplit(0, 0));
+    let anyAll = classNew();
+    classSetRange(anyAll, 0, 255);
+    let cid = vecLen(classes);
+    vecPush(classes, arrayFreeze(anyAll));
+    let loopStart = emitInst(insts, IClass(cid));
+    let _ = emitInst(insts, IJmp(splitPc));
+    let bodyStart = vecLen(insts);
+    vecSet(insts, splitPc, ISplit(bodyStart, loopStart))
+  } else ();
+  if (withSaves) {
+    let _ = emitInst(insts, ISave(0));
+    compileAstToVecs(ast, true, insts, classes);
+    let _ = emitInst(insts, ISave(1));
+    let _ = emitInst(insts, IMatch);
+    ()
+  } else {
+    compileAstToVecs(ast, false, insts, classes);
+    let _ = emitInst(insts, IMatch);
+    ()
+  };
+  (freezeInstVec(insts), freezeClassVec(classes))
+}
+
+// ============================================================================
+// Byte Equivalence Classes & Bounded Leftmost-First DFA Compiler
+// ============================================================================
+
+def instMatchesByteImm(classes: ImmArray (ImmArray Int), inst: Inst, b: Int): Bool = match inst {
+  IChar(c) -> c == b,
+  IAny -> b != 10,
+  IClass(cid) -> classHasByteImm(immArrayGet(classes, cid), b),
+  _ -> false,
+}
+
+// Compress 256 bytes into minimal equivalence classes with respect to all byte predicates in `insts`.
+def computeByteClasses(insts: ImmArray Inst, classes: ImmArray (ImmArray Int)): (ImmArray Int, ImmArray Int, Int) = {
+  let byteCls = arrayNew(256, 0);
+  let nInsts = immArrayLen(insts);
+  let splitMap = arrayNew(256, -1);
+  let hasFalse = arrayNew(256, 0);
+  let hasTrue = arrayNew(256, 0);
+  let numClasses = for (pc = 0, nc = 1) {
+    if (pc < nInsts && nc < 256) {
+      let inst = immArrayGet(insts, pc);
+      let isBytePred = match inst {
+        IChar(_) -> true,
+        IAny -> true,
+        IClass(_) -> true,
+        _ -> false,
+      };
+      if (!isBytePred) continue(pc + 1, nc)
+      else {
+        for (c = 0) {
+          if (c < nc) {
+            arraySet(hasFalse, c, 0);
+            arraySet(hasTrue, c, 0);
+            arraySet(splitMap, c, -1);
+            continue(c + 1)
+          } else ()
+        };
+        for (b = 0) {
+          if (b < 256) {
+            let c = arrayGet(byteCls, b);
+            if (instMatchesByteImm(classes, inst, b)) arraySet(hasTrue, c, 1)
+            else arraySet(hasFalse, c, 1);
+            continue(b + 1)
+          } else ()
+        };
+        let nextNc = for (c = 0, curNc = nc) {
+          if (c < nc) {
+            if (arrayGet(hasTrue, c) != 0 && arrayGet(hasFalse, c) != 0) {
+              arraySet(splitMap, c, curNc);
+              continue(c + 1, curNc + 1)
+            } else continue(c + 1, curNc)
+          } else curNc
+        };
+        if (nextNc > nc) {
+          for (b = 0) {
+            if (b < 256) {
+              let c = arrayGet(byteCls, b);
+              let mapped = arrayGet(splitMap, c);
+              if (mapped >= 0 && instMatchesByteImm(classes, inst, b)) {
+                arraySet(byteCls, b, mapped)
+              } else ();
+              continue(b + 1)
+            } else ()
+          }
+        } else ();
+        continue(pc + 1, nextNc)
+      }
+    } else nc
+  };
+  let reps = arrayNew(numClasses, 0);
+  let seen = arrayNew(numClasses, 0);
+  for (b = 0) {
+    if (b < 256) {
+      let c = arrayGet(byteCls, b);
+      if (arrayGet(seen, c) == 0) {
+        arraySet(seen, c, 1);
+        arraySet(reps, c, b)
+      } else ();
+      continue(b + 1)
+    } else ()
+  };
+  (arrayFreeze(byteCls), arrayFreeze(reps), numClasses)
+}
+
+// Compute ordered epsilon closure from `seedPcs` (preserving priority order).
+// Returns `(closedPcs, matchNormal, matchEoi, prunedAny)`.
+// When `pruneOnMatch == true`, stops adding lower-priority NFA states once `IMatch`
+// is reached without crossing `IAnchorEnd` (exact leftmost-first semantics).
+def epsilonClosure(
+  insts: ImmArray Inst,
+  seedPcs: ImmArray Int,
+  allowStartAnchor: Bool,
+  pruneOnMatch: Bool,
+  seen: MutArray Int,
+  gen: Int
+): (ImmArray Int, Bool, Bool, Bool) = {
+  let nInsts = immArrayLen(insts);
+  let out: Vec Int = vecNew();
+  let nSeed = immArrayLen(seedPcs);
+  // Build initial worklist preserving exact order of `seedPcs`.
+  let initStack = for (i = nSeed - 1, acc = Nil) {
+    if (i >= 0) continue(i - 1, Cons(immArrayGet(seedPcs, i), acc))
+    else acc
+  };
+  // Pass 1: normal closure (without IAnchorEnd), respecting leftmost-first pruning.
+  let (matchedNormal, pruned) = for (stack = initStack, matched = false, didPrune = false) {
+    match stack {
+      Nil -> (matched, didPrune),
+      Cons(pc, rest) ->
+        if (matched && pruneOnMatch) {
+          // Remaining stack contains lower-priority alternatives after IMatch.
+          (true, true)
+        } else if (pc < 0 || pc >= nInsts || arrayGet(seen, pc) == gen) {
+          continue(rest, matched, didPrune)
+        } else {
+          arraySet(seen, pc, gen);
+          match immArrayGet(insts, pc) {
+            IJmp(t) -> continue(Cons(t, rest), matched, didPrune),
+            ISplit(t1, t2) -> continue(Cons(t1, Cons(t2, rest)), matched, didPrune),
+            ISave(_) -> continue(Cons(pc + 1, rest), matched, didPrune),
+            IAnchorStart ->
+              if (allowStartAnchor) continue(Cons(pc + 1, rest), matched, didPrune)
+              else continue(rest, matched, didPrune),
+            IAnchorEnd -> {
+              // Keep `IAnchorEnd` PC in the DFA state so EOI can fire when `pos == inputLen`.
+              vecPush(out, pc);
+              continue(rest, matched, didPrune)
+            },
+            IMatch -> continue(rest, true, didPrune),
+            _ -> {
+              vecPush(out, pc);
+              continue(rest, matched, didPrune)
+            },
+          }
+        },
+    }
+  };
+  // Pass 2: check whether any retained `IAnchorEnd` reaches `IMatch` at EOI.
+  let matchedEoi =
+    if (matchedNormal) true
+    else {
+      let eoiGen = gen + 1;
+      let nOut = vecLen(out);
+      let eoiStack = for (i = nOut - 1, acc = Nil) {
+        if (i >= 0) {
+          let pc = vecAt(out, i);
+          match immArrayGet(insts, pc) {
+            IAnchorEnd -> continue(i - 1, Cons(pc + 1, acc)),
+            _ -> continue(i - 1, acc),
+          }
+        } else acc
+      };
+      for (stack = eoiStack) {
+        match stack {
+          Nil -> false,
+          Cons(pc, rest) ->
+            if (pc < 0 || pc >= nInsts || arrayGet(seen, pc) == eoiGen) {
+              continue(rest)
+            } else {
+              arraySet(seen, pc, eoiGen);
+              match immArrayGet(insts, pc) {
+                IJmp(t) -> continue(Cons(t, rest)),
+                ISplit(t1, t2) -> continue(Cons(t1, Cons(t2, rest))),
+                ISave(_) -> continue(Cons(pc + 1, rest)),
+                IAnchorStart ->
+                  if (allowStartAnchor) continue(Cons(pc + 1, rest))
+                  else continue(rest),
+                IAnchorEnd -> continue(Cons(pc + 1, rest)),
+                IMatch -> true,
+                _ -> continue(rest),
+              }
+            },
+        }
+      }
+    };
+  let nOut = vecLen(out);
+  let outArr = arrayNew(nOut, 0);
+  for (i = 0) {
+    if (i < nOut) {
+      arraySet(outArr, i, vecAt(out, i));
+      continue(i + 1)
+    } else ()
+  };
+  (arrayFreeze(outArr), matchedNormal, matchedEoi, pruned)
+}
+
+// Encode a DFA state `(pcs, matchNormal, matchEoi)` into a canonical `String` map key
+// (2 bytes per PC for up to 65535 instructions, prefixed by 1 flags byte).
+def encodeStateKey(pcs: ImmArray Int, flags: Int): String = {
+  let n = immArrayLen(pcs);
+  let buf = bytesWithCap(1 + n * 2);
+  bytesPushByte(buf, flags);
+  for (i = 0) {
+    if (i < n) {
+      let pc = immArrayGet(pcs, i);
+      bytesPushByte(buf, pc & 255);
+      bytesPushByte(buf, (pc >>> 8) & 255);
+      continue(i + 1)
+    } else ()
+  };
+  bytesToString(buf)
+}
+
+// Compute the raw next-PC seed list from DFA state `pcs` on representative byte `b`.
+def stepStatePcs(
+  insts: ImmArray Inst,
+  classes: ImmArray (ImmArray Int),
+  pcs: ImmArray Int,
+  b: Int
+): ImmArray Int = {
+  let n = immArrayLen(pcs);
+  let out: Vec Int = vecNew();
+  for (i = 0) {
+    if (i < n) {
+      let pc = immArrayGet(pcs, i);
+      let inst = immArrayGet(insts, pc);
+      if (instMatchesByteImm(classes, inst, b)) {
+        vecPush(out, pc + 1)
+      } else ();
+      continue(i + 1)
+    } else ()
+  };
+  let m = vecLen(out);
+  let arr = arrayNew(m, 0);
+  for (i = 0) {
+    if (i < m) {
+      arraySet(arr, i, vecAt(out, i));
+      continue(i + 1)
+    } else ()
+  };
+  arrayFreeze(arr)
+}
+
+// Eagerly compile a bounded DFA up to `(maxStates, maxCells)`.
+// Returns `None` immediately if the state frontier exceeds the budget.
+def buildBoundedDfa(
+  insts: ImmArray Inst,
+  classes: ImmArray (ImmArray Int),
+  pruneOnMatch: Bool,
+  maxStates: Int,
+  maxCells: Int
+): Option CompiledDfa = {
+  let nInsts = immArrayLen(insts);
+  if (nInsts <= 0 || nInsts > 65535) None
+  else {
+    let (byteClass, reps, stride) = computeByteClasses(insts, classes);
+    if (!dfaBudgetAllows(0, stride, maxStates, maxCells)) None
+    else {
+      let seen = arrayNew(nInsts, 0);
+      let seed0 = arrayFreeze(arrayNew(1, 0));
+      let statePcs: Vec (ImmArray Int) = vecNew();
+      let stateFlags: Vec Int = vecNew();
+      let stateMap: Map String Int = mapNew();
+      let trans: Vec Int = vecNew();
+
+      // State 0: anchored start (`pos == 0`, `^` enabled).
+      let (pcsA, mnA, meA, prA) = epsilonClosure(insts, seed0, true, pruneOnMatch, seen, 1);
+      let flA = dfaPackFlags(mnA, meA);
+      let keyA = encodeStateKey(pcsA, flA);
+      let _ = mapInsert(stateMap, keyA, 0);
+      vecPush(statePcs, pcsA);
+      vecPush(stateFlags, flA);
+      for (c = 0) { if (c < stride) { vecPush(trans, -1); continue(c + 1) } else () };
+
+      // Unanchored start (`pos > 0`, `^` disabled) — may share ID 0 if identical.
+      let (pcsU, mnU, meU, prU) = epsilonClosure(insts, seed0, false, pruneOnMatch, seen, 3);
+      let flU = dfaPackFlags(mnU, meU);
+      let keyU = encodeStateKey(pcsU, flU);
+      let (startU, initBudgetOk) = match mapGet(stateMap, keyU) {
+        Some(existing) -> (existing, true),
+        None ->
+          if (!dfaBudgetAllows(vecLen(statePcs), stride, maxStates, maxCells)) (-1, false)
+          else {
+            let sid = vecLen(statePcs);
+            let _ = mapInsert(stateMap, keyU, sid);
+            vecPush(statePcs, pcsU);
+            vecPush(stateFlags, flU);
+            for (c = 0) { if (c < stride) { vecPush(trans, -1); continue(c + 1) } else () };
+            (sid, true)
+          },
+      };
+
+      if (!initBudgetOk) None
+      else {
+        // BFS over reachable DFA states within `(maxStates, maxCells)` budget.
+        let (ok, prunedTotal) = for (curSid = 0, gen = 5, prunedAny = prA || prU) {
+          if (curSid < vecLen(statePcs)) {
+            let curPcs = vecAt(statePcs, curSid);
+            let (rowOk, nextGen, rowPruned) = for (cls = 0, g = gen, pAcc = prunedAny) {
+              if (cls < stride) {
+                let repByte = immArrayGet(reps, cls);
+                let rawNext = stepStatePcs(insts, classes, curPcs, repByte);
+                if (immArrayLen(rawNext) == 0) {
+                  let idx = dfaTransIndex(curSid, stride, cls);
+                  vecSet(trans, idx, -1);
+                  continue(cls + 1, g, pAcc)
+                } else {
+                  let (nPcs, mn, me, pr) = epsilonClosure(insts, rawNext, false, pruneOnMatch, seen, g);
+                  let nFl = dfaPackFlags(mn, me);
+                  let nKey = encodeStateKey(nPcs, nFl);
+                  match mapGet(stateMap, nKey) {
+                    Some(targetId) -> {
+                      let idx = dfaTransIndex(curSid, stride, cls);
+                      vecSet(trans, idx, targetId);
+                      continue(cls + 1, g + 2, pAcc || pr)
+                    },
+                    None ->
+                      if (!dfaBudgetAllows(vecLen(statePcs), stride, maxStates, maxCells)) {
+                        (false, g + 2, pAcc || pr)
+                      } else {
+                        let newId = vecLen(statePcs);
+                        let _ = mapInsert(stateMap, nKey, newId);
+                        vecPush(statePcs, nPcs);
+                        vecPush(stateFlags, nFl);
+                        for (k = 0) { if (k < stride) { vecPush(trans, -1); continue(k + 1) } else () };
+                        let idx = dfaTransIndex(curSid, stride, cls);
+                        vecSet(trans, idx, newId);
+                        continue(cls + 1, g + 2, pAcc || pr)
+                      },
+                  }
+                }
+              } else (true, g, pAcc)
+            };
+            if (!rowOk) (false, rowPruned)
+            else continue(curSid + 1, nextGen, rowPruned)
+          } else (true, prunedAny)
+        };
+        if (!ok) None
+        else {
+          let totalCells = vecLen(trans);
+          let transArr = arrayNew(totalCells, -1);
+          for (i = 0) {
+            if (i < totalCells) {
+              arraySet(transArr, i, vecAt(trans, i));
+              continue(i + 1)
+            } else ()
+          };
+          let totalStates = vecLen(stateFlags);
+          let flagsArr = arrayNew(totalStates, 0);
+          for (i = 0) {
+            if (i < totalStates) {
+              arraySet(flagsArr, i, vecAt(stateFlags, i));
+              continue(i + 1)
+            } else ()
+          };
+          Some(CompiledDfa {
+            startAnchored: 0,
+            startUnanchored: startU,
+            stride: stride,
+            byteClass: byteClass,
+            trans: arrayFreeze(transArr),
+            flags: arrayFreeze(flagsArr),
+            prunedAny: prunedTotal,
+          })
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Prefilter Extractor (100% General AST Analysis — Zero Hardcoding)
+// ============================================================================
+
+def isPureLiteralBytes(factors: Vec Ast, lo: Int, hi: Int): Option String = {
+  let buf = bytesWithCap(hi - lo);
+  let ok = for (i = lo) {
+    if (i < hi) {
+      match vecAt(factors, i) {
+        ALit(b) -> { bytesPushByte(buf, b); continue(i + 1) },
+        _ -> false,
+      }
+    } else true
+  };
+  if (ok && hi > lo) Some(bytesToString(buf)) else None
+}
+
+// Prefer rare/punctuation bytes (e.g. `@`, `:`, `/`, `=`, `.`, `-`) and longer literal runs
+// when choosing among multiple inner literal candidates in `Prefix · Lit · Suffix`.
+def literalRarityScore(s: String): Int = {
+  let n = strLen(s);
+  let bonus = for (i = 0, best = 0) {
+    if (i < n) {
+      let b = strByteAt(s, i) & 255;
+      let sc =
+        if (b == 64 || b == 58 || b == 61 || b == 47 || b == 92 || b == 35 || b == 36) 8
+        else if (b < 48 || (b > 57 && b < 65) || (b > 90 && b < 97) || b > 122) 5
+        else if (b >= 48 && b <= 57) 3
+        else 1;
+      continue(i + 1, if (sc > best) sc else best)
+    } else best
+  };
+  n * 4 + bonus
+}
+
+def buildFirstBytePrefilter(ast: Ast): Prefilter = {
+  let bm = classNew();
+  let nullable = collectFirstBytes(ast, bm);
+  if (nullable) PfNone
+  else {
+    let bytesFound: Vec Int = vecNew();
+    for (b = 0) {
+      if (b < 256) {
+        if ((arrayGet(bm, regexClassWord(b)) & regexClassBit(b)) != 0) {
+          vecPush(bytesFound, b)
+        } else ();
+        continue(b + 1)
+      } else ()
+    };
+    match vecLen(bytesFound) {
+      0 -> PfNone,
+      1 -> PfByte1(vecAt(bytesFound, 0)),
+      2 -> PfByte2(vecAt(bytesFound, 0), vecAt(bytesFound, 1)),
+      3 -> PfByte3(vecAt(bytesFound, 0), vecAt(bytesFound, 1), vecAt(bytesFound, 2)),
+      cnt ->
+        if (cnt <= 128) {
+          let bs = for (i = 0, acc = byteSetEmpty()) {
+            if (i < cnt) continue(i + 1, byteSetAdd(acc, vecAt(bytesFound, i)))
+            else acc
+          };
+          PfByteSet(bs)
+        } else PfNone,
+    }
+  }
+}
+
+def analyzePrefilter(ast: Ast, anchoredStart: Bool): Prefilter =
+  if (anchoredStart) PfNone
+  else {
+    let factors: Vec Ast = vecNew();
+    flattenSeqFactors(ast, factors);
+    let nf = vecLen(factors);
+    // 1. Entire pattern is an exact literal string (e.g. `hello`, `https://`).
+    match isPureLiteralBytes(factors, 0, nf) {
+      Some(exact) -> PfExactLit(exact),
+      None -> {
+        // 2. Leading literal prefix run (`ALit` factors at index 0..prefixEnd).
+        let prefixEnd = for (i = 0) {
+          if (i < nf) {
+            match vecAt(factors, i) {
+              ALit(_) -> continue(i + 1),
+              _ -> i,
+            }
+          } else i
+        };
+        if (prefixEnd >= 1) {
+          match isPureLiteralBytes(factors, 0, prefixEnd) {
+            Some(pl) -> PfPrefixLit(pl),
+            None -> buildFirstBytePrefilter(ast),
+          }
+        } else {
+          // 3. Inner required literal (`Prefix · Lit · Suffix`) where `Prefix` has no anchors,
+          // cannot consume `Lit[0]`, `Suffix` has no `^`, and both sub-DFAs fit within budget.
+          let bestInner = for (i = 0, bestScore = -1, bestPf = PfNone) {
+            if (i < nf) {
+              match vecAt(factors, i) {
+                ALit(firstLitByte) -> {
+                  let runEnd = for (j = i + 1) {
+                    if (j < nf) {
+                      match vecAt(factors, j) {
+                        ALit(_) -> continue(j + 1),
+                        _ -> j,
+                      }
+                    } else j
+                  };
+                  let litOpt = isPureLiteralBytes(factors, i, runEnd);
+                  match litOpt {
+                    Some(litStr) -> {
+                      let score = literalRarityScore(litStr);
+                      if (i > 0 && score > bestScore) {
+                        let prefAst = concatFactors(factors, 0, i);
+                        let suffAst = concatFactors(factors, runEnd, nf);
+                        if (!astHasStartAnchor(prefAst)
+                          && !astHasEndAnchor(prefAst)
+                          && !astMayConsumeByte(prefAst, firstLitByte)
+                          && !astHasStartAnchor(suffAst)) {
+                          let (revInsts, revCls) = compileProgram(reverseAst(prefAst), false, false);
+                          let (sufInsts, sufCls) = compileProgram(suffAst, false, false);
+                          match (
+                            buildBoundedDfa(revInsts, revCls, false, 64, 4096),
+                            buildBoundedDfa(sufInsts, sufCls, true, 64, 4096)
+                          ) {
+                            (Some(revDfa), Some(sufDfa)) ->
+                              continue(runEnd, score, PfInnerLit {
+                                lit: litStr,
+                                revPrefixDfa: revDfa,
+                                fwdSuffixDfa: sufDfa,
+                              }),
+                            _ -> continue(runEnd, bestScore, bestPf),
+                          }
+                        } else continue(runEnd, bestScore, bestPf)
+                      } else continue(runEnd, bestScore, bestPf)
+                    },
+                    None -> continue(runEnd, bestScore, bestPf),
+                  }
+                },
+                _ -> continue(i + 1, bestScore, bestPf),
+              }
+            } else bestPf
+          };
+          match bestInner {
+            PfNone -> buildFirstBytePrefilter(ast),
+            found -> found,
+          }
+        }
+      },
+    }
+  }
+
+// ============================================================================
+// Public Compilation & Inspection API
+// ============================================================================
+
+/// Compile a regular expression pattern into an immutable, `Send`-safe `Regex`.
+pub def compile(pat: String): Result Regex String = {
+  let patLen = strLen(pat);
+  let (ast, endPos, numGroups) = parseAlt(pat, patLen, 0, 0)?;
+  if (endPos != patLen) {
+    Err("regex: unexpected trailing ')'")
+  } else {
+    let (insts, classes) = compileProgram(ast, true, false);
+    let nInsts = immArrayLen(insts);
+    let nClasses = immArrayLen(classes);
+    if (nInsts <= 0 || nClasses > 1000000) {
+      Err("regex: internal bytecode size error")
+    } else {
+      let hasStart = astHasStartAnchor(ast);
+      let hasEnd = astHasEndAnchor(ast);
+      let anchoredStart = astAlwaysAnchoredStart(ast);
+      let canEmpty = astCanMatchEmpty(ast);
+      let pf = analyzePrefilter(ast, anchoredStart);
+      let fwdDfa = buildBoundedDfa(insts, classes, true, 128, 8192);
+      let (searchDfa, revDfa) =
+        if (anchoredStart) (None, None)
+        else match pf {
+          PfExactLit(_) -> (None, None),
+          PfInnerLit { lit: _, revPrefixDfa: _, fwdSuffixDfa: _ } -> (None, None),
+          _ -> {
+            let (sInsts, sCls) = compileProgram(ast, false, true);
+            let (rInsts, rCls) = compileProgram(reverseAst(ast), false, false);
+            (
+              buildBoundedDfa(sInsts, sCls, true, 128, 8192),
+              buildBoundedDfa(rInsts, rCls, false, 128, 8192)
+            )
+          },
+        };
+      Ok(Regex {
+        pat: pat,
+        numGroups: numGroups,
+        insts: insts,
+        classes: classes,
+        hasStartAnchor: hasStart,
+        hasEndAnchor: hasEnd,
+        anchoredStart: anchoredStart,
+        canMatchEmpty: canEmpty,
+        prefilter: pf,
+        fwdDfa: fwdDfa,
+        searchDfa: searchDfa,
+        revDfa: revDfa,
+      })
+    }
+  }
+}
+
+/// Return the original pattern string of a compiled `Regex`.
+pub def pattern(re: Regex): String = re.pat
+
+/// Return the number of parenthesized capturing groups (`1..N`) in `re`.
+pub def groupCount(re: Regex): Int = re.numGroups
+
+// ============================================================================
+// Compiled DFA & Bounded Lazy DFA Execution Engines
+// ============================================================================
+
+// Run anchored forward DFA starting at `startPos` (`0 <= startPos <= inputLen`).
+// Returns the leftmost-first match end offset, or `-1` if no match starts at `startPos`.
+def dfaMatchAnchored(
+  dfa: CompiledDfa,
+  input: String,
+  inputLen: Int,
+  startPos: Int,
+  fullMatch: Bool
+): Int = {
+  let s0 = if (startPos == 0) dfa.startAnchored else dfa.startUnanchored;
+  let stride = dfa.stride;
+  let bc = dfa.byteClass;
+  let tr = dfa.trans;
+  let fls = dfa.flags;
+  for (pos = startPos, st = s0, best = -1) {
+    if (st < 0) best
+    else {
+      let fl = immArrayGet(fls, st);
+      let nextBest = if (!fullMatch && (fl & 1) != 0) pos else best;
+      if (pos >= inputLen) {
+        if ((fl & 2) != 0) inputLen else nextBest
+      } else {
+        let cls = immArrayGet(bc, strByteAt(input, pos) & 255);
+        let nextSt = immArrayGet(tr, dfaTransIndex(st, stride, cls));
+        continue(pos + 1, nextSt, nextBest)
+      }
+    }
+  }
+}
+
+// Run reverse DFA backward from `endPos` down to `minStart` (`0 <= minStart <= endPos <= inputLen`).
+// Returns the earliest (leftmost) start offset `s in [minStart, endPos]`, or `-1` if none.
+def dfaMatchReverse(
+  dfa: CompiledDfa,
+  input: String,
+  inputLen: Int,
+  endPos: Int,
+  minStart: Int
+): Int = {
+  // In reversed AST, `AAnchorEnd` became `IAnchorStart` (active iff `endPos == inputLen`),
+  // and `AAnchorStart` became `IAnchorEnd` (active iff `pos == 0`).
+  let s0 = if (endPos == inputLen) dfa.startAnchored else dfa.startUnanchored;
+  let stride = dfa.stride;
+  let bc = dfa.byteClass;
+  let tr = dfa.trans;
+  let fls = dfa.flags;
+  for (pos = endPos, st = s0, best = -1) {
+    if (st < 0) best
+    else {
+      let fl = immArrayGet(fls, st);
+      let nextBest =
+        if (pos == 0) {
+          if ((fl & 2) != 0) 0 else best
+        } else if ((fl & 1) != 0) {
+          pos
+        } else best;
+      if (pos <= minStart) nextBest
+      else {
+        let cls = immArrayGet(bc, strByteAt(input, pos - 1) & 255);
+        let nextSt = immArrayGet(tr, dfaTransIndex(st, stride, cls));
+        continue(pos - 1, nextSt, nextBest)
+      }
+    }
+  }
+}
+
+// SIMD prefilter candidate finder for byte-class prefilters (`PfByte1`/`2`/`3`/`ByteSet`/`PrefixLit`).
+def prefilterFindFirst(pf: Prefilter, input: String, pos: Int): Int = match pf {
+  PfExactLit(lit) ->
+    if (strLen(lit) == 1) findByte(input, pos, strByteAt(lit, 0) & 255)
+    else findBytes(input, pos, lit),
+  PfPrefixLit(lit) ->
+    if (strLen(lit) == 1) findByte(input, pos, strByteAt(lit, 0) & 255)
+    else findBytes(input, pos, lit),
+  PfByte1(b) -> findByte(input, pos, b),
+  PfByte2(b1, b2) -> findAny2(input, pos, b1, b2),
+  PfByte3(b1, b2, b3) -> findAny3(input, pos, b1, b2, b3),
+  PfByteSet(bs) -> findByteSet(input, pos, bs),
+  PfInnerLit { lit, revPrefixDfa: _, fwdSuffixDfa: _ } ->
+    if (strLen(lit) == 1) findByte(input, pos, strByteAt(lit, 0) & 255)
+    else findBytes(input, pos, lit),
+  PfNone -> pos,
+}
+
+def hasIdlePrefilter(pf: Prefilter): Bool = match pf {
+  PfPrefixLit(_) -> true,
+  PfByte1(_) -> true,
+  PfByte2(_, _) -> true,
+  PfByte3(_, _, _) -> true,
+  PfByteSet(_) -> true,
+  _ -> false,
+}
+
+// Unanchored forward search using compiled `searchDfa` with SIMD idle-state acceleration.
+// Returns earliest match end offset `>= startPos`, or `-1` if no match exists.
+def dfaSearchUnanchoredEnd(
+  dfa: CompiledDfa,
+  pf: Prefilter,
+  input: String,
+  inputLen: Int,
+  startPos: Int
+): Int = {
+  let useSimdJump = hasIdlePrefilter(pf);
+  let startU = dfa.startUnanchored;
+  let s0 = if (startPos == 0) dfa.startAnchored else startU;
+  let stride = dfa.stride;
+  let bc = dfa.byteClass;
+  let tr = dfa.trans;
+  let fls = dfa.flags;
+  for (pos = startPos, st = s0, best = -1) {
+    if (st < 0) best
+    else {
+      let fl = immArrayGet(fls, st);
+      let nextBest = if ((fl & 1) != 0) pos else best;
+      if (pos >= inputLen) {
+        if ((fl & 2) != 0) inputLen else nextBest
+      } else if (useSimdJump && nextBest < 0 && st == startU) {
+        // Idle search state: leap directly to the next SIMD prefilter hit!
+        let cand = prefilterFindFirst(pf, input, pos);
+        if (cand < 0) -1
+        else {
+          let cls = immArrayGet(bc, strByteAt(input, cand) & 255);
+          let nextSt = immArrayGet(tr, dfaTransIndex(st, stride, cls));
+          continue(cand + 1, nextSt, nextBest)
+        }
+      } else {
+        let cls = immArrayGet(bc, strByteAt(input, pos) & 255);
+        let nextSt = immArrayGet(tr, dfaTransIndex(st, stride, cls));
+        continue(pos + 1, nextSt, nextBest)
+      }
+    }
+  }
+}
+
+// Bounded per-call Lazy DFA for anchored matching when compile-time eager DFA exceeded budget.
+// Returns `Some(endPos)` (with `-1` meaning confirmed no match) or `None` if lazy state budget
+// (`512` states / `32768` cells) was exhausted and caller should fall back to PikeVM.
+def lazyDfaMatchAnchored(
+  insts: ImmArray Inst,
+  classes: ImmArray (ImmArray Int),
+  input: String,
+  inputLen: Int,
+  startPos: Int,
+  fullMatch: Bool
+): Option Int = {
+  let nInsts = immArrayLen(insts);
+  if (nInsts <= 0 || nInsts > 65535) None
+  else {
+    let (byteClass, reps, stride) = computeByteClasses(insts, classes);
+    let maxStates = 512;
+    let maxCells = 32768;
+    if (!dfaBudgetAllows(0, stride, maxStates, maxCells)) None
+    else {
+      let seen = arrayNew(nInsts, 0);
+      let seed0 = arrayFreeze(arrayNew(1, 0));
+      let statePcs: Vec (ImmArray Int) = vecNew();
+      let stateFlags: Vec Int = vecNew();
+      let stateMap: Map String Int = mapNew();
+      let trans: Vec Int = vecNew();
+      let pruneOnMatch = !fullMatch;
+
+      let (pcs0, mn0, me0, _) = epsilonClosure(insts, seed0, startPos == 0, pruneOnMatch, seen, 1);
+      let fl0 = dfaPackFlags(mn0, me0);
+      let _ = mapInsert(stateMap, encodeStateKey(pcs0, fl0), 0);
+      vecPush(statePcs, pcs0);
+      vecPush(stateFlags, fl0);
+      for (c = 0) { if (c < stride) { vecPush(trans, -2); continue(c + 1) } else () };
+
+      for (pos = startPos, st = 0, best = -1, gen = 3) {
+        if (st < 0) Some(best)
+        else {
+          let fl = vecAt(stateFlags, st);
+          let nextBest = if (!fullMatch && (fl & 1) != 0) pos else best;
+          if (pos >= inputLen) {
+            Some(if ((fl & 2) != 0) inputLen else nextBest)
+          } else {
+            let cls = immArrayGet(byteClass, strByteAt(input, pos) & 255);
+            let idx = dfaTransIndex(st, stride, cls);
+            match dfaDecodeStep(vecAt(trans, idx)) {
+              DfaDead -> Some(nextBest),
+              DfaNext(nextSt) -> continue(pos + 1, nextSt, nextBest, gen),
+              DfaUncomputed -> {
+                let rawNext = stepStatePcs(insts, classes, vecAt(statePcs, st), immArrayGet(reps, cls));
+                if (immArrayLen(rawNext) == 0) {
+                  vecSet(trans, idx, -1);
+                  Some(nextBest)
+                } else {
+                  let (nPcs, mn, me, _) = epsilonClosure(insts, rawNext, false, pruneOnMatch, seen, gen);
+                  let nFl = dfaPackFlags(mn, me);
+                  let nKey = encodeStateKey(nPcs, nFl);
+                  match mapGet(stateMap, nKey) {
+                    Some(existing) -> {
+                      vecSet(trans, idx, existing);
+                      continue(pos + 1, existing, nextBest, gen + 2)
+                    },
+                    None ->
+                      if (!dfaBudgetAllows(vecLen(statePcs), stride, maxStates, maxCells)) None
+                      else {
+                        let newId = vecLen(statePcs);
+                        let _ = mapInsert(stateMap, nKey, newId);
+                        vecPush(statePcs, nPcs);
+                        vecPush(stateFlags, nFl);
+                        for (k = 0) { if (k < stride) { vecPush(trans, -2); continue(k + 1) } else () };
+                        vecSet(trans, idx, newId);
+                        continue(pos + 1, newId, nextBest, gen + 2)
+                      },
+                  }
+                }
+              },
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+// ============================================================================
+// PikeVM Fallback & Capture-Group Extractor (Guaranteed O(M * N))
+// ============================================================================
+
+data Thread {
+  pc: Int,
+  slots: List Int,
+}
+
+def makeSlots(n: Int): List Int =
+  for (rem = n, acc = Nil) {
+    if (rem > 0) continue(rem - 1, Cons(-1, acc)) else acc
+  }
+
+def setSlot(slots: List Int, idx: Int, val: Int): List Int =
+  if (idx < 0) slots
+  else match slots {
+    Nil -> Nil,
+    Cons(h, t) -> if (idx == 0) Cons(val, t) else Cons(h, setSlot(t, idx - 1, val)),
+  }
+
+def getSlot(slots: List Int, idx: Int): Int =
+  for (cur = slots, rem = idx) {
+    if (rem < 0) -1
+    else match cur {
+      Nil -> -1,
+      Cons(h, t) -> if (rem == 0) h else continue(t, rem - 1),
+    }
+  }
+
+def addThread(
+  insts: ImmArray Inst,
+  nInsts: Int,
+  gen: MutArray Int,
+  curGen: Int,
+  pc: Int,
+  slots: List Int,
+  sp: Int,
+  inputLen: Int,
+  accRev: List Thread
+): List Thread =
+  if (pc < 0 || pc >= nInsts || arrayGet(gen, pc) == curGen) accRev
+  else {
+    arraySet(gen, pc, curGen);
+    match immArrayGet(insts, pc) {
+      IJmp(t) -> addThread(insts, nInsts, gen, curGen, t, slots, sp, inputLen, accRev),
+      ISplit(t1, t2) -> {
+        let a1 = addThread(insts, nInsts, gen, curGen, t1, slots, sp, inputLen, accRev);
+        addThread(insts, nInsts, gen, curGen, t2, slots, sp, inputLen, a1)
+      },
+      ISave(slotIdx) ->
+        addThread(insts, nInsts, gen, curGen, pc + 1, setSlot(slots, slotIdx, sp), sp, inputLen, accRev),
+      IAnchorStart ->
+        if (sp == 0) addThread(insts, nInsts, gen, curGen, pc + 1, slots, sp, inputLen, accRev)
+        else accRev,
+      IAnchorEnd ->
+        if (sp == inputLen) addThread(insts, nInsts, gen, curGen, pc + 1, slots, sp, inputLen, accRev)
+        else accRev,
+      _ -> Cons(Thread { pc: pc, slots: slots }, accRev),
+    }
+  }
+
+def markClistGen(clist: List Thread, gen: MutArray Int, nInsts: Int, gStart: Int): Void =
+  for (cur = clist) {
+    match cur {
+      Nil -> (),
+      Cons(Thread { pc, slots: _ }, rest) -> {
+        if (0 <= pc && pc < nInsts) arraySet(gen, pc, gStart) else ();
+        continue(rest)
+      },
+    }
+  }
+
+// PikeVM execution supporting unanchored search, anchored match (`anchored == true`),
+// and full-input match (`fullMatch == true`). `endLimit` caps scanning (pass `inputLen`
+// normally, or `mEnd` when extracting captures on a known `[mStart, mEnd)` match window).
+def pikeRun(
+  insts: ImmArray Inst,
+  classes: ImmArray (ImmArray Int),
+  groupCount: Int,
+  input: String,
+  inputLen: Int,
+  startPos: Int,
+  endLimit: Int,
+  anchored: Bool,
+  fullMatch: Bool
+): Option (Int, Int, List Int) = {
+  let nInsts = immArrayLen(insts);
+  if (nInsts <= 0 || startPos > endLimit) None
+  else {
+    let numSlots = (groupCount + 1) * 2;
+    let gen = arrayNew(nInsts, 0);
+    let (ok, bestSlots) = for (curSp = startPos, genCtr = 1, clist = Nil, matched = false, best = Nil) {
+      if (curSp > endLimit) (matched, best)
+      else {
+        let (clist2, gen1) =
+          if (!matched && ((!anchored && !fullMatch) || curSp == startPos)) {
+            let initSlots = makeSlots(numSlots);
+            markClistGen(clist, gen, nInsts, genCtr);
+            let addedRev = addThread(insts, nInsts, gen, genCtr, 0, initSlots, curSp, inputLen, listRev(clist));
+            (listRev(addedRev), genCtr + 1)
+          } else (clist, genCtr);
+        let nextGen = gen1;
+        let hasByte = curSp < endLimit;
+        let curByte = if (hasByte) strByteAt(input, curSp) & 255 else 0;
+        let (nlist, matched2, best2) = for (rem = clist2, nRev = Nil, m = matched, bs = best) {
+          match rem {
+            Nil -> (listRev(nRev), m, bs),
+            Cons(Thread { pc, slots }, tail) ->
+              if (pc < 0 || pc >= nInsts) continue(tail, nRev, m, bs)
+              else {
+                let inst = immArrayGet(insts, pc);
+                match inst {
+                  IMatch ->
+                    if (!fullMatch || curSp == inputLen) {
+                      (listRev(nRev), true, slots)
+                    } else continue(tail, nRev, m, bs),
+                  _ ->
+                    if (hasByte && instMatchesByteImm(classes, inst, curByte)) {
+                      let nRev2 = addThread(insts, nInsts, gen, nextGen, pc + 1, slots, curSp + 1, inputLen, nRev);
+                      continue(tail, nRev2, m, bs)
+                    } else continue(tail, nRev, m, bs),
+                }
+              },
+          }
+        };
+        let isEmptyNext = match nlist { Nil -> true, _ -> false };
+        if ((matched2 && isEmptyNext) || ((anchored || fullMatch) && isEmptyNext) || curSp >= endLimit) {
+          (matched2, best2)
+        } else {
+          continue(curSp + 1, nextGen + 1, nlist, matched2, best2)
+        }
+      }
+    };
+    if (!ok) None
+    else {
+      let mStart = getSlot(bestSlots, 0);
+      let mEnd = getSlot(bestSlots, 1);
+      if (regexSpanValid(inputLen, startPos, mStart, mEnd)) Some((mStart, mEnd, bestSlots))
+      else None
+    }
+  }
+}
+
+// ============================================================================
+// Unified Fast Search Dispatcher (Prefilter -> Compiled DFA -> Lazy DFA -> PikeVM)
+// ============================================================================
+
+def findSpanCore(re: Regex, input: String, inputLen: Int, startPos: Int): Option (Int, Int) = {
+  let s0 = regexClampStart(inputLen, startPos);
+  if (re.anchoredStart) {
+    if (s0 > 0) None
+    else match re.fwdDfa {
+      Some(dfa) -> {
+        let endPos = dfaMatchAnchored(dfa, input, inputLen, 0, false);
+        if (endPos >= 0) Some((0, endPos)) else None
+      },
+      None -> match lazyDfaMatchAnchored(re.insts, re.classes, input, inputLen, 0, false) {
+        Some(endPos) -> if (endPos >= 0) Some((0, endPos)) else None,
+        None -> match pikeRun(re.insts, re.classes, 0, input, inputLen, 0, inputLen, true, false) {
+          Some((ms, me, _)) -> Some((ms, me)),
+          None -> None,
+        },
+      },
+    }
+  } else {
+    match re.prefilter {
+      PfExactLit(lit) -> {
+        let litLen = strLen(lit);
+        let hit =
+          if (litLen == 1) findByte(input, s0, strByteAt(lit, 0) & 255)
+          else findBytes(input, s0, lit);
+        if (hit >= 0) Some((hit, hit + litLen)) else None
+      },
+      PfInnerLit { lit, revPrefixDfa, fwdSuffixDfa } -> {
+        let litLen = strLen(lit);
+        let singleByte = litLen == 1;
+        let b0 = if (singleByte) strByteAt(lit, 0) & 255 else 0;
+        for (cur = s0) {
+          if (cur >= inputLen) None
+          else {
+            let litPos =
+              if (singleByte) findByte(input, cur, b0)
+              else findBytes(input, cur, lit);
+            if (litPos < 0) None
+            else {
+              let mStart = dfaMatchReverse(revPrefixDfa, input, inputLen, litPos, s0);
+              if (mStart >= 0) {
+                let suffStart = litPos + litLen;
+                let mEnd = dfaMatchAnchored(fwdSuffixDfa, input, inputLen, suffStart, false);
+                if (mEnd >= 0) Some((mStart, mEnd))
+                else continue(regexPrefilterAdvance(inputLen, cur, litPos))
+              } else continue(regexPrefilterAdvance(inputLen, cur, litPos))
+            }
+          }
+        }
+      },
+      _ ->
+        // General unanchored search (including `PfPrefixLit`, `PfByte1/2/3`, `PfByteSet`,
+        // and `PfNone`): compiled 3-pass linear-time DFA with SIMD idle-state jump
+        // (guaranteed strict O(N) even on overlapping prefixes like `aa+b` on `"aaaa..."`),
+        // falling back to PikeVM if compile-time DFA exceeded state budget.
+        match (re.searchDfa, re.revDfa, re.fwdDfa) {
+          (Some(sDfa), Some(rDfa), Some(fDfa)) -> {
+            let end1 = dfaSearchUnanchoredEnd(sDfa, re.prefilter, input, inputLen, s0);
+            if (end1 < 0) None
+            else {
+              let mStart = dfaMatchReverse(rDfa, input, inputLen, end1, s0);
+              if (mStart < 0) None
+              else {
+                let mEnd = dfaMatchAnchored(fDfa, input, inputLen, mStart, false);
+                if (mEnd >= 0) Some((mStart, mEnd)) else Some((mStart, end1))
+              }
+            }
+          },
+          _ -> match pikeRun(re.insts, re.classes, 0, input, inputLen, s0, inputLen, false, false) {
+            Some((ms, me, _)) -> Some((ms, me)),
+            None -> None,
+          },
+        },
+    }
+  }
+}
+
+def extractGroupsFromSlots(input: String, inputLen: Int, groupCount: Int, slots: List Int): List (Option String) =
+  for (gi = groupCount, acc = Nil) {
+    if (gi >= 1) {
+      let gOpt = match regexGroupSlotRange(groupCount, gi) {
+        Some((s0, s1)) -> {
+          let gs = getSlot(slots, s0);
+          let ge = getSlot(slots, s1);
+          if (gs >= 0 && ge >= gs && ge <= inputLen) Some(strSlice(input, gs, ge)) else None
+        },
+        None -> None,
+      };
+      continue(gi - 1, Cons(gOpt, acc))
+    } else acc
+  }
+
+def buildMatchAtSpan(re: Regex, input: String, inputLen: Int, mStart: Int, mEnd: Int): Match =
+  if (re.numGroups == 0) {
+    Match {
+      start: mStart,
+      end: mEnd,
+      text: strSlice(input, mStart, mEnd),
+      groups: Nil,
+    }
+  } else {
+    // Run anchored PikeVM strictly on `[mStart, mEnd]` to populate capture slots in O(M * matchLen).
+    match pikeRun(re.insts, re.classes, re.numGroups, input, inputLen, mStart, mEnd, true, false) {
+      Some((_, _, slots)) -> Match {
+        start: mStart,
+        end: mEnd,
+        text: strSlice(input, mStart, mEnd),
+        groups: extractGroupsFromSlots(input, inputLen, re.numGroups, slots),
+      },
+      None -> Match {
+        start: mStart,
+        end: mEnd,
+        text: strSlice(input, mStart, mEnd),
+        groups: Nil,
+      },
+    }
+  }
+
+// ============================================================================
+// Public Matching, Extraction, Replacement & Splitting API
+// ============================================================================
+
+/// Return `true` iff `re` matches anywhere in `input`.
+pub def isMatch(re: Regex, input: String): Bool = {
+  let n = strLen(input);
+  // Fast existence check via unanchored search DFA when available.
+  if (!re.anchoredStart) {
+    match re.prefilter {
+      PfExactLit(lit) ->
+        (if (strLen(lit) == 1) findByte(input, 0, strByteAt(lit, 0) & 255)
+          else findBytes(input, 0, lit)) >= 0,
+      PfInnerLit { lit: _, revPrefixDfa: _, fwdSuffixDfa: _ } ->
+        match findSpanCore(re, input, n, 0) { Some(_) -> true, None -> false },
+      _ -> match re.searchDfa {
+        Some(sDfa) -> dfaSearchUnanchoredEnd(sDfa, re.prefilter, input, n, 0) >= 0,
+        None -> match findSpanCore(re, input, n, 0) { Some(_) -> true, None -> false },
+      },
+    }
+  } else {
+    match findSpanCore(re, input, n, 0) { Some(_) -> true, None -> false }
+  }
+}
+
+/// Return `true` iff `re` matches the entirety of `input` from byte `0` to `strLen(input)`.
+pub def isFullMatch(re: Regex, input: String): Bool = {
+  let n = strLen(input);
+  match re.prefilter {
+    PfExactLit(lit) -> input == lit,
+    _ -> match re.fwdDfa {
+      Some(dfa) ->
+        if (!dfa.prunedAny) {
+          dfaMatchAnchored(dfa, input, n, 0, true) == n
+        } else {
+          // Pruned leftmost-first DFA may drop an alternative branch needed for full match
+          // (e.g. `a|ab` or `a+?` on `"ab"`/`"aaa"`); delegate to exact PikeVM.
+          match pikeRun(re.insts, re.classes, 0, input, n, 0, n, true, true) {
+            Some(_) -> true,
+            None -> false,
+          }
+        },
+      None -> match lazyDfaMatchAnchored(re.insts, re.classes, input, n, 0, true) {
+        Some(endPos) -> endPos == n,
+        None -> match pikeRun(re.insts, re.classes, 0, input, n, 0, n, true, true) {
+          Some(_) -> true,
+          None -> false,
+        },
+      },
+    },
+  }
+}
+
+/// Find the leftmost-first match byte span `(start, end)` starting at `startPos`
+/// without allocating `String` slices or capture lists.
+pub def findSpanFrom(re: Regex, input: String, startPos: Int): Option (Int, Int) =
+  findSpanCore(re, input, strLen(input), startPos)
+
+/// Find the leftmost-first match byte span `(start, end)` in `input`.
+pub def findSpan(re: Regex, input: String): Option (Int, Int) =
+  findSpanCore(re, input, strLen(input), 0)
+
+/// Find the leftmost-first `Match` (with capture groups) starting at `startPos`.
+pub def findFrom(re: Regex, input: String, startPos: Int): Option Match = {
+  let n = strLen(input);
+  match findSpanCore(re, input, n, startPos) {
+    None -> None,
+    Some((ms, me)) -> Some(buildMatchAtSpan(re, input, n, ms, me)),
+  }
+}
+
+/// Find the leftmost-first `Match` (with capture groups) in `input`.
+pub def find(re: Regex, input: String): Option Match = findFrom(re, input, 0)
+
+/// Extract capture group `index` (`0` = full match, `1..N` = parenthesized groups).
+pub def matchGroup(m: Match, index: Int): Option String =
+  if (index == 0) Some(m.text)
+  else if (index < 0) None
+  else for (cur = m.groups, rem = index - 1) {
+    match cur {
+      Nil -> None,
+      Cons(h, t) -> if (rem == 0) h else continue(t, rem - 1),
+    }
+  }
+
+/// Find all non-overlapping match byte spans `(start, end)` in `input`, left-to-right.
+pub def findAllSpans(re: Regex, input: String): Vec (Int, Int) = {
+  let n = strLen(input);
+  let out: Vec (Int, Int) = vecNew();
+  for (pos = 0) {
+    if (pos <= n) {
+      match findSpanCore(re, input, n, pos) {
+        None -> (),
+        Some((ms, me)) -> {
+          vecPush(out, (ms, me));
+          if (me == n && ms == me) ()
+          else {
+            let nextB = if (me < n) strByteAt(input, me) & 255 else 0;
+            continue(regexNextSearchPos(n, ms, me, nextB))
+          }
+        },
+      }
+    } else ()
+  };
+  out
+}
+
+/// Count all non-overlapping matches of `re` in `input` with zero per-match allocations.
+pub def countMatches(re: Regex, input: String): Int = {
+  let n = strLen(input);
+  for (pos = 0, cnt = 0) {
+    if (pos <= n) {
+      match findSpanCore(re, input, n, pos) {
+        None -> cnt,
+        Some((ms, me)) ->
+          if (me == n && ms == me) cnt + 1
+          else {
+            let nextB = if (me < n) strByteAt(input, me) & 255 else 0;
+            continue(regexNextSearchPos(n, ms, me, nextB), cnt + 1)
+          },
+      }
+    } else cnt
+  }
+}
+
+/// Find all non-overlapping `Match` values in `input`, left-to-right.
+pub def findAll(re: Regex, input: String): List Match = {
+  let n = strLen(input);
+  for (pos = 0, accRev = Nil) {
+    if (pos <= n) {
+      match findSpanCore(re, input, n, pos) {
+        None -> listRev(accRev),
+        Some((ms, me)) -> {
+          let m = buildMatchAtSpan(re, input, n, ms, me);
+          let nextAcc = Cons(m, accRev);
+          if (me == n && ms == me) listRev(nextAcc)
+          else {
+            let nextB = if (me < n) strByteAt(input, me) & 255 else 0;
+            continue(regexNextSearchPos(n, ms, me, nextB), nextAcc)
+          }
+        },
+      }
+    } else listRev(accRev)
+  }
+}
+
+def pushExpandedReplacement(out: Bytes, replacement: String, m: Match): Void = {
+  let rlen = strLen(replacement);
+  for (idx = 0) {
+    if (idx < rlen) {
+      let b = strByteAt(replacement, idx) & 255;
+      if (b == 36 && idx + 1 < rlen) {
+        let nxt = strByteAt(replacement, idx + 1) & 255;
+        if (nxt == 36) {
+          bytesPushByte(out, 36);
+          continue(idx + 2)
+        } else if (isDigitByte(nxt)) {
+          match matchGroup(m, nxt - 48) {
+            Some(gs) -> bytesPushStr(out, gs),
+            None -> (),
+          };
+          continue(idx + 2)
+        } else {
+          bytesPushByte(out, b);
+          continue(idx + 1)
+        }
+      } else {
+        bytesPushByte(out, b);
+        continue(idx + 1)
+      }
+    } else ()
+  }
+}
+
+/// Replace the first match of `re` in `input` with `replacement` (supports `$0`..`$9` and `$$`).
+pub def replace(re: Regex, input: String, replacement: String): String =
+  match find(re, input) {
+    None -> input,
+    Some(m) -> {
+      let n = strLen(input);
+      let out = bytesWithCap(n + strLen(replacement));
+      bytesPushStr(out, strSlice(input, 0, m.start));
+      pushExpandedReplacement(out, replacement, m);
+      bytesPushStr(out, strSlice(input, m.end, n));
+      bytesToString(out)
+    },
+  }
+
+/// Replace all non-overlapping matches of `re` in `input` with `replacement` (`$0`..`$9`, `$$`).
+pub def replaceAll(re: Regex, input: String, replacement: String): String = {
+  let n = strLen(input);
+  let out = bytesWithCap(n);
+  for (pos = 0, lastEnd = 0) {
+    if (pos <= n) {
+      match findSpanCore(re, input, n, pos) {
+        None -> {
+          bytesPushStr(out, strSlice(input, lastEnd, n));
+          bytesToString(out)
+        },
+        Some((ms, me)) -> {
+          let m = buildMatchAtSpan(re, input, n, ms, me);
+          bytesPushStr(out, strSlice(input, lastEnd, ms));
+          pushExpandedReplacement(out, replacement, m);
+          if (me == n && ms == me) bytesToString(out)
+          else {
+            let nextB = if (me < n) strByteAt(input, me) & 255 else 0;
+            continue(regexNextSearchPos(n, ms, me, nextB), me)
+          }
+        },
+      }
+    } else {
+      bytesPushStr(out, strSlice(input, lastEnd, n));
+      bytesToString(out)
+    }
+  }
+}
+
+/// Split `input` by all non-overlapping matches of `re`.
+pub def split(re: Regex, input: String): List String = {
+  let n = strLen(input);
+  for (pos = 0, lastEnd = 0, partsRev = Nil) {
+    if (pos <= n) {
+      match findSpanCore(re, input, n, pos) {
+        None -> listRev(Cons(strSlice(input, lastEnd, n), partsRev)),
+        Some((ms, me)) -> {
+          let parts1 = Cons(strSlice(input, lastEnd, ms), partsRev);
+          if (me == n && ms == me) listRev(Cons("", parts1))
+          else {
+            let nextB = if (me < n) strByteAt(input, me) & 255 else 0;
+            continue(regexNextSearchPos(n, ms, me, nextB), me, parts1)
+          }
+        },
+      }
+    } else listRev(Cons(strSlice(input, lastEnd, n), partsRev))
+  }
+}

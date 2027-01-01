@@ -10996,6 +10996,7 @@ def main() -> int:
     sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=19)
     sched.submit(test_verify_native_wave_n0_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n0_kernels", weight=18)
     sched.submit(test_verify_taste_lint_kernels, sidra_abs, z3_bin, repo_root, name="verify_taste_lint_kernels", weight=8)
+    sched.submit(test_verify_wave3c2_stdlib_kernels, sidra_abs, z3_bin, repo_root, name="verify_wave3c2_stdlib_kernels", weight=10)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -20792,6 +20793,83 @@ def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> 
             assert refuted and dm.get("unknown", 0) == 0, f"taste_lint mutant {mname} did not refute ensures on {fn_name}: {dm}"
 
     print(f"PASS [verify_taste_lint_kernels]: 8 kernels + {len(muts)} cold Z3 mutants verified")
+
+
+def test_verify_wave3c2_stdlib_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Wave 3C-2 stdlib kernels
+    in `stdlib/std/bigint.sdr` and `stdlib/std/regex.sdr`."""
+    bigint_txt = (repo_root / "stdlib" / "std" / "bigint.sdr").read_text(encoding="utf-8")
+    bi_s = bigint_txt.index("// Spec-First Verified 64-bit Unsigned Arithmetic & Decision Kernels")
+    bi_e = bigint_txt.index("// Internal Canonical Limb Constructors & Low-Level Magnitude Primitives", bi_s)
+    bigint_src = "use std.bits.leadingZeros\n\n" + bigint_txt[bi_s:bi_e]
+
+    regex_txt = (repo_root / "stdlib" / "std" / "regex.sdr").read_text(encoding="utf-8")
+    re_s = regex_txt.index("// Spec-First Verified Kernels (Indexing, Budgets, Flags & Search Progress)")
+    re_e = regex_txt.index("// Public Types (Immutable & Send)", re_s)
+    regex_src = "use std.option.{Option, Some, None}\n\n" + regex_txt[re_s:re_e]
+
+    bigint_muts: list[tuple[str, str, str, str]] = [
+        ("ult_signed", "uLt", "(a ^ signBit) < (b ^ signBit)", "a < b"),
+        ("uadd_drop_c2", "uAddCarry", "(s2, c1 + c2)", "(s2, c1)"),
+        ("usub_flip_cmp", "uSubBorrow", "let b1 = if (uLt(a, b)) 1 else 0;", "let b1 = if (uLt(b, a)) 1 else 0;"),
+        ("umul_drop_mid_carry", "uMulWide", "let hi = p11 + (p01 >>> 32) + (p10 >>> 32) + (mid >>> 32);", "let hi = p11 + (p01 >>> 32) + (p10 >>> 32);"),
+        ("umuladd_drop_c2", "uMulAddCarry", "(s2, pHi + c1 + c2)", "(s2, pHi + c1)"),
+        ("div_sign_neg_zero", "bigDivSign", "(!qZero && (aNeg != bNeg), !rZero && aNeg)", "(aNeg != bNeg, !rZero && aNeg)"),
+        ("addsub_flip_neg", "bigAddSubPlan", "else if (magCmp > 0) PlanSubAB(aNeg)", "else if (magCmp > 0) PlanSubAB(bNeg)"),
+        ("chunk19_signed_cmp", "bigSplitChunk19", "else if (uLe(nine18, v)) (9, v - nine18)", "else if (v >= nine18) (9, v - nine18)"),
+        ("decode_digit_oob", "bigDecodeDigit", "if (raw >= 0 && raw < radix) raw else -1", "if (raw >= 0 && raw <= radix) raw else -1"),
+        ("karatsuba_split_noop", "bigKaratsubaSplit", "mx >>> 1", "mx"),
+    ]
+    regex_muts: list[tuple[str, str, str, str]] = [
+        ("class_word_mask", "regexClassWord", "= (b & 255) >>> 5", "= (b & 511) >>> 5"),
+        ("dfa_trans_off1", "dfaTransIndex", "&& idx < 10000 * stride\n  = stateId * stride + cls", "&& idx < 10000 * stride\n  = stateId * stride + cls + 1"),
+        ("dfa_budget_le", "dfaBudgetAllows", "= stateCount < maxStates && (stateCount + 1) * stride <= maxCells", "= stateCount <= maxStates && (stateCount + 1) * stride <= maxCells"),
+        ("dfa_decode_uncomp", "dfaDecodeStep", "else if (raw == -2) DfaUncomputed", "else if (raw == -1) DfaUncomputed"),
+        ("dfa_flags_drop_eoi", "dfaPackFlags", "let b1 = if (matchNormal || matchEoi) 2 else 0;", "let b1 = if (matchEoi) 2 else 0;"),
+        ("next_search_stall", "regexNextSearchPos", "if (mEnd > inputLen - step) inputLen else mEnd + step", "mEnd"),
+        ("prefilter_adv_stall", "regexPrefilterAdvance", "ensures nxt -> curPos < nxt && nxt <= inputLen && nxt == litPos + 1\n= litPos + 1", "ensures nxt -> curPos < nxt && nxt <= inputLen && nxt == litPos + 1\n= litPos"),
+        ("group_slot_oob", "regexGroupSlotRange", "= if (groupIdx < 0 || groupIdx > groupCount) None", "= if (groupIdx < 0 || groupIdx > groupCount + 1) None"),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_w3c2_") as td:
+        tmp = Path(td)
+        bi_path = str(tmp / "bigint_kernels.sdr")
+        re_path = str(tmp / "regex_kernels.sdr")
+        jobs: list[dict] = [
+            {"id": "pos:bigint", "file": bi_path, "no_project": True, "no_cache": True, "overlays": [{"path": bi_path, "content": bigint_src}]},
+            {"id": "pos:regex", "file": re_path, "no_project": True, "no_cache": True, "overlays": [{"path": re_path, "content": regex_src}]},
+        ]
+        expected: list[tuple[str, str]] = []
+        for prefix, base_src, muts in (("bigint", bigint_src, bigint_muts), ("regex", regex_src, regex_muts)):
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = base_src.count(old_s)
+                assert cnt == 1, f"Wave 3C-2 mutant anchor {prefix}:{mname!r} matched {cnt} times"
+                mp = str(tmp / f"{prefix}_mut_{mname}.sdr")
+                jid = f"mut:{prefix}:{mname}"
+                jobs.append({
+                    "id": jid,
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+                })
+                expected.append((jid, fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for pos_id in ("pos:bigint", "pos:regex"):
+            ec, data = results[pos_id]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (pos_id, data)
+        for jid, fn_name in expected:
+            ec_m, dm = results[jid]
+            assert ec_m != 0, f"Wave 3C-2 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave 3C-2 mutant {jid} did not refute {fn_name}: {dm}"
+
+    print(f"PASS [verify_wave3c2_stdlib_kernels]: std.bigint + std.regex kernels + {len(expected)} cold Z3 mutants verified")
 
 
 if __name__ == "__main__":
