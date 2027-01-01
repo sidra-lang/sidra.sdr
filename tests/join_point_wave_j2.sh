@@ -287,33 +287,45 @@ PY
 
     # P1-1 regression: join param shadowing an outer Cell must still havoc mutated targets
     cat > "$TMP_DIR/j2_verify_shadow.sdr" << 'EOF'
+use std.iter.{Iterable, Cursor}
+instance Iterable Bool Bool Void { def iterInit(b) = b }
+instance Cursor Bool Void {
+    def iterHasNext(b) = b
+    def iterElem(_) = ()
+    def iterAdvance(_) = ()
+}
 pub verified def f(n: Int): Int
     requires n >= 0 && n < 50
     ensures r -> r == 0
 = {
     let c = cell 0;
     let d = cell 0;
-    for (i = 0)
-        invariant i >= 0 && i <= n
-        decreases n - i
+    let i = cell 0;
+    for _ in true
+        invariant @i >= 0 && @i <= n
+        decreases n - @i
     {
-        if (i < n) {
-            let i2 = i + 1;
-            let c = if (i2 > 5) d else d;
-            c <- 1;
-            continue(i2)
-        }
+        if (@i >= n) break;
+        i <- @i + 1;
+        let c = if (@i > 5) { if (@i > 100) break; d } else { d };
+        c <- 1
     };
     let _ = @c;
     @d
 }
 def main(): Void = ()
 EOF
-    if "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify_shadow.sdr" >/dev/null 2>&1; then
-        echo "FAIL [j2_verify_shadow]: sidra verify unsoundly proved shadowed join-param Cell mutation!" >&2
-        exit 1
-    fi
-    echo "PASS [j2_verify_shadow_alias]"
+    SHADOW_JSON="$("$SIDRA_BIN" verify --no-project --no-cache --json "$TMP_DIR/j2_verify_shadow.sdr" || true)"
+    python3 - "$SHADOW_JSON" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert not d["ok"], d
+obs = d["obligations"]
+ens_failed = [o for o in obs if o.get("kind") == "ensures" and o.get("status") == "failed"]
+other_failed = [o for o in obs if o.get("kind") != "ensures" and o.get("status") != "proved"]
+assert ens_failed and not other_failed, obs
+print("PASS [j2_verify_shadow_alias]")
+PY
 
     # P1-2 regression: unmodeled loop condition must never silently drop `decreases`
     for vcase in \

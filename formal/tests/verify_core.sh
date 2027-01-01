@@ -1189,44 +1189,55 @@ if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_shadow_assume.sdrcore" 2>/dev/null;
     exit 1
 fi
 
-# PR #187 R1 P0 regression: loop breaking `invariant` must fail BOTH `sidra verify` AND `sidra-check --verify-vcg`
+# PR #187 R1 P0 regression: `break` violating `invariant` must fail BOTH `sidra verify` AND `sidra-check --verify-vcg`
 cat > "$TMP_DIR/vcg_break_inv_unsound.sdr" << 'EOF'
+use std.iter.{Iterable, Cursor}
 use std.str.intToStr
+instance Iterable Bool Bool Void { def iterInit(b) = b }
+instance Cursor Bool Void {
+    def iterHasNext(b) = b
+    def iterElem(_) = ()
+    def iterAdvance(_) = ()
+}
 verified def observe(): Int
     ensures r -> r == 0
 = {
     let x = cell 0;
-    for () invariant (@x == 0) {
-        if (@x == 0) {
-            x <- 1;
-            continue()
-        }
+    for _ in true invariant (@x == 0) {
+        x <- 1;
+        break
     };
     @x
 }
 def main(): Void = printLn(intToStr(observe()))
 EOF
 if "$SIDRA_BIN" verify --no-project --dump-core "$TMP_DIR/vcg_break_inv_unsound.sdrcore" "$TMP_DIR/vcg_break_inv_unsound.sdr" >/dev/null 2>&1; then
-    echo "FAIL [vcg_break_inv_unsound_compiler]: sidra verify proved broken invariant loop!" >&2
+    echo "FAIL [vcg_break_inv_unsound_compiler]: sidra verify proved broken break-invariant loop!" >&2
     exit 1
 fi
 test -s "$TMP_DIR/vcg_break_inv_unsound.sdrcore"
 if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_break_inv_unsound.sdrcore" 2>/dev/null; then
-    echo "FAIL [vcg_break_inv_unsound_lean]: Lean sidra-check --verify-vcg accepted broken invariant loop!" >&2
+    echo "FAIL [vcg_break_inv_unsound_lean]: Lean sidra-check --verify-vcg accepted broken break-invariant loop!" >&2
     exit 1
 fi
 
-# Valid early exit preserving `invariant` must be proved by BOTH `sidra verify` AND `sidra-check --verify-vcg`
+# Valid `break` preserving `invariant` must be proved by BOTH `sidra verify` AND `sidra-check --verify-vcg`
 cat > "$TMP_DIR/vcg_break_inv_valid.sdr" << 'EOF'
+use std.iter.{Iterable, Cursor}
+instance Iterable Bool Bool Void { def iterInit(b) = b }
+instance Cursor Bool Void {
+    def iterHasNext(b) = b
+    def iterElem(_) = ()
+    def iterAdvance(_) = ()
+}
 verified def observeOk(): Int
     ensures r -> r >= 0
 = {
     let x = cell 0;
-    for () invariant (@x >= 0) decreases (10 - @x) {
-        if (@x < 10) {
-            x <- @x + 1;
-            if (@x != 1) continue()
-        }
+    for _ in true invariant (@x >= 0 && @x <= 10) decreases (10 - @x) {
+        if (@x >= 10) break;
+        x <- @x + 1;
+        if (@x == 1) break
     };
     @x
 }

@@ -11814,16 +11814,21 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
         cases: list[tuple[str, str]] = [
             (
                 "proof",
+                "use std.iter.{Iterable, Cursor}\n"
                 "use std.str.intToStr\n"
+                "instance Iterable Bool Bool Void { def iterInit(b) = b }\n"
+                "instance Cursor Bool Void {\n"
+                "    def iterHasNext(b) = b\n"
+                "    def iterElem(_) = ()\n"
+                "    def iterAdvance(_) = ()\n"
+                "}\n"
                 "verified def observe(): Int\n"
                 "    ensures r -> r == 0\n"
                 "= {\n"
                 "    let x = cell 0;\n"
-                "    for () invariant (@x == 0) {\n"
-                "        if (@x == 0) {\n"
-                "            x <- 1;\n"
-                "            continue()\n"
-                "        }\n"
+                "    for _ in true invariant (@x == 0) {\n"
+                "        x <- 1;\n"
+                "        break\n"
                 "    };\n"
                 "    @x\n"
                 "}\n"
@@ -11831,10 +11836,22 @@ def test_ergonomics_break_invariant_soundness(sidra: str, z3_bin: str) -> None:
             ),
             (
                 "valid_break_verify",
+                "use std.iter.{Iterable, Cursor}\n"
+                "instance Iterable Bool Bool Void { def iterInit(b) = b }\n"
+                "instance Cursor Bool Void {\n"
+                "    def iterHasNext(b) = b\n"
+                "    def iterElem(_) = ()\n"
+                "    def iterAdvance(_) = ()\n"
+                "}\n"
                 "verified def validBreak(stop: Bool): Int\n"
                 "    ensures r -> r >= 0\n"
-                "= for (x = 0) invariant (x >= 0) decreases (10 - x) {\n"
-                "    if (x < 10 && !stop) continue(x + 1) else x\n"
+                "= {\n"
+                "    let x = cell 0;\n"
+                "    for _ in true invariant (@x >= 0 && @x <= 10) decreases (10 - @x) {\n"
+                "        if (stop || @x >= 10) break;\n"
+                "        x <- @x + 1\n"
+                "    };\n"
+                "    @x\n"
                 "}\n"
                 "def main(): Void = ()\n",
             ),
