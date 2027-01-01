@@ -30,7 +30,12 @@ use std.conc.{spawn, await, numCpu, atomicNew, atomicAdd, chanUnbounded, chanSen
 use sys.env.getEnv
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFile, removeDirAll}
 use sys.io.eprintLn
-use sys.proc.{command, cmdCwd, cmdEnv, run, runTimeout, ExitStatus, Exited, Signaled}
+use sys.proc.{
+  command, cmdCwd, cmdEnv, cmdStdio, Piped, run, runTimeout,
+  spawn as procSpawn, childStdin, childStdout, childStderr, childWait, childWaitTimeout, childSignal, SigKill,
+  pipeWrite, pipeClose, pipeReadAll,
+  ExitStatus, Exited, Signaled
+}
 use sys.time.{nowMs, monotonicMs, monotonicNanos}
 use std.codec.Value
 use par_pool.setParLongLivedSession
@@ -45,22 +50,23 @@ use infer.inferProgramForCheckWithPrebakedJobs
 use infer.unify.warmPreludeInferSnapshots
 use core.pipeline.lowerToCoreForCheck
 use compiletest.kernel.{
-  TestMode, ModeRun, ModeCheck, ModeCheckFail, ModeBuildFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
+  TestMode, ModeRun, ModeRunJs, ModeRunWasmGc, ModeEval, ModeEvalFail, ModeFmt,
+  ModeCheck, ModeCheckFail, ModeBuildFail, ModeIr, ModeVerifyOk, ModeVerifyFail,
   ParsePhase, DpHeader,
   DirectiveKind, DkMode, DkFlags, DkEnv, DkExpectStdout, DkExpectStdoutFile,
   DkExpectStderr, DkExpectStderrAny, DkExpectStderrAnyCi, DkExpectStderrLine, DkForbidStderr,
-  DkExpectIr, DkForbidIr, DkExpectVerifyFail,
+  DkExpectIr, DkForbidIr, DkExpectIrLine, DkForbidIrLine, DkExpectVerifyFail, DkExpectVerifyProved,
   DirectiveFlags, emptyDirectiveFlags,
-  DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeMalformedEnv, DeDisallowedFlag, DeInvalidStdoutFilePath,
+  DirectiveErr, DeOk, DeMalformedVerifyFailSpec, DeInvalidVerifyProvedCount, DeMalformedEnv, DeDisallowedFlag, DeInvalidStdoutFilePath,
   ExecOutcome, ExExited, ExSignaled, ExTimedOut, ExSpawnErr,
   ObStatus, ObProved, ObProvedBounded, ObFailed, ObUnknown,
   VerifyMode, VmNormal, VmProtocol, VmEquiv,
   VerifyRequest,
   VerifyTally, emptyVerifyTally, stepVerifyTally,
-  FailReason, FrNone, FrSpawnErr, FrTimeout, FrStdoutMismatch, FrStderrMissing, FrStderrForbidden,
+  FailReason, FrNone, FrSpawnErr, FrTimeout, FrCompileFailed, FrStdoutMismatch, FrStderrMissing, FrStderrForbidden,
   FrIrMissing, FrIrForbidden, FrCheckInvalidJson, FrCheckFileMismatch,
   FrCheckOkMismatch, FrCheckMissingErrors, FrVerifySchemaErr, FrVerifyOkFalse,
-  FrVerifyOkUnexpected, FrVerifySpecMissing, FrUnexpectedSuccess,
+  FrVerifyOkUnexpected, FrVerifySpecMissing, FrVerifyProvedMismatch, FrFmtNotIdempotent, FrUnexpectedSuccess,
   parseMode, modeName, classifyDirectiveKey, isDisallowedFlagName,
   isAllowedDoubleQuoteEscape,
   FlagPathKind, FpNone, FpInputPath, FpOutputPath, FpPkgSpec, FpSolverPath,
@@ -70,7 +76,7 @@ use compiletest.kernel.{
   isAsciiDigitByte, isAsciiWsByte,
   isDiagContinuationBodyLine, isDiagNoteLine, applyDiagHeaderPrefix, applyDiagNoteSuffix,
   findFirstEq, splitEnvAtFirstEq,
-  advanceLineSeqCursor, shouldSkipTestMode,
+  advanceLineSeqCursor, shouldSkipTestMode, shouldSkipNodeMode, evalVerifyProvedMatch,
   stepAndRequired, stepOrGroupMatch, stepForbidCheck, combineStderrRules,
   buildVerifyRequest, parseVerifyRespMode,
   parseObStatus, obStatusVerdictConsistent, verifySchemaConsistent, evalVerifyObligationMatch,
@@ -117,7 +123,11 @@ data TestSpec {
   tsForbidStderr: List String,
   tsExpectIr: List String,
   tsForbidIr: List String,
+  tsExpectIrLine: List (List String),
+  tsForbidIrLine: List (List String),
   tsExpectVerifyFail: List VerifyFailSpec,
+  tsHasVerifyProved: Bool,
+  tsExpectVerifyProved: Int,
 }
 
 data TestResult {
@@ -142,6 +152,7 @@ data CliConfig {
   ccVerbose: Bool,
   ccKeepTmp: Bool,
   ccSkipVerify: Bool,
+  ccSkipNode: Bool,
   ccForceSubprocess: Bool,
   ccShowHelp: Bool,
 }
@@ -806,7 +817,10 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
       let forbidStderrRev: Cell (List String) = cell Nil;
       let expectIrRev: Cell (List String) = cell Nil;
       let forbidIrRev: Cell (List String) = cell Nil;
+      let expectIrLineRev: Cell (List (List String)) = cell Nil;
+      let forbidIrLineRev: Cell (List (List String)) = cell Nil;
       let verifyFailRev: Cell (List VerifyFailSpec) = cell Nil;
+      let verifyProvedVal = cell 0;
       let errMsg = cell "";
       let lineNo = cell 0;
       let cur = cell lines;
@@ -889,10 +903,25 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                       },
                       DkExpectIr -> expectIrRev <- Cons(val, @expectIrRev),
                       DkForbidIr -> forbidIrRev <- Cons(val, @forbidIrRev),
+                      DkExpectIrLine -> {
+                        let segs = splitDoubleSemiSegments(val);
+                        if (len(segs) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @expect-ir-line"
+                        else expectIrLineRev <- Cons(segs, @expectIrLineRev)
+                      },
+                      DkForbidIrLine -> {
+                        let segs = splitDoubleSemiSegments(val);
+                        if (len(segs) == 0) errMsg <- f"{relPath}:{@lineNo}: empty @forbid-ir-line"
+                        else forbidIrLineRev <- Cons(segs, @forbidIrLineRev)
+                      },
                       DkExpectVerifyFail ->
                         match parseVerifyFailSpec(val) {
                           None -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeMalformedVerifyFailSpec)}",
                           Some(spec) -> verifyFailRev <- Cons(spec, @verifyFailRev),
+                        },
+                      DkExpectVerifyProved ->
+                        match parseInt(val) {
+                          Ok(n) if (n >= 0) -> verifyProvedVal <- n,
+                          _ -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidVerifyProvedCount)}",
                         },
                       _ -> errMsg <- f"{relPath}:{@lineNo}: unknown directive '@{key}'",
                     }
@@ -957,7 +986,11 @@ def parseTestFile(fixtureRootCanon: String, absPath: String, relPath: String): R
                       tsForbidStderr: listRev(@forbidStderrRev),
                       tsExpectIr: listRev(@expectIrRev),
                       tsForbidIr: listRev(@forbidIrRev),
+                      tsExpectIrLine: listRev(@expectIrLineRev),
+                      tsForbidIrLine: listRev(@forbidIrLineRev),
                       tsExpectVerifyFail: listRev(@verifyFailRev),
+                      tsHasVerifyProved: st.dfHasVerifyProved,
+                      tsExpectVerifyProved: @verifyProvedVal,
                     }),
                   }
                 },
@@ -1252,6 +1285,34 @@ def checkAllLineSeqGroups(hay: String, groups: List (List String)): (Bool, Strin
   (@allOk, @firstMissing)
 }
 
+def checkNoLineSeqGroups(hay: String, groups: List (List String)): (Bool, String) = {
+  let lines = splitLines(hay);
+  let clean = cell true;
+  let firstHit = cell "";
+  forEach(groups, segs -> {
+    let hit = cell false;
+    let lCur = cell lines;
+    let lDone = cell false;
+    for () {
+      if (!@lDone && !@hit) {
+        match @lCur {
+          Nil -> lDone <- true,
+          Cons(line, lRest) -> {
+            hit <- stepOrGroupMatch(@hit, lineMatchesOrderedSegments(line, segs));
+            lCur <- lRest
+          },
+        };
+        continue()
+      }
+    };
+    clean <- stepForbidCheck(@clean, @hit);
+    if (@hit && @firstHit == "") {
+      firstHit <- strJoin(segs, " ;; ")
+    }
+  });
+  (@clean, @firstHit)
+}
+
 def parseEnvEntry(raw: String): Option (String, String) = {
   let eqIdx = findFirstEq(raw);
   if (eqIdx <= 0) None
@@ -1285,6 +1346,34 @@ def checkAnyGroups(hay: String, groups: List (List String), caseInsensitive: Boo
     }
   });
   (@allOk, @firstMissing)
+}
+
+def checkNoLineSeqGroups(hay: String, groups: List (List String)): (Bool, String) = {
+  let lines = splitLines(hay);
+  let clean = cell true;
+  let firstHit = cell "";
+  forEach(groups, segs -> {
+    let hit = cell false;
+    let lCur = cell lines;
+    let lDone = cell false;
+    for () {
+      if (!@lDone && !@hit) {
+        match @lCur {
+          Nil -> lDone <- true,
+          Cons(line, lRest) -> {
+            hit <- stepOrGroupMatch(@hit, lineMatchesOrderedSegments(line, segs));
+            lCur <- lRest
+          },
+        };
+        continue()
+      }
+    };
+    clean <- stepForbidCheck(@clean, @hit);
+    if (@hit && @firstHit == "") {
+      firstHit <- strJoin(segs, " ;; ")
+    }
+  });
+  (@clean, @firstHit)
 }
 
 def checkAllRequiredSubstrings(hay: String, needles: List String): (Bool, String) = {
@@ -1343,6 +1432,67 @@ def execWithTimeout(program: String, args: List String, envVars: List (String, S
         Signaled(sig) -> ExSignaled(sig),
       };
       (ex, out.stdout, out.stderr)
+    },
+  }
+}
+
+def execWithStdin(program: String, args: List String, stdinData: String, envVars: List (String, String), workDir: String, timeoutMs: Int): (ExecOutcome, String, String) = {
+  let base = cmdStdio(cmdCwd(command(program, args), workDir), Piped, Piped, Piped);
+  let cmd = match envVars {
+    Nil -> base,
+    _ -> cmdEnv(base, envVars),
+  };
+  match procSpawn(cmd) {
+    Err(err) -> (ExSpawnErr, "", err),
+    Ok(child) -> {
+      let writer = match childStdin(child) {
+        None -> None,
+        Some(sin) -> Some(spawn(() -> {
+          let _ = pipeWrite(sin, stdinData);
+          pipeClose(sin)
+        })),
+      };
+      let outTask = match childStdout(child) {
+        None -> None,
+        Some(sout) -> Some(spawn(() -> {
+          let r = pipeReadAll(sout);
+          pipeClose(sout);
+          match r { Ok(s) -> s, Err(_) -> "" }
+        })),
+      };
+      let errTask = match childStderr(child) {
+        None -> None,
+        Some(serr) -> Some(spawn(() -> {
+          let r = pipeReadAll(serr);
+          pipeClose(serr);
+          match r { Ok(s) -> s, Err(_) -> "" }
+        })),
+      };
+      let waitRes = childWaitTimeout(child, timeoutMs);
+      let ex = match waitRes {
+        Err(_) -> {
+          let _ = childSignal(child, SigKill);
+          let _ = childWait(child);
+          ExSpawnErr
+        },
+        Ok(None) -> {
+          let _ = childSignal(child, SigKill);
+          let _ = childWait(child);
+          ExTimedOut
+        },
+        Ok(Some(st)) -> match st {
+          Exited(code) -> ExExited(code),
+          Signaled(sig) -> ExSignaled(sig),
+        },
+      };
+      match writer { Some(t) -> await(t), None -> () };
+      let outStr = match outTask { Some(t) -> await(t), None -> "" };
+      let errStr = match errTask { Some(t) -> await(t), None -> "" };
+      match ex {
+        ExTimedOut -> (ExTimedOut, outStr, f"timed out after {timeoutMs}ms"),
+        ExSpawnErr -> (ExSpawnErr, outStr, errStr),
+        _ -> (ex, outStr, errStr),
+      }
     },
   }
 }
@@ -1566,13 +1716,13 @@ def validateCheckJson(stdout: String, stderr: String, expectedPath: String, relP
   }
 }
 
-def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyRequest): (Bool, Bool, List DecodedObligation, String) = {
+def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyRequest): (Bool, Bool, Int, List DecodedObligation, String) = {
   let trimmed = strTrim(stdout);
   match parseJson(trimmed) {
-    Err(e) -> (false, false, Nil, f"failed to parse verify JSON: {e}"),
+    Err(e) -> (false, false, 0, Nil, f"failed to parse verify JSON: {e}"),
     Ok(root) ->
       if (!jsonIsObj(root)) {
-        (false, false, Nil, "verify JSON root is not an object")
+        (false, false, 0, Nil, "verify JSON root is not an object")
       } else {
         let schemaOpt = match jsonObjGet(root, "schema_version") {
           Some(v) -> jsonAsInt(v),
@@ -1631,13 +1781,13 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                               match validateOptionalObjArray(root, "fn_summaries") { Err(e) -> e, Ok(()) ->
                                 match validateOptionalObjArray(root, "pairs") { Err(e) -> e, Ok(()) -> "" } } } } } } } } } } } };
         if (optErr != "") {
-          (false, false, Nil, optErr)
+          (false, false, 0, Nil, optErr)
         } else match (schemaOpt, okOpt, fileOpt, respModeRes, stepsRes, inductionRes, provedRes, boundedRes, failedRes, unknownRes) {
           (Some(sv), Some(okVal), Some(fStr), Ok(respMode), Ok((hasSteps, respSteps)), Ok((hasInd, respInd)), Ok(hProved), Ok(hBounded), Ok(hFailed), Ok(hUnknown)) ->
             match jsonObjGet(root, "obligations") {
-              None -> (false, okVal, Nil, "verify JSON missing 'obligations' array"),
+              None -> (false, okVal, hProved, Nil, "verify JSON missing 'obligations' array"),
               Some(obsVal) -> match jsonAsArr(obsVal) {
-                None -> (false, okVal, Nil, "verify JSON 'obligations' is not an array"),
+                None -> (false, okVal, hProved, Nil, "verify JSON 'obligations' is not an array"),
                 Some(obsList) -> {
                   let tally: Cell VerifyTally = cell emptyVerifyTally();
                   let decodedRev: Cell (List DecodedObligation) = cell Nil;
@@ -1706,7 +1856,7 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                     }
                   };
                   if (@obsErr != "") {
-                    (false, okVal, Nil, @obsErr)
+                    (false, okVal, hProved, Nil, @obsErr)
                   } else {
                     let actualFileNorm = normalizePathForCmp(fStr);
                     let expectedFileNorm = normalizePathForCmp(expectedPath);
@@ -1726,24 +1876,24 @@ def validateVerifySchema(stdout: String, expectedPath: String, req: VerifyReques
                         else if (req.vrMode == VmProtocol && (finalT.vtProved + finalT.vtProvedBounded + finalT.vtFailed + finalT.vtUnknown != 1 || finalT.vtProvedBounded != 0))
                           "verify JSON protocol mode requires exactly one non-bounded obligation"
                         else "verify JSON counts or 'ok' flag disagree with 'obligations'";
-                      (false, okVal, listRev(@decodedRev), detail)
+                      (false, okVal, hProved, listRev(@decodedRev), detail)
                     } else {
-                      (true, okVal, listRev(@decodedRev), "")
+                      (true, okVal, hProved, listRev(@decodedRev), "")
                     }
                   }
                 },
               },
             },
-          (None, _, _, _, _, _, _, _, _, _) -> (false, false, Nil, "verify JSON missing 'schema_version'"),
-          (_, None, _, _, _, _, _, _, _, _) -> (false, false, Nil, "verify JSON missing bool 'ok'"),
-          (_, _, None, _, _, _, _, _, _, _) -> (false, false, Nil, "verify JSON missing string 'file'"),
-          (_, _, _, Err(e), _, _, _, _, _, _) -> (false, false, Nil, e),
-          (_, _, _, _, Err(e), _, _, _, _, _) -> (false, false, Nil, e),
-          (_, _, _, _, _, Err(e), _, _, _, _) -> (false, false, Nil, e),
-          (_, _, _, _, _, _, Err(e), _, _, _) -> (false, false, Nil, e),
-          (_, _, _, _, _, _, _, Err(e), _, _) -> (false, false, Nil, e),
-          (_, _, _, _, _, _, _, _, Err(e), _) -> (false, false, Nil, e),
-          (_, _, _, _, _, _, _, _, _, Err(e)) -> (false, false, Nil, e),
+          (None, _, _, _, _, _, _, _, _, _) -> (false, false, 0, Nil, "verify JSON missing 'schema_version'"),
+          (_, None, _, _, _, _, _, _, _, _) -> (false, false, 0, Nil, "verify JSON missing bool 'ok'"),
+          (_, _, None, _, _, _, _, _, _, _) -> (false, false, 0, Nil, "verify JSON missing string 'file'"),
+          (_, _, _, Err(e), _, _, _, _, _, _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, Err(e), _, _, _, _, _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, _, Err(e), _, _, _, _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, _, _, Err(e), _, _, _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, _, _, _, Err(e), _, _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, _, _, _, _, Err(e), _) -> (false, false, 0, Nil, e),
+          (_, _, _, _, _, _, _, _, _, Err(e)) -> (false, false, 0, Nil, e),
         }
       },
   }
@@ -2111,7 +2261,7 @@ def runSingleTestSubprocess(
               ModeRun, rExec, stdoutOk, stderrOk, forbidClean,
               false, "", "", false, false,
               false, false,
-              false, false, false
+              false, false, false, true, true
             );
             let det =
               if (verdict == FrStdoutMismatch) {
@@ -2125,6 +2275,179 @@ def runSingleTestSubprocess(
             (verdict, det)
           }
         },
+        ModeRunJs -> {
+          let outMjs = pathJoin(tmpDir, "out.mjs");
+          let buildArgs = listAppend(
+            ["build", "--no-project", "--target", "js"],
+            listAppend(spec.tsFlags, ["-o", outMjs, spec.tsPath])
+          );
+          let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, spec.tsEnv, tmpDir, timeoutMs);
+          let bVerdict = evalCompileStepVerdict(bExec);
+          if (bVerdict != FrNone) {
+            (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
+          } else {
+            let (rExec, rOut, rErr) = execWithTimeout("node", [outMjs], spec.tsEnv, tmpDir, timeoutMs);
+            let normOut = stripOneTrailingNewline(rOut);
+            let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
+            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(rErr, spec);
+            let verdict = evalModeVerdict(
+              ModeRunJs, rExec, stdoutOk, stderrOk, forbidClean,
+              false, "", "", false, false,
+              false, false,
+              false, false, false, true, true
+            );
+            let det =
+              if (verdict == FrStdoutMismatch) {
+                f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
+                  + formatSnippet("stderr", rErr)
+              } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                f"  {stderrMsg}\n" + formatSnippet("stderr", rErr)
+              } else if (!isPassVerdict(verdict)) {
+                formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
+              } else "";
+            (verdict, det)
+          }
+        },
+        ModeRunWasmGc -> {
+          let outWasm = pathJoin(tmpDir, "out.wasm");
+          let outMjs = pathJoin(tmpDir, "out.mjs");
+          let buildArgs = listAppend(
+            ["build", "--no-project", "--target", "wasm-gc"],
+            listAppend(spec.tsFlags, ["-o", outWasm, spec.tsPath])
+          );
+          let (bExec, bOut, bErr) = execWithTimeout(compiler, buildArgs, spec.tsEnv, tmpDir, timeoutMs);
+          let bVerdict = evalCompileStepVerdict(bExec);
+          if (bVerdict != FrNone) {
+            (bVerdict, formatSnippet("build stdout", bOut) + formatSnippet("build stderr", bErr))
+          } else if (!fileExists(outMjs)) {
+            (FrCompileFailed, f"  wasm-gc build did not emit JS runner '{outMjs}'\n")
+          } else {
+            let (rExec, rOut, rErr) = execWithTimeout("node", [outMjs], spec.tsEnv, tmpDir, timeoutMs);
+            let normOut = stripOneTrailingNewline(rOut);
+            let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
+            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(rErr, spec);
+            let verdict = evalModeVerdict(
+              ModeRunWasmGc, rExec, stdoutOk, stderrOk, forbidClean,
+              false, "", "", false, false,
+              false, false,
+              false, false, false, true, true
+            );
+            let det =
+              if (verdict == FrStdoutMismatch) {
+                f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
+                  + formatSnippet("stderr", rErr)
+              } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                f"  {stderrMsg}\n" + formatSnippet("stderr", rErr)
+              } else if (!isPassVerdict(verdict)) {
+                formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
+              } else "";
+            (verdict, det)
+          }
+        },
+        ModeEval -> match readFile(spec.tsPath) {
+          Err(re) -> (FrSpawnErr, f"  failed to read '{spec.tsPath}': {re}\n"),
+          Ok(src) -> {
+            let args = listAppend(["eval", "--no-project"], listAppend(spec.tsFlags, ["-"]));
+            let (rExec, rOut, rErr) = execWithStdin(compiler, args, src, spec.tsEnv, tmpDir, timeoutMs);
+            let normOut = stripOneTrailingNewline(rOut);
+            let stdoutOk = !spec.tsHasStdout || normOut == spec.tsExpectStdout;
+            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(rErr, spec);
+            let verdict = evalModeVerdict(
+              ModeEval, rExec, stdoutOk, stderrOk, forbidClean,
+              false, "", "", false, false,
+              false, false,
+              false, false, false, true, true
+            );
+            let det =
+              if (verdict == FrStdoutMismatch) {
+                f"  stdout diff:\n{formatLineDiff(spec.tsExpectStdout, normOut, 20)}"
+                  + formatSnippet("stderr", rErr)
+              } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                f"  {stderrMsg}\n" + formatSnippet("stderr", rErr)
+              } else if (!isPassVerdict(verdict)) {
+                formatSnippet("stdout", rOut) + formatSnippet("stderr", rErr)
+              } else "";
+            (verdict, det)
+          },
+        },
+        ModeEvalFail -> match readFile(spec.tsPath) {
+          Err(re) -> (FrSpawnErr, f"  failed to read '{spec.tsPath}': {re}\n"),
+          Ok(src) -> {
+            let args = listAppend(["eval", "--no-project"], listAppend(spec.tsFlags, ["-"]));
+            let (exec, out, err) = execWithStdin(compiler, args, src, spec.tsEnv, tmpDir, timeoutMs);
+            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(out + "\n" + err, spec);
+            let verdict = evalModeVerdict(
+              ModeEvalFail, exec, false, stderrOk, forbidClean,
+              false, "", "", false, false,
+              false, false,
+              false, false, false, true, true
+            );
+            let det =
+              if (verdict == FrUnexpectedSuccess) {
+                "  expected failure from `sidra eval`, but eval succeeded\n"
+                  + formatSnippet("stdout", out)
+                  + formatSnippet("stderr", err)
+              } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                f"  {stderrMsg}\n" + formatSnippet("stderr", err)
+              } else if (!isPassVerdict(verdict)) {
+                formatSnippet("stdout", out) + formatSnippet("stderr", err)
+              } else "";
+            (verdict, det)
+          },
+        },
+        ModeFmt -> {
+          let args1 = listAppend(["fmt", "--stdout"], listAppend(spec.tsFlags, [spec.tsPath]));
+          let (exec1, out1, err1) = execWithTimeout(compiler, args1, spec.tsEnv, tmpDir, timeoutMs);
+          let ok1 = match exec1 { ExExited(0) -> true, _ -> false };
+          if (!ok1) {
+            let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err1, spec);
+            let verdict = evalModeVerdict(
+              ModeFmt, exec1, true, stderrOk, forbidClean,
+              false, "", "", false, false,
+              false, false,
+              false, false, false, true, true
+            );
+            let det =
+              if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                f"  {stderrMsg}\n" + formatSnippet("stderr", err1)
+              } else formatSnippet("stdout", out1) + formatSnippet("stderr", err1);
+            (verdict, det)
+          } else {
+            let fmt1Path = pathJoin(tmpDir, "fmt1.sdr");
+            match writeFile(fmt1Path, out1) {
+              Err(we) -> (FrSpawnErr, f"  failed to write formatted file '{fmt1Path}': {we}\n"),
+              Ok(()) -> {
+                let args2 = listAppend(["fmt", "--stdout"], listAppend(spec.tsFlags, [fmt1Path]));
+                let (exec2, out2, err2) = execWithTimeout(compiler, args2, spec.tsEnv, tmpDir, timeoutMs);
+                let norm1 = normalizeNewlines(out1);
+                let norm2 = normalizeNewlines(out2);
+                let fmtIdem = norm1 == norm2;
+                let stripped1 = stripOneTrailingNewline(out1);
+                let stdoutOk = !spec.tsHasStdout || stripped1 == spec.tsExpectStdout;
+                let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err1 + err2, spec);
+                let verdict = evalModeVerdict(
+                  ModeFmt, exec2, stdoutOk, stderrOk, forbidClean,
+                  false, "", "", false, false,
+                  false, false,
+                  false, false, false, true, fmtIdem
+                );
+                let det =
+                  if (verdict == FrFmtNotIdempotent) {
+                    f"  fmt pass 2 differed from pass 1:\n{formatLineDiff(norm1, norm2, 20)}"
+                      + formatSnippet("stderr", err2)
+                  } else if (verdict == FrStdoutMismatch) {
+                    f"  formatted output diff:\n{formatLineDiff(spec.tsExpectStdout, stripped1, 20)}"
+                      + formatSnippet("stderr", err1)
+                  } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
+                    f"  {stderrMsg}\n" + formatSnippet("stderr", err1 + err2)
+                  } else if (!isPassVerdict(verdict)) {
+                    formatSnippet("stdout", out2) + formatSnippet("stderr", err2)
+                  } else "";
+                (verdict, det)
+              },
+            }
+          }
+        },
         ModeCheck -> {
           let args = listAppend(["check", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
           let expectLints = any(spec.tsFlags, f -> f == "--lint" || f == "--deny-lint");
@@ -2136,7 +2459,7 @@ def runSingleTestSubprocess(
             ModeCheck, exec, false, stderrOk, forbidClean,
             jsonOk, actualFileNorm, expectedFileNorm, checkOk, hasErrs,
             false, false,
-            false, false, false
+            false, false, false, true, true
           );
           let det =
             if (verdict == FrCheckInvalidJson || verdict == FrCheckFileMismatch) {
@@ -2160,7 +2483,7 @@ def runSingleTestSubprocess(
             ModeCheckFail, exec, false, stderrOk, forbidClean,
             jsonOk, actualFileNorm, expectedFileNorm, checkOk, hasErrs,
             false, false,
-            false, false, false
+            false, false, false, true, true
           );
           let det =
             if (verdict == FrUnexpectedSuccess) {
@@ -2189,7 +2512,7 @@ def runSingleTestSubprocess(
             ModeBuildFail, exec, false, stderrOk, forbidClean,
             false, "", "", false, false,
             false, false,
-            false, false, false
+            false, false, false, true, true
           );
           let det =
             if (verdict == FrUnexpectedSuccess) {
@@ -2216,22 +2539,28 @@ def runSingleTestSubprocess(
             Ok(irText) -> {
               let missingIr = checkAllSubstringsPresent(irText, spec.tsExpectIr);
               let badIr = checkAllSubstringsAbsent(irText, spec.tsForbidIr);
+              let (expLineOk, expLineMsg) = checkAllLineSeqGroups(irText, spec.tsExpectIrLine);
+              let (forbLineOk, forbLineMsg) = checkNoLineSeqGroups(irText, spec.tsForbidIrLine);
               let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
-              let irExpectOk = match missingIr { None -> true, Some(_) -> false };
-              let irForbidOk = match badIr { None -> true, Some(_) -> false };
+              let irExpectOk = (match missingIr { None -> true, Some(_) -> false }) && expLineOk;
+              let irForbidOk = (match badIr { None -> true, Some(_) -> false }) && forbLineOk;
               let verdict = evalModeVerdict(
                 ModeIr, exec, false, stderrOk, forbidClean,
                 false, "", "", false, false,
                 irExpectOk, irForbidOk,
-                false, false, false
+                false, false, false, true, true
               );
               let det =
                 if (verdict == FrIrMissing) {
-                  let m = match missingIr { Some(s) -> s, None -> "" };
-                  f"  missing expected IR substring: {m}\n"
+                  match missingIr {
+                    Some(s) -> f"  missing expected IR substring: {s}\n",
+                    None -> f"  missing ordered same-line IR segments: {expLineMsg}\n",
+                  }
                 } else if (verdict == FrIrForbidden) {
-                  let m = match badIr { Some(s) -> s, None -> "" };
-                  f"  found forbidden IR substring: {m}\n"
+                  match badIr {
+                    Some(s) -> f"  found forbidden IR substring: {s}\n",
+                    None -> f"  found forbidden ordered same-line IR segments: {forbLineMsg}\n",
+                  }
                 } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
                   f"  {stderrMsg}\n" + formatSnippet("stderr", err)
                 } else if (!isPassVerdict(verdict)) {
@@ -2244,13 +2573,14 @@ def runSingleTestSubprocess(
         ModeVerifyOk -> {
           let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
           let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
-          let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
+          let (schemaOk, verifyOk, actualProved, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
+          let provedMatch = evalVerifyProvedMatch(spec.tsHasVerifyProved, spec.tsExpectVerifyProved, actualProved);
           let (stderrOk, forbidClean, stderrMsg) = checkStderrConstraints(err, spec);
           let verdict = evalModeVerdict(
             ModeVerifyOk, exec, false, stderrOk, forbidClean,
             false, "", "", false, false,
             false, false,
-            schemaOk, verifyOk, false
+            schemaOk, verifyOk, false, provedMatch, true
           );
           let det =
             if (verdict == FrVerifySchemaErr) {
@@ -2258,6 +2588,8 @@ def runSingleTestSubprocess(
             } else if (verdict == FrVerifyOkFalse) {
               let obs = summarizeFailedObligations(obsList);
               f"  verify reported ok=false:\n{obs}"
+            } else if (verdict == FrVerifyProvedMismatch) {
+              f"  expected proved={spec.tsExpectVerifyProved}, got proved={actualProved}\n"
             } else if (verdict == FrStderrMissing || verdict == FrStderrForbidden) {
               f"  {stderrMsg}\n" + formatSnippet("stderr", err)
             } else if (!isPassVerdict(verdict)) {
@@ -2268,7 +2600,7 @@ def runSingleTestSubprocess(
         ModeVerifyFail -> {
           let args = listAppend(["verify", "--no-project", "--json"], listAppend(spec.tsFlags, [spec.tsPath]));
           let (exec, out, err) = execWithTimeout(compiler, args, spec.tsEnv, tmpDir, timeoutMs);
-          let (schemaOk, verifyOk, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
+          let (schemaOk, verifyOk, _, obsList, schemaErr) = validateVerifySchema(out, spec.tsPath, spec.tsVerifyReq);
           let (matchOk, matchErr) =
             if (schemaOk) verifyExpectationsMatch(obsList, spec.tsExpectVerifyFail)
             else (false, schemaErr);
@@ -2277,7 +2609,7 @@ def runSingleTestSubprocess(
             ModeVerifyFail, exec, false, stderrOk, forbidClean,
             false, "", "", false, false,
             false, false,
-            schemaOk, verifyOk, matchOk
+            schemaOk, verifyOk, matchOk, true, true
           );
           let det =
             if (verdict == FrUnexpectedSuccess) {
@@ -2497,7 +2829,7 @@ def runUnityRunCase(
               ModeRun, rExec, stdoutOk, stderrOk, forbidClean,
               false, "", "", false, false,
               false, false,
-              false, false, false
+              false, false, false, true, true
             );
             let passed = isPassVerdict(verdict);
             let det =
@@ -2659,6 +2991,11 @@ def executeAllTests(
       if (!batched) {
         match sp.tsMode {
           ModeRun -> heavyStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @heavyStandaloneRev),
+          ModeRunJs -> heavyStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @heavyStandaloneRev),
+          ModeRunWasmGc -> heavyStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @heavyStandaloneRev),
+          ModeEval -> medStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @medStandaloneRev),
+          ModeEvalFail -> medStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @medStandaloneRev),
+          ModeFmt -> medStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @medStandaloneRev),
           ModeVerifyOk -> heavyStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @heavyStandaloneRev),
           ModeVerifyFail -> heavyStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @heavyStandaloneRev),
           ModeBuildFail -> medStandaloneRev <- Cons(EtiStandalone(origIdx, sp), @medStandaloneRev),
@@ -2893,6 +3230,7 @@ pub def printCompiletestUsage(): Void = {
   printLn("  -v, --verbose        Print passing test cases as well as failures");
   printLn("  --keep-tmp           Preserve per-test temporary directories");
   printLn("  --skip-verify        Skip verify-ok and verify-fail test cases");
+  printLn("  --skip-node          Skip run-js and run-wasmgc test cases");
   printLn("  --subprocess         Disable in-process check fast path and spawn subprocesses");
   printLn("  -h, --help           Show this help message")
 }
@@ -2932,6 +3270,7 @@ def parseCompiletestArgs(args: List String): Result CliConfig String = {
   let verbose = cell false;
   let keepTmp = cell false;
   let skipVerify = cell false;
+  let skipNode = cell false;
   let forceSubprocess = cell false;
   let showHelp = cell false;
   let errMsg = cell "";
@@ -2957,6 +3296,9 @@ def parseCompiletestArgs(args: List String): Result CliConfig String = {
             cur <- rest
           } else if (a == "--skip-verify") {
             skipVerify <- true;
+            cur <- rest
+          } else if (a == "--skip-node") {
+            skipNode <- true;
             cur <- rest
           } else if (a == "--subprocess") {
             forceSubprocess <- true;
@@ -3032,6 +3374,7 @@ def parseCompiletestArgs(args: List String): Result CliConfig String = {
     ccVerbose: @verbose,
     ccKeepTmp: @keepTmp,
     ccSkipVerify: @skipVerify,
+    ccSkipNode: @skipNode,
     ccForceSubprocess: @forceSubprocess,
     ccShowHelp: @showHelp,
   })
@@ -3164,12 +3507,15 @@ pub def cmdCompiletest(args: List String, selfExePath: String): Result Int Strin
                   Ok(tmpRoot) -> {
                     let specsRev: Cell (List TestSpec) = cell Nil;
                     let skippedVerify = cell 0;
+                    let skippedNode = cell 0;
                     let parseErrs = cell 0;
                     forEach(selected, ((rootC, absP, relP)) ->
                       match parseTestFile(rootC, absP, relP) {
                         Ok(sp) ->
                           if (shouldSkipTestMode(cfg.ccSkipVerify, sp.tsMode)) {
                             skippedVerify <- @skippedVerify + 1
+                          } else if (shouldSkipNodeMode(cfg.ccSkipNode, sp.tsMode)) {
+                            skippedNode <- @skippedNode + 1
                           } else {
                             specsRev <- Cons(sp, @specsRev)
                           },
@@ -3217,7 +3563,9 @@ pub def cmdCompiletest(args: List String, selfExePath: String): Result Int Strin
                         }
                       });
 
-                      let skipInfo = if (@skippedVerify > 0) f", {@skippedVerify} skipped(verify)" else "";
+                      let skipVerifyInfo = if (@skippedVerify > 0) f", {@skippedVerify} skipped(verify)" else "";
+                      let skipNodeInfo = if (@skippedNode > 0) f", {@skippedNode} skipped(node)" else "";
+                      let skipInfo = skipVerifyInfo + skipNodeInfo;
                       let shardInfo = if (cfg.ccShardTotal > 1) f" [shard {cfg.ccShardIdx}/{cfg.ccShardTotal}]" else "";
                       printLn(f"compiletest{shardInfo}: {@passed} passed, {@failed} failed{skipInfo}, {len(specs)} total ({elapsedMs}ms, jobs={jobs})");
                       Ok(if (@failed > 0) 1 else 0)

@@ -1255,3 +1255,166 @@ PY
 else
     echo "PASS [skip_verify_batch]: skipped real-Z3 verify --batch regression under SIDRA_SKIP_VERIFY=1"
 fi
+
+# --- 17. Wave 3 modes: run-js, run-wasmgc, --skip-node, eval, eval-fail, fmt, ir-line, expect-verify-proved ---
+mkdir -p "$TMP_DIR/w3_eval"
+cat > "$TMP_DIR/w3_eval/ok.sdr" <<'EOF'
+// @mode: eval
+// @expect-stdout: eval-42
+use std.str.intToStr
+def main(): Void = printLn("eval-" + intToStr(40 + 2))
+EOF
+cat > "$TMP_DIR/w3_eval/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @expect-stderr: error[type]
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+run_ct --dir "$TMP_DIR/w3_eval" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_eval.out"
+grep -Fq "2 passed, 0 failed" "$TMP_DIR/w3_eval.out"
+echo "PASS [w3_eval_modes]: eval and eval-fail modes verified"
+
+mkdir -p "$TMP_DIR/w3_eval_unexp"
+cat > "$TMP_DIR/w3_eval_unexp/bad.sdr" <<'EOF'
+// @mode: eval-fail
+def main(): Void = printLn("ok")
+EOF
+expect_fail_case w3_eval_unexp "unexpected-success"
+
+mkdir -p "$TMP_DIR/w3_fmt"
+cat > "$TMP_DIR/w3_fmt/ok.expected" <<'EOF'
+// @mode: fmt
+// @expect-stdout-file: ok.expected
+def f(x: Int): Int = {
+  x + 1
+}
+EOF
+cat > "$TMP_DIR/w3_fmt/ok.sdr" <<'EOF'
+// @mode: fmt
+// @expect-stdout-file: ok.expected
+def f(x: Int): Int =
+{
+    x + 1
+}
+EOF
+run_ct --dir "$TMP_DIR/w3_fmt" --filter "ok.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_fmt.out"
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_fmt.out"
+echo "PASS [w3_fmt_ok]: fmt mode verified exact output and idempotency"
+
+cat > "$TMP_DIR/fake_fmt_nonidem.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+cat "$last"
+echo "// extra"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_fmt_nonidem.sh"
+mkdir -p "$TMP_DIR/w3_fmt_nonidem"
+cat > "$TMP_DIR/w3_fmt_nonidem/bad.sdr" <<'EOF'
+// @mode: fmt
+def f(): Void = ()
+EOF
+expect_fail_case w3_fmt_nonidem "fmt-not-idempotent" "$TMP_DIR/fake_fmt_nonidem.sh"
+
+mkdir -p "$TMP_DIR/w3_ir_line"
+cat > "$TMP_DIR/w3_ir_line/ok.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @expect-ir-line: define ;; @__sdr_fn_addOne(
+// @forbid-ir-line: call ;; @sdr_eff_
+pub def addOne(x: Int): Int = x + 1
+EOF
+run_ct --dir "$TMP_DIR/w3_ir_line" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_ir_line.out"
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_ir_line.out"
+
+mkdir -p "$TMP_DIR/w3_ir_line_miss"
+cat > "$TMP_DIR/w3_ir_line_miss/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @expect-ir-line: @__sdr_fn_addOne ;; define
+pub def addOne(x: Int): Int = x + 1
+EOF
+expect_fail_case w3_ir_line_miss "missing-expected-ir"
+
+mkdir -p "$TMP_DIR/w3_ir_line_forb"
+cat > "$TMP_DIR/w3_ir_line_forb/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @forbid-ir-line: define ;; @__sdr_fn_addOne
+pub def addOne(x: Int): Int = x + 1
+EOF
+expect_fail_case w3_ir_line_forb "forbidden-ir-present"
+echo "PASS [w3_ir_line]: @expect-ir-line and @forbid-ir-line ordered matching verified"
+
+mkdir -p "$TMP_DIR/w3_vproved_dup"
+cat > "$TMP_DIR/w3_vproved_dup/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 1
+// @expect-verify-proved: 2
+pub verified def id(x: Int): Int = x
+EOF
+expect_fail_case w3_vproved_dup "duplicate @expect-verify-proved"
+
+mkdir -p "$TMP_DIR/w3_vproved_neg"
+cat > "$TMP_DIR/w3_vproved_neg/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: -1
+pub verified def id(x: Int): Int = x
+EOF
+expect_fail_case w3_vproved_neg "non-negative integer"
+
+mkdir -p "$TMP_DIR/w3_vproved_mode"
+cat > "$TMP_DIR/w3_vproved_mode/bad.sdr" <<'EOF'
+// @mode: check
+// @expect-verify-proved: 1
+def main(): Void = ()
+EOF
+expect_fail_case w3_vproved_mode "requires @mode: verify-ok"
+
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    mkdir -p "$TMP_DIR/w3_vproved_ok"
+    cat > "$TMP_DIR/w3_vproved_ok/ok.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 1
+pub verified def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0
+= if (x < 0) 0 else x
+EOF
+    run_ct --dir "$TMP_DIR/w3_vproved_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_vproved_ok.out"
+    grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_vproved_ok.out"
+
+    mkdir -p "$TMP_DIR/w3_vproved_bad"
+    cat > "$TMP_DIR/w3_vproved_bad/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 2
+pub verified def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0
+= if (x < 0) 0 else x
+EOF
+    expect_fail_case w3_vproved_bad "verify-proved-mismatch"
+    echo "PASS [w3_expect_verify_proved]: exact proved obligation count verified"
+fi
+
+mkdir -p "$TMP_DIR/w3_node"
+cat > "$TMP_DIR/w3_node/js_ok.sdr" <<'EOF'
+// @mode: run-js
+// @expect-stdout: js-ok-7
+def main(): Void = printLn(f"js-ok-{3 + 4}")
+EOF
+cat > "$TMP_DIR/w3_node/wgc_ok.sdr" <<'EOF'
+// @mode: run-wasmgc
+// @expect-stdout: wgc-ok-9
+def main(): Void = printLn(f"wgc-ok-{4 + 5}")
+EOF
+cat > "$TMP_DIR/w3_node/chk.sdr" <<'EOF'
+// @mode: check
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w3_node" --skip-node --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_node_skip.out"
+grep -Fq "2 skipped(node)" "$TMP_DIR/w3_node_skip.out"
+if command -v node >/dev/null 2>&1; then
+    run_ct --dir "$TMP_DIR/w3_node" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_node_run.out"
+    grep -Fq "3 passed, 0 failed" "$TMP_DIR/w3_node_run.out"
+    echo "PASS [w3_node_modes]: run-js, run-wasmgc, and --skip-node verified"
+else
+    echo "PASS [w3_node_skip_only]: --skip-node verified (node not installed)"
+fi

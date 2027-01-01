@@ -14594,7 +14594,16 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2a_nan_nul_wgc.wasm" "$TMP_DIR/t_wave2a_nan_nul.sdr"
     assert_eq "wave2a_nan_nul_wasmgc" "$EXPECTED_NAN_NUL" "$(node "$TMP_DIR/t_wave2a_nan_nul_wgc.mjs")"
 fi
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/tostr_show_split.sh
+DOC_STR="$("$SIDRA_BIN" doc std.str)"
+if ! printf '%s' "$DOC_STR" | grep -q 'Deprecated: use `toStr` instead'; then
+    echo "FAIL [doc_str_deprecated]: expected deprecation note in sidra doc std.str" >&2
+    exit 1
+fi
+DOC_FMT="$("$SIDRA_BIN" doc std.fmt)"
+if ! printf '%s' "$DOC_FMT" | grep -q 'pub concept ToStr a'; then
+    echo "FAIL [doc_fmt_tostr]: expected pub concept ToStr a in sidra doc std.fmt" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # 58. Wave 1B Astra review regressions (#85/#86/#88)
