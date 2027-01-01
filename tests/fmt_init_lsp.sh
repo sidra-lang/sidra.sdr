@@ -951,6 +951,9 @@ done
 
 grep -q '^\[lints\]$' "$APP_DIR/sidra.toml" || { echo "FAIL [init_lints]: missing [lints] in sidra.toml" >&2; exit 1; }
 grep -q 'Zero `while`' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_while]: AGENTS.md missing zero-while rule" >&2; exit 1; }
+grep -q 'std\.eff\.' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_eff]: AGENTS.md missing std.eff guidance" >&2; exit 1; }
+grep -q 'closed variants as ADTs' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_adt]: AGENTS.md missing closed ADT guidance" >&2; exit 1; }
+grep -q 'module-prefix stutter' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_prefix]: AGENTS.md missing module-prefix stutter guidance" >&2; exit 1; }
 grep -q 'sidra verify --check-wired' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_verify]: AGENTS.md missing verify workflow" >&2; exit 1; }
 grep -q 'sidra doc <module|file.sdr>' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_doc]: AGENTS.md missing sidra doc guidance" >&2; exit 1; }
 grep -q 'def test_\*(): Void' "$APP_DIR/AGENTS.md" || { echo "FAIL [init_agents_pure_test]: AGENTS.md missing pure-Sidra test rule" >&2; exit 1; }

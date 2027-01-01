@@ -40045,7 +40045,7 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 PASS=$((PASS + 1))
 
 # 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)
