@@ -168,101 +168,16 @@ Ok(0)|enter_T,iter_T0,iter_T1,brk_T,iter_T2,bnd_T,outer ; Err(e_F)|enter_F,iter_
 0|a-1,d0 ; 7|a1,d0,a1,d1,a2,d2,a3,d3
 EOF
 
-echo "[1/5] Running Wave J2 L3 multi-shot & control-flow tests on Native (-O2 & --dev) and Eval..."
-"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" -O2 -o "$TMP_DIR/j2_o2" "$TMP_DIR/j2_multishot.sdr"
-"$TMP_DIR/j2_o2" > "$TMP_DIR/out_o2.txt"
-cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_o2.txt"
-
-"$SIDRA_BIN" build --no-project --no-cache --runtime "$SIDRA_RUNTIME" --dev -o "$TMP_DIR/j2_dev" "$TMP_DIR/j2_multishot.sdr"
-"$TMP_DIR/j2_dev" > "$TMP_DIR/out_dev.txt"
-cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_dev.txt"
-
-"$SIDRA_BIN" eval --no-project --no-cache - < "$TMP_DIR/j2_multishot.sdr" > "$TMP_DIR/out_eval.txt"
-cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_eval.txt"
-echo "PASS [j2_native_and_eval]"
+# Migrated j2_multishot (native -O2/--dev, eval, js, wasm-gc) to tests/cases/migrated/join_point_wave_j2/
 
 echo "[2/5] Checking LLVM IR has zero legacy synthetic control cells..."
 "$SIDRA_BIN" build --no-project --no-cache -O2 -e -o "$TMP_DIR/j2.ll" "$TMP_DIR/j2_multishot.sdr"
 CC="$CC" TMP_DIR="$TMP_DIR" sh "$(dirname "$0")/verify_ir.sh" "$TMP_DIR/j2.ll"
-python3 - "$TMP_DIR/j2.ll" <<'PY'
-import sys
-ir = open(sys.argv[1], encoding="utf-8").read()
-for banned in (
-    ".try_ret_", ".bnd_ret_", ".bnd_dran_",
-    ".loop_brk_", ".cond_brk_", ".loop_cont_",
-    ".for_brk_", ".for_cont_", ".defer_ran_",
-    "$gs$loop_break", "$gs$loop_continue", "$gs$defer",
-):
-    assert banned not in ir, f"found legacy control marker {banned!r} in j2.ll"
-assert "joinrec" in ir, "expected joinrec in j2.ll"
-print("PASS [j2_ir_no_legacy_ctrl_cells]")
-PY
-
-if command -v node >/dev/null 2>&1; then
-    echo "[3/5] Running Wave J2 tests on WasmGC & JS..."
-    "$SIDRA_BIN" build --no-project --no-cache --target wasm-gc -O2 -o "$TMP_DIR/j2.wasm" "$TMP_DIR/j2_multishot.sdr"
-    (cd "$TMP_DIR" && node j2.mjs > out_wgc.txt)
-    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_wgc.txt"
-
-    "$SIDRA_BIN" build --no-project --no-cache --target js -O2 -o "$TMP_DIR/j2_es.mjs" "$TMP_DIR/j2_multishot.sdr"
-    (cd "$TMP_DIR" && node j2_es.mjs > out_js.txt)
-    cmp_out "$TMP_DIR/expected.txt" "$TMP_DIR/out_js.txt"
-    echo "PASS [j2_wasmgc_and_js]"
-else
-    echo "SKIP [node not found]"
-fi
+# Migrated legacy control marker & joinrec IR checks to tests/cases/migrated/join_point_wave_j2/j2_multishot_ir.sdr
 
 if command -v z3 >/dev/null 2>&1; then
     echo "[4/5] Running Wave J2 sidra verify tests (for + invariant + decreases + ?/break/continue)..."
-    cat > "$TMP_DIR/j2_verify.sdr" << 'EOF'
-use std.result.{Result, Ok, Err}
-use std.iter.range
-use std.option.{Option, Some, None}
-
-pub verified def addRes(a: Result Int Int, b: Result Int Int): Result Int Int
-    ensures r -> match (a, b, r) {
-        (Ok(x), Ok(y), Ok(z)) -> z == x + y,
-        (Err(e1), _, Err(e2)) -> e1 == e2,
-        (Ok(_), Err(e1), Err(e2)) -> e1 == e2,
-        _ -> false,
-    }
-= {
-    let x = a?;
-    let y = b?;
-    Ok(x + y)
-}
-
-pub verified def loopBreakExact(n: Int): Int
-    requires n >= 0
-    ensures r -> r >= 0 && r <= 10
-= for (i = 0)
-    invariant i >= 0 && i <= 10
-    decreases n - i
-{
-    if (i < n && i < 10) continue(i + 1) else i
-}
-
-pub verified def loopTryWithInv(xs: Result Int Int, n: Int): Result Int Int
-    requires n >= 0
-    ensures r -> match r { Ok(v) -> v >= 0, Err(_) -> true }
-= {
-    let i = for (i = 0)
-        invariant i >= 0
-        decreases n - i
-    {
-        if (i < n) {
-            let _ = xs?;
-            continue(i + 1)
-        } else i
-    };
-    Ok(i)
-}
-
-def main(): Void = ()
-EOF
-    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_verify.sdr"
-    echo "PASS [j2_verify_positive]"
-
+    # Migrated j2_verify_positive to tests/cases/migrated/join_point_wave_j2/
     cat > "$TMP_DIR/j2_verify_neg.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 pub verified def unannotatedTryWhile(xs: Result Int Int, n: Int): Result Int Int = {
@@ -376,54 +291,7 @@ EOF
     fi
     echo "PASS [j2_verify_dec_condcont]"
 
-    # Cross-mode parity: `sidra verify` and `--contracts=check` must agree on header-sampled `decreases`
-    cat > "$TMP_DIR/j2_parity_gate.sdr" << 'EOF'
-pub verified def run(): Void = {
-    let i = cell 4;
-    for ()
-        invariant (@i >= 0 && @i <= 4)
-        decreases (@i)
-    {
-        if (@i < 0) continue()
-        else if (@i > 1) {
-            i <- @i - 2;
-            i <- @i + 1;
-            continue()
-        }
-    }
-}
-def main(): Void = { run(); printLn("ok") }
-EOF
-    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_gate.sdr" >/dev/null
-    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_gate" "$TMP_DIR/j2_parity_gate.sdr"
-    test "$("$TMP_DIR/j2_parity_gate")" = "ok"
-
-    cat > "$TMP_DIR/j2_parity_negbrk.sdr" << 'EOF'
-pub verified def run(): Int = {
-    let i = cell 0;
-    for () decreases (0 - 1) { i <- 1 };
-    @i
-}
-def main(): Void = { let _ = run(); printLn("ok") }
-EOF
-    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_negbrk.sdr" >/dev/null
-    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_negbrk" "$TMP_DIR/j2_parity_negbrk.sdr"
-    test "$("$TMP_DIR/j2_parity_negbrk")" = "ok"
-
-    cat > "$TMP_DIR/j2_parity_condcont_ok.sdr" << 'EOF'
-use std.str.intToStr
-pub verified def run(): Int = {
-    let i = cell 0;
-    for () invariant (@i >= 0 && @i <= 2) decreases (2 - @i) {
-        if (@i < 2) { i <- @i + 1; continue() }
-    };
-    @i
-}
-def main(): Void = printLn(intToStr(run()))
-EOF
-    "$SIDRA_BIN" verify --no-project --no-cache "$TMP_DIR/j2_parity_condcont_ok.sdr" >/dev/null
-    "$SIDRA_BIN" build --no-project --no-cache --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/j2_parity_condcont_ok" "$TMP_DIR/j2_parity_condcont_ok.sdr"
-    test "$("$TMP_DIR/j2_parity_condcont_ok")" = "2"
+    # Migrated j2_parity_{gate,negbrk,condcont_ok} (verify-ok + run --contracts=check) to tests/cases/migrated/join_point_wave_j2/
 
     cat > "$TMP_DIR/j2_parity_condcont_bad.sdr" << 'EOF'
 use std.str.intToStr

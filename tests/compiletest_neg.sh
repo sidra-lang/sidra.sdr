@@ -68,8 +68,12 @@ echo "PASS [compiletest_cli_partition]: --list, exact --filter subset, --shard 0
 # --- 2. -j 1 vs -j 4 deterministic verbose output ---
 OUT_J1="$TMP_DIR/j1.out"
 OUT_J4="$TMP_DIR/j4.out"
-run_ct --dir "$CASES_DIR" --filter "check" -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
-run_ct --dir "$CASES_DIR" --filter "check" -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
+DET_SKIP_NODE=""
+if ! command -v node >/dev/null 2>&1; then
+    DET_SKIP_NODE="--skip-node"
+fi
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 1 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J1"
+run_ct --dir "$CASES_DIR" --filter "check" $DET_SKIP_NODE -j 4 -v --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$OUT_J4"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J1" > "$TMP_DIR/j1.norm"
 sed 's/ ([0-9]*ms.*//g' "$OUT_J4" > "$TMP_DIR/j4.norm"
 if ! diff -u "$TMP_DIR/j1.norm" "$TMP_DIR/j4.norm"; then
@@ -1255,3 +1259,271 @@ PY
 else
     echo "PASS [skip_verify_batch]: skipped real-Z3 verify --batch regression under SIDRA_SKIP_VERIFY=1"
 fi
+
+# --- 17. Wave 3 modes: run-js, run-wasmgc, --skip-node, eval, eval-fail, fmt, ir-line, expect-verify-proved ---
+mkdir -p "$TMP_DIR/w3_eval"
+cat > "$TMP_DIR/w3_eval/ok.sdr" <<'EOF'
+// @mode: eval
+// @expect-stdout: eval-42
+use std.str.intToStr
+def main(): Void = printLn("eval-" + intToStr(40 + 2))
+EOF
+cat > "$TMP_DIR/w3_eval/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @expect-stderr: error[type]
+def main(): Void = { let x: Int = "oops"; printLn(f"{x}") }
+EOF
+run_ct --dir "$TMP_DIR/w3_eval" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_eval.out"
+grep -Fq "2 passed, 0 failed" "$TMP_DIR/w3_eval.out"
+echo "PASS [w3_eval_modes]: eval and eval-fail modes verified"
+
+mkdir -p "$TMP_DIR/w3_eval_unexp"
+cat > "$TMP_DIR/w3_eval_unexp/bad.sdr" <<'EOF'
+// @mode: eval-fail
+def main(): Void = printLn("ok")
+EOF
+expect_fail_case w3_eval_unexp "unexpected-success"
+
+mkdir -p "$TMP_DIR/w3_fmt"
+cat > "$TMP_DIR/w3_fmt/ok.expected" <<'EOF'
+// @mode: fmt
+// @expect-stdout-file: ok.expected
+def f(x: Int): Int = {
+  x + 1
+}
+EOF
+cat > "$TMP_DIR/w3_fmt/ok.sdr" <<'EOF'
+// @mode: fmt
+// @expect-stdout-file: ok.expected
+def f(x: Int): Int =
+{
+    x + 1
+}
+EOF
+run_ct --dir "$TMP_DIR/w3_fmt" --filter "ok.sdr" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_fmt.out"
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_fmt.out"
+echo "PASS [w3_fmt_ok]: fmt mode verified exact output and idempotency"
+
+cat > "$TMP_DIR/fake_fmt_nonidem.sh" <<'EOF'
+#!/bin/sh
+for last; do :; done
+cat "$last"
+echo "// extra"
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_fmt_nonidem.sh"
+mkdir -p "$TMP_DIR/w3_fmt_nonidem"
+cat > "$TMP_DIR/w3_fmt_nonidem/bad.sdr" <<'EOF'
+// @mode: fmt
+def f(): Void = ()
+EOF
+expect_fail_case w3_fmt_nonidem "fmt-not-idempotent" "$TMP_DIR/fake_fmt_nonidem.sh"
+
+mkdir -p "$TMP_DIR/w3_ir_line"
+cat > "$TMP_DIR/w3_ir_line/ok.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @expect-ir-line: define ;; @__sdr_fn_addOne(
+// @forbid-ir-line: call ;; @sdr_eff_
+pub def addOne(x: Int): Int = x + 1
+EOF
+run_ct --dir "$TMP_DIR/w3_ir_line" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_ir_line.out"
+grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_ir_line.out"
+
+mkdir -p "$TMP_DIR/w3_ir_line_miss"
+cat > "$TMP_DIR/w3_ir_line_miss/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @expect-ir-line: @__sdr_fn_addOne ;; define
+pub def addOne(x: Int): Int = x + 1
+EOF
+expect_fail_case w3_ir_line_miss "missing-expected-ir"
+
+mkdir -p "$TMP_DIR/w3_ir_line_forb"
+cat > "$TMP_DIR/w3_ir_line_forb/bad.sdr" <<'EOF'
+// @mode: ir
+// @flags: --no-main
+// @forbid-ir-line: define ;; @__sdr_fn_addOne
+pub def addOne(x: Int): Int = x + 1
+EOF
+expect_fail_case w3_ir_line_forb "forbidden-ir-present"
+echo "PASS [w3_ir_line]: @expect-ir-line and @forbid-ir-line ordered matching verified"
+
+mkdir -p "$TMP_DIR/w3_vproved_dup"
+cat > "$TMP_DIR/w3_vproved_dup/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 1
+// @expect-verify-proved: 2
+pub verified def id(x: Int): Int = x
+EOF
+expect_fail_case w3_vproved_dup "duplicate @expect-verify-proved"
+
+mkdir -p "$TMP_DIR/w3_vproved_neg"
+cat > "$TMP_DIR/w3_vproved_neg/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: -1
+pub verified def id(x: Int): Int = x
+EOF
+expect_fail_case w3_vproved_neg "non-negative integer"
+
+mkdir -p "$TMP_DIR/w3_vproved_mode"
+cat > "$TMP_DIR/w3_vproved_mode/bad.sdr" <<'EOF'
+// @mode: check
+// @expect-verify-proved: 1
+def main(): Void = ()
+EOF
+expect_fail_case w3_vproved_mode "requires @mode: verify-ok"
+
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    mkdir -p "$TMP_DIR/w3_vproved_ok"
+    cat > "$TMP_DIR/w3_vproved_ok/ok.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 1
+pub verified def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0
+= if (x < 0) 0 else x
+EOF
+    run_ct --dir "$TMP_DIR/w3_vproved_ok" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_vproved_ok.out"
+    grep -Fq "1 passed, 0 failed" "$TMP_DIR/w3_vproved_ok.out"
+
+    mkdir -p "$TMP_DIR/w3_vproved_bad"
+    cat > "$TMP_DIR/w3_vproved_bad/bad.sdr" <<'EOF'
+// @mode: verify-ok
+// @expect-verify-proved: 2
+pub verified def clampNonNeg(x: Int): Int
+    ensures r -> r >= 0
+= if (x < 0) 0 else x
+EOF
+    expect_fail_case w3_vproved_bad "verify-proved-mismatch"
+    echo "PASS [w3_expect_verify_proved]: exact proved obligation count verified"
+fi
+
+mkdir -p "$TMP_DIR/w3_node"
+cat > "$TMP_DIR/w3_node/js_ok.sdr" <<'EOF'
+// @mode: run-js
+// @expect-stdout: js-ok-7
+def main(): Void = printLn(f"js-ok-{3 + 4}")
+EOF
+cat > "$TMP_DIR/w3_node/wgc_ok.sdr" <<'EOF'
+// @mode: run-wasmgc
+// @expect-stdout: wgc-ok-9
+def main(): Void = printLn(f"wgc-ok-{4 + 5}")
+EOF
+cat > "$TMP_DIR/w3_node/chk.sdr" <<'EOF'
+// @mode: check
+def main(): Void = ()
+EOF
+run_ct --dir "$TMP_DIR/w3_node" --skip-node --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_node_skip.out"
+grep -Fq "2 skipped(node)" "$TMP_DIR/w3_node_skip.out"
+if command -v node >/dev/null 2>&1; then
+    run_ct --dir "$TMP_DIR/w3_node" --compiler "$ABS_SIDRA" --runtime "$ABS_RT" > "$TMP_DIR/w3_node_run.out"
+    grep -Fq "3 passed, 0 failed" "$TMP_DIR/w3_node_run.out"
+    echo "PASS [w3_node_modes]: run-js, run-wasmgc, and --skip-node verified"
+else
+    echo "PASS [w3_node_skip_only]: --skip-node verified (node not installed)"
+fi
+
+# --- 18. R1 regressions: execWithStdin descendant-pipe timeout & stdin write error rejection ---
+cat > "$TMP_DIR/fake_eval_hold_pipe.sh" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+sleep 30 &
+exit 0
+EOF
+chmod +x "$TMP_DIR/fake_eval_hold_pipe.sh"
+mkdir -p "$TMP_DIR/w3_stdin_timeout"
+cat > "$TMP_DIR/w3_stdin_timeout/hang.sdr" <<'EOF'
+// @mode: eval
+// @expect-stdout: never
+def main(): Void = ()
+EOF
+T_TIMEOUT_START="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
+if run_ct --dir "$TMP_DIR/w3_stdin_timeout" --timeout 1 --compiler "$TMP_DIR/fake_eval_hold_pipe.sh" --runtime "$ABS_RT" > "$TMP_DIR/w3_stdin_timeout.out" 2>&1; then
+    echo "FAIL [w3_stdin_timeout]: expected timeout when descendant holds stdout/stderr pipe open" >&2
+    cat "$TMP_DIR/w3_stdin_timeout.out" >&2
+    exit 1
+fi
+T_TIMEOUT_END="$(python3 -c 'import time; print(int(time.monotonic()*1000))')"
+T_TIMEOUT_MS=$((T_TIMEOUT_END - T_TIMEOUT_START))
+grep -Fq "FAIL [eval:timeout]" "$TMP_DIR/w3_stdin_timeout.out"
+if [ "$T_TIMEOUT_MS" -ge 15000 ]; then
+    echo "FAIL [w3_stdin_timeout]: took ${T_TIMEOUT_MS}ms (expected < 15000ms vs descendant sleep 30)" >&2
+    exit 1
+fi
+echo "PASS [w3_stdin_timeout]: shared deadline killed descendant pipes in ${T_TIMEOUT_MS}ms with FAIL [eval:timeout]"
+
+cat > "$TMP_DIR/fake_eval_close_stdin.sh" <<'EOF'
+#!/bin/sh
+exec 0<&-
+echo "simulated early exit" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_eval_close_stdin.sh"
+mkdir -p "$TMP_DIR/w3_stdin_werr"
+python3 - "$TMP_DIR/w3_stdin_werr/big.sdr" <<'PY'
+import sys
+# Write >128KB so non-blocking pipe write hits EPIPE when child closes stdin early.
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("// @mode: eval-fail\n// @expect-stderr: simulated early exit\n")
+    for i in range(4000):
+        f.write(f"// padding line {i:04d} xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n")
+    f.write("def main(): Void = ()\n")
+PY
+expect_fail_case w3_stdin_werr "spawn-error" "$TMP_DIR/fake_eval_close_stdin.sh"
+
+# --- 19. R2 regressions: eval @flags validation & eval-fail stderr-only matching ---
+mkdir -p "$TMP_DIR/w3_eval_pos_flag"
+cat > "$TMP_DIR/w3_eval_pos_flag/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: 42
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_pos_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_bad_flag"
+cat > "$TMP_DIR/w3_eval_bad_flag/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @flags: --bogus-flag
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_bad_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_ddash_flag"
+cat > "$TMP_DIR/w3_eval_ddash_flag/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @flags: --
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_ddash_flag "disallowed or positional argument"
+
+mkdir -p "$TMP_DIR/w3_eval_missing_arg"
+cat > "$TMP_DIR/w3_eval_missing_arg/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: --runtime
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_missing_arg "missing path argument for '--runtime'"
+
+mkdir -p "$TMP_DIR/w3_eval_missing_opt"
+cat > "$TMP_DIR/w3_eval_missing_opt/bad.sdr" <<'EOF'
+// @mode: eval
+// @flags: --opt
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_missing_opt "missing argument for '--opt'"
+
+cat > "$TMP_DIR/fake_eval_stdout_only.sh" <<'EOF'
+#!/bin/sh
+cat >/dev/null
+echo "only_in_stdout_marker"
+echo "unrelated_stderr" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/fake_eval_stdout_only.sh"
+mkdir -p "$TMP_DIR/w3_eval_fail_stdout_only"
+cat > "$TMP_DIR/w3_eval_fail_stdout_only/bad.sdr" <<'EOF'
+// @mode: eval-fail
+// @expect-stderr: only_in_stdout_marker
+def main(): Void = ()
+EOF
+expect_fail_case w3_eval_fail_stdout_only "missing-expected-stderr" "$TMP_DIR/fake_eval_stdout_only.sh"
