@@ -64,7 +64,7 @@ Because Sidra is not in most LLM pretraining corpora, always inspect the live to
    - `sidra doc` — list all `std.*` / `sys.*` modules plus current project modules and dependencies
    - `sidra doc <module|file.sdr>` — print public types, concepts, instances, and function signatures with `///` doc comments (add `--all` for private items, `--json` for structured output, `--html` for a static site)
 3. **Fast typecheck & lint** (no LLVM/clang link):
-   - `sidra check [file.sdr] [--json]` — checks lexing, parsing, imports, types, pattern exhaustiveness, `Send`, and contract purity; emits compact 1D diagnostics and lints (`warning[deprecated]`, `warning[style]`, `warning[unused-result]`, `warning[effect-accidental-l3]`). Resolve all warnings on new or modified code.
+   - `sidra check [file.sdr] [--json] [--lint] [--deny-lint]` — checks lexing, parsing, imports, types, pattern exhaustiveness, `Send`, and contract purity; emits compact 1D diagnostics and lints (`warning[deprecated]`, `warning[style]`, `warning[unused-result]`, `warning[effect-accidental-l3]`). Pass `--lint` for advisory `hint[taste]` diagnostics (with structured `"lints"` in `--json`, exit code unchanged) flagging `mutable-ctx-bag`, `magic-int-dispatch`, `module-prefix-stutter`, and `while-loop`, or `--deny-lint` to fail CI on taste regressions. Resolve all warnings on new or modified code.
 4. **Formatting, IDE & scaffolding**:
    - `sidra fmt [--check|--write|--stdout] [paths...]` — canonical 2-space indentation with same-line opening braces (`code {`).
    - `sidra lsp` — built-in JSON-RPC 2.0 Language Server over stdio (diagnostics, hover with effect-tier cards, go-to-def, references, rename, inlay hints, code actions, formatting, completion).

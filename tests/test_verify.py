@@ -10995,6 +10995,7 @@ def main() -> int:
     from test_verify_wave1_engine import test_verify_wave1_smt_engine
     sched.submit(test_verify_wave1_smt_engine, sidra_abs, z3_bin, repo_root, name="verify_wave1_smt_engine", weight=19)
     sched.submit(test_verify_native_wave_n0_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n0_kernels", weight=18)
+    sched.submit(test_verify_taste_lint_kernels, sidra_abs, z3_bin, repo_root, name="verify_taste_lint_kernels", weight=8)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -20709,6 +20710,76 @@ def test_verify_native_wave_n0_kernels(sidra: str, z3_bin: str, repo_root: Path)
             assert refuted and dm.get("unknown", 0) == 0, f"Wave N0 mutant {jid} did not refute ensures on {fn_name}: {dm}"
 
     print(f"PASS [verify_native_wave_n0_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+
+def test_verify_taste_lint_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Sidra Taste Linter (`src/taste_lint.sdr`):
+      - `classifyTasteSeverity`
+      - `tasteCheckExitCode`
+      - `isMutableCtxBagCandidate`
+      - `isMagicIntDispatchChain`
+      - `isStutterWordBoundaryByte`
+      - `isModulePrefixStutter`
+    """
+    txt = (repo_root / "src" / "taste_lint.sdr").read_text(encoding="utf-8")
+    i = txt.index("/// Effective severity for taste lint diagnostics")
+    j = txt.index("// ============================================================================\n// Pure String & Identifier Helpers", i)
+    base_src = txt[i:j]
+
+    muts: list[tuple[str, str, str, str]] = [
+        ("sev_inverted", "classifyTasteSeverity", "= if (denyLint) SevError else SevHint", "= if (denyLint) SevHint else SevError"),
+        ("exit_advisory_fails", "tasteCheckExitCode", "else if (denyLint && findingCount > 0) 1", "else if (findingCount > 0) 1"),
+        ("exit_deny_ignores", "tasteCheckExitCode", "else if (denyLint && findingCount > 0) 1", "else if (denyLint && findingCount > 1) 1"),
+        ("exit_typecheck_zero", "tasteCheckExitCode", "= if (!typecheckOk) 1", "= if (!typecheckOk) 0"),
+        ("ctx_bag_3_fields", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 3 && paramPassCount >= 2"),
+        ("ctx_bag_5_fields", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 5 && paramPassCount >= 2"),
+        ("ctx_bag_1_pass", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 1"),
+        ("ctx_bag_multi_ctor", "isMutableCtxBagCandidate", "= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2", "= ctorCount >= 1 && mutFieldCount >= 4 && paramPassCount >= 2"),
+        ("magic_2_branches", "isMagicIntDispatchChain", "= branchCount >= 3 && distinctLitCount >= 3", "= branchCount >= 2 && distinctLitCount >= 2"),
+        ("magic_dup_lit", "isMagicIntDispatchChain", "= branchCount >= 3 && distinctLitCount >= 3", "= branchCount >= 3 && distinctLitCount >= 2"),
+        ("magic_4_distinct", "isMagicIntDispatchChain", "= branchCount >= 3 && distinctLitCount >= 3", "= branchCount >= 3 && distinctLitCount >= 4"),
+        ("wb_allow_lower", "isStutterWordBoundaryByte", "= (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95", "= (b >= 65 && b <= 122) || (b >= 48 && b <= 57) || b == 95"),
+        ("stutter_1char_mod", "isModulePrefixStutter", "= modLen >= 2 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)", "= modLen >= 1 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)"),
+        ("stutter_exact_match", "isModulePrefixStutter", "= modLen >= 2 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)", "= modLen >= 2 && typeLen >= modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)"),
+        ("stutter_drop_wb", "isModulePrefixStutter", "= modLen >= 2 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)", "= modLen >= 2 && typeLen > modLen && prefixMatch"),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_taste_lint_") as td:
+        tmp = Path(td)
+        bp = str(tmp / "taste_lint_kernels.sdr")
+        jobs: list[dict] = [{
+            "id": "pos:taste_lint",
+            "file": bp,
+            "no_project": True,
+            "no_cache": True,
+            "overlays": [{"path": bp, "content": base_src}],
+        }]
+        for mname, fn_name, old_s, new_s in muts:
+            cnt = base_src.count(old_s)
+            assert cnt == 1, f"taste_lint mutant anchor {mname!r} matched {cnt} times"
+            mp = str(tmp / f"taste_lint_mut_{mname}.sdr")
+            jobs.append({
+                "id": f"mut:{mname}",
+                "file": mp,
+                "no_project": True,
+                "no_cache": True,
+                "fn": [fn_name],
+                "overlays": [{"path": mp, "content": base_src.replace(old_s, new_s, 1)}],
+            })
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        ec, data = results["pos:taste_lint"]
+        assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, data
+        for mname, fn_name, _old_s, _new_s in muts:
+            ec_m, dm = results[f"mut:{mname}"]
+            assert ec_m != 0, f"taste_lint mutant {mname} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") == "ensures" and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"taste_lint mutant {mname} did not refute ensures on {fn_name}: {dm}"
+
+    print(f"PASS [verify_taste_lint_kernels]: 6 kernels + {len(muts)} cold Z3 mutants verified")
 
 
 if __name__ == "__main__":
