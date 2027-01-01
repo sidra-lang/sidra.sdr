@@ -17,7 +17,7 @@ use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
-use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   LoadWidth, Lw64, LwF64,
@@ -197,6 +197,8 @@ pub verified def optPlanF64DotVectorize(
   bothLoadsBeforeIvUpdate: Bool,
   addAccIsLeft: Bool,
   accRecurrenceClosed: Bool,
+  accNoPriorBodyDef: Bool,
+  otherDefsDeadAtExit: Bool,
   hasConstBounds: Bool,
   initImm: Int,
   limImm: Int
@@ -217,14 +219,16 @@ pub verified def optPlanF64DotVectorize(
       && basesLoopInv
       && bothLoadsBeforeIvUpdate
       && addAccIsLeft
-      && accRecurrenceClosed;
+      && accRecurrenceClosed
+      && accNoPriorBodyDef
+      && otherDefsDeadAtExit;
     let constOk = hasConstBounds && 0 <= initImm && initImm <= limImm && limImm <= 4611686018427387903;
     (p.vdpCanVectorize <==> canVec)
       && ((loopBlockCount != 2 || !bodyIsLatch) ==> !p.vdpCanVectorize)
       && ((!stepIsConstOne || inclusive) ==> !p.vdpCanVectorize)
       && ((hasCall || writeMask != 0) ==> !p.vdpCanVectorize)
       && ((!bodyMatchedClean || !hasMulBases || !basesLoopInv || !bothLoadsBeforeIvUpdate) ==> !p.vdpCanVectorize)
-      && ((!addAccIsLeft || !accRecurrenceClosed) ==> !p.vdpCanVectorize)
+      && ((!addAccIsLeft || !accRecurrenceClosed || !accNoPriorBodyDef || !otherDefsDeadAtExit) ==> !p.vdpCanVectorize)
       && p.vdpLaneWidth == 4
       && p.vdpShiftLog2 == 2
       && ((1 << p.vdpShiftLog2) == p.vdpLaneWidth)
@@ -253,7 +257,9 @@ pub verified def optPlanF64DotVectorize(
     && basesLoopInv
     && bothLoadsBeforeIvUpdate
     && addAccIsLeft
-    && accRecurrenceClosed;
+    && accRecurrenceClosed
+    && accNoPriorBodyDef
+    && otherDefsDeadAtExit;
   let constOk = hasConstBounds && 0 <= initImm && initImm <= limImm && limImm <= 4611686018427387903;
   let constVecEnd = if (canVec && constOk) {
     let (ve, _) = optPlanVecLoopTrip(initImm, limImm, 4);
@@ -946,7 +952,8 @@ def analyzeCountedLoop(
                 let prevAddTmp: Map Int LoopStepSpec = mapNew();
                 for (k = 0) {
                   if (k < nL) {
-                    match lBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                    let inst = lBlk.lbInsts.getOr(k, ConstI64(0, 0));
+                    match inst {
                       IntBinImm(d, IbAdd, src, imm, false) if (src == iv && imm >= 1 && imm <= 1073741824) ->
                         if (d == iv) stepOpt <- Some(LssConst(imm))
                         else prevAddTmp.insert(d, LssConst(imm)),
@@ -956,11 +963,18 @@ def analyzeCountedLoop(
                       IntBin(d, IbAdd, l, r, false) if (r == iv && !loopDefs.has(l)) ->
                         if (d == iv) stepOpt <- Some(LssVReg(l))
                         else prevAddTmp.insert(d, LssVReg(l)),
-                      Mov(d, s, RcGp) if (d == iv) -> match prevAddTmp.get(s) {
-                        Some(ss) -> stepOpt <- Some(ss),
+                      Mov(d, s, RcGp) if (d == iv) -> {
+                        stepOpt <- prevAddTmp.get(s);
+                        let _ = mapRemove(prevAddTmp, d);
+                        ()
+                      },
+                      _ -> match loopInstDefOpt(inst) {
+                        Some(d) -> {
+                          let _ = mapRemove(prevAddTmp, d);
+                          if (d == iv) stepOpt <- None
+                        },
                         None -> (),
                       },
-                      _ -> (),
                     };
                     continue(k + 1)
                   }
@@ -1102,6 +1116,17 @@ pub def hoistLoopBoundsChecks(
                   }
                 };
 
+                let updateIvAliases = (ivAliases: Map Int Bool, inst: Inst) ->
+                  match inst {
+                    Mov(d, s, RcGp) ->
+                      if (ivAliases.has(s)) ivAliases.insert(d, true)
+                      else { let _ = mapRemove(ivAliases, d); () },
+                    _ -> match loopInstDefOpt(inst) {
+                      Some(d) -> { let _ = mapRemove(ivAliases, d); () },
+                      None -> (),
+                    },
+                  };
+
                 let chainSawTrap = cell false;
                 let curChain = cell cli.cliBodyEntry;
                 for (step = 0) {
@@ -1115,8 +1140,8 @@ pub def hoistLoopBoundsChecks(
                     for (k = 0) {
                       if (k < nI) {
                         let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+                        updateIvAliases(ivAliases, inst);
                         match inst {
-                          Mov(d, s, RcGp) if (ivAliases.has(s)) -> ivAliases.insert(d, true),
                           Load(d, bv, off, Lw64, MemImm) if (off >= 0 && off <= 4096) ->
                             if ((loopDefTotal.get(d) ?? 0) == 1) {
                               loopImmLoads.insert(d, Some(LoopImmLoadMeta {
@@ -1231,10 +1256,7 @@ pub def hoistLoopBoundsChecks(
                       let nI = blk.lbInsts.len();
                       for (k = 0) {
                         if (k < nI) {
-                          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
-                            Mov(d, s, RcGp) if (ivAliases.has(s)) -> ivAliases.insert(d, true),
-                            _ -> (),
-                          };
+                          updateIvAliases(ivAliases, blk.lbInsts.getOr(k, ConstI64(0, 0)));
                           continue(k + 1)
                         }
                       };
@@ -1562,12 +1584,21 @@ pub def vectorizeF64DotLoops(
                 let accVar: Cell (Option Int) = cell None;
                 let addAccIsLeft = cell false;
                 let ivTmp: Cell (Option Int) = cell None;
+                let preAddDefs: Map Int Bool = mapNew();
+                let bodyDefSet: Map Int Bool = mapNew();
+                let sawAccAdd = cell false;
                 let clean = cell true;
 
                 for (k = 0) {
                   if (k < nI && @clean) {
-                    match bBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
-                      LoadIdx(d, baseV, idxV, 3, 0, LwF64, _) if (idxV == cli.cliIv) ->
+                    let inst = bBlk.lbInsts.getOr(k, ConstI64(0, 0));
+                    match loopInstDefOpt(inst) {
+                      Some(dv) -> bodyDefSet.insert(dv, true),
+                      None -> (),
+                    };
+                    match inst {
+                      LoadIdx(d, baseV, idxV, 3, 0, LwF64, _) if (idxV == cli.cliIv) -> {
+                        if (!@sawAccAdd) preAddDefs.insert(d, true);
                         match @loadA {
                           None -> {
                             loadA <- Some((d, baseV));
@@ -1580,8 +1611,10 @@ pub def vectorizeF64DotLoops(
                             },
                             Some(_) -> clean <- false,
                           },
-                        },
-                      FpBin(d, FbMul, l, r, true) ->
+                        }
+                      },
+                      FpBin(d, FbMul, l, r, true) -> {
+                        if (!@sawAccAdd) preAddDefs.insert(d, true);
                         match (@loadA, @loadB, @mulRes) {
                           (Some((va, bA)), Some((vb, bB)), None) if (l == va && r == vb) -> {
                             mulRes <- Some(d);
@@ -1592,8 +1625,10 @@ pub def vectorizeF64DotLoops(
                             mulOrderedBases <- Some((bB, bA))
                           },
                           _ -> clean <- false,
-                        },
-                      FpBin(d, FbAdd, l, r, true) ->
+                        }
+                      },
+                      FpBin(d, FbAdd, l, r, true) -> {
+                        sawAccAdd <- true;
                         match (@mulRes, @accInV) {
                           (Some(pm), None) if (r == pm && l != pm) -> {
                             accInV <- Some(l);
@@ -1610,21 +1645,26 @@ pub def vectorizeF64DotLoops(
                             if (d == r) accVar <- Some(r)
                           },
                           _ -> clean <- false,
-                        },
+                        }
+                      },
                       Mov(d, s, RcFp64) ->
                         match (@accInV, @accDstV) {
                           (Some(ai), Some(ad)) if (d == ai && s == ad) -> accVar <- Some(ai),
                           _ -> clean <- false,
                         },
-                      IntBinImm(d, IbAdd, l, 1, false) if (l == cli.cliIv) ->
+                      IntBinImm(d, IbAdd, l, 1, false) if (l == cli.cliIv) -> {
+                        if (!@sawAccAdd) preAddDefs.insert(d, true);
                         if (@ivUpdated) clean <- false
                         else if (d == cli.cliIv) ivUpdated <- true
-                        else ivTmp <- Some(d),
-                      Mov(d, s, RcGp) if (d == cli.cliIv) ->
+                        else ivTmp <- Some(d)
+                      },
+                      Mov(d, s, RcGp) if (d == cli.cliIv) -> {
+                        if (!@sawAccAdd) preAddDefs.insert(d, true);
                         match @ivTmp {
                           Some(t) if (t == s && !@ivUpdated) -> ivUpdated <- true,
                           _ -> clean <- false,
-                        },
+                        }
+                      },
                       _ -> clean <- false,
                     };
                     continue(k + 1)
@@ -1638,6 +1678,34 @@ pub def vectorizeF64DotLoops(
                 let (accClosed, accV0) = match @accVar {
                   Some(av) -> (true, av),
                   None -> (false, 0),
+                };
+                let accNoPriorBodyDef = accClosed && !preAddDefs.has(accV0);
+
+                // Verify every definition in `bBlk` other than `accV0` and `cli.cliIv` is dead
+                // outside `bBlk` (never read after the loop exit or in the header).
+                let otherDefsDeadAtExit = cell true;
+                if (accClosed) {
+                  let nAllB = blocks.len();
+                  for (b = 0) {
+                    if (b < nAllB && @otherDefsDeadAtExit) {
+                      if (b != cli.cliBodyEntry) {
+                        let blk = blocks.getOr(b, dummy);
+                        let mI = blk.lbInsts.len();
+                        for (k = 0) {
+                          if (k < mI && @otherDefsDeadAtExit) {
+                            loopInstForEachUse(blk.lbInsts.getOr(k, ConstI64(0, 0)), u ->
+                              if (u != accV0 && u != cli.cliIv && bodyDefSet.has(u)) otherDefsDeadAtExit <- false
+                            );
+                            continue(k + 1)
+                          }
+                        };
+                        loopTermForEachUse(@blk.lbTerm, u ->
+                          if (u != accV0 && u != cli.cliIv && bodyDefSet.has(u)) otherDefsDeadAtExit <- false
+                        )
+                      };
+                      continue(b + 1)
+                    }
+                  }
                 };
 
                 let pBlk = blocks.getOr(cli.cliPreheader, dummy);
@@ -1661,6 +1729,7 @@ pub def vectorizeF64DotLoops(
                 let plan = optPlanF64DotVectorize(
                   nLB, bodyIsLatch, stepIsOne, cli.cliInclusive, cli.cliHasCall, cli.cliWriteMask,
                   nI, @clean, hasMulBases, basesInv, bothLoadsBeforeIv, @addAccIsLeft, accClosed,
+                  accNoPriorBodyDef, @otherDefsDeadAtExit,
                   hasConstBounds, initImm, limImm
                 );
                 if (plan.vdpCanVectorize) {
