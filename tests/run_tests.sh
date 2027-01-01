@@ -40052,8 +40052,8 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave3b_containers_perf.sh
 PASS=$((PASS + 1))
 
-# 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr
+# 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Taste Linter)
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/taste_lint.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)

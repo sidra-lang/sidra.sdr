@@ -1,0 +1,1067 @@
+/// Lightweight mechanical Sidra Taste linter (`taste_lint`).
+///
+/// Enforces 4 high-signal idiomatic Sidra rules on user-authored AST definitions:
+///   1. `mutable-ctx-bag`: single-constructor `data` struct holding >= 4 genuine
+///      builtin/stdlib mutable container fields (`Cell`/`MutArray`/`std.vec.Vec`/
+///      `std.map.Map`/`std.bytes.Bytes`, resolving `type` aliases with cycle
+///      protection and excluding user-defined types of the same bare name)
+///      threaded as a parameter across >= 2 functions -> suggest L1
+///      `std.eff.{Emit, Fresh, Ask}`.
+///   2. `magic-int-dispatch`: >= 3 consecutive `if / else if` branches comparing
+///      the same variable against distinct integer literals via `==` -> suggest
+///      a closed ADT + exhaustive `match`.
+///   3. `module-prefix-stutter`: `data` type name repeating its module's trailing
+///      segment as a case-insensitive word-boundary prefix (exempting single-letter
+///      module names and exact-match type names like `data Roast` in `roast`) ->
+///      suggest dropping the redundant module prefix.
+///   4. `while-loop`: `while (...)` loop -> suggest immutable state loop
+///      `for (state = init, ...) { ... continue(...) }` or `for x in xs`.
+///
+/// This module dogfoods Sidra Taste: closed ADTs with exhaustive `match`, L1
+/// `std.eff.Emit` collection, zero `while` loops, zero prefix stutter, and
+/// Spec-First `verified def` decision kernels wired directly into hot paths.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.control.len
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
+use std.str.{strStartsWith, strEndsWith}
+use std.eff.{Emit, collectEmit}
+use std.codec.{Value, VObj, VStr, VInt}
+use ast.{
+  Span, Type, TyVoid, TyFresh, TyCon, TyVar, TyTuple, TyArr, TyComp,
+  Scheme, schemeBody, stripModeType, composeTypes, headTypeConName,
+  Lit, LitInt, LitInt32, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+  BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+  OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+  OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+  UnOp, UnNot, UnNeg, UnBitNot,
+  VarDecl, MatchArm, EffectArm, EnsuresClause, FnContract, Form,
+  InterpPart, IpLit, IpExpr,
+  Expr, ExLit, ExInterpStr, ExVar, ExTuple, ExStructInit, ExStructUpdate,
+  ExList, ExBlock, ExApply, ExAbs, ExBin, ExUn, ExLet, ExLetElse,
+  ExIf, ExStateFor, ExWhile, ExFor, ExBreak, ExContinue, ExDefer,
+  ExBoundary, ExExit, ExMatch, ExHandle, ExField, ExTry, ExLocal,
+  ExContract, ExLoopContract,
+  FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef,
+  MethodDecl, MethodImpl, TypeInvariantClause,
+  Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
+  Def, hasAttrDerived
+}
+use diag.{
+  SourceFile, diagIsBuiltinFile, diagGetFile, diagSpanLineCol,
+  formatSpanHint, formatSpanDiagHint
+}
+use loader.loaderFilePkgOwner
+
+// ============================================================================
+// Closed ADTs & Spec-First Verified Pure Decision Kernels
+// ============================================================================
+
+/// Closed set of mechanical Sidra Taste lint rules.
+pub data LintRule {
+  MutableCtxBag,
+  MagicIntDispatch,
+  ModulePrefixStutter,
+  WhileLoop,
+} : Eq
+
+/// A single structured taste lint finding produced by `lintProgram`.
+pub data Finding {
+  rule: LintRule,
+  span: Span,
+  message: String,
+  hint: String,
+}
+
+/// Canonical kebab-case identifier for each `LintRule`.
+pub def ruleId(rule: LintRule): String = match rule {
+  MutableCtxBag -> "mutable-ctx-bag",
+  MagicIntDispatch -> "magic-int-dispatch",
+  ModulePrefixStutter -> "module-prefix-stutter",
+  WhileLoop -> "while-loop",
+}
+
+/// Effective severity for taste lint diagnostics (`--lint` vs `--deny-lint`).
+pub data LintSeverity {
+  SevHint,
+  SevError,
+} : Eq
+
+/// Canonical severity string for JSON output.
+pub def severityLabel(sev: LintSeverity): String = match sev {
+  SevHint -> "hint",
+  SevError -> "error",
+}
+
+/// Origin namespace of a resolved type constructor head.
+pub data TypeOrigin {
+  OriginBuiltinPrim,
+  OriginStdlib,
+  OriginUserShadow,
+  OriginUserLocal,
+} : Eq
+
+/// Canonical mutable container family classification.
+pub data ContainerKind {
+  CkCell,
+  CkMutArray,
+  CkStdVec,
+  CkStdMap,
+  CkStdBytes,
+  CkOther,
+} : Eq
+
+/// Pure decision kernel: classify `--deny-lint` into diagnostic severity.
+pub verified def classifyTasteSeverity(denyLint: Bool): LintSeverity
+  ensures s -> (denyLint <==> (s == SevError))
+  ensures s -> (!denyLint <==> (s == SevHint))
+= if (denyLint) SevError else SevHint
+
+/// Pure decision kernel: `sidra check` exit code under `--lint` / `--deny-lint`.
+/// Fails closed (`1`) on typecheck failure OR cache-hit AST reload failure;
+/// preserves exit code `0` for advisory `--lint` when both succeed, while
+/// gating CI (`1`) on `--deny-lint` when `findingCount > 0`.
+pub verified def tasteCheckExitCode(
+  typecheckOk: Bool,
+  reloadOk: Bool,
+  denyLint: Bool,
+  findingCount: Int
+): Int
+  requires findingCount >= 0
+  ensures rc -> (rc == 0 || rc == 1)
+  ensures rc -> (!typecheckOk ==> rc == 1)
+  ensures rc -> (!reloadOk ==> rc == 1)
+  ensures rc -> ((typecheckOk && reloadOk && !denyLint) ==> rc == 0)
+  ensures rc -> ((typecheckOk && reloadOk && denyLint && findingCount == 0) ==> rc == 0)
+  ensures rc -> ((typecheckOk && reloadOk && denyLint && findingCount > 0) ==> rc == 1)
+= if (!typecheckOk || !reloadOk) 1
+  else if (denyLint && findingCount > 0) 1
+  else 0
+
+/// Pure decision kernel: whether a loaded definition's package owner belongs
+/// to the target root package being linted.
+///   - Builtin stdlib (`ownerIsStdlib`) is always excluded.
+///   - Anonymous root entry (`ownerIsEmpty`) is always included.
+///   - Self-library root package (`hasRootPkgId && ownerMatchesRootPkg`) is included.
+///   - External dependencies are excluded.
+pub verified def isDefInRootPackage(
+  ownerIsEmpty: Bool,
+  hasRootPkgId: Bool,
+  ownerMatchesRootPkg: Bool,
+  ownerIsStdlib: Bool
+): Bool
+  ensures r -> (ownerIsStdlib ==> !r)
+  ensures r -> ((!ownerIsStdlib && ownerIsEmpty) ==> r)
+  ensures r -> ((!ownerIsStdlib && hasRootPkgId && ownerMatchesRootPkg) ==> r)
+  ensures r -> ((!ownerIsEmpty && !hasRootPkgId) ==> !r)
+  ensures r -> ((!ownerIsEmpty && !ownerMatchesRootPkg) ==> !r)
+= !ownerIsStdlib && (ownerIsEmpty || (hasRootPkgId && ownerMatchesRootPkg))
+
+/// Pure decision kernel: only genuine builtin (`Cell`, `MutArray`) or stdlib
+/// (`std.vec.Vec`, `std.map.Map`, `std.bytes.Bytes`) mutable containers count
+/// toward `mutable-ctx-bag`. User-defined types (including `$root.Cell` or
+/// bare user `data Bytes`) are strictly excluded.
+pub verified def isMutableContainerType(
+  origin: TypeOrigin,
+  kind: ContainerKind
+): Bool
+  ensures r -> (origin == OriginUserShadow ==> !r)
+  ensures r -> (origin == OriginUserLocal ==> !r)
+  ensures r -> (kind == CkOther ==> !r)
+  ensures r -> ((origin == OriginBuiltinPrim && (kind == CkCell || kind == CkMutArray)) ==> r)
+  ensures r -> ((origin == OriginBuiltinPrim && (kind == CkStdVec || kind == CkStdMap || kind == CkStdBytes)) ==> !r)
+  ensures r -> ((origin == OriginStdlib && (kind == CkStdVec || kind == CkStdMap || kind == CkStdBytes)) ==> r)
+  ensures r -> ((origin == OriginStdlib && (kind == CkCell || kind == CkMutArray)) ==> !r)
+= match origin {
+  OriginBuiltinPrim -> match kind {
+    CkCell -> true,
+    CkMutArray -> true,
+    CkStdVec -> false,
+    CkStdMap -> false,
+    CkStdBytes -> false,
+    CkOther -> false,
+  },
+  OriginStdlib -> match kind {
+    CkStdVec -> true,
+    CkStdMap -> true,
+    CkStdBytes -> true,
+    CkCell -> false,
+    CkMutArray -> false,
+    CkOther -> false,
+  },
+  OriginUserShadow -> false,
+  OriginUserLocal -> false,
+}
+
+/// Pure decision kernel for `mutable-ctx-bag`:
+/// fires iff a single-constructor `data` struct has >= 4 mutable container
+/// fields and is threaded as a parameter across >= 2 distinct functions.
+pub verified def isMutableCtxBagCandidate(
+  ctorCount: Int,
+  mutFieldCount: Int,
+  paramPassCount: Int
+): Bool
+  requires ctorCount >= 0 && mutFieldCount >= 0 && paramPassCount >= 0
+  ensures r -> (ctorCount != 1 ==> !r)
+  ensures r -> (mutFieldCount < 4 ==> !r)
+  ensures r -> (paramPassCount < 2 ==> !r)
+  ensures r -> ((ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2) ==> r)
+= ctorCount == 1 && mutFieldCount >= 4 && paramPassCount >= 2
+
+/// Pure decision kernel for `magic-int-dispatch`:
+/// fires iff an `if / else if` chain compares the same target variable against
+/// >= 3 distinct integer literals across >= 3 consecutive branches.
+pub verified def isMagicIntDispatchChain(
+  branchCount: Int,
+  distinctLitCount: Int
+): Bool
+  requires branchCount >= 0 && distinctLitCount >= 0 && distinctLitCount <= branchCount
+  ensures r -> (branchCount < 3 ==> !r)
+  ensures r -> (distinctLitCount < 3 ==> !r)
+  ensures r -> ((branchCount >= 3 && distinctLitCount >= 3) ==> r)
+= branchCount >= 3 && distinctLitCount >= 3
+
+/// Pure decision kernel: ASCII word-boundary byte immediately following a
+/// matched module prefix (`A-Z`, `0-9`, or `_`), rejecting lowercase English
+/// word continuations (e.g. `Network` in module `net` or `Roaster` in `roast`).
+pub verified def isStutterWordBoundaryByte(b: Int): Bool
+  requires 0 <= b && b <= 255
+  ensures r -> ((65 <= b && b <= 90) ==> r)
+  ensures r -> ((48 <= b && b <= 57) ==> r)
+  ensures r -> ((b == 95) ==> r)
+  ensures r -> ((97 <= b && b <= 122) ==> !r)
+  ensures r -> (r == ((65 <= b && b <= 90) || (48 <= b && b <= 57) || b == 95))
+= (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+/// Pure decision kernel for `module-prefix-stutter`:
+/// fires iff the normalized module tail name has length >= 2 (exempting single-
+/// letter module names), the type name is strictly longer (exempting exact
+/// matches like `data Roast` in `roast`), matches case-insensitively as a
+/// prefix, and is followed by a word-boundary byte.
+pub verified def isModulePrefixStutter(
+  modLen: Int,
+  typeLen: Int,
+  prefixMatch: Bool,
+  nextByte: Int
+): Bool
+  requires modLen >= 0 && typeLen >= 0 && 0 <= nextByte && nextByte <= 255
+  ensures r -> (modLen <= 1 ==> !r)
+  ensures r -> (typeLen <= modLen ==> !r)
+  ensures r -> (!prefixMatch ==> !r)
+  ensures r -> (!isStutterWordBoundaryByte(nextByte) ==> !r)
+  ensures r -> ((modLen >= 2 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)) ==> r)
+= modLen >= 2 && typeLen > modLen && prefixMatch && isStutterWordBoundaryByte(nextByte)
+
+// ============================================================================
+// Pure String & Identifier Helpers (Zero `while`)
+// ============================================================================
+
+def asciiLowerByte(b: Int): Int =
+  if (b >= 65 && b <= 90) b + 32 else b
+
+def lastByteIndex(s: String, target: Int): Int = {
+  let n = strLen(s);
+  for (i = n - 1) {
+    if (i < 0) -1
+    else if (strByteAt(s, i) == target) i
+    else continue(i - 1)
+  }
+}
+
+def stripRootPrefix(ident: String): String =
+  if (strStartsWith(ident, "$root.")) strSlice(ident, 6, strLen(ident))
+  else ident
+
+def fileStemFromPath(rawPath: String): String = {
+  let lastSlash = lastByteIndex(rawPath, 47);
+  let lastBack = lastByteIndex(rawPath, 92);
+  let sep = if (lastSlash > lastBack) lastSlash else lastBack;
+  let base = if (sep >= 0) strSlice(rawPath, sep + 1, strLen(rawPath)) else rawPath;
+  if (strEndsWith(base, ".sdr") && strLen(base) > 4) strSlice(base, 0, strLen(base) - 4)
+  else base
+}
+
+def normalizeModTail(raw: String): String = {
+  let n = strLen(raw);
+  let buf = bytesNew();
+  for (i = 0) {
+    if (i < n) {
+      let b = strByteAt(raw, i);
+      if (b != 95) bytesPushByte(buf, asciiLowerByte(b));
+      continue(i + 1)
+    }
+  };
+  bytesToString(buf)
+}
+
+def startsWithIgnoreAsciiCase(hay: String, lowerPfx: String): Bool = {
+  let pn = strLen(lowerPfx);
+  if (strLen(hay) < pn) false
+  else for (i = 0) {
+    if (i >= pn) true
+    else if (asciiLowerByte(strByteAt(hay, i)) != strByteAt(lowerPfx, i)) false
+    else continue(i + 1)
+  }
+}
+
+def splitDefModTailAndShortName(defIdent: String, fileId: Int): (String, String) = {
+  let clean = stripRootPrefix(defIdent);
+  let dotIdx = lastByteIndex(clean, 46);
+  if (dotIdx > 0 && dotIdx + 1 < strLen(clean)) {
+    let modPath = strSlice(clean, 0, dotIdx);
+    let shortName = strSlice(clean, dotIdx + 1, strLen(clean));
+    let modDot = lastByteIndex(modPath, 46);
+    let tail = if (modDot >= 0 && modDot + 1 < strLen(modPath)) strSlice(modPath, modDot + 1, strLen(modPath)) else modPath;
+    (tail, shortName)
+  } else {
+    let tail = match diagGetFile(fileId) {
+      None -> "",
+      Some(sf) -> {
+        let stem = fileStemFromPath(sf.sfPath);
+        if (stem == "main" || strStartsWith(stem, "<")) "" else stem
+      },
+    };
+    (tail, clean)
+  }
+}
+
+def stripLeadingUnderscores(s: String): String = {
+  let n = strLen(s);
+  let start = for (i = 0) {
+    if (i < n && strByteAt(s, i) == 95) continue(i + 1) else i
+  };
+  strSlice(s, start, n)
+}
+
+def isUserAuthoredDef(d: Def, rootPkgId: String): Bool =
+  if (d.dpos.fileId <= 0 || hasAttrDerived(d.attrs)) false
+  else if (diagIsBuiltinFile(d.dpos.fileId)) false
+  else {
+    let owner = loaderFilePkgOwner(d.dpos.fileId);
+    if (!isDefInRootPackage(owner == "", rootPkgId != "", owner == rootPkgId, owner == "__stdlib")) false
+    else match diagGetFile(d.dpos.fileId) {
+      None -> false,
+      Some(sf) ->
+        !sf.sfIsBuiltinStdlib
+        && sf.sfPath != "<check-pkg>"
+        && !strStartsWith(sf.sfPath, "<builtin>/"),
+    }
+  }
+
+// ============================================================================
+// Rule 1: `mutable-ctx-bag` (with Type Alias Resolution & Qualified Identity)
+// ============================================================================
+
+def strListHas(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(h, rest) -> if (h == target) true else strListHas(rest, target),
+}
+
+def collectTypeAliasesRec(defs: List Def, aliases: Map String (List String, Type)): Void = match defs {
+  Nil -> (),
+  Cons(d, rest) -> {
+    match d.item {
+      ItAlias(tparams, scm) -> mapInsert(aliases, d.ident, (tparams, schemeBody(scm))),
+      ItForm(_) -> (),
+      ItExtern(_, _, _, _) -> (),
+      ItAlg(_, _, _) -> (),
+      ItConcept(_, _, _, _, _) -> (),
+      ItInstance(_, _, _, _, _) -> (),
+      ItEffect(_, _) -> (),
+    };
+    collectTypeAliasesRec(rest, aliases)
+  },
+}
+
+def splitTypeApp(ty: Type, argsAcc: List Type): (Type, List Type) =
+  match stripModeType(ty) {
+    TyComp(base, arg) -> splitTypeApp(base, Cons(arg, argsAcc)),
+    head -> (head, argsAcc),
+  }
+
+def buildAliasParamEnv(params: List String, args: List Type, env: Map String Type): Map String Type =
+  match (params, args) {
+    (Cons(p, pr), Cons(a, ar)) -> {
+      mapInsert(env, p, a);
+      buildAliasParamEnv(pr, ar, env)
+    },
+    (Nil, _) -> env,
+    (_, Nil) -> env,
+  }
+
+def expandTypeArgs(
+  args: List Type,
+  aliases: Map String (List String, Type),
+  env: Map String Type,
+  aliasStack: List String
+): List Type = match args {
+  Nil -> Nil,
+  Cons(a, rest) -> Cons(
+    expandTypeAliases(a, aliases, env, aliasStack),
+    expandTypeArgs(rest, aliases, env, aliasStack)
+  ),
+}
+
+/// Expand `type` aliases using parameter-to-argument substitution and cycle-safe
+/// `aliasStack` tracking, matching `infer/unify.sdr` (`desugarTypeAliasesRec`).
+def expandTypeAliases(
+  ty: Type,
+  aliases: Map String (List String, Type),
+  env: Map String Type,
+  aliasStack: List String
+): Type = match stripModeType(ty) {
+  TyVoid -> TyVoid,
+  TyFresh(slot) -> TyFresh(slot),
+  TyVar(v) -> match mapGet(env, v) {
+    Some(bound) -> bound,
+    None -> TyVar(v),
+  },
+  TyCon(name) -> match mapGet(aliases, name) {
+    Some((params, target)) ->
+      if (len(params) == 0 && !strListHas(aliasStack, name)) {
+        expandTypeAliases(target, aliases, mapNew(), Cons(name, aliasStack))
+      } else {
+        TyCon(name)
+      },
+    None -> TyCon(name),
+  },
+  TyTuple(es) -> TyTuple(expandTypeArgs(es, aliases, env, aliasStack)),
+  TyArr(m, eff, ps, r) -> TyArr(m, eff, ps, r),
+  TyComp(base, arg) -> {
+    let (rawHead, rawArgs) = splitTypeApp(TyComp(base, arg), Nil);
+    let (effHead, preArgs) = match rawHead {
+      TyVar(v) -> match mapGet(env, v) {
+        Some(boundHead) -> splitTypeApp(boundHead, Nil),
+        None -> (rawHead, Nil),
+      },
+      _ -> (rawHead, Nil),
+    };
+    let normArgs = expandTypeArgs(rawArgs, aliases, env, aliasStack);
+    let effArgs = listAppend(preArgs, normArgs);
+    match effHead {
+      TyCon(name) -> match mapGet(aliases, name) {
+        Some((params, target)) ->
+          if (len(params) == len(effArgs) && !strListHas(aliasStack, name)) {
+            let nextEnv = buildAliasParamEnv(params, effArgs, mapNew());
+            expandTypeAliases(target, aliases, nextEnv, Cons(name, aliasStack))
+          } else {
+            composeTypes(Cons(effHead, effArgs))
+          },
+        None -> composeTypes(Cons(effHead, effArgs)),
+      },
+      TyVoid -> composeTypes(Cons(effHead, effArgs)),
+      TyVar(_) -> composeTypes(Cons(effHead, effArgs)),
+      TyFresh(_) -> composeTypes(Cons(effHead, effArgs)),
+      TyTuple(_) -> composeTypes(Cons(effHead, effArgs)),
+      TyArr(_, _, _, _) -> composeTypes(Cons(effHead, effArgs)),
+      TyComp(_, _) -> composeTypes(Cons(effHead, effArgs)),
+    }
+  },
+}
+
+def resolveTypeHeadCon(ty: Type, aliases: Map String (List String, Type)): Option String =
+  headTypeConName(stripModeType(expandTypeAliases(ty, aliases, mapNew(), Nil)))
+
+def classifyTypeHead(qname: String): (TypeOrigin, ContainerKind) =
+  if (qname == "Cell") (OriginBuiltinPrim, CkCell)
+  else if (qname == "MutArray") (OriginBuiltinPrim, CkMutArray)
+  else if (qname == "std.vec.Vec") (OriginStdlib, CkStdVec)
+  else if (qname == "std.map.Map") (OriginStdlib, CkStdMap)
+  else if (qname == "std.bytes.Bytes") (OriginStdlib, CkStdBytes)
+  else if (strStartsWith(qname, "$root.")) (OriginUserShadow, CkOther)
+  else if (strStartsWith(qname, "std.") || strStartsWith(qname, "sys.")) (OriginStdlib, CkOther)
+  else (OriginUserLocal, CkOther)
+
+def isMutableContainerFieldType(ty: Type, aliases: Map String (List String, Type)): Bool =
+  match resolveTypeHeadCon(ty, aliases) {
+    None -> false,
+    Some(qname) -> {
+      let (origin, kind) = classifyTypeHead(qname);
+      isMutableContainerType(origin, kind)
+    },
+  }
+
+def countMutableFields(fields: List FieldDecl, aliases: Map String (List String, Type), acc: Int): Int =
+  match fields {
+    Nil -> acc,
+    Cons(fd, rest) -> {
+      let inc = if (isMutableContainerFieldType(fd.fty, aliases)) 1 else 0;
+      countMutableFields(rest, aliases, acc + inc)
+    },
+  }
+
+def variantMutableFieldCount(body: VariantBody, aliases: Map String (List String, Type)): Int =
+  match body {
+    VarUnit -> 0,
+    VarTuple(fields) -> countMutableFields(fields, aliases, 0),
+    VarStruct(fields) -> countMutableFields(fields, aliases, 0),
+  }
+
+def unwrapAbsParams(form: Form): List VarDecl = match form.node {
+  ExAbs(params, _, _, _) -> params,
+  ExContract(_, inner) -> unwrapAbsParams(inner),
+  _ -> Nil,
+}
+
+def collectDistinctParamHeads(
+  params: List VarDecl,
+  aliases: Map String (List String, Type),
+  acc: List String
+): List String = match params {
+  Nil -> acc,
+  Cons(vd, rest) -> {
+    let nextAcc = match resolveTypeHeadCon(schemeBody(vd.vscm), aliases) {
+      Some(tyName) -> if (strListHas(acc, tyName)) acc else Cons(tyName, acc),
+      None -> acc,
+    };
+    collectDistinctParamHeads(rest, aliases, nextAcc)
+  },
+}
+
+def recordParamTypeHeads(counts: Map String Int, heads: List String): Void = match heads {
+  Nil -> (),
+  Cons(tyName, rest) -> {
+    let prev = match mapGet(counts, tyName) {
+      Some(n) -> n,
+      None -> 0,
+    };
+    mapInsert(counts, tyName, prev + 1);
+    recordParamTypeHeads(counts, rest)
+  },
+}
+
+def recordFormParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  form: Form
+): Void =
+  recordParamTypeHeads(counts, collectDistinctParamHeads(unwrapAbsParams(form), aliases, Nil))
+
+def recordMethodImplParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  methods: List MethodImpl
+): Void = match methods {
+  Nil -> (),
+  Cons(m, rest) -> {
+    recordFormParamTypes(counts, aliases, m.implBody);
+    recordMethodImplParamTypes(counts, aliases, rest)
+  },
+}
+
+def recordMethodDeclParamTypes(
+  counts: Map String Int,
+  aliases: Map String (List String, Type),
+  methods: List MethodDecl
+): Void = match methods {
+  Nil -> (),
+  Cons(m, rest) -> {
+    match m.mdefault {
+      Some(defBody) -> recordFormParamTypes(counts, aliases, defBody),
+      None -> (),
+    };
+    recordMethodDeclParamTypes(counts, aliases, rest)
+  },
+}
+
+def collectParamPassCountsRec(
+  defs: List Def,
+  rootPkgId: String,
+  aliases: Map String (List String, Type),
+  counts: Map String Int
+): Void = match defs {
+  Nil -> (),
+  Cons(d, rest) -> {
+    if (isUserAuthoredDef(d, rootPkgId)) {
+      match d.item {
+        ItForm(body) -> recordFormParamTypes(counts, aliases, body),
+        ItInstance(_, _, _, _, methods) -> recordMethodImplParamTypes(counts, aliases, methods),
+        ItConcept(_, _, _, _, methods) -> recordMethodDeclParamTypes(counts, aliases, methods),
+        ItExtern(_, _, _, _) -> (),
+        ItAlias(_, _) -> (),
+        ItAlg(_, _, _) -> (),
+        ItEffect(_, _) -> (),
+      }
+    };
+    collectParamPassCountsRec(rest, rootPkgId, aliases, counts)
+  },
+}
+
+def checkMutableCtxBagDef(
+  d: Def,
+  variants: List VariantDef,
+  aliases: Map String (List String, Type),
+  passCounts: Map String Int
+): Void / Emit Finding = {
+  let ctorCount = len(variants);
+  let mutCount = match variants {
+    Cons(v, Nil) -> variantMutableFieldCount(v.vbody, aliases),
+    Nil -> 0,
+    Cons(_, Cons(_, _)) -> 0,
+  };
+  let passCount = match mapGet(passCounts, d.ident) {
+    Some(n) -> n,
+    None -> 0,
+  };
+  if (isMutableCtxBagCandidate(ctorCount, mutCount, passCount)) {
+    let (_, shortName) = splitDefModTailAndShortName(d.ident, d.dpos.fileId);
+    Emit.emit(Finding {
+      rule: MutableCtxBag,
+      span: d.dpos,
+      message: f"single-constructor type `{shortName}` bundles {mutCount} mutable container fields and is passed through {passCount} functions",
+      hint: "prefer zero-overhead L1 algebraic effects `std.eff.{Emit, Fresh, Ask}` instead of threading a mutable context bag",
+    })
+  }
+}
+
+// ============================================================================
+// Rule 3: `module-prefix-stutter`
+// ============================================================================
+
+def checkModulePrefixStutterDef(d: Def): Void / Emit Finding = {
+  let (modTail, shortName) = splitDefModTailAndShortName(d.ident, d.dpos.fileId);
+  let normMod = normalizeModTail(modTail);
+  let modLen = strLen(normMod);
+  let typeLen = strLen(shortName);
+  let pfxMatch = startsWithIgnoreAsciiCase(shortName, normMod);
+  let nextByte = if (modLen < typeLen) strByteAt(shortName, modLen) else 0;
+  if (isModulePrefixStutter(modLen, typeLen, pfxMatch, nextByte)) {
+    let rawSuffix = strSlice(shortName, modLen, typeLen);
+    let suggested = stripLeadingUnderscores(rawSuffix);
+    let advice =
+      if (strLen(suggested) > 0)
+        f"drop the redundant module prefix and name it `{suggested}` (module `{modTail}` already namespaces `{modTail}.{suggested}`)"
+      else
+        f"drop the redundant `{modTail}` prefix (the module path already namespaces this type)";
+    Emit.emit(Finding {
+      rule: ModulePrefixStutter,
+      span: d.dpos,
+      message: f"type `{shortName}` repeats enclosing module name `{modTail}` as a prefix",
+      hint: advice,
+    })
+  }
+}
+
+// ============================================================================
+// Rules 2 & 4: `magic-int-dispatch` & `while-loop` (Exhaustive AST Walk)
+// ============================================================================
+
+def isBinOpEq(op: BinOp): Bool = match op {
+  OpEq -> true,
+  OpAdd -> false,
+  OpSub -> false,
+  OpMul -> false,
+  OpDiv -> false,
+  OpRem -> false,
+  OpAnd -> false,
+  OpOr -> false,
+  OpBitAnd -> false,
+  OpBitOr -> false,
+  OpBitXor -> false,
+  OpShl -> false,
+  OpShr -> false,
+  OpUshr -> false,
+  OpNe -> false,
+  OpLt -> false,
+  OpLe -> false,
+  OpGt -> false,
+  OpGe -> false,
+}
+
+def isUnOpNeg(op: UnOp): Bool = match op {
+  UnNeg -> true,
+  UnNot -> false,
+  UnBitNot -> false,
+}
+
+def extractIntLitValue(form: Form): Option Int = match form.node {
+  ExLit(lit) -> match lit {
+    LitInt(v) -> Some(v),
+    LitInt32(v) -> Some(v),
+    LitPendingInt(_, v, _) -> Some(v),
+    LitFloat(_) -> None,
+    LitFloat32(_) -> None,
+    LitChar(_) -> None,
+    LitStr(_) -> None,
+    LitBool(_) -> None,
+    LitUnit -> None,
+  },
+  ExUn(op, inner) ->
+    if (!isUnOpNeg(op)) None
+    else match inner.node {
+      ExLit(lit) -> match lit {
+        LitInt(v) -> Some(0 - v),
+        LitInt32(v) -> Some(0 - v),
+        LitPendingInt(_, v, _) -> Some(0 - v),
+        LitFloat(_) -> None,
+        LitFloat32(_) -> None,
+        LitChar(_) -> None,
+        LitStr(_) -> None,
+        LitBool(_) -> None,
+        LitUnit -> None,
+      },
+      _ -> None,
+    },
+  _ -> None,
+}
+
+def extractDispatchTargetKey(form: Form): Option (String, String) = match form.node {
+  ExVar(nm) -> Some(("v:" + nm, nm)),
+  ExField(base, fieldNm, _) -> match base.node {
+    ExVar(baseNm) -> Some(("f:" + baseNm + "." + fieldNm, baseNm + "." + fieldNm)),
+    _ -> None,
+  },
+  _ -> None,
+}
+
+def extractVarEqIntLit(cond: Form): Option (String, String, Int) = match cond.node {
+  ExBin(op, lhs, rhs) ->
+    if (!isBinOpEq(op)) None
+    else match (extractDispatchTargetKey(lhs), extractIntLitValue(rhs)) {
+      (Some((key, disp)), Some(v)) -> Some((key, disp, v)),
+      _ -> match (extractIntLitValue(lhs), extractDispatchTargetKey(rhs)) {
+        (Some(v), Some((key, disp))) -> Some((key, disp, v)),
+        _ -> None,
+      },
+    },
+  _ -> None,
+}
+
+def intListHas(xs: List Int, target: Int): Bool = match xs {
+  Nil -> false,
+  Cons(h, rest) -> if (h == target) true else intListHas(rest, target),
+}
+
+/// Collect consecutive `if / else if` branches comparing `targetKey` to integer literals.
+/// Returns `(branchCount, distinctLitCount, thenBodiesRev, tailElseForm)`.
+def collectSameVarIntIfChain(
+  targetKey: String,
+  cur: Form,
+  branchCount: Int,
+  seenLits: List Int,
+  distinctCount: Int,
+  thenBodiesRev: List Form
+): (Int, Int, List Form, Form) = match cur.node {
+  ExIf(cond, thenE, elseE) -> match extractVarEqIntLit(cond) {
+    Some((k, _, litVal)) ->
+      if (k == targetKey) {
+        let (nextSeen, nextDistinct) =
+          if (intListHas(seenLits, litVal)) (seenLits, distinctCount)
+          else (Cons(litVal, seenLits), distinctCount + 1);
+        collectSameVarIntIfChain(
+          targetKey, elseE, branchCount + 1, nextSeen, nextDistinct, Cons(thenE, thenBodiesRev)
+        )
+      } else {
+        (branchCount, distinctCount, thenBodiesRev, cur)
+      },
+    None -> (branchCount, distinctCount, thenBodiesRev, cur),
+  },
+  _ -> (branchCount, distinctCount, thenBodiesRev, cur),
+}
+
+def walkForms(forms: List Form): Void / Emit Finding = match forms {
+  Nil -> (),
+  Cons(f, rest) -> {
+    walkForm(f);
+    walkForms(rest)
+  },
+}
+
+def walkFieldForms(fields: List (String, Form)): Void / Emit Finding = match fields {
+  Nil -> (),
+  Cons((_, f), rest) -> {
+    walkForm(f);
+    walkFieldForms(rest)
+  },
+}
+
+def walkInterpParts(parts: List InterpPart): Void / Emit Finding = match parts {
+  Nil -> (),
+  Cons(p, rest) -> {
+    match p {
+      IpLit(_) -> (),
+      IpExpr(e, _) -> walkForm(e),
+    };
+    walkInterpParts(rest)
+  },
+}
+
+def walkMatchArms(arms: List MatchArm): Void / Emit Finding = match arms {
+  Nil -> (),
+  Cons(arm, rest) -> {
+    match arm.guard {
+      Some(g) -> walkForm(g),
+      None -> (),
+    };
+    walkForm(arm.body);
+    walkMatchArms(rest)
+  },
+}
+
+def walkEffectArms(arms: List EffectArm): Void / Emit Finding = match arms {
+  Nil -> (),
+  Cons(arm, rest) -> {
+    match arm.eaGuard {
+      Some(g) -> walkForm(g),
+      None -> (),
+    };
+    walkForm(arm.eaBody);
+    walkEffectArms(rest)
+  },
+}
+
+def walkSpanForms(items: List (Span, Form)): Void / Emit Finding = match items {
+  Nil -> (),
+  Cons((_, f), rest) -> {
+    walkForm(f);
+    walkSpanForms(rest)
+  },
+}
+
+def walkEnsuresClauses(clauses: List EnsuresClause): Void / Emit Finding = match clauses {
+  Nil -> (),
+  Cons(ec, rest) -> {
+    walkForm(ec.ecExpr);
+    walkEnsuresClauses(rest)
+  },
+}
+
+def walkFnContract(fc: FnContract): Void / Emit Finding = {
+  walkSpanForms(fc.fcRequires);
+  walkEnsuresClauses(fc.fcEnsures);
+  walkSpanForms(fc.fcDecreases)
+}
+
+def walkIfForm(ifPos: Span, cond: Form, thenE: Form, elseE: Form): Void / Emit Finding =
+  match extractVarEqIntLit(cond) {
+    Some((key, disp, firstLit)) -> {
+      let (branchCount, distinctCount, thenBodiesRev, tailElse) =
+        collectSameVarIntIfChain(key, elseE, 1, [firstLit], 1, [thenE]);
+      if (isMagicIntDispatchChain(branchCount, distinctCount)) {
+        Emit.emit(Finding {
+          rule: MagicIntDispatch,
+          span: ifPos,
+          message: f"if/else-if chain dispatches `{disp}` on {distinctCount} magic integer literals",
+          hint: "replace magic integer tags with a closed `data` ADT and exhaustive `match`",
+        })
+      };
+      walkForms(listRev(thenBodiesRev));
+      walkForm(tailElse)
+    },
+    None -> {
+      walkForm(cond);
+      walkForm(thenE);
+      walkForm(elseE)
+    },
+  }
+
+def walkForm(form: Form): Void / Emit Finding = match form.node {
+  ExLit(_) -> (),
+  ExInterpStr(parts) -> walkInterpParts(parts),
+  ExVar(_) -> (),
+  ExTuple(es) -> walkForms(es),
+  ExStructInit(_, fs) -> walkFieldForms(fs),
+  ExStructUpdate(_, base, fs) -> {
+    walkForm(base);
+    walkFieldForms(fs)
+  },
+  ExList(es) -> walkForms(es),
+  ExBlock(es) -> walkForms(es),
+  ExApply(fnE, args) -> {
+    walkForm(fnE);
+    walkForms(args)
+  },
+  ExAbs(_, _, _, body) -> walkForm(body),
+  ExBin(_, lhs, rhs) -> {
+    walkForm(lhs);
+    walkForm(rhs)
+  },
+  ExUn(_, inner) -> walkForm(inner),
+  ExLet(_, rhs, body) -> {
+    walkForm(rhs);
+    walkForm(body)
+  },
+  ExLetElse(_, rhs, elseE, body) -> {
+    walkForm(rhs);
+    walkForm(elseE);
+    walkForm(body)
+  },
+  ExIf(cond, thenE, elseE) -> walkIfForm(form.pos, cond, thenE, elseE),
+  ExStateFor(_, inits, body) -> {
+    walkForms(inits);
+    walkForm(body)
+  },
+  ExWhile(cond, body) -> {
+    Emit.emit(Finding {
+      rule: WhileLoop,
+      span: form.pos,
+      message: "imperative `while` loop found",
+      hint: "replace with an immutable state loop `for (state = init, ...) { ... continue(...) }` or `for x in xs`",
+    });
+    walkForm(cond);
+    walkForm(body)
+  },
+  ExFor(_, iterE, body, elseOpt) -> {
+    walkForm(iterE);
+    walkForm(body);
+    match elseOpt {
+      Some(e) -> walkForm(e),
+      None -> (),
+    }
+  },
+  ExBreak -> (),
+  ExContinue -> (),
+  ExDefer(cleanE, body) -> {
+    walkForm(cleanE);
+    walkForm(body)
+  },
+  ExBoundary(_, _, _, body) -> walkForm(body),
+  ExExit(_, _, valE) -> walkForm(valE),
+  ExMatch(scrut, arms) -> {
+    walkForm(scrut);
+    walkMatchArms(arms)
+  },
+  ExHandle(scrut, valArms, effArms) -> {
+    walkForm(scrut);
+    walkMatchArms(valArms);
+    walkEffectArms(effArms)
+  },
+  ExField(base, _, _) -> walkForm(base),
+  ExTry(inner) -> walkForm(inner),
+  ExLocal(inner) -> walkForm(inner),
+  ExContract(fc, inner) -> {
+    walkFnContract(fc);
+    walkForm(inner)
+  },
+  ExLoopContract(invs, decs, inner) -> {
+    walkSpanForms(invs);
+    walkSpanForms(decs);
+    walkForm(inner)
+  },
+}
+
+def walkTypeInvariants(invs: List TypeInvariantClause): Void / Emit Finding = match invs {
+  Nil -> (),
+  Cons(ic, rest) -> {
+    walkForm(ic.tiExpr);
+    walkTypeInvariants(rest)
+  },
+}
+
+def walkMethodDecls(methods: List MethodDecl): Void / Emit Finding = match methods {
+  Nil -> (),
+  Cons(m, rest) -> {
+    match m.mdefault {
+      Some(body) -> walkForm(body),
+      None -> (),
+    };
+    walkMethodDecls(rest)
+  },
+}
+
+def walkMethodImpls(methods: List MethodImpl): Void / Emit Finding = match methods {
+  Nil -> (),
+  Cons(m, rest) -> {
+    walkForm(m.implBody);
+    walkMethodImpls(rest)
+  },
+}
+
+def lintDefsRec(
+  defs: List Def,
+  rootPkgId: String,
+  aliases: Map String (List String, Type),
+  passCounts: Map String Int
+): Void / Emit Finding = match defs {
+  Nil -> (),
+  Cons(d, rest) -> {
+    if (isUserAuthoredDef(d, rootPkgId)) {
+      match d.item {
+        ItForm(body) -> walkForm(body),
+        ItExtern(_, _, _, _) -> (),
+        ItAlias(_, _) -> (),
+        ItAlg(_, variants, invs) -> {
+          checkMutableCtxBagDef(d, variants, aliases, passCounts);
+          checkModulePrefixStutterDef(d);
+          walkTypeInvariants(invs)
+        },
+        ItConcept(_, _, _, _, methods) -> walkMethodDecls(methods),
+        ItInstance(_, _, _, _, methods) -> walkMethodImpls(methods),
+        ItEffect(_, _) -> (),
+      }
+    };
+    lintDefsRec(rest, rootPkgId, aliases, passCounts)
+  },
+}
+
+// ============================================================================
+// Public Entrypoints & Diagnostic / JSON Formatters
+// ============================================================================
+
+/// Lint all user-authored AST definitions owned by `""` or `rootPkgId`
+/// and return findings in source order.
+pub def lintProgram(defs: List Def, rootPkgId: String): List Finding = {
+  let aliases: Map String (List String, Type) = mapNew();
+  collectTypeAliasesRec(defs, aliases);
+  let passCounts: Map String Int = mapNew();
+  collectParamPassCountsRec(defs, rootPkgId, aliases, passCounts);
+  let (_, findings) = collectEmit(() -> lintDefsRec(defs, rootPkgId, aliases, passCounts));
+  findings
+}
+
+/// Orchestrate post-check taste linting with fail-closed reload handling.
+/// Returns `(exitCode, Ok(findings))` on success, or `(1, Err(errMsg))` if
+/// reloading the AST after a check cache hit fails.
+pub def runTasteAfterCheck(
+  typecheckOk: Bool,
+  capturedDefs: Option (List Def),
+  reloadFn: () -> Result (List Def) String,
+  rootPkgId: String,
+  denyLint: Bool
+): (Int, Result (List Finding) String) =
+  if (!typecheckOk) {
+    (tasteCheckExitCode(false, true, denyLint, 0), Ok(Nil))
+  } else {
+    let defsRes = match capturedDefs {
+      Some(ds) -> Ok(ds),
+      None -> reloadFn(),
+    };
+    match defsRes {
+      Err(e) -> (tasteCheckExitCode(true, false, denyLint, 0), Err(e)),
+      Ok(ds) -> {
+        let findings = lintProgram(ds, rootPkgId);
+        (tasteCheckExitCode(true, true, denyLint, len(findings)), Ok(findings))
+      },
+    }
+  }
+
+/// Format a finding through `diag` (`hint[taste]` or `error[taste]`).
+pub def formatFinding(f: Finding, sev: LintSeverity): String = {
+  let msg = "[" + ruleId(f.rule) + "] " + f.message;
+  match sev {
+    SevHint -> formatSpanHint("taste", f.span, msg, f.hint),
+    SevError -> formatSpanDiagHint("taste", f.span, msg, f.hint),
+  }
+}
+
+/// Convert a finding into a structured JSON object for `sidra check --lint --json`.
+pub def findingToJson(f: Finding, sev: LintSeverity): Value = {
+  let filePath = match diagGetFile(f.span.fileId) {
+    Some(sf) -> sf.sfPath,
+    None -> "",
+  };
+  let (lineNum, colNum) = diagSpanLineCol(f.span);
+  VObj([
+    ("rule", VStr(ruleId(f.rule))),
+    ("severity", VStr(severityLabel(sev))),
+    ("file", VStr(filePath)),
+    ("line", VInt(lineNum)),
+    ("col", VInt(colNum)),
+    ("message", VStr(f.message)),
+    ("hint", VStr(f.hint)),
+    ("formatted", VStr(formatFinding(f, sev))),
+  ])
+}
