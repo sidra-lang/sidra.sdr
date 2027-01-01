@@ -1,0 +1,298 @@
+// Migrated from tests/p8_3_pure_licm.sh (Wave 5C, PLATFORM — registered in #195).
+// P8.3: Core IR Pure-Call LICM (`PureTotal`) and Dominator-Based Cross-Safepoint CSE (`PureReadOnly`).
+
+use std.option.{Some, None}
+use std.list.{listAppend}
+use std.path.{pathJoin}
+use std.str.{strContains, strSplitChar}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, resolveCc, exePath, findTool, hasTool,
+  hostCcTargetFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmd, runCmdMerged,
+  verifyLlvmIrOrFail, linkLlvmIr, requireLlvmFn, parseCacheStatInt,
+  countIrCallsContaining, findSubstr,
+  assertEqInt, assertEqLf, assertTrue, assertContains, assertNotContains,
+}
+use sys.proc.{InheritEnv, OverrideEnv}
+
+def guardrailsSrc(): String =
+  "use std.str.{intToStr}\nuse std.vec.{vecNew, vecPush, vecLen}\nuse std.map.{mapNew, mapInsert, mapLen}\nuse std.option.{Option, Some, None}\n\n"
+  + "def gCounter: Cell Int = cell 0\ndef gMutState: Cell Int = cell 10\n"
+  + "def mutRecA(n: Int): Int = if (n <= 0) @gMutState else mutRecB(n - 1) + 1\n"
+  + "def mutRecB(n: Int): Int = if (n <= 0) mutRecA(0) else mutRecA(n - 1) + 2\n"
+  + "def sideTouch(tag: String, v: Int): Int = { gCounter <- @gCounter + 1; printLn(tag + \":\" + intToStr(v)); v + @gCounter }\n"
+  + "def pureDouble(x: Int): Int = x * 2 + 1\n"
+  + "def zeroTripGuard(empty: ImmArray Int, flag: Bool): Int = for (acc = 0) {\n"
+  + "    if (flag) { let a = immArrayGet(empty, 0); let b = 1 / 0; let c = floatToInt(0.0 / 0.0);\n"
+  + "        let d = i32ToInt(floatToI32(0.0 / 0.0)); let e = floatToI64(0.0 / 0.0); let f = f32ToInt(0.0f32 / 0.0f32);\n"
+  + "        continue(acc + a + b + c + d + e + f) } else acc\n}\n"
+  + "def mutCellAndArrayGuard(n: Int): String = {\n"
+  + "    let sum = for (c = 1, i = 0, sum = 0) { if (i < n) { let v = c; let c = v + 1; continue(c, i + 1, sum + v) } else sum };\n"
+  + "    let mutArr = arrayNew(2, 5); let r0 = arrayGet(mutArr, 0); arraySet(mutArr, 0, 99); let r1 = arrayGet(mutArr, 0);\n"
+  + "    intToStr(sum) + \":\" + intToStr(r0) + \":\" + intToStr(r1)\n}\n"
+  + "def mutIdentityGuard(): String = {\n"
+  + "    let c1 = cell 0; let c2 = cell 0; c1 <- 42;\n"
+  + "    let v1 = vecNew(); let v2 = vecNew(); vecPush(v1, 7);\n"
+  + "    let m1 = mapNew(); let m2 = mapNew(); mapInsert(m1, \"k\", 9);\n"
+  + "    intToStr(@c2) + \":\" + intToStr(vecLen(v2)) + \":\" + intToStr(mapLen(m2))\n}\n"
+  + "def shadowingGuard(s: String, opt: Option String): String = {\n"
+  + "    let a = strLen(s); let rMatch = match opt { Some(s) -> strLen(s), None -> 0 };\n"
+  + "    let s = \"much_longer_shadowed_string\"; let b = strLen(s); let x = 10; let x = x + 1; let y = x + 1;\n"
+  + "    let loopSum = for (loopSum = 0, i = 0) { if (i < 2) { let l1 = strLen(s); let s = \"xy\"; let l2 = strLen(s); continue(loopSum + l1 + l2, i + 1) } else loopSum };\n"
+  + "    intToStr(a) + \":\" + intToStr(rMatch) + \":\" + intToStr(b) + \":\" + intToStr(y) + \":\" + intToStr(loopSum)\n}\n"
+  + "def branchGuard(cond: Bool, s: String, x: Int): String = {\n"
+  + "    let safeByte = if (cond) strByteAt(s, 99) else 0;\n"
+  + "    let chosenPure = if (cond) pureDouble(x) else pureDouble(x + 1);\n"
+  + "    let chosenSide = if (cond) sideTouch(\"then\", x) else sideTouch(\"else\", x);\n"
+  + "    intToStr(safeByte) + \":\" + intToStr(chosenPure) + \":\" + intToStr(chosenSide)\n}\n"
+  + "def argOrderGuard(s: String): Int = { let f = (a: Int, b: Int) -> a * 100 + b; f(sideTouch(\"arg0\", 1), sideTouch(\"arg1\", 2)) }\n"
+  + "def mutualRecGuard(): String = { let r1 = mutRecB(4); gMutState <- 100; let r2 = mutRecB(4); intToStr(r1) + \":\" + intToStr(r2) }\n"
+  + "def capturedRead(s: String, c: Cell Int): Option String -> Int = {\n"
+  + "    let alias = s;\n"
+  + "    (arg: Option String) -> {\n"
+  + "        let before = strLen(alias) + @c;\n"
+  + "        let inside = match arg { Some(s) if (strLen(s) > 1) -> strLen(s) + strLen(alias), _ -> strLen(s) };\n"
+  + "        c <- @c + 10; let after = strLen(alias) + @c;\n"
+  + "        before * 1000 + inside * 100 + after\n    }\n}\n"
+  + "def isolationGuard(s: String): String = {\n"
+  + "    let c = cell 1; let read = capturedRead(s, c); let a = read(Some(\"abcde\")); let b = read(Some(\"x\"));\n"
+  + "    let arr = arrayNew(2, 4); let first = arrayGet(arr, 0) - arrayGet(arr, 1); arraySet(arr, 1, 7);\n"
+  + "    let second = arrayGet(arr, 0) - arrayGet(arr, 1); let reversed = arrayGet(arr, 1) - arrayGet(arr, 0);\n"
+  + "    intToStr(a) + \":\" + intToStr(b) + \":\" + intToStr(first) + \":\" + intToStr(second) + \":\" + intToStr(reversed)\n}\n"
+  + "def main(): Void = {\n"
+  + "    let empty = arrayFreeze(arrayNew(0, 0)); let z = zeroTripGuard(empty, false);\n"
+  + "    let mc = mutCellAndArrayGuard(4); let mid = mutIdentityGuard(); let sh = shadowingGuard(\"hi\", Some(\"abc\"));\n"
+  + "    let br = branchGuard(false, \"hi\", 5); let ord = argOrderGuard(\"ok\"); let mr = mutualRecGuard();\n"
+  + "    printLn(intToStr(z) + \"|\" + mc + \"|\" + mid + \"|\" + sh + \"|\" + br + \"|\" + intToStr(ord) + \"|\" + mr + \"|\" + isolationGuard(\"xy\"))\n}\n"
+
+def positiveSrc(): String =
+  "use std.str.{strHash, strStartsWith, strContains, intToStr}\nuse std.option.{Option, Some, None}\n\n"
+  + "def pureConfigDecode(k: Int, tag: Option Int): Int = match tag {\n"
+  + "    Some(v) -> { let a = (k * 31) ^ (v + 7); let b = (a * 17 + 13) ^ (a >>> 3); let c = (b + k * 5) ^ (v * 11 + 3); (c & 65535) + (a & 255) + 13 },\n"
+  + "    None -> { let a = (k * 17) ^ 99; let b = (a * 13 + 7) ^ (a >>> 2); (b & 65535) + 29 },\n}\n"
+  + "def pureRecursiveLookup(xs: List Int, target: Int): Int = match xs { Nil -> -1, Cons(h, t) -> if (h == target) h * 10 else pureRecursiveLookup(t, target) }\n"
+  + "def licmHotLoop(s: String, imm: ImmArray Int, mutArr: MutArray Int, k: Int, opt: Option Int, iters: Int): Int = for (acc = 0, i = 0) {\n"
+  + "    if (i < iters) { let len1 = strLen(s); let len2 = immArrayLen(imm); let len3 = arrayLen(mutArr);\n"
+  + "        let cfg = pureConfigDecode(k, opt); let tagBits = match opt { Some(_) -> 1, None -> 0 };\n"
+  + "        continue(acc + len1 + len2 + len3 + cfg + tagBits, i + 1) } else acc\n}\n"
+  + "def cseCrossSafepoint(s: String, pfx: String, sub: String, imm: ImmArray Int, xs: List Int, a: Int, b: Int): Int = {\n"
+  + "    let c = cell 0;\n"
+  + "    let h1 = strHash(s); let sw1 = strStartsWith(s, pfx); let ct1 = strContains(s, sub); let ia1 = immArrayGet(imm, 1); let rec1 = pureRecursiveLookup(xs, 20); let q1 = a / b;\n"
+  + "    printLn(\"safepoint:\" + intToStr(h1));\n"
+  + "    let tmpAlloc = Cons(h1, Cons(ia1, Nil)); let allocLen = match tmpAlloc { Cons(_, Cons(_, _)) -> 2, _ -> 0 }; c <- allocLen + 5;\n"
+  + "    let h2 = strHash(s); let sw2 = strStartsWith(s, pfx); let ct2 = strContains(s, sub); let ia2 = immArrayGet(imm, 1); let rec2 = pureRecursiveLookup(xs, 20); let q2 = a / b;\n"
+  + "    let bonus = (if (sw1 && sw2) 10 else 0) + (if (ct1 && ct2) 20 else 0);\n"
+  + "    h1 + h2 + ia1 + ia2 + rec1 + rec2 + q1 + q2 + bonus + @c\n}\n"
+  + "def main(): Void = { let m = arrayNew(3, 11); let imm = arrayFreeze(m); let lRes = licmHotLoop(\"abcdef\", imm, m, 7, Some(4), 5);\n"
+  + "    let cRes = cseCrossSafepoint(\"hello_sidra_world\", \"hello\", \"sidra\", imm, [10, 20, 30], 84, 3); printLn(intToStr(lRes) + \"|\" + intToStr(cRes)) }\n"
+
+def test_p8_3_pure_licm(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+
+  withTempDir("p8_3", tmp -> {
+    // 1. Adversarial guardrails
+    let gSrc = pathJoin(tmp, "p83_guardrails.sdr");
+    let gO0 = exePath(tmp, "guard_o0");
+    let gLl = pathJoin(tmp, "guard_o2.ll");
+    let gO2 = exePath(tmp, "guard_o2");
+    writeFileOrFail(gSrc, guardrailsSrc());
+    assertEqInt("g_o0_b", 0, runCmd(sidra, ["--runtime", rt, "-O0", "-o", gO0, gSrc], None, InheritEnv).rc);
+    assertEqInt("g_emit", 0, runCmd(sidra, ["-e", "-O2", "-o", gLl, gSrc], None, InheritEnv).rc);
+    verifyLlvmIrOrFail(gLl);
+    linkLlvmIr(["-O2"], gLl, gO2);
+    let expGuard = "else:5\narg0:1\narg1:2\n0|10:5:99|0:0:0|2:3:27:12:58|0:13:6|305|16:106|3713:13223:0:-3:3";
+    let outO0 = runCmd(gO0, Nil, None, InheritEnv).stdout;
+    let outO2 = runCmd(gO2, Nil, None, InheritEnv).stdout;
+    assertEqLf("p83_guardrails_o0_vs_o2", outO0, outO2);
+    assertEqLf("p83_guardrails_exact", expGuard, outO2);
+    if (hasTool("node")) {
+      let gJs = pathJoin(tmp, "guard.mjs");
+      assertEqInt("g_js_b", 0, runCmd(sidra, ["--target", "js", "-O2", "-o", gJs, gSrc], None, InheritEnv).rc);
+      assertEqLf("p83_guardrails_js", expGuard, runCmd("node", [gJs], None, InheritEnv).stdout);
+      let gWasm = pathJoin(tmp, "guard_wgc.wasm");
+      assertEqInt("g_wgc_b", 0, runCmd(sidra, ["--target", "wasm-gc", "-O2", "-o", gWasm, gSrc], None, InheritEnv).rc);
+      assertEqLf("p83_guardrails_wasmgc", expGuard, runCmd("node", [pathJoin(tmp, "guard_wgc.mjs")], None, InheritEnv).stdout)
+    };
+
+    // 2. Positive LICM & Cross-Safepoint CSE stats + IR + 3 backends
+    let pSrc = pathJoin(tmp, "p83_positive.sdr");
+    let pLl = pathJoin(tmp, "p83_positive.ll");
+    writeFileOrFail(pSrc, positiveSrc());
+    let st = runCmdMerged(sidra, ["-e", "-O2", "-o", pLl, pSrc], None, OverrideEnv([("SIDRA_LICM_STATS", "1")]));
+    assertEqInt("p_emit", 0, st.rc);
+    verifyLlvmIrOrFail(pLl);
+    let statsLine = cell "";
+    for rawLine in strSplitChar(st.output, '\n') {
+      if (strContains(rawLine, "[sidra-licm]")) statsLine <- rawLine
+    };
+    assertTrue("p_stats_present", @statsLine != "", "missing [sidra-licm] in:\n" + st.output);
+    let licmN = match parseCacheStatInt(@statsLine, "licm_hoisted") { Some(n) -> n, None -> 0 };
+    let cseN = match parseCacheStatInt(@statsLine, "cse_eliminated") { Some(n) -> n, None -> 0 };
+    let scans = match parseCacheStatInt(@statsLine, "cse_scans") { Some(n) -> n, None -> 0 };
+    let rewrites = match parseCacheStatInt(@statsLine, "cse_rewrites") { Some(n) -> n, None -> 0 };
+    let keyHits = match parseCacheStatInt(@statsLine, "cse_key_hits") { Some(n) -> n, None -> 0 };
+    assertTrue("p_licm_ge_4", licmN >= 4, "expected licm_hoisted >= 4: " + @statsLine);
+    assertTrue("p_cse_ge_5", cseN >= 5, "expected cse_eliminated >= 5: " + @statsLine);
+    assertTrue("p_rewrites_range", rewrites > 0 && rewrites < scans, "expected 0 < rewrites < scans: " + @statsLine);
+    assertTrue("p_key_hits", keyHits >= cseN, "expected key_hits >= cse_n: " + @statsLine);
+
+    let pIr = readFileOrFail(pLl);
+    let licmIr = requireLlvmFn(pIr, "licmHotLoop");
+    assertEqInt("licm_one_cfg_call", 1, countIrCallsContaining(licmIr, "pureConfigDecode"));
+    let loopPos0 = findSubstr(licmIr, "while.cond");
+    let loopPos = if (loopPos0 >= 0) loopPos0 else findSubstr(licmIr, "br label");
+    let cfgPos = findSubstr(licmIr, "pureConfigDecode");
+    assertTrue("licm_before_loop", cfgPos >= 0 && (loopPos < 0 || cfgPos < loopPos), "pureConfigDecode must precede loop header");
+
+    let cseIr = requireLlvmFn(pIr, "cseCrossSafepoint");
+    for callee in ["strHashLoop", "strRangeEq", "strContainsAt", "pureRecursiveLookup"] {
+      assertEqInt("cse_once_" + callee, 1, countIrCallsContaining(cseIr, callee))
+    };
+
+    let pO2 = exePath(tmp, "p83_positive");
+    let pO0 = exePath(tmp, "p83_positive_o0");
+    linkLlvmIr(["-O2"], pLl, pO2);
+    assertEqInt("p_o0_b", 0, runCmd(sidra, ["--runtime", rt, "-O0", "-o", pO0, pSrc], None, InheritEnv).rc);
+    let expPos = runCmd(pO2, Nil, None, InheritEnv).stdout;
+    assertEqLf("p83_positive_o2_vs_o0", runCmd(pO0, Nil, None, InheritEnv).stdout, expPos);
+    if (hasTool("node")) {
+      let pJs = pathJoin(tmp, "p83_positive.mjs");
+      assertEqInt("p_js_b", 0, runCmd(sidra, ["--target", "js", "-O2", "-o", pJs, pSrc], None, InheritEnv).rc);
+      assertEqLf("p83_positive_js", expPos, runCmd("node", [pJs], None, InheritEnv).stdout);
+      let pWasm = pathJoin(tmp, "p83_positive_wgc.wasm");
+      assertEqInt("p_wgc_b", 0, runCmd(sidra, ["--target", "wasm-gc", "-O2", "-o", pWasm, pSrc], None, InheritEnv).rc);
+      assertEqLf("p83_positive_wasmgc", expPos, runCmd("node", [pathJoin(tmp, "p83_positive_wgc.mjs")], None, InheritEnv).stdout)
+    };
+
+    // 3. --dump-core + optional Lean 4 check
+    let pCore = pathJoin(tmp, "p83_positive.sdrcore");
+    let pCoreLl = pathJoin(tmp, "p83_pos_core.ll");
+    assertEqInt("p_core_emit", 0, runCmd(sidra, ["-e", "--dump-core", pCore, "-O2", "-o", pCoreLl, pSrc], None, InheritEnv).rc);
+    match findTool("sidra-check") {
+      Some(scBin) -> assertEqInt("p83_lean_core", 0, runCmd(scBin, [pCore], None, InheritEnv).rc),
+      None -> (),
+    };
+
+    // 4. Trap-order preservation (div0 before dominated strByteAt OOB)
+    let trSrc = pathJoin(tmp, "p83_trap_order.sdr");
+    let trLl = pathJoin(tmp, "p83_trap_order.ll");
+    let trExe = exePath(tmp, "p83_trap_order");
+    writeFileOrFail(
+      trSrc,
+      "def combineTwo(a: Int, b: Int): Int = { let t1 = (a ^ 17) + (b ^ 31); let t2 = (t1 * 3 + 5) ^ (a + b * 7); let t3 = (t2 + 11) ^ (t1 * 13); t1 + t2 + t3 }\n"
+      + "def testTrapOrder(cond: Bool, x: Int, s: String): Int = { let alt = if (cond) (1 / x) else 0; let r = combineTwo(1 / x, strByteAt(s, 99)); alt + r + strByteAt(s, 99) }\n"
+      + "def main(): Void = { let _ = testTrapOrder(false, 0, \"hi\"); () }\n"
+    );
+    assertEqInt("tr_emit", 0, runCmd(sidra, ["-e", "-O2", "-o", trLl, trSrc], None, InheritEnv).rc);
+    verifyLlvmIrOrFail(trLl);
+    linkLlvmIr(["-O2"], trLl, trExe);
+    let rTr = runCmdMerged(trExe, Nil, None, InheritEnv);
+    assertTrue("tr_nat_fails", rTr.rc != 0, "expected div0 trap");
+    assertContains("tr_nat_msg", rTr.output, "division or remainder by zero");
+    if (hasTool("node")) {
+      let trJs = pathJoin(tmp, "p83_trap_order.mjs");
+      assertEqInt("tr_js_b", 0, runCmd(sidra, ["--target", "js", "-O2", "-o", trJs, trSrc], None, InheritEnv).rc);
+      let rTrJs = runCmdMerged("node", [trJs], None, InheritEnv);
+      assertTrue("tr_js_fails", rTrJs.rc != 0, "expected JS div0 trap");
+      assertContains("tr_js_msg", rTrJs.output, "Sidra division by zero")
+    };
+
+    // 5a. CRLF normalization both ways
+    assertEqLf("p83_crlf_both_sides", "alpha\r\nbeta\r\n", "alpha\nbeta\n");
+    assertEqLf("p83_crlf_both_sides_rev", "alpha\nbeta\n", "alpha\r\nbeta\r\n");
+
+    // 5b. Freestanding custom sdr_str_cmp_len on TmMatch(PatLit(LitStr))
+    let fmC = pathJoin(tmp, "p83_free_match.c");
+    let fmSdr = pathJoin(tmp, "p83_free_match.sdr");
+    let fmLl0 = pathJoin(tmp, "p83_free_match_o0.ll");
+    let fmLl2 = pathJoin(tmp, "p83_free_match_o2.ll");
+    let fmExe0 = exePath(tmp, "p83_free_match_o0");
+    let fmExe2 = exePath(tmp, "p83_free_match_o2");
+    writeFileOrFail(
+      fmC,
+      "#include <stdio.h>\n#include <stdint.h>\nextern int64_t p83_free_match_probe(int64_t flag, int64_t n);\n"
+      + "int main(void) { printf(\"zero=%lld two=%lld cse=%lld\\n\", (long long)p83_free_match_probe(0, 0), (long long)p83_free_match_probe(1, 2), (long long)p83_free_match_probe(2, 1)); return 0; }\n"
+    );
+    writeFileOrFail(
+      fmSdr,
+      "extern \"memcmp\" def cMemcmp(a: Ptr, b: Ptr, n: Int): Int32\n"
+      + "pub extern \"keep_memcmp\" def keepMemcmp(a: Ptr, b: Ptr, n: Int): Int32 = cMemcmp(a, b, n)\n"
+      + "pub extern \"sdr_str_cmp_len\" def cmp(a: Ptr, b: Ptr): Int32 = { let n: Cell Int = __rtGlobal(\"p83_free_str_cmp_cnt\"); n <- @n + 1; 1i32 }\n"
+      + "def matchWord(s: String): Int = match s { \"alpha\" -> 10, \"delta\" -> 20, _ -> 1 }\n"
+      + "def loopMatchWords(s: String, iters: Int): Int = for (i = 0, acc = 0) { if (i < iters) continue(i + 1, acc + matchWord(s)) else acc }\n"
+      + "def twoCallsWithInterveningRead(s: String): Int = { let r1 = matchWord(s); let n: Cell Int = __rtGlobal(\"p83_free_str_cmp_cnt\"); n <- @n + 10; let r2 = matchWord(s); r1 + r2 + @n }\n"
+      + "pub extern \"p83_free_match_probe\" def runFreeProbe(mode: Int, iters: Int): Int = {\n"
+      + "    let cnt: Cell Int = __rtGlobal(\"p83_free_str_cmp_cnt\"); cnt <- 0;\n"
+      + "    if (mode == 0) { let _ = loopMatchWords(\"gamma\", iters); @cnt }\n"
+      + "    else if (mode == 1) { let _ = loopMatchWords(\"gamma\", iters); @cnt }\n"
+      + "    else { let _ = twoCallsWithInterveningRead(\"gamma\"); @cnt }\n}\n"
+    );
+    assertEqInt("fm_e0", 0, runCmd(sidra, ["--freestanding", "-O0", "-e", "-o", fmLl0, fmSdr], None, InheritEnv).rc);
+    assertEqInt("fm_e2", 0, runCmd(sidra, ["--freestanding", "-O2", "-e", "-o", fmLl2, fmSdr], None, InheritEnv).rc);
+    verifyLlvmIrOrFail(fmLl2);
+    assertEqInt("fm_cc0", 0, runCmd(cc, listAppend(hostCcTargetFlags(), ["-O0", "-Wno-override-module", "-x", "ir", fmLl0, "-x", "c", fmC, "-o", fmExe0]), None, InheritEnv).rc);
+    assertEqInt("fm_cc2", 0, runCmd(cc, listAppend(hostCcTargetFlags(), ["-O2", "-Wno-override-module", "-x", "ir", fmLl2, "-x", "c", fmC, "-o", fmExe2]), None, InheritEnv).rc);
+    let fmOut0 = runCmd(fmExe0, Nil, None, InheritEnv).stdout;
+    let fmOut2 = runCmd(fmExe2, Nil, None, InheritEnv).stdout;
+    assertEqLf("p83_freestanding_str_match_exact", "zero=0 two=4 cse=14", fmOut2);
+    assertEqLf("p83_freestanding_str_match_o0_vs_o2", fmOut0, fmOut2);
+
+    // 5c. WasmGC extraImports.sidra.math_log must NOT be CSE-elided across printLn
+    if (hasTool("node")) {
+      let wmSdr = pathJoin(tmp, "p83_wgc_math.sdr");
+      let wmWasm = pathJoin(tmp, "p83_wgc_math.wasm");
+      let wmMjs = pathJoin(tmp, "p83_wgc_math_check.mjs");
+      writeFileOrFail(wmSdr, "use std.math.log\npub def runMathLog(x: Float): Float = { let a = log(x); printLn(\"mid\"); let b = log(x); a + b }\n");
+      assertEqInt("wm_b", 0, runCmd(sidra, ["--target", "wasm-gc", "--no-main", "--export", "runMathLog", "-O2", "-o", wmWasm, wmSdr], None, InheritEnv).rc);
+      writeFileOrFail(
+        wmMjs,
+        "import { readFileSync } from \"node:fs\";\nimport { instantiate, runMathLog } from \"./p83_wgc_math.mjs\";\n"
+        + "let logCalls = 0; const logs = []; globalThis.__sidra_print = (s) => logs.push(s);\n"
+        + "const wasmBytes = readFileSync(new URL(\"./p83_wgc_math.wasm\", import.meta.url));\n"
+        + "await instantiate(wasmBytes, { sidra: { math_log(x) { logCalls += 1; return Math.log(x); } } });\n"
+        + "const sum = runMathLog(2.5); const exp = 2 * Math.log(2.5);\n"
+        + "if (logCalls !== 2) throw new Error(`Expected 2 math_log calls, got ${logCalls}`);\n"
+        + "if (Math.abs(sum - exp) > 1e-12 || logs.join(',') !== 'mid') throw new Error(`Bad output: ${sum} ${logs}`);\n"
+        + "console.log(`calls=${logCalls}`);\n"
+      );
+      assertEqLf("p83_wasmgc_extra_imports_math_log", "calls=2", runCmd("node", [wmMjs], Some(tmp), InheritEnv).stdout)
+    };
+
+    // 5d. Heap-allocating pure constructors MUST NOT be LICM-hoisted out of possibly-0-trip loop
+    let alSdr = pathJoin(tmp, "p83_alloc_licm.sdr");
+    let alLl = pathJoin(tmp, "p83_alloc_licm.ll");
+    let alExe2 = exePath(tmp, "p83_alloc_licm");
+    let alExe0 = exePath(tmp, "p83_alloc_licm_o0");
+    writeFileOrFail(
+      alSdr,
+      "use std.str.intToStr\n"
+      + "data WideBox { EmptyWide, FullWide(Int, Int, Int, Int, Int, Int, Int, Int) }\n"
+      + "def makeWide(x: Int, nonEmpty: Bool): WideBox = if (nonEmpty) {\n"
+      + "    let a = (x * 13) + 1; let b = (a ^ 7) + 2; let c = (b * 3) + 3; let d = (c ^ 11) + 4;\n"
+      + "    let e = (d + a) * 5; let f = (e ^ b) + 6; let g = (f + c) * 7; let h = (g ^ d) + 8;\n"
+      + "    FullWide(a, b, c, d, e, f, g, h) } else EmptyWide\n"
+      + "def sumWide(w: WideBox): Int = match w { EmptyWide -> 0, FullWide(a, b, c, d, e, f, g, h) -> a + b + c + d + e + f + g + h }\n"
+      + "def loopAllocGuard(x: Int, nonEmpty: Bool, iters: Int): Int = for (i = 0, acc = 0) {\n"
+      + "    if (i < iters) { let w = makeWide(x, nonEmpty); continue(i + 1, acc + sumWide(w)) } else acc\n}\n"
+      + "def cseAllocDom(x: Int, nonEmpty: Bool): Int = { let w1 = makeWide(x, nonEmpty); printLn(\"alloc_cse_mid\"); let w2 = makeWide(x, nonEmpty); sumWide(w1) + sumWide(w2) }\n"
+      + "def main(): Void = { let z = loopAllocGuard(1, true, 0); let l = loopAllocGuard(1, true, 2); let c = cseAllocDom(2, true); printLn(intToStr(z) + \":\" + intToStr(l) + \":\" + intToStr(c)) }\n"
+    );
+    assertEqInt("al_emit", 0, runCmd(sidra, ["-c", "-e", "-O2", "-o", alLl, alSdr], None, InheritEnv).rc);
+    verifyLlvmIrOrFail(alLl);
+    let alIr = readFileOrFail(alLl);
+    let loopIr = requireLlvmFn(alIr, "loopAllocGuard");
+    let wp0 = findSubstr(loopIr, "while.cond");
+    let wp = if (wp0 >= 0) wp0 else findSubstr(loopIr, "br label");
+    let cp = findSubstr(loopIr, "makeWide");
+    assertTrue("al_loop_hdr", wp >= 0, "expected loop header in loopAllocGuard");
+    assertTrue("al_not_hoisted", cp > wp, "makeWide must NOT be hoisted before loop header");
+    let cseAllocIr = requireLlvmFn(alIr, "cseAllocDom");
+    assertEqInt("al_cse_once", 1, countIrCallsContaining(cseAllocIr, "makeWide"));
+
+    assertEqInt("al_b2", 0, runCmd(sidra, ["--runtime", rt, "-O2", "-o", alExe2, alSdr], None, InheritEnv).rc);
+    assertEqInt("al_b0", 0, runCmd(sidra, ["--runtime", rt, "-O0", "-o", alExe0, alSdr], None, InheritEnv).rc);
+    assertEqLf("p83_no_licm_heap_alloc", runCmd(alExe0, Nil, None, InheritEnv).stdout, runCmd(alExe2, Nil, None, InheritEnv).stdout)
+  })
+}

@@ -10540,16 +10540,6 @@ EOF
 $CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
 assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
 
-# Negative compile-fail tests: auto-borrowed local Ptr / transparent newtype / local closure cannot escape
-
-
-
-echo 'PASS [ab_escape_closure]: rejected escaping local closure from auto-borrowed call'
-PASS=$((PASS + 1))
-
-
-
-
 # 513. B3: StrSpan & O(1) bounds-checked SIMD string scanning + qualified type annotations
 cat > "$TMP_DIR/b3_simd_span.sdr" << 'EOF'
 use std.simd.{
@@ -28262,8 +28252,6 @@ if "$SIDRA_BIN" --src-root "$T100_DIR/pos_pkg/src" -o "$TMP_DIR/bad_out" "$T100_
     echo "FAIL [erg_reject_opaque_record_update]: expected failure" >&2; exit 1
 fi
 
-# (3) Tuple struct record update rejected
-
 # (4) Trailing `..base` now supported; empty `Rec { ..base }` still rejected with hint
 cat > "$T100_DIR/ok_trailing_update.sdr" << 'EOF'
 data Pt { x: Int, y: Int }
@@ -28279,8 +28267,6 @@ EOF
 if "$SIDRA_BIN" check "$T100_DIR/bad_empty_update.sdr" >/dev/null 2>&1; then
     echo "FAIL [erg_reject_empty_dotdot]: expected failure" >&2; exit 1
 fi
-
-# (5) Unknown & duplicate field in record update rejected
 
 # (6) Missing `From E1 E2` instance rejected with `From` error + hint
 cat > "$T100_DIR/bad_missing_from.sdr" << 'EOF'
@@ -28749,9 +28735,6 @@ if "$T100_DIR/r4_measureproof_chk$EXE_EXT" > "$T100_DIR/r4_measureproof_chk.out"
     exit 1
 fi
 grep -q 'invariant violated' "$T100_DIR/r4_measureproof_chk.out"
-
-
-# 100i. Value-position if/match/block/let/&&/|| containing `?` only inside nested user lambdas
 
 # 1011. P7.1 Frontend Hotspots Regression Suite
 PARSEC_PKG_SRC="$PARSEC_PKG_SRC" SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" sh tests/p7_1_frontend_hotspots.sh
@@ -29944,25 +29927,17 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_7_pass6_parallel.sh
 PASS=$((PASS + 1))
 
-# 108. P8.1 Core IR Stream Fusion & Deforestation
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_1_stream_fusion.sh
-PASS=$((PASS + 1))
+# 108. P8.1 Core IR Stream Fusion & Deforestation (migrated to tests/suites/p8_1_stream_fusion.sdr)
 
-# 109. P8.3 Core IR Pure-Call LICM & Dominator-Based Cross-Safepoint CSE
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_3_pure_licm.sh
-PASS=$((PASS + 1))
+# 109. P8.3 Core IR Pure-Call LICM & Dominator-Based Cross-Safepoint CSE (migrated to tests/suites/p8_3_pure_licm.sdr)
 
 # 110. P7.8 Record Inline Cell Flattening
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_8_inline_cell.sh
 PASS=$((PASS + 1))
 
-# 111. P8.5 CPR Unboxing & Associative Tail-Accumulator Transform
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh
-PASS=$((PASS + 1))
+# 111. P8.5 CPR Unboxing & Associative Tail-Accumulator Transform (migrated to tests/suites/p8_5_cpr_accum.sdr)
 
-# 112. P8.2 String Concat & intToStr Direct-Buffer Fusion
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
-PASS=$((PASS + 1))
+# 112. P8.2 String Concat & intToStr Direct-Buffer Fusion (migrated to tests/suites/p8_2_str_fusion.sdr)
 
 # 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_9_bce_devirt.sh
@@ -32502,13 +32477,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/aggregate_anf_phi.sh
 PASS=$((PASS + 1))
 
-# 146. Core reverse/append fusion, evaluation order and cross-module caching
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rev_append.sh
-PASS=$((PASS + 1))
+# 146. Core reverse/append fusion, evaluation order and cross-module caching (migrated to tests/suites/rev_append.sdr)
 
-# 147. Bounded list length comparisons, callback effects and cross-mode parity
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/list_len_cmp.sh
-PASS=$((PASS + 1))
+# 147. Bounded list length comparisons, callback effects and cross-mode parity (migrated to tests/suites/list_len_cmp.sdr)
 
 # 148. Wave C: ML/Haskell prelude polymorphic verbs, Iterable/Cursor `for` protocol & `std.convert.From`
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/stdlib_ml_verbs_for_protocol.sh
@@ -32522,9 +32493,7 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/core_try_lower.sh
 PASS=$((PASS + 1))
 
-# 151. Unified `builtins.primEffectsOf` purity SSOT & `resume`/`resumeWith` split
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/core_try_purity_resume.sh
-PASS=$((PASS + 1))
+# 151. Unified `builtins.primEffectsOf` purity SSOT & `resume`/`resumeWith` split (migrated to tests/suites/core_try_purity_resume.sdr)
 
 # 152. Single-source-of-truth `core.layout` engine & freestanding layout validation invariants
 SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" "$PYTHON" tests/test_freestanding_layout_ssot.py "$SIDRA_BIN"
@@ -32552,9 +32521,7 @@ PASS=$((PASS + 1))
 
 # 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps (migrated to tests/cases/migrated/map_swar_nobounds/)
 
-# 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
-PASS=$((PASS + 1))
+# 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution (migrated to tests/suites/str_hash_perf.sdr)
 
 # 161. Pure Perceus RC Slab Allocation Suite
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
@@ -32600,21 +32567,15 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/infer_bigo_delayed.sh
 PASS=$((PASS + 1))
 
-# 166. Wave J0: Core IR TmJoin/TmJump infrastructure, join_lint, stack-slot safety & 4-backend parity
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j0.sh
-PASS=$((PASS + 1))
+# 166. Wave J0: Core IR TmJoin/TmJump infrastructure, join_lint, stack-slot safety & 4-backend parity (migrated to tests/suites/join_point_wave_j0.sdr)
 
-# 167. Wave J1: tailrec/loop_ir/fusion/effects join-point migration, contracted 10^6 tailrec & L2/L3 CPS checks
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j1.sh
-PASS=$((PASS + 1))
+# 167. Wave J1: tailrec/loop_ir/fusion/effects join-point migration, contracted 10^6 tailrec & L2/L3 CPS checks (migrated to tests/suites/join_point_wave_j1.sdr)
 
 # 168. Inline large-array card-table write barrier, fresh/const WB elision, parTabulate slot WB & TRMC fcLoopDepth
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/large_array_wb_trmc.sh
 PASS=$((PASS + 1))
 
-# 169. Wave J2: boundary/lower/defer/verify join-point migration, L3 multi-shot isolation & zero control cells
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j2.sh
-PASS=$((PASS + 1))
+# 169. Wave J2: boundary/lower/defer/verify join-point migration, L3 multi-shot isolation & zero control cells (migrated to tests/suites/join_point_wave_j2.sdr)
 
 # 170. Overlapping-payload tagged union sums, transparent newtype/ZST/1B enum & tagless single-ctor boxed ADTs
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/tagged_union_zst.sh
@@ -32656,13 +32617,9 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/modes_send_local_2a.sh
 PASS=$((PASS + 1))
 
-# 180. Wave 1+2: WasmGC & JS size optimization (compactOpt, -Oz, dedup, minifier, payload Eq derive, grouped locals, tee, br_on_cast_fail, hot fn reorder)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/wasm_js_size_wave12.sh
-PASS=$((PASS + 1))
+# 180. Wave 1+2: WasmGC & JS size optimization (migrated to tests/suites/wasm_js_size_wave12.sdr)
 
-# 180b. JS backend MVar identity handle, TRMC return-join safety, and match-arm isolation threshold
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/js_mvar_and_match.sh
-PASS=$((PASS + 1))
+# 180b. JS backend MVar identity handle, TRMC return-join safety, and match-arm isolation threshold (migrated to tests/suites/js_mvar_and_match.sdr)
 
 # 181. LLVM IR Stack & Lifetime Translation Validation (pure Sidra CFG/lattice verifier + Z3-verified kernels + fail-closed mutations)
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/stack_lifetime_ir_tv.sh
@@ -33343,8 +33300,8 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" sh tests/wave3b_containers_perf.sh
 PASS=$((PASS + 1))
 
-# 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Wave 3C-2 std.bigint/std.regex + Taste Linter)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr
+# 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Wave 3C-2 std.bigint/std.regex + Taste Linter + Wave 5C platform suites)
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/harness.sdr tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr tests/suites/js_mvar_and_match.sdr tests/suites/p8_3_pure_licm.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)
@@ -33353,6 +33310,10 @@ PASS=$((PASS + 1))
 
 # 197. Incremental `--dev` `dev_cgu_cache` post-Core ADT registry, effect guard, fiber & baked-global parity
 CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/dev_cgu_cache_consistency.sh
+PASS=$((PASS + 1))
+
+# 198. Grouped pure-Sidra compiler & IR suites (Wave 5C non-platform; skipped under SIDRA_TEST_SUBSET=platform)
+PARSEC_PKG_SRC="$PARSEC_PKG_SRC" CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/core_try_purity_resume.sdr tests/suites/list_len_cmp.sdr tests/suites/rev_append.sdr tests/suites/str_hash_perf.sdr tests/suites/join_point_wave_j0.sdr tests/suites/join_point_wave_j1.sdr tests/suites/join_point_wave_j2.sdr tests/suites/p8_1_stream_fusion.sdr tests/suites/p8_2_str_fusion.sdr tests/suites/p8_5_cpr_accum.sdr tests/suites/wasm_js_size_wave12.sdr
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
