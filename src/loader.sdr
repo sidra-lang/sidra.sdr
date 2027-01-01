@@ -40,9 +40,9 @@ use ast.{
     ExContract, ExLoopContract, EnsuresClause, FnContract,
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl,
-    ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
+    Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance, ItEffect,
     TypeInvariantClause,
-    Def, AttrExport, AttrCtor, hasAttrOpaque, UseSpec, useSpecLocalName,
+    Def, DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDerived, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule,
     listContainsStr, addUniqueStr, assocLookup,
@@ -4306,10 +4306,11 @@ def buildUnityUnitRunnerDef(
         };
     let bodyForm = match testFnNamesOpt {
         None -> {
+            // Return `main()` directly without discarding its result: non-`Void` `main`
+            // (`Int`/`Result`/`Option`) is excluded at pre-check AND rejected by typecheck
+            // here so Unity can never silently swallow a non-zero exit code.
             let mainSp = findFnSpan("main");
-            let unitSp = Span { fileId: mainSp.fileId, start: mainSp.start, end: mainSp.start };
-            let callForm = mkForm(mainSp, ExApply(mkForm(mainSp, ExVar("main")), Nil));
-            mkForm(mainSp, ExBlock([callForm, mkForm(unitSp, ExLit(LitUnit))]))
+            mkForm(mainSp, ExApply(mkForm(mainSp, ExVar("main")), Nil))
         },
         Some(testFnNames) -> {
             let idx = cell 0;
@@ -4469,13 +4470,35 @@ pub def loadUnityDispatchProgramWithPkgs(
     finishProgramLoad(pstate, pkgMap, cache, orderKeys, libPaths, legacyLibRoots, emptyReplLoaderCtx())
 }
 
+def defAttrIsUnityInitOrExportHazard(a: DefAttr): Bool = match a {
+    AttrExport(_) -> true,
+    AttrCtor(_) -> true,
+    AttrCStruct -> false,
+    AttrVerified -> false,
+    AttrOpaque -> false,
+    AttrDerived -> false,
+}
+
+def itemIsUnityTopLevelValInit(it: Item): Bool = match it {
+    ItForm(f) -> match f.node {
+        ExAbs(_, _, _, _) -> false,
+        _ -> true,
+    },
+    ItExtern(_, _, _, _) -> false,
+    ItAlias(_, _) -> false,
+    ItAlg(_, _, _) -> false,
+    ItConcept(_, _, _, _, _) -> false,
+    ItInstance(_, _, _, _, _) -> false,
+    ItEffect(_, _) -> false,
+}
+
 /// Inspect `entryFile` AND its full transitive non-builtin module dependency closure
-/// (resolved using the exact same `PkgSpec`/`resolveDemandImportForPkgEx` graph as normal
-/// compilation, with zero mutation to global loader/diag state) for Unity compilation hazards:
+/// (resolved using the EXACT `rootPkg`/`extPkgs`/`libPaths` passed by the caller — zero
+/// shadow root invention, zero mutation to global loader/diag state) for Unity compilation hazards:
 ///   - `hasExportOrCtor`: any reachable non-builtin module defines `@export` or `@ctor` (`extern init`)
 ///   - `hasTopLevelGlobal`: any reachable non-builtin module defines a top-level value initializer
 ///     (non-function `ItForm`), which runs before `main()`
-///   - `hasValidZeroArgMain`: `entryFile` itself defines exactly one zero-arg `def main(...)`
+///   - `hasValidZeroArgVoidMain`: `entryFile` itself defines exactly one zero-arg `def main(): Void`
 /// Uses `parsedMemo` (keyed by canonical path) to parse each shared module at most once.
 /// Fails closed `(true, true, false)` on any read or parse error.
 pub def inspectEntryTransitiveUnityHazards(
@@ -4485,11 +4508,7 @@ pub def inspectEntryTransitiveUnityHazards(
     libPaths: List String,
     parsedMemo: Map String (Option FileModule)
 ): (Bool, Bool, Bool) = {
-    let effRootPkg = match rootPkg.srcRoots {
-        Nil -> PkgSpec { ..rootPkg, srcRoots: computeRootSrcDirs(entryFile, "") },
-        _ -> rootPkg,
-    };
-    let pkgMap = buildPkgMap(effRootPkg, extPkgs);
+    let pkgMap = buildPkgMap(rootPkg, extPkgs);
     let cache: Map String LoadedMod = mapNew();
     let orderKeys: Vec String = vecNew();
     let pstate = newLoaderProbeSession(false);
@@ -4513,7 +4532,7 @@ pub def inspectEntryTransitiveUnityHazards(
     match parseCached(entryFile, Nil) {
         None -> (true, true, false),
         Some(entryFm) -> {
-            registerParsedModule(effRootPkg.pkgId, 0, "", Nil, entryFm, cache, orderKeys);
+            registerParsedModule(rootPkg.pkgId, 0, "", Nil, entryFm, cache, orderKeys);
             let failed = cell false;
             for (scannedIdx = 0) {
                 if (!@failed && scannedIdx < vecLen(orderKeys)) {
@@ -4522,7 +4541,7 @@ pub def inspectEntryTransitiveUnityHazards(
                         Some(m) -> {
                             let curPkg = match mapGet(pkgMap, m.pkgOwner) {
                                 Some(p) -> p,
-                                None -> effRootPkg,
+                                None -> rootPkg,
                             };
                             let (cands, synthCands) = collectImportModPathsFromMod(m, emptyReplLoaderCtx());
                             let visitCand = (segs: List String, allowCanonPkgId: Bool) -> if (!@failed) {
@@ -4559,7 +4578,7 @@ pub def inspectEntryTransitiveUnityHazards(
                 let hasExportOrCtor = cell false;
                 let hasTopGlobal = cell false;
                 let mainCount = cell 0;
-                let validMain = cell false;
+                let validVoidMain = cell false;
                 let nMods = vecLen(orderKeys);
                 for (i = 0) {
                     if (i < nMods) {
@@ -4567,19 +4586,31 @@ pub def inspectEntryTransitiveUnityHazards(
                         match mapGet(cache, k) {
                             Some(m) ->
                                 forEach(m.defs, ((_, d)) -> {
-                                    if (any(d.attrs, a -> match a { AttrExport(_) -> true, AttrCtor(_) -> true, _ -> false })) {
+                                    if (any(d.attrs, defAttrIsUnityInitOrExportHazard)) {
                                         hasExportOrCtor <- true
                                     };
-                                    match d.item {
-                                        ItForm(f) -> match f.node {
-                                            ExAbs(ps, _, _, _) ->
-                                                if (k == "" && d.ident == "main") {
+                                    if (itemIsUnityTopLevelValInit(d.item)) {
+                                        hasTopGlobal <- true
+                                    };
+                                    if (k == "" && d.ident == "main") {
+                                        match d.item {
+                                            ItForm(f) -> match f.node {
+                                                ExAbs(ps, retTyOpt, _, _) -> {
                                                     mainCount <- @mainCount + 1;
-                                                    validMain <- match ps { Nil -> true, _ -> false }
+                                                    validVoidMain <- match (ps, retTyOpt) {
+                                                        (Nil, Some(TyVoid)) -> true,
+                                                        _ -> false,
+                                                    }
                                                 },
-                                            _ -> hasTopGlobal <- true,
-                                        },
-                                        _ -> (),
+                                                _ -> (),
+                                            },
+                                            ItExtern(_, _, _, _) -> (),
+                                            ItAlias(_, _) -> (),
+                                            ItAlg(_, _, _) -> (),
+                                            ItConcept(_, _, _, _, _) -> (),
+                                            ItInstance(_, _, _, _, _) -> (),
+                                            ItEffect(_, _) -> (),
+                                        }
                                     }
                                 }),
                             None -> (),
@@ -4587,7 +4618,7 @@ pub def inspectEntryTransitiveUnityHazards(
                         continue(i + 1)
                     }
                 };
-                (@hasExportOrCtor, @hasTopGlobal, @mainCount == 1 && @validMain)
+                (@hasExportOrCtor, @hasTopGlobal, @mainCount == 1 && @validVoidMain)
             }
         },
     }
@@ -4685,6 +4716,14 @@ def computeRootSrcDirs(entryFile: String, srcRoot: String): List String = {
     if (srcRoot != "") dirs <- addUniqueStr(@dirs, srcRoot);
     match @dirs { Nil -> ["."], ds -> ds }
 }
+
+/// Single-source-of-truth ordered CLI search-root computation shared by `buildCliPkgGraph`,
+/// `compiletest` Unity batch grouping/pre-check, and `runInternalUnityRunManifest`.
+pub def computeCliRootSrcDirs(entryFile: String, srcRootOpt: Option String): List String =
+    match srcRootOpt {
+        Some(sr) -> computeRootSrcDirs(entryFile, sr),
+        None -> Nil,
+    }
 
 pub def loadSingleSourceProgramWithPkgs(src: String, rootPkg: PkgSpec, extPkgs: List PkgSpec, libPaths: List String): Result (List Def) String =
     loadSingleSourceProgramWithPkgsNamed("<input>", src, rootPkg, extPkgs, libPaths)

@@ -21067,8 +21067,9 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("reuse_ignore_same_overlay", "selectVerifyCoreReuseMode", "&& !sameOverlaySig\n    && allBaseNonOverlaidFresh\n    && allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& allBaseNonOverlaidFresh\n    && allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental"),
             ("reuse_allow_1_editable", "selectVerifyCoreReuseMode", "&& baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& baseEditableModCount >= 1\n  ) VcrmOverlayIncremental"),
             ("reuse_drop_neg_probes", "selectVerifyCoreReuseMode", "&& allBaseNegProbesAbsent\n    && baseEditableModCount >= 2\n  ) VcrmOverlayIncremental", "&& baseEditableModCount >= 2\n  ) VcrmOverlayIncremental"),
-            ("scope_allow_wired_pruned", "planVerifyCoreScope", "= if (checkWired || isFreestanding) VcspFullUnpruned", "= if (isFreestanding) VcspFullUnpruned"),
-            ("scope_allow_freestanding_pruned", "planVerifyCoreScope", "= if (checkWired || isFreestanding) VcspFullUnpruned", "= if (checkWired) VcspFullUnpruned"),
+            ("scope_allow_wired_pruned", "planVerifyCoreScope", "= if (checkWired || isFreestanding || hasPolyVerifyTarget) VcspFullUnpruned", "= if (isFreestanding || hasPolyVerifyTarget) VcspFullUnpruned"),
+            ("scope_allow_freestanding_pruned", "planVerifyCoreScope", "= if (checkWired || isFreestanding || hasPolyVerifyTarget) VcspFullUnpruned", "= if (checkWired || hasPolyVerifyTarget) VcspFullUnpruned"),
+            ("scope_allow_poly_target_pruned", "planVerifyCoreScope", "= if (checkWired || isFreestanding || hasPolyVerifyTarget) VcspFullUnpruned", "= if (checkWired || isFreestanding) VcspFullUnpruned"),
             ("scope_merge_default_with_all", "planVerifyCoreScope", "else if (verifyAll) VcspDemandAllInScope\n  else VcspDemandVerifiedOnly", "else VcspDemandAllInScope"),
             ("scope_merge_equiv_with_full", "planVerifyCoreScope", "else if (hasEquivs) VcspDemandEquivPairs", "else if (hasEquivs) VcspFullUnpruned"),
             ("serve_allow_verified_serve_all", "canCachedVerifyCoreServeScope", "= cachedPlan == VcspFullUnpruned || cachedPlan == reqPlan", "= cachedPlan == VcspFullUnpruned || cachedPlan == VcspDemandVerifiedOnly || cachedPlan == reqPlan"),
@@ -21093,9 +21094,11 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             ("flag_accept_contracts_keep", "classifyUnityRunFlag", '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=check"\n  ) UrfContracts', '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=check"\n      || rawTok == "--contracts=keep"\n  ) UrfContracts'),
             ("flag_drop_contracts_check", "classifyUnityRunFlag", '  else if (\n      rawTok == "--contracts=erase"\n      || rawTok == "--contracts=check"\n  ) UrfContracts', '  else if (\n      rawTok == "--contracts=erase"\n  ) UrfContracts'),
             ("run_allow_export", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasTopLevelGlobal"),
-            ("run_allow_global", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && hasValidZeroArgMain"),
-            ("run_ignore_main", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal"),
-            ("outcome_ignore_pass", "decideUnityRunCaseOutcome", "= if (batchCompiledOk && casePassedInUnity) UroAcceptPass else UroRetryStandalone", "= if (batchCompiledOk) UroAcceptPass else UroRetryStandalone"),
+            ("run_allow_global", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && hasValidZeroArgVoidMain"),
+            ("run_ignore_void_main", "canBatchRunCaseInUnity", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal\n    && hasValidZeroArgVoidMain", "= unityEnabled\n    && mode == ModeRun\n    && allFlagsSupported\n    && !hasExportOrCtor\n    && !hasTopLevelGlobal"),
+            ("outcome_retry_after_launch", "decideUnityRunCaseOutcome", "else if (casePassedInUnity) UroAcceptPass\n  else UroReportFail", "else if (casePassedInUnity) UroAcceptPass\n  else UroFallbackStandalone"),
+            ("outcome_ignore_launch", "decideUnityRunCaseOutcome", "= if (!batchCompiledOk || !caseLaunched) UroFallbackStandalone", "= if (!batchCompiledOk) UroFallbackStandalone"),
+            ("outcome_ignore_pass", "decideUnityRunCaseOutcome", "else if (casePassedInUnity) UroAcceptPass\n  else UroReportFail", "else UroAcceptPass"),
             ("env_allow_zero_jobs", "isSupportedInProcEnvVar", '= envKey == "SIDRA_JOBS" && parsedJobs >= 1', '= envKey == "SIDRA_JOBS" && parsedJobs >= 0'),
             ("env_allow_any_key", "isSupportedInProcEnvVar", '= envKey == "SIDRA_JOBS" && parsedJobs >= 1', "= parsedJobs >= 1"),
         ]),
@@ -21173,6 +21176,13 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
                 "replacements": [{"path": str(main_p), "old": "= addOne(x)", "new": "= addOne(x) + 1"}],
             },
             {
+                "id": "mut_bad_repeat",
+                "file": str(main_p),
+                "no_cache": True,
+                "fn": ["incOk"],
+                "replacements": [{"path": str(main_p), "old": "= addOne(x)", "new": "= addOne(x) + 1"}],
+            },
+            {
                 "id": "mut_good",
                 "file": str(main_p),
                 "no_cache": True,
@@ -21190,9 +21200,11 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         ov_by_id = {o["id"]: (o["exit_code"], o["result"]) for o in ov_payload["results"]}
         assert ov_by_id["clean_1"][0] == 0 and ov_by_id["clean_1"][1]["ok"] is True, ov_by_id["clean_1"]
         assert ov_by_id["mut_bad"][0] != 0 and ov_by_id["mut_bad"][1]["ok"] is False, ov_by_id["mut_bad"]
+        assert ov_by_id["mut_bad_repeat"][0] != 0 and ov_by_id["mut_bad_repeat"][1]["ok"] is False, ov_by_id["mut_bad_repeat"]
         assert ov_by_id["mut_good"][0] == 0 and ov_by_id["mut_good"][1]["ok"] is True, ov_by_id["mut_good"]
         assert ov_by_id["clean_2"][0] == 0 and ov_by_id["clean_2"][1]["ok"] is True, ov_by_id["clean_2"]
         assert "[verify-batch-trace] id=mut_bad mode=overlay_incremental" in r_ov.stderr, r_ov.stderr
+        assert "[verify-batch-trace] id=mut_bad_repeat mode=exact_hit" in r_ov.stderr, r_ov.stderr
         assert "[verify-batch-trace] id=mut_good mode=overlay_incremental" in r_ov.stderr, r_ov.stderr
         assert "[verify-batch-trace] id=clean_2 mode=exact_hit" in r_ov.stderr, r_ov.stderr
 
@@ -21240,6 +21252,29 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         assert mix_rev_res["r_all"][0] != 0 and mix_rev_res["r_all"][1]["ok"] is False, mix_rev_res["r_all"]
         assert mix_rev_res["r_wired"][0] != 0, mix_rev_res["r_wired"]
 
+        # 2b. Polymorphic `verified def` with a sole concrete caller (>= 256 defs) MUST preserve
+        # its concrete monomorphized instance under BOTH default mode and `--fn` mode.
+        poly_p = tmp / "poly_sole_caller_260.sdr"
+        poly_src = (
+            pad_defs + "\n"
+            "data MyTag { TagA, TagB } : Eq\n"
+            "verified def (Eq a) => polyEqCheck(x: a, y: a): Bool\n"
+            "    ensures r -> r == (x == y)\n"
+            "= x == y\n"
+            "def soleConcreteCaller(): Bool = polyEqCheck(TagA, TagB)\n"
+            "def main(): Void = { let _ = soleConcreteCaller(); () }\n"
+        )
+        poly_p.write_text(poly_src, encoding="utf-8")
+        poly_res = _run_verify_batch(sidra, z3_bin, [
+            {"id": "p_default", "file": str(poly_p), "no_project": True, "no_cache": True},
+            {"id": "p_fn", "file": str(poly_p), "no_project": True, "no_cache": True, "fn": ["polyEqCheck"]},
+        ])
+        for pid in ("p_default", "p_fn"):
+            ec_p, dp = poly_res[pid]
+            assert ec_p == 0 and dp["ok"] is True and dp["unknown"] == 0 and dp["proved"] >= 1, (pid, dp)
+            obs_fns = [o.get("fn", "") for o in dp.get("obligations", [])]
+            assert any("MyTag" in fn for fn in obs_fns), f"expected concrete MyTag monomorphization in {pid}, got {obs_fns}"
+
         # 3. E2E Unity `sidra test`: cold publish -> warm cache hit -> edit invalidation + compile fallback
         u_dir = tmp / "unity_tests"
         u_dir.mkdir()
@@ -21268,9 +21303,13 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         r_fb = run([sidra, "test", "--no-cache", "--runtime", runtime, str(t_a), str(t_bad)], cwd=u_dir)
         assert r_fb.returncode != 0 and "t_bad.sdr" in (r_fb.stdout + r_fb.stderr), (r_fb.returncode, r_fb.stdout, r_fb.stderr)
 
-        # 4. Transitive `@ctor` (`extern init`) exclusion in BOTH `sidra test` and `sidra compiletest`
+        # 4. Transitive `@ctor` (`extern init`) exclusion with TWO batchable clean files in BOTH
+        # `sidra test` (asserting Unity batching + `@ctor` firing) and `sidra compiletest`
+        # (including sibling entryDir module shadowing `--src-root`).
         ctor_dir = tmp / "ctor_iso"
         ctor_dir.mkdir()
+        ctor_home = tmp / "ctor_home"
+        ctor_home.mkdir()
         marker_file = ctor_dir / "ctor_ran.txt"
         (ctor_dir / "ctor_helper.sdr").write_text(
             'use sys.fs.writeFile\n'
@@ -21279,55 +21318,124 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
             encoding="utf-8",
         )
         t_ctor = ctor_dir / "t_ctor.sdr"
-        t_clean = ctor_dir / "t_clean.sdr"
+        t_clean1 = ctor_dir / "t_clean1.sdr"
+        t_clean2 = ctor_dir / "t_clean2.sdr"
         t_ctor.write_text(
             'use ctor_helper.ping\n'
             'def test_ctor(): Void = assert(ping() == 7)\n',
             encoding="utf-8",
         )
-        t_clean.write_text(
+        t_clean1.write_text(
             'use sys.fs.fileExists\n'
-            f'def test_clean(): Void = assert(!fileExists("{marker_file}"))\n',
+            f'def test_clean1(): Void = assert(!fileExists("{marker_file}"))\n',
             encoding="utf-8",
         )
-        # Run t_clean alone first after removing marker, then together with t_ctor in `sidra test` (-j 1)
+        t_clean2.write_text(
+            'use sys.fs.fileExists\n'
+            f'def test_clean2(): Void = assert(!fileExists("{marker_file}"))\n',
+            encoding="utf-8",
+        )
         if marker_file.exists():
             marker_file.unlink()
-        r_ctor_t = run([sidra, "test", "--no-cache", "-j", "1", "--runtime", runtime, str(t_clean), str(t_ctor)], cwd=ctor_dir)
-        assert r_ctor_t.returncode == 0 and "All 2 test target(s) passed." in r_ctor_t.stdout, (r_ctor_t.returncode, r_ctor_t.stdout, r_ctor_t.stderr)
+        env_ctor = os.environ.copy()
+        env_ctor["HOME"] = str(ctor_home)
+        env_ctor["SIDRA_CACHE_STATS"] = "1"
+        r_ctor_t = run([sidra, "test", "-j", "1", "--runtime", runtime, str(t_clean1), str(t_clean2), str(t_ctor)], cwd=ctor_dir, env=env_ctor)
+        assert r_ctor_t.returncode == 0 and "All 3 test target(s) passed." in r_ctor_t.stdout, (r_ctor_t.returncode, r_ctor_t.stdout, r_ctor_t.stderr)
+        assert "unity_publish=1" in r_ctor_t.stderr, f"expected clean1+clean2 to batch into Unity:\n{r_ctor_t.stderr}"
+        assert marker_file.exists(), "expected t_ctor's transitive @ctor to actually run in its standalone process"
 
-        # Transitive `@ctor` exclusion + `--contracts=keep` CLI parity in `sidra compiletest`
+        # Transitive `@ctor` exclusion + entryDir vs `--src-root` shadowing parity in `sidra compiletest`
         ct_dir = tmp / "ct_cases"
         ct_dir.mkdir()
         ct_marker = tmp / "ct_ctor_ran.txt"
         ct_lib = tmp / "ct_ctor_lib"
         ct_lib.mkdir()
-        (ct_lib / "ct_ctor_helper.sdr").write_text(
+        # Clean module in `--src-root`, shadowed by `@ctor`-bearing module in entryDir (`ct_dir`)!
+        (ct_lib / "shadow_mod.sdr").write_text(
+            'pub def ping(): Int = 1\n',
+            encoding="utf-8",
+        )
+        (ct_dir / "shadow_mod.sdr").write_text(
+            '// @mode: check\n'
             'use sys.fs.writeFile\n'
             f'extern init def runCtCtor(): Void = {{ let _ = writeFile("{ct_marker}", "1"); () }}\n'
             'pub def ping(): Int = 9\n',
             encoding="utf-8",
         )
-        (ct_dir / "01_clean.sdr").write_text(
+        (ct_dir / "01_clean_a.sdr").write_text(
             '// @mode: run\n'
             f'// @flags: --src-root {ct_lib}\n'
-            '// @expect-stdout: clean\n'
+            '// @expect-stdout: clean_a\n'
             'use sys.fs.fileExists\n'
-            f'def main(): Void = {{ assert(!fileExists("{ct_marker}")); printLn("clean") }}\n',
+            f'def main(): Void = {{ assert(!fileExists("{ct_marker}")); printLn("clean_a") }}\n',
             encoding="utf-8",
         )
-        (ct_dir / "02_uses_ctor.sdr").write_text(
+        (ct_dir / "02_clean_b.sdr").write_text(
+            '// @mode: run\n'
+            f'// @flags: --src-root {ct_lib}\n'
+            '// @expect-stdout: clean_b\n'
+            'use sys.fs.fileExists\n'
+            f'def main(): Void = {{ assert(!fileExists("{ct_marker}")); printLn("clean_b") }}\n',
+            encoding="utf-8",
+        )
+        (ct_dir / "03_uses_ctor.sdr").write_text(
             '// @mode: run\n'
             f'// @flags: --src-root {ct_lib}\n'
             '// @expect-stdout: 9\n'
             'use std.str.intToStr\n'
-            'use ct_ctor_helper.ping\n'
+            'use shadow_mod.ping\n'
             'def main(): Void = printLn(intToStr(ping()))\n',
             encoding="utf-8",
         )
         r_ct_ctor = run([sidra, "compiletest", "-j", "1", "--dir", str(ct_dir), "--runtime", runtime], cwd=ct_dir)
         assert r_ct_ctor.returncode == 0, (r_ct_ctor.returncode, r_ct_ctor.stdout, r_ct_ctor.stderr)
+        assert ct_marker.exists(), "expected entryDir shadow_mod @ctor to fire in 03_uses_ctor standalone run"
 
+        # 5. Non-Void `def main(): Int = 1` MUST fail in compiletest (never swallowed by Unity!)
+        ct_ret_dir = tmp / "ct_ret_int"
+        ct_ret_dir.mkdir()
+        (ct_ret_dir / "01_ok.sdr").write_text(
+            '// @mode: run\n'
+            '// @expect-stdout: ok\n'
+            'def main(): Void = printLn("ok")\n',
+            encoding="utf-8",
+        )
+        (ct_ret_dir / "02_ret1.sdr").write_text(
+            '// @mode: run\n'
+            'def main(): Int = 1\n',
+            encoding="utf-8",
+        )
+        r_ct_ret = run([sidra, "compiletest", "--dir", str(ct_ret_dir), "--runtime", runtime], cwd=ct_ret_dir)
+        assert r_ct_ret.returncode != 0 and "02_ret1.sdr" in (r_ct_ret.stdout + r_ct_ret.stderr), (
+            r_ct_ret.returncode, r_ct_ret.stdout, r_ct_ret.stderr
+        )
+
+        # 6. Post-launch failure in Unity MUST NOT retry standalone (stateful fail-once-then-pass test MUST fail!)
+        ct_state_dir = tmp / "ct_stateful_fail"
+        ct_state_dir.mkdir()
+        state_marker = tmp / "stateful_once.txt"
+        (ct_state_dir / "01_clean.sdr").write_text(
+            '// @mode: run\n'
+            '// @expect-stdout: ok\n'
+            'def main(): Void = printLn("ok")\n',
+            encoding="utf-8",
+        )
+        (ct_state_dir / "02_fail_first_run.sdr").write_text(
+            '// @mode: run\n'
+            '// @expect-stdout: ok\n'
+            'use sys.fs.{fileExists, writeFile}\n'
+            'use sys.proc.exit\n'
+            f'def main(): Void = if (fileExists("{state_marker}")) printLn("ok") else {{ let _ = writeFile("{state_marker}", "1"); exit(1) }}\n',
+            encoding="utf-8",
+        )
+        r_ct_state = run([sidra, "compiletest", "--dir", str(ct_state_dir), "--runtime", runtime], cwd=ct_state_dir)
+        assert r_ct_state.returncode != 0 and "02_fail_first_run.sdr" in (r_ct_state.stdout + r_ct_state.stderr), (
+            f"post-launch Unity failure must not retry standalone:\n{r_ct_state.stdout}\n{r_ct_state.stderr}"
+        )
+        assert state_marker.exists(), "expected 02_fail_first_run to have launched once and created marker"
+
+        # 7. `--contracts=keep` CLI parity in `sidra compiletest`
         ct_bad_flag_dir = tmp / "ct_bad_contracts"
         ct_bad_flag_dir.mkdir()
         for nm in ("a.sdr", "b.sdr"):
@@ -21341,7 +21449,7 @@ def test_verify_wave4_cold_perf_kernels(sidra: str, runtime: str, z3_bin: str, r
         r_ct_bad = run([sidra, "compiletest", "--dir", str(ct_bad_flag_dir), "--runtime", runtime], cwd=ct_bad_flag_dir)
         assert r_ct_bad.returncode != 0, f"compiletest must reject --contracts=keep:\n{r_ct_bad.stdout}\n{r_ct_bad.stderr}"
 
-    print(f"PASS [verify_wave4_cold_perf_kernels]: 14 kernels + {len(expected_muts)} cold Z3 mutants + overlay/scope/ctor/cache E2E verified")
+    print(f"PASS [verify_wave4_cold_perf_kernels]: 14 kernels + {len(expected_muts)} cold Z3 mutants + overlay/scope/poly/ctor/ret/no-retry/cache E2E verified")
 
 
 if __name__ == "__main__":

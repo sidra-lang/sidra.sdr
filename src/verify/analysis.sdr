@@ -55,8 +55,10 @@ use ast.{
 use infer.{InferOutput, AdtInfo, VariantInfo, TypeInvMeta, isTypeInvFnName, applyExplicitSubst, buildPairMap}
 use verify.batch_kernel.{
     VerifyCoreScopePlan, VcspFullUnpruned, VcspDemandProtocol, VcspDemandAllInScope,
-    VcspDemandVerifiedOnly, VcspDemandExplicitFns, VcspDemandEquivPairs
+    VcspDemandVerifiedOnly, VcspDemandExplicitFns, VcspDemandEquivPairs,
+    planVerifyCoreScope
 }
+use core.pipeline.isCoreDefPoly
 use infer.unify.modulePrefixOf
 use core.ir.mkInst
 use core.{
@@ -3031,26 +3033,37 @@ pub def encodeMapKey(
 def defHasVerifiedAttr(d: Def): Bool =
     any(d.attrs, a -> match a { AttrVerified -> true, _ -> false })
 
-/// Compute the conservative root `Def` ident set for demand-driven `lowerToCoreForVerify`
-/// driven directly by the verified `VerifyCoreScopePlan` SSOT (shared with `verify --batch`
-/// cache keying and reuse).
-pub def collectVerifyKeepRootsFromInfer(
+/// Resolve the effective `VerifyCoreScopePlan` and conservative root `Def` ident set for
+/// demand-driven `lowerToCoreForVerify` (SSOT shared with `verify --batch` cache keying/reuse).
+///
+/// Whenever ANY verification target root in the candidate set is polymorphic (`isCoreDefPoly`),
+/// `planVerifyCoreScope(..., hasPolyVerifyTarget = true, ...)` upgrades the effective plan to
+/// `VcspFullUnpruned` (`None`) so every concrete caller in the program is preserved for exact
+/// monomorphization equivalence with unpruned Core.
+pub def resolveVerifyKeepRootsAndPlanFromInfer(
     inf: InferOutput,
-    scopePlan: VerifyCoreScopePlan,
+    checkWired: Bool,
+    isFreestanding: Bool,
+    protocolMode: Bool,
+    verifyAll: Bool,
     targetLabel: String,
     scopeDirs: List String,
     fnFilters: List String,
     equivPairs: List (String, String)
-): Option (List String) =
-    match scopePlan {
-        VcspFullUnpruned -> None,
+): (VerifyCoreScopePlan, Option (List String)) = {
+    let hasEquivs = match equivPairs { Cons(_, _) -> true, Nil -> false };
+    let hasFnFilters = match fnFilters { Cons(_, _) -> true, Nil -> false };
+    let basePlan = planVerifyCoreScope(checkWired, isFreestanding, false, protocolMode, verifyAll, hasEquivs, hasFnFilters);
+    match basePlan {
+        VcspFullUnpruned -> (VcspFullUnpruned, None),
         _ ->
-            if (len(inf.defs) < 256) None
+            if (len(inf.defs) < 256) (VcspFullUnpruned, None)
             else {
                 let pm = newVerifyPathMatcher();
                 let rootsRev: Cell (List String) = cell Nil;
+                let hasPolyTarget = cell false;
                 let opaqueInvMods: Map String Bool = mapNew();
-                let wantOpaqueInvMods = match scopePlan {
+                let wantOpaqueInvMods = match basePlan {
                     VcspDemandAllInScope -> true,
                     VcspDemandVerifiedOnly -> true,
                     _ -> false,
@@ -3060,8 +3073,12 @@ pub def collectVerifyKeepRootsFromInfer(
                         mapInsert(opaqueInvMods, modulePrefixOf(adtNm), true)
                     )
                 };
-                match scopePlan {
-                    VcspFullUnpruned -> None,
+                let addRoot = (d: Def, f: ast.Form) -> {
+                    rootsRev <- Cons(d.ident, @rootsRev);
+                    if (isCoreDefPoly(f.ty)) hasPolyTarget <- true
+                };
+                match basePlan {
+                    VcspFullUnpruned -> (),
                     VcspDemandEquivPairs -> {
                         let eqNamesRev: Cell (List String) = cell Nil;
                         forEach(equivPairs, ((lhs, rhs)) -> {
@@ -3069,62 +3086,55 @@ pub def collectVerifyKeepRootsFromInfer(
                         });
                         let eqNames = listRev(@eqNamesRev);
                         forEach(inf.defs, (d: Def) -> match d.item {
-                            ItForm(_) if (fnMatchesSingleName(d.ident, eqNames)) ->
-                                rootsRev <- Cons(d.ident, @rootsRev),
+                            ItForm(f) if (fnMatchesSingleName(d.ident, eqNames)) -> addRoot(d, f),
                             _ -> (),
-                        });
-                        Some(listRev(@rootsRev))
+                        })
                     },
-                    VcspDemandExplicitFns -> {
+                    VcspDemandExplicitFns ->
                         forEach(inf.defs, (d: Def) -> match d.item {
-                            ItForm(_) if (fnMatchesSingleName(d.ident, fnFilters)
-                                && isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs)) ->
-                                rootsRev <- Cons(d.ident, @rootsRev),
+                            ItForm(f) if (fnMatchesSingleName(d.ident, fnFilters)
+                                && isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs)) -> addRoot(d, f),
                             _ -> (),
-                        });
-                        Some(listRev(@rootsRev))
-                    },
-                    VcspDemandProtocol -> {
+                        }),
+                    VcspDemandProtocol ->
                         forEach(inf.defs, (d: Def) -> match d.item {
-                            ItForm(_) if (isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs)) ->
-                                rootsRev <- Cons(d.ident, @rootsRev),
+                            ItForm(f) if (isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs)) -> addRoot(d, f),
                             _ -> (),
-                        });
-                        Some(listRev(@rootsRev))
-                    },
-                    VcspDemandAllInScope -> {
+                        }),
+                    VcspDemandAllInScope ->
                         forEach(inf.defs, (d: Def) -> match d.item {
-                            ItForm(_) -> {
+                            ItForm(f) -> {
                                 let inScope = isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs);
                                 let keepByOpaque =
                                     mapLen(opaqueInvMods) > 0 && mapContains(opaqueInvMods, modulePrefixOf(d.ident));
-                                if (inScope || keepByOpaque) {
-                                    rootsRev <- Cons(d.ident, @rootsRev)
-                                }
+                                if (inScope || keepByOpaque) addRoot(d, f)
                             },
                             _ -> (),
-                        });
-                        Some(listRev(@rootsRev))
-                    },
+                        }),
                     VcspDemandVerifiedOnly -> {
                         let hasMarked = any(inf.defs, (d: Def) -> match d.item {
                             ItForm(_) -> defHasVerifiedAttr(d) && isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs),
                             _ -> false,
                         });
                         forEach(inf.defs, (d: Def) -> match d.item {
-                            ItForm(_) -> {
+                            ItForm(f) -> {
                                 let inScope = isSpanInVerifyScopes(pm, d.dpos, targetLabel, scopeDirs);
                                 let keepByScope = inScope && (!hasMarked || defHasVerifiedAttr(d));
                                 let keepByOpaque =
                                     mapLen(opaqueInvMods) > 0 && mapContains(opaqueInvMods, modulePrefixOf(d.ident));
-                                if (keepByScope || keepByOpaque) {
-                                    rootsRev <- Cons(d.ident, @rootsRev)
-                                }
+                                if (keepByScope || keepByOpaque) addRoot(d, f)
                             },
                             _ -> (),
-                        });
-                        Some(listRev(@rootsRev))
+                        })
                     },
+                };
+                let effPlan = planVerifyCoreScope(
+                    checkWired, isFreestanding, @hasPolyTarget, protocolMode, verifyAll, hasEquivs, hasFnFilters
+                );
+                match effPlan {
+                    VcspFullUnpruned -> (VcspFullUnpruned, None),
+                    _ -> (effPlan, Some(listRev(@rootsRev))),
                 }
             },
     }
+}
