@@ -256,8 +256,8 @@ use ast.{
 }
 use infer.VariantInfo
 use core.ir.{
-    FunDef, TaggedTerm, Term, CoreArm, ClosureSpec,
-    TmLit, TmVar, TmBin, TmLet, TmWhile, TmTuple, TmMakeData, TmMatch, TmMakeCls, TmApplyDir
+    FunDef, TaggedTerm, Term, CoreArm, ClosureSpec, JoinSpec,
+    TmLit, TmVar, TmBin, TmLet, TmJoin, TmJump, TmTuple, TmMakeData, TmMatch, TmMakeCls, TmApplyDir
 }
 use core.hof.optimizeCoreCombinators
 
@@ -353,7 +353,7 @@ def testZeroInlineRollback(): String = {
     let dupScm = ScmMono(TyArr(TyVoid, TyVoid, [prodTy, prodTy], intTy));
     let dupBody = mkTm(intTy, TmLet(
         VarDecl { vname: "_loop", vscm: ScmMono(TyVoid) },
-        mkTm(TyVoid, TmWhile(mkTm(boolTy, TmLit(LitBool(false))), mkTm(TyVoid, TmLit(LitUnit)))),
+        mkTm(TyVoid, TmJoin(JoinSpec { jsName: "lp", jsParams: Nil, jsBody: mkTm(TyVoid, TmLit(LitUnit)), jsIsRec: true, jsContract: None }, mkTm(TyVoid, TmJump("lp", Nil)))),
         mkTm(intTy, TmLit(LitInt(0)))
     ));
     mapInsert(fns, "dupWrap", FunDef {
@@ -414,7 +414,7 @@ def mkInstProdFn(name: String): FunDef = {
         caGuard: None,
         caBody: mkTm(intTy, TmLet(
             VarDecl { vname: "_w", vscm: ScmMono(TyVoid) },
-            mkTm(TyVoid, TmWhile(mkTm(boolTy, TmLit(LitBool(false))), mkTm(TyVoid, TmLit(LitUnit)))),
+            mkTm(TyVoid, TmJoin(JoinSpec { jsName: "lp", jsParams: Nil, jsBody: mkTm(TyVoid, TmLit(LitUnit)), jsIsRec: true, jsContract: None }, mkTm(TyVoid, TmJump("lp", Nil)))),
             mkTm(intTy, TmVar("a"))
         )),
     }]));

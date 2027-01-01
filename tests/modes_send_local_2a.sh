@@ -14,10 +14,6 @@ assert_check_ok() {
     assert_check_ok_jobs "$1" "$2" 4
 }
 
-assert_check_err() {
-    assert_check_err_jobs "$1" "$2" "$3" 1
-    assert_check_err_jobs "$1" "$2" "$3" 4
-}
 
 # ============================================================================
 # 1. Core Positive E2E across Native (O2 & dev), Interp (-e), JS, WasmGC
@@ -324,31 +320,14 @@ assert_eq "alloca_zero_gc_runtime" "ZERO_GC_OK" "$("$TMP_DIR/alloca_zero_gc$EXE_
 # ============================================================================
 # 5. `sidra verify` Erasure Parity & `old(localVal)` Rejection
 # ============================================================================
-cat > "$TMP_DIR/verify_local_ok.sdr" << 'EOF'
-pub verified def addLocalCell(c: local (Cell Int), n: Int): Int
-    requires n >= 0 && n <= 1000 && @c >= 0 && @c <= 1000
-    modifies c
-    ensures r -> r == old(@c) + n && @c == r
-= {
-    c <- @c + n;
-    @c
-}
-
-pub verified def sumLocalPair(x: Int): Int
-    requires x >= 0 && x <= 100
-    ensures r -> r == x * 2
-= {
-    let c = local cell x;
-    addLocalCell(c, x)
-}
-
-def main(): Void = ()
-EOF
+# Reuse migrated verify_local_ok.sdr directly so Z3 runs unconditionally (unaffected by SIDRA_SKIP_VERIFY=1)
+# and no-Z3 falls back to assert_check_ok (SIDRA_JOBS=1 and SIDRA_JOBS=4).
+_MSL_MIG="$(cd "$(dirname "$0")" && pwd)/cases/migrated/modes_send_local_2a"
 if command -v z3 >/dev/null 2>&1; then
-    "$SIDRA_BIN" verify "$TMP_DIR/verify_local_ok.sdr" >/dev/null
+    "$SIDRA_BIN" verify "$_MSL_MIG/verify_local_ok.sdr" >/dev/null
     echo "PASS [verify_local_ok]"
 else
-    assert_check_ok "verify_local_ok_check" "$TMP_DIR/verify_local_ok.sdr"
+    assert_check_ok "verify_local_ok_check" "$_MSL_MIG/verify_local_ok.sdr"
 fi
 
 # Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (neg_verify_old_local_j1, neg_verify_old_local_j4)
@@ -476,22 +455,7 @@ assert_eq "r1_p1_1_interp" "42|42|42|42" "$("$SIDRA_BIN" eval --no-project --no-
 
 # Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_neg_boundary_exit_j1, r1_p1_2_neg_boundary_exit_j4)
 
-cat > "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr" << 'EOF'
-use std.str.intToStr
-def mkRunner(): (Int ->[local] Int) -> Int = f -> f(41)
-def main(): Void = {
-    let c = local cell 1;
-    let f = local (x: Int) -> x + @c;
-    let g = boundary done {
-        if (true) exit done f;
-        f
-    };
-    let run = mkRunner();
-    printLn(intToStr(run(g)))
-}
-EOF
-"$SIDRA_BIN" build -O2 --no-cache --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/r1_p1_2_pos$EXE_EXT" "$TMP_DIR/r1_p1_2_pos_contravar_and_outer_boundary.sdr"
-assert_eq "r1_p1_2_pos_native" "42" "$("$TMP_DIR/r1_p1_2_pos$EXE_EXT")"
+# Migrated 1 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_2_pos_contravar_and_outer_boundary)
 
 # P1-3: L3-Fiber & L3-CPS outer `local` barrier on nested tuples and ADTs
 # Migrated 2 case(s) to tests/cases/migrated/modes_send_local_2a/ (r1_p1_3_neg_l3_tuple_j1, r1_p1_3_neg_l3_tuple_j4)

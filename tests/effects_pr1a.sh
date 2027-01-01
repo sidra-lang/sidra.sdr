@@ -15,10 +15,6 @@ expect_check_ok() {
     echo "PASS [$1]"
 }
 
-expect_check_err() {
-    assert_check_err "$@"
-    echo "PASS [$1]"
-}
 
 # ============================================================================
 # 1. Parser, Contextual Keywords & Positive Effect Inference
@@ -73,63 +69,13 @@ verified def bad(x: Int): Int
 EOF
 
 # 2m. Core lowering (`-e`) compiles Layer 3 explicit `, k` handlers on native LLVM target (PR 3)
-cat > "$TMP_DIR/t02m_core_guard.sdr" << 'EOF'
-effect Yield { def yield(x: Int): Void }
-def main(): Int = match { Yield.yield(1); 0 } { effect Yield.yield(_), k -> resumeWith(k, ()) }
-EOF
-set +e
-core_out="$("$SIDRA_BIN" --no-project --no-cache -e "$TMP_DIR/t02m_core_guard.sdr" -o "$TMP_DIR/t02m.ll" 2>&1)"
-core_rc=$?
-set -e
-if [ "$core_rc" -ne 0 ] || ! grep -q "@sdr_eff_run" "$TMP_DIR/t02m.ll"; then
-    echo "FAIL [t02m_core_lowering_guard]: expected native Layer 3 IR with @sdr_eff_run, rc=$core_rc out=$core_out" >&2
-    exit 1
-fi
-echo "PASS [t02m_core_lowering_guard]"
-PASS=$((PASS + 1))
+# Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t02m_core_guard)
 
 # ============================================================================
 # 3. Compiler Invariant 1: Order Independence (Row Order, Decl Order, Wave-0 Forwarder & Mutual-Rec)
 # ============================================================================
 
-cat > "$TMP_DIR/t03a_order_1.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-effect Log { def info(msg: String): Void }
-
-def bothA(): Int / {Clock, Log} = { Log.info("a"); Clock.nowMs() }
-def bothB(): Int / {Log, Clock} = bothA()
-
-// Wave-0: same-module forwarder chain & mutually-recursive HOFs (order A)
-def fwd1(f: () -> Int): Int = fwd2(f)
-def fwd2(f: () -> Int): Int = f()
-
-def ping(n: Int, f: () -> Int): Int = if (n <= 0) f() else pong(n - 1, f)
-def pong(n: Int, f: () -> Int): Int = if (n <= 0) f() else ping(n - 1, f)
-
-def runAll(): Int / {Clock, Log} =
-    bothB() + fwd1(() -> Clock.nowMs()) + ping(3, () -> { Log.info("p"); Clock.nowMs() })
-EOF
-
-cat > "$TMP_DIR/t03b_order_2.sdr" << 'EOF'
-effect Log { def info(msg: String): Void }
-effect Clock { def nowMs(): Int }
-
-def bothB(): Int / {Log, Clock} = bothA()
-def bothA(): Int / {Clock, Log} = { Log.info("a"); Clock.nowMs() }
-
-// Wave-0: swapped declaration order (order B)
-def fwd2(f: () -> Int): Int = f()
-def fwd1(f: () -> Int): Int = fwd2(f)
-
-def pong(n: Int, f: () -> Int): Int = if (n <= 0) f() else ping(n - 1, f)
-def ping(n: Int, f: () -> Int): Int = if (n <= 0) f() else pong(n - 1, f)
-
-def runAll(): Int / {Log, Clock} =
-    bothB() + fwd1(() -> Clock.nowMs()) + ping(3, () -> { Log.info("p"); Clock.nowMs() })
-EOF
-
-expect_check_ok "t03a_order_independence_A" "$TMP_DIR/t03a_order_1.sdr"
-expect_check_ok "t03b_order_independence_B" "$TMP_DIR/t03b_order_2.sdr"
+# Migrated 2 case(s) to tests/cases/migrated/effects_pr1a/ (t03a_order_1, t03b_order_2)
 
 # ============================================================================
 # 4. Compiler Invariant 2: 20-Layer Diamond DAG Effect Propagation (Linear Complexity)
@@ -535,136 +481,7 @@ PASS=$((PASS + 1))
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t10g_let_pure_poly_and_uncalled_ok)
 
 # 11. P1-B soundness & order-independence regressions: forward-referenced and mutually-recursive HOFs
-check_err_j1_j4() {
-    cj_name="$1"
-    cj_file="$2"
-    cj_needle="$3"
-    for J in 1 4; do
-        set +e
-        cj_out="$(SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$cj_file" 2>&1)"
-        cj_rc=$?
-        set -e
-        if [ "$cj_rc" -eq 0 ]; then
-            echo "FAIL [$cj_name J=$J]: expected error matching '$cj_needle', got OK" >&2
-            exit 1
-        fi
-        if ! printf '%s\n' "$cj_out" | grep -Fq "$cj_needle"; then
-            echo "FAIL [$cj_name J=$J]: expected '$cj_needle', got:" >&2
-            printf '%s\n' "$cj_out" >&2
-            exit 1
-        fi
-    done
-    echo "PASS [$cj_name]"
-    PASS=$((PASS + 1))
-}
-
-cat > "$TMP_DIR/t11a_fwd_hof_ab.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
-def hof1(f: Int -> Int, x: Int): Int = f(x)
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11a_fwd_hof_order_ab" "$TMP_DIR/t11a_fwd_hof_ab.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11a_fwd_hof_ba.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof1(f: Int -> Int, x: Int): Int = f(x)
-def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11a_fwd_hof_order_ba" "$TMP_DIR/t11a_fwd_hof_ba.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11b_fwd_explicit_e_ab.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
-def hof1(f: Int -> Int / e, x: Int): Int / e = f(x)
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11b_fwd_explicit_e_order_ab" "$TMP_DIR/t11b_fwd_explicit_e_ab.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11b_fwd_explicit_e_ba.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof1(f: Int -> Int / e, x: Int): Int / e = f(x)
-def hof0(f: Int -> Int, x: Int): Int = hof1(f, x) + 1
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11b_fwd_explicit_e_order_ba" "$TMP_DIR/t11b_fwd_explicit_e_ba.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11c_mutual_hof_direct.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof0(f: Int -> Int, x: Int): Int = if (x <= 0) f(x) else hofm(f, x - 1)
-def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11c_mutual_hof_direct" "$TMP_DIR/t11c_mutual_hof_direct.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11c_mutual_hof_indirect.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof0(f: Int -> Int, x: Int): Int = if (x <= 0) hof1(f, x) else hofm(f, x - 1)
-def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
-def hof1(f: Int -> Int, x: Int): Int = f(x)
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11c_mutual_hof_indirect" "$TMP_DIR/t11c_mutual_hof_indirect.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11c_mutual_hof_unused_f.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def hof0(f: Int -> Int, x: Int): Int = hofm(f, x)
-def hofm(f: Int -> Int, x: Int): Int = hof0(f, x)
-def bad(): Int / {} = hof0((x: Int) -> Clock.nowMs() + x, 1)
-EOF
-check_err_j1_j4 "t11c_mutual_hof_unused_f" "$TMP_DIR/t11c_mutual_hof_unused_f.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t11d_fwd_multi_caller_ok.sdr" << 'EOF'
-pub effect Clock { def nowMs(): Int, }
-def u0(): Int / Clock = hof0((x: Int) -> Clock.nowMs() + x, 0)
-def p0(): Int / {} = hof0((x: Int) -> x + 0, 0)
-def u1(): Int / Clock = hofE((x: Int) -> Clock.nowMs() + x, 0)
-def p1(): Int / {} = hofE((x: Int) -> x + 0, 0)
-def hof0(f: Int -> Int, x: Int): Int = f(x)
-def hofE(f: Int -> Int / e, x: Int): Int / e = f(x)
-EOF
-for J in 1 4; do
-    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t11d_fwd_multi_caller_ok.sdr" >/dev/null 2>&1; then
-        echo "FAIL [t11d_fwd_multi_caller_ok J=$J]: expected OK" >&2
-        exit 1
-    fi
-done
-echo "PASS [t11d_fwd_multi_caller_ok]"
-PASS=$((PASS + 1))
-
-# 11e: Shuffled 80-HOF Wave-0 parallel stress test (both must-reject with badCaller and must-accept without badCaller, J=1 vs J=4)
-python3 - "$TMP_DIR/t11e_shuffled_bad.sdr" "$TMP_DIR/t11e_shuffled_ok.sdr" << 'PYEOF'
-import random, sys
-def gen(n, bad_k, seed, with_bad):
-    defs = []
-    for i in range(n):
-        if i == n - 1:
-            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = f(x)")
-        elif i % 7 == 3:
-            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = if (x <= 0) hof{i+1}(f, x) else hofm{i}(f, x - 1)")
-            defs.append(f"def hofm{i}(f: Int -> Int, x: Int): Int = hof{i}(f, x)")
-        else:
-            defs.append(f"def hof{i}(f: Int -> Int, x: Int): Int = hof{i+1}(f, x) + 1")
-        if i % 5 == 0:
-            defs.append(f"def u{i}(): Int / Clock = hof{i}((x: Int) -> Clock.nowMs() + x, {i})")
-            defs.append(f"def p{i}(): Int / {{}} = hof{i}((x: Int) -> x + {i}, {i})")
-    if with_bad:
-        defs.append(f"def badCaller(): Int / {{}} = hof{bad_k}((x: Int) -> Clock.nowMs() + x, 1)")
-    random.Random(seed).shuffle(defs)
-    return "pub effect Clock {\n    def nowMs(): Int,\n}\n\n" + "\n".join(defs) + "\n"
-open(sys.argv[1], "w").write(gen(80, 40, 2, True))
-open(sys.argv[2], "w").write(gen(80, 40, 2, False))
-PYEOF
-check_err_j1_j4 "t11e_wave0_shuffled_must_reject" "$TMP_DIR/t11e_shuffled_bad.sdr" "unhandled effect 'Clock'"
-for J in 1 4; do
-    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t11e_shuffled_ok.sdr" >/dev/null 2>&1; then
-        echo "FAIL [t11e_wave0_shuffled_must_ok J=$J]: expected OK" >&2
-        exit 1
-    fi
-done
-echo "PASS [t11e_wave0_shuffled_must_ok]"
-PASS=$((PASS + 1))
+# Migrated 20 case(s) to tests/cases/migrated/effects_pr1a/ (t11a_*, t11b_*, t11c_*, t11d_*, t11e_* x J=1,4)
 
 # ============================================================================
 # 12. S0 Effects Safety & Coherence Regression Suite (S0-1, S0-4, S0-5, S0-6)
@@ -727,161 +544,12 @@ PASS=$((PASS + 1))
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12n_s04_l1_val_break_ok)
 
 # S0-5 (pos & neg): Pass 0 KEff registration (order-independent type/data) & modern `concept def` `/ Eff`
-cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" << 'EOF'
-type Action = () -> Int / State Int
-type MyEff = {Clock, State Int}
-data Runner { run: () -> Int / Clock }
-data MultiRunner { go: () -> Int / MyEff }
-
-concept Ticker a {
-    def tick(x: a): Int / Clock,
-    def tickTwice(x: a): Int / Clock = tick(x) + tick(x),
-}
-
-concept EffRunner a {
-    def runWith(x: a, f: () -> b / e): b / e,
-}
-
-effect Clock { def nowMs(): Int }
-effect State s { def get(): s, def put(v: s): Void }
-
-instance Ticker Int {
-    def tick(x: Int): Int / Clock = Clock.nowMs() + x
-}
-
-instance Ticker Bool {
-    def tick(b: Bool): Int / Clock = if (b) 1 else 0
-}
-
-instance EffRunner Int {
-    def runWith(x: Int, f: () -> b / e): b / e = f()
-}
-
-def useAll(r: Runner, m: MultiRunner, act: Action): Int / MyEff =
-    r.run() + m.go() + act() + tick(1) + tickTwice(true) + runWith(0, () -> Clock.nowMs())
-EOF
-cat > "$TMP_DIR/t12o_s05_pass0_and_concept_eff_b.sdr" << 'EOF'
-effect State s { def get(): s, def put(v: s): Void }
-effect Clock { def nowMs(): Int }
-
-type MyEff = {State Int, Clock}
-type Action = () -> Int / State Int
-data MultiRunner { go: () -> Int / MyEff }
-data Runner { run: () -> Int / Clock }
-
-concept EffRunner a {
-    def runWith(x: a, f: () -> b / e): b / e,
-}
-
-concept Ticker a {
-    def tick(x: a): Int / Clock,
-    def tickTwice(x: a): Int / Clock = tick(x) + tick(x),
-}
-
-instance EffRunner Int {
-    def runWith(x: Int, f: () -> b / e): b / e = f()
-}
-
-instance Ticker Bool {
-    def tick(b: Bool): Int / Clock = if (b) 1 else 0
-}
-
-instance Ticker Int {
-    def tick(x: Int): Int / Clock = Clock.nowMs() + x
-}
-
-def useAll(r: Runner, m: MultiRunner, act: Action): Int / MyEff =
-    r.run() + m.go() + act() + tick(1) + tickTwice(true) + runWith(0, () -> Clock.nowMs())
-EOF
-for J in 1 4; do
-    for F in "$TMP_DIR/t12o_s05_pass0_and_concept_eff_a.sdr" "$TMP_DIR/t12o_s05_pass0_and_concept_eff_b.sdr"; do
-        if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$F" >/dev/null 2>&1; then
-            echo "FAIL [t12o_s05_pass0_and_concept_eff J=$J F=$F]: expected OK" >&2
-            exit 1
-        fi
-    done
-done
-echo "PASS [t12o_s05_pass0_and_concept_eff_order_indep]"
-PASS=$((PASS + 1))
+# Migrated 4 case(s) to tests/cases/migrated/effects_pr1a/ (t12o_s05_pass0_and_concept_eff_{a,b} x J=1,4)
 
 # Migrated 1 case(s) to tests/cases/migrated/effects_pr1a/ (t12p_s05_concept_eff_leak_neg)
 
 # S0-6 (pos & neg): Prefix-constrained HOFs propagate effects polymorphically, nested arrows recurse,
 # explicit `/ {}` stays pure, concrete leaks rejected, and `verified def` agrees on explicit vs implicit `/ e`
-cat > "$TMP_DIR/t12q_s06_prefix_hof_ok.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-
-def usePure(): List Int / {} = filterMap([1, 2, 3], 2, x -> x + 1)
-def useEff(): List Int / Clock = filterMap([1, 2, 3], 2, x -> x + Clock.nowMs())
-def useNested(): Int / Clock = nestedHof(1, (x: Int) -> (y: Int) -> x + y + Clock.nowMs())
-def useSend(): Int / Clock = withSendArrow(1, x -> x + Clock.nowMs())
-def useUnused(): (Int, Int -> Int) / {} = wrapCb(1, x -> x + 1)
-
-def (Eq a) => filterMap(xs: List a, skip: a, f: a -> b): List b = match xs {
-    Nil -> Nil,
-    Cons(h, t) -> if (h == skip) filterMap(t, skip, f) else Cons(f(h), filterMap(t, skip, f)),
-}
-
-def (Eq a) => nestedHof(x: a, f: a -> (Int -> Int)): Int =
-    if (x == x) f(x)(1) else 0
-
-def (Eq a) => withSendArrow(x: a, f: a ->[Send] b): b =
-    if (x == x) f(x) else f(x)
-
-def (Eq a) => wrapCb(x: a, f: a -> Int): (a, a -> Int) =
-    if (x == x) (x, f) else (x, f)
-EOF
-for J in 1 4; do
-    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t12q_s06_prefix_hof_ok.sdr" >/dev/null 2>&1; then
-        echo "FAIL [t12q_s06_prefix_hof_ok J=$J]: expected OK" >&2
-        exit 1
-    fi
-done
-echo "PASS [t12q_s06_prefix_hof_ok_j1_j4]"
-PASS=$((PASS + 1))
-
-cat > "$TMP_DIR/t12r_s06_prefix_hof_leak_neg.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def (Eq a) => badLeak(x: a, f: a -> Int): Int = {
-    let _ = Clock.nowMs();
-    if (x == x) f(x) else 0
-}
-EOF
-check_err_j1_j4 "t12r_s06_prefix_hof_leak_neg" "$TMP_DIR/t12r_s06_prefix_hof_leak_neg.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t12s_s06_prefix_explicit_pure_neg.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-def (Eq a) => onlyPure(x: a, f: a -> Int): Int / {} = if (x == x) f(x) else 0
-def bad(): Int / Clock = onlyPure(1, x -> x + Clock.nowMs())
-EOF
-check_err_j1_j4 "t12s_s06_prefix_explicit_pure_neg" "$TMP_DIR/t12s_s06_prefix_explicit_pure_neg.sdr" "unhandled effect 'Clock'"
-
-cat > "$TMP_DIR/t12t_s06_verified_eff_parity_ok.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-verified def vImplicit(g: () -> Int): Int = g()
-verified def vExplicit(g: () -> Int / e): Int / e = g()
-verified def (Eq a) => vConstrained(x: a, g: a -> Int): Int = if (x == x) g(x) else 0
-def caller(): Int / Clock = vImplicit(() -> Clock.nowMs()) + vExplicit(() -> Clock.nowMs()) + vConstrained(1, _ -> Clock.nowMs())
-EOF
-for J in 1 4; do
-    if ! SIDRA_JOBS=$J "$SIDRA_ABS" check --no-project --no-cache "$TMP_DIR/t12t_s06_verified_eff_parity_ok.sdr" >/dev/null 2>&1; then
-        echo "FAIL [t12t_s06_verified_eff_parity_ok J=$J]: expected OK" >&2
-        exit 1
-    fi
-done
-echo "PASS [t12t_s06_verified_eff_parity_ok]"
-PASS=$((PASS + 1))
-
-cat > "$TMP_DIR/t12u_s06_verified_concrete_neg.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-verified def badClock(g: () -> Int / Clock): Int / Clock = g()
-EOF
-check_err_j1_j4 "t12u_s06_verified_concrete_neg" "$TMP_DIR/t12u_s06_verified_concrete_neg.sdr" "verified function 'badClock' must be pure"
-
-cat > "$TMP_DIR/t12v_s06_verified_phantom_neg.sdr" << 'EOF'
-effect Clock { def nowMs(): Int }
-verified def badPhantom(x: Int): Int / e = x
-EOF
-check_err_j1_j4 "t12v_s06_verified_phantom_neg" "$TMP_DIR/t12v_s06_verified_phantom_neg.sdr" "verified function 'badPhantom' must be pure"
+# Migrated 12 case(s) to tests/cases/migrated/effects_pr1a/ (t12q, t12r, t12s, t12t, t12u, t12v x J=1,4)
 
 echo "PASS [effects_pr1a]: all $PASS algebraic effects PR 1a checks passed!"

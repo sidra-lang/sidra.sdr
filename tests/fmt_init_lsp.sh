@@ -122,12 +122,15 @@ def blockAndDefer(): Int =
     }
 }
 
-def whileInvariant(n: Int): Void = {
+def forInvariant(n: Int): Void = {
     let i = cell 0;
-    while (@i < n)
+    for ()
         invariant @i >= 0
     {
-        i <- @i + 1
+        if (@i < n) {
+            i <- @i + 1;
+            continue()
+        }
     }
 }
 
@@ -149,7 +152,7 @@ def main(): Void =
     let _ = loopCheck(3);
     let _ = blockAndDefer();
     let _ = paramPatFn(structInitFold());
-    whileInvariant(2)
+    forInvariant(2)
 }
 EOF
 
@@ -180,7 +183,7 @@ must_have = [
     "  for (i = 0) {\n    if (i < n) {\n      acc <- @acc + i;\n      continue(i + 1)\n    }\n    else @acc\n  }",
     "  defer {\n    ()\n  };",
     "  let a = 1;\n  {\n    let b = 2;\n    a + b\n  }",
-    "  while (@i < n)\n    invariant @i >= 0\n  {\n    i <- @i + 1\n  }",
+    "  for ()\n    invariant @i >= 0\n  {\n    if (@i < n) {\n      i <- @i + 1;\n      continue()\n    }\n  }",
     "def paramPatFn(Foo { a, b }: Foo): Int = {\n  let _ = b;\n  a\n}",
     "def structInitFold(): Foo = Foo {\n  a: 1,\n  b: \"x\",\n}",
     "def main(): Void = {",
@@ -346,27 +349,22 @@ pub opaque data Pos {
 }
   invariant r -> -1 <= r.x
 
-def whileInvNeg(r: Int): Int = {
+def forInvNeg(r: Int): Int = {
   let k = cell (r - 1);
-  while (@k >= 0)
+  for ()
     invariant -1 <= @k
     decreases @k + 1
-  { k <- @k - 1 };
+  {
+    if (@k >= 0) {
+      k <- @k - 1;
+      continue()
+    }
+  };
   @k
 }
 
-def whileMultiLineInvNeg(r: Int): Int = {
-  let k = cell (r - 1);
-  while (@k >= 0 &&
-    @k < r)
-    invariant -1 <= @k
-    decreases @k + 1
-  { k <- @k - 1 };
-  @k
-}
-
-def whileMultiLineBraceNl(x: Int): Int = {
-  while (x > 0 &&
+def ifMultiLineBraceNl(x: Int): Int = {
+  if (x > 0 &&
     x < 5)
   {
     ()
@@ -555,9 +553,8 @@ def branchBinAddCont(x: Int): Int =
   else 0
 
 def main(): Void = {
-  let _ = whileInvNeg(2);
-  let _ = whileMultiLineInvNeg(2);
-  let _ = whileMultiLineBraceNl(0);
+  let _ = forInvNeg(2);
+  let _ = ifMultiLineBraceNl(0);
   let _ = contractNeg(0);
   let _ = exitNeg();
   let _ = exitDoneIfMl(1);
@@ -606,25 +603,21 @@ expected_blocks = [
   x: Int,
 }
   invariant r -> -1 <= r.x""",
-    """def whileInvNeg(r: Int): Int = {
+    """def forInvNeg(r: Int): Int = {
   let k = cell (r - 1);
-  while (@k >= 0)
+  for ()
     invariant -1 <= @k
     decreases @k + 1
-  { k <- @k - 1 };
+  {
+    if (@k >= 0) {
+      k <- @k - 1;
+      continue()
+    }
+  };
   @k
 }""",
-    """def whileMultiLineInvNeg(r: Int): Int = {
-  let k = cell (r - 1);
-  while (@k >= 0 &&
-    @k < r)
-    invariant -1 <= @k
-    decreases @k + 1
-  { k <- @k - 1 };
-  @k
-}""",
-    """def whileMultiLineBraceNl(x: Int): Int = {
-  while (x > 0 &&
+    """def ifMultiLineBraceNl(x: Int): Int = {
+  if (x > 0 &&
     x < 5) {
     ()
   };
@@ -1346,7 +1339,7 @@ with tempfile.TemporaryDirectory() as td:
         (root / "src/fmt/kernel.sdr", "  && !prevEndsWithLineComment\n", "", "shouldFoldLeadingLBrace", "fmt_line_comment"),
         (root / "src/fmt/kernel.sdr", "  && anchor == FbaHeaderBody\n", "", "shouldFoldLeadingLBrace", "fmt_anchor"),
         (root / "src/fmt/kernel.sdr", "if (!hasEntry || poppedKind == FckNone) {", "if (!hasEntry) {", "fmtCondCloseEffect", "fmt_cond_close_grouping"),
-        (root / "src/fmt/kernel.sdr", "else if (poppedKind == FckWhile) {", "else if (false) {", "fmtCondCloseEffect", "fmt_cond_close_while"),
+        (root / "src/fmt/kernel.sdr", "      fccOpensIfBody: true,\n", "      fccOpensIfBody: false,\n", "fmtCondCloseEffect", "fmt_cond_close_if"),
         (root / "src/fmt/kernel.sdr", "    if (stillInsideBranch) FhaKeep\n", "    if (false) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_inside_branch"),
         (root / "src/fmt/kernel.sdr", "  else if (wasIfHanging) FhaClearBranch\n", "  else if (wasIfHanging) FhaKeep\n", "fmtPostLineHangingAction", "fmt_hanging_no_else"),
         (root / "src/fmt/kernel.sdr", "    if (wasIfHanging) FhaClearBranch else FhaKeep", "    if (wasIfHanging) FhaClearAll else FhaKeep", "fmtPostLineHangingAction", "fmt_hanging_else_keep_eq"),

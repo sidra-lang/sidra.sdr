@@ -336,37 +336,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # Negative tests: non-iterable type & refutable pattern on custom Iterable
-cat > "$TMP_DIR/bad_for_int.sdr" << 'EOF'
-def main(): Void = { for x in 42 { () } }
-EOF
-BAD_FOR_INT="$("$SIDRA_BIN" check --no-project "$TMP_DIR/bad_for_int.sdr" 2>&1 || true)"
-if "$SIDRA_BIN" check --no-project "$TMP_DIR/bad_for_int.sdr" >/dev/null 2>&1 || ! printf '%s' "$BAD_FOR_INT" | grep -q "Iterable"; then
-    echo "FAIL [for_reject_non_iterable]: expected Iterable error, got: $BAD_FOR_INT" >&2
-    exit 1
-fi
-echo "PASS [for_reject_non_iterable]: rejected Int with Iterable hint"
-
-cat > "$TMP_DIR/bad_for_custom_refutable.sdr" << 'EOF'
-data OptGen { done: Bool }
-data OptGenCur { d: Cell Bool }
-instance Cursor OptGenCur (Option Int) {
-    def iterHasNext(c) = !@c.d
-    def iterElem(_) = Some(1)
-    def iterAdvance(c) = c.d <- true
-}
-instance Iterable OptGen OptGenCur (Option Int) {
-    def iterInit(g) = OptGenCur { d: cell g.done }
-}
-def main(): Void = {
-    for Some(x) in (OptGen { done: false }) { let _ = x; () }
-}
-EOF
-BAD_FOR_REF="$("$SIDRA_BIN" check --no-project "$TMP_DIR/bad_for_custom_refutable.sdr" 2>&1 || true)"
-if "$SIDRA_BIN" check --no-project "$TMP_DIR/bad_for_custom_refutable.sdr" >/dev/null 2>&1 || ! printf '%s' "$BAD_FOR_REF" | grep -q "Refutable pattern"; then
-    echo "FAIL [for_reject_custom_refutable]: expected Refutable pattern error, got: $BAD_FOR_REF" >&2
-    exit 1
-fi
-echo "PASS [for_reject_custom_refutable]: rejected refutable pattern on custom Iterable"
+# Migrated 2 case(s) to tests/cases/migrated/stdlib_ml_verbs_for_protocol/ (bad_for_int, bad_for_custom_refutable)
 
 # =========================================================================
 # 3. `From a b` Relocation (`std.convert` + prelude + `std.result` compat re-export)
