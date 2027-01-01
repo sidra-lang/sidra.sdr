@@ -29,26 +29,34 @@ use backend.target.{
 }
 use backend.roast.{
   RegClass, RcGp, RcFp64,
-  Lw64, Lw32S, LwF64, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbAnd, IbXor, IbShl, IbSDiv, IbSRem,
+  Lw64, MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny, Lw32S, LwF64, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbAnd, IbXor, IbShl, IbSDiv, IbSRem,
   IuZext32, IuPopCnt, IuSext32, IcEq, IcNe, IcSLt, IcUGe, IcUGt,
-  FbAdd, CvF64ToBits,
+  FbAdd, FbMul, CvF64ToBits, CvBitsToF64,
   SwitchDispatchPlan, planSwitchTableDispatch, computeSwitchRel32Entry,
   MatchFailFactAction, MffaKeepEntry, MffaInvalidateCellsOnly, MffaInvalidateContainersOnly, MffaInvalidateBoth,
   MatchGuardFailState, roastPlanMatchGuardFailFacts,
   roastMergeTwoWayDivergence,
   CellNewBindingMode, CnbDeferredInline, CnbStackShell, CnbHeapRc, roastPlanCellNewBinding,
   SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
-  Inst, Mov, ConstI64, ConstF64, StackAddr, Load, LoadIdx, Store, StoreIdx, IntBin, IntBinImm, IntMadd, IntUn, IntCmp, FpBin, Conv, SimdReduce128,
+  Inst, Mov, ConstI64, ConstF64, StackAddr, Load, LoadIdx, Store, StoreIdx, IntBin, IntBinImm, IntMadd, IntUn, IntCmp, FpBin, FpDot4Step, Conv, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, Switch, Ret, RetScalar, Unreachable,
   NativeEmitOpts, defaultNativeEmitOpts,
   Block, Fn, Module,
-  collectEmit, withTarget, withRoastFn, curTargetSpec, emit,
+  collectEmit, withTarget, withRoastFn, curTargetSpec, emit, roastForeignPtrRawOff, roastCanZeroInitArrayAlloc,
   lowerCoreToRoastEx, optimizeModule
 }
 use backend.roast.opt.{
   MfpReject, MfpFuseRight, MfpFuseLeft, optPlanMaddFusion,
   SsaStop, SsaContinue, SsaRewrite, optSlideScanStep,
   optCanUseSignedConstDiv, optCanInheritPredMem, optCanHoistLoopInst,
+  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit, optParallelCopySeqSafe,
+  optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
+  optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
+  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optCanElideRedundantStoreBack, optStridedFieldDisjoint,
+  optCanInheritDomLoad, optCanHoistLoopLoadSemantic, optCanSplitLoopInvVReg,
+  optCanElideDeadSameBaseLoad, optCanThreadSmallMovBlock,
+  optLoopSafeMaxLimit, optCanHoistLoopBoundsCheck, optPlanVecLoopTrip,
+  optCanVectorizeF64DotLoop, optUnroll4SafeLimit, optCanUnrollCountedLoop4,
   StackAddrUseRole, SaurLoadBase, SaurStoreBase, SaurStoreValue, SaurTrackedCopyOrAdd, SaurOtherUse,
   optStackUseEscapesRoot,
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, computeSignedDivMagic64
@@ -57,7 +65,7 @@ use backend.arm64_enc.{
   ArmIdxDirectRegOff, ArmIdxShiftedBase, arm64PlanIdxAddr,
   ArmPairReject, ArmPairEmit, arm64PlanLdpStpPair,
   AsmMulImm, AsmAddLsl, AsmLslSub, AsmAddLslShl,
-  arm64PlanSmallMul, arm64NeedSext32AfterOp
+  arm64PlanSmallMul, arm64NeedSext32AfterOp, arm64EncNeonDupD1
 }
 use backend.arm64_codegen.{
   arm64IntCmpToCc, arm64StoreValueReadsAs64, arm64IntUnReadsAs64,
@@ -67,11 +75,12 @@ use backend.arm64_codegen.{
 use backend.x86_64_codegen.{x64IntCmpToCc, codegenX86_64Module}
 use backend.regalloc.{
   VRegLoc, LocStackAddr, LocSpill,
-  raIsColdSinkBlock, raBitWordIdx, raBitInWord, raWordSetBit, raWordClearBit,
+  raIsColdSinkBlock, raIsColdSinkBlockEx, raBlockSpillWeight,
+  raBitWordIdx, raBitInWord, raWordSetBit, raWordClearBit,
   raLivenessWordStep, raCallClobbersWordMask, raCanOmitFrame,
   allocateRegistersForTarget
 }
-use backend.cgu.{hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte}
+use backend.cgu.{hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte, cguCanCarryInlineCandidate}
 use backend.roast.emit.{
   newLowerFnCtx, allocStackSlot, canRewindStackAfterLetVal, saveLocalStackCursor, restoreLocalStackCursor,
   ensureDynAllocaHeadSlot, freshVReg, newBlock, setBlock, emitConstI64, emitConstF64, emitIntBin, emitVoidCall, emitTerm, finishFn
@@ -101,7 +110,7 @@ def findFnContaining(fns: List Fn, needle: String): Option Fn = match fns {
 }
 
 /// Directly lowers a Core IR `checkTempScopeBeforeDynStack` function to Roast IR and asserts:
-///   1. Entry block `blk0` prepends `StackAddr(addrV, headOff)` + `ConstI64(zeroV, 0)` + `Store(zeroV, addrV, 0, Lw64)`.
+///   1. Entry block `blk0` prepends `StackAddr(addrV, headOff)` + `ConstI64(zeroV, 0)` + `Store(zeroV, addrV, 0, Lw64, MemAny)`.
 ///   2. Prior temporary 4-word tuple scope allocates at `[0, 32)` and rewinds cursor back to `0`.
 ///   3. `headOff >= 32` (strictly disjoint from the prior temporary interval `[0, 32)`), 8-byte aligned,
 ///      and within `fn.lfLocalBytes`.
@@ -217,14 +226,14 @@ def test_roast_check_temp_scope_before_dyn_stack_disjoint(): Void = {
     None -> panic("lowered checkTempScopeBeforeDynStack function missing from Roast module"),
   };
 
-  // 1. Verify entry block `blk0` prepends `StackAddr(addrV, headOff); ConstI64(zeroV, 0); Store(zeroV, addrV, 0, Lw64)`.
+  // 1. Verify entry block `blk0` prepends `StackAddr(addrV, headOff); ConstI64(zeroV, 0); Store(zeroV, addrV, 0, Lw64, MemAny)`.
   let blk0 = match vecGet(roastFn.lfBlocks, 0) {
     Some(b) -> b,
     None -> panic("missing entry block blk0"),
   };
   if (vecLen(blk0.lbInsts) < 3) panic("blk0 missing prepended dynAlloca head-slot init");
   let headOff = match (vecGet(blk0.lbInsts, 0), vecGet(blk0.lbInsts, 1), vecGet(blk0.lbInsts, 2)) {
-    (Some(StackAddr(addrV, off)), Some(ConstI64(zeroV, 0)), Some(Store(sv, bv, 0, Lw64)))
+    (Some(StackAddr(addrV, off)), Some(ConstI64(zeroV, 0)), Some(Store(sv, bv, 0, Lw64, MemAny)))
     if (sv == zeroV && bv == addrV) -> off,
     _ -> panic("blk0 prefix did not match dynAlloca head-slot zero-initialization sequence"),
   };
@@ -341,7 +350,7 @@ def test_roast_opt_wave_n3_transforms(): Void = {
     let scaled = emitIntBin(IbMul, idxV, c8, false);
     let addr0 = emitIntBin(IbAdd, baseV, scaled, false);
     let elem = freshVReg(RcGp);
-    emit(Load(elem, addr0, 8, Lw64));
+    emit(Load(elem, addr0, 8, Lw64, MemAny));
     // 2. Integer MADD: acc + idx * 3 -> IntMadd
     let c3 = emitConstI64(3);
     let prod3 = emitIntBin(IbMul, idxV, c3, false);
@@ -356,9 +365,9 @@ def test_roast_opt_wave_n3_transforms(): Void = {
     let fwdVal = freshVReg(RcGp);
     emit(StackAddr(s0Ptr, sa0));
     emit(StackAddr(s8Ptr, sa0 + 8));
-    emit(Store(elem, s0Ptr, 0, Lw64));
-    emit(Store(masked, s8Ptr, 0, Lw64));
-    emit(Load(fwdVal, s0Ptr, 0, Lw64));
+    emit(Store(elem, s0Ptr, 0, Lw64, MemAny));
+    emit(Store(masked, s8Ptr, 0, Lw64, MemAny));
+    emit(Load(fwdVal, s0Ptr, 0, Lw64, MemAny));
     // 5. Compare + Branch -> fused BranchIntCmpImm (zero IntCmp left)
     let cmpV = freshVReg(RcGp);
     emit(IntCmp(cmpV, IcSLt, fwdVal, c8, false));
@@ -397,11 +406,11 @@ def test_roast_opt_wave_n3_transforms(): Void = {
   for (i = 0) {
     if (i < nI) {
       match vecGet(b0.lbInsts, i) {
-        Some(LoadIdx(_, _, _, 3, 8, Lw64)) -> sawLoadIdx <- true,
+        Some(LoadIdx(_, _, _, 3, 8, Lw64, _)) -> sawLoadIdx <- true,
         Some(IntMadd(_, _, _, _, false, false)) -> sawMadd <- true,
         Some(IntUn(_, IuZext32, _, false)) -> sawZext32 <- true,
         Some(IntCmp(_, _, _, _, _)) -> sawDeadCmp <- true,
-        Some(Load(_, _, 0, Lw64)) -> sawStackReload <- true,
+        Some(Load(_, _, 0, Lw64, _)) -> sawStackReload <- true,
         _ -> (),
       };
       continue(i + 1)
@@ -428,8 +437,8 @@ def test_roast_regalloc_stack_addr_and_n3_followups(): Void = {
     let valV = emitConstI64(99);
     let outV = freshVReg(RcGp);
     emit(StackAddr(addrV, slot));
-    emit(Store(valV, addrV, 0, Lw64));
-    emit(Load(outV, addrV, 0, Lw64));
+    emit(Store(valV, addrV, 0, Lw64, MemAny));
+    emit(Load(outV, addrV, 0, Lw64, MemAny));
     emitTerm(Ret(Some((outV, RetScalar(RcGp)))));
     finishFn(false, Nil, Some(RcGp))
   });
@@ -612,16 +621,16 @@ def test_roast_large_frame_spilled_fp_store_idx(): Void = {
     let f8 = emitConstF64(9.0);
     let f9 = emitConstF64(10.0);
     emitVoidCall("n4_barrier_sync", Nil);
-    emit(StoreIdx(f0, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f1, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f2, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f3, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f4, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f5, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f6, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f7, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f8, baseV, idxV, 3, 32768, LwF64));
-    emit(StoreIdx(f9, baseV, idxV, 3, 32768, LwF64));
+    emit(StoreIdx(f0, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f1, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f2, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f3, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f4, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f5, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f6, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f7, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f8, baseV, idxV, 3, 32768, LwF64, MemAny));
+    emit(StoreIdx(f9, baseV, idxV, 3, 32768, LwF64, MemAny));
     emitTerm(Ret(None));
     finishFn(false, [(baseV, RcGp), (idxV, RcGp)], None)
   });
@@ -825,15 +834,15 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
     let slotOff = allocStackSlot(16);
     let raw = freshVReg(RcGp);
     emit(StackAddr(raw, slotOff));
-    emit(Store(emitConstI64(137438953472), raw, 0, Lw64)); // immortal header (never read!)
+    emit(Store(emitConstI64(137438953472), raw, 0, Lw64, MemAny)); // immortal header (never read!)
     let pay = emitIntBin(IbAdd, raw, emitConstI64(8), false);
-    emit(Store(emitConstI64(0), pay, 0, Lw64));
+    emit(Store(emitConstI64(0), pay, 0, Lw64, MemAny));
     let v = freshVReg(RcGp);
-    emit(Load(v, pay, 0, Lw64));
+    emit(Load(v, pay, 0, Lw64, MemAny));
     let v2 = emitIntBin(IbAdd, v, n, false);
-    emit(Store(v2, pay, 0, Lw64));
+    emit(Store(v2, pay, 0, Lw64, MemAny));
     let out = freshVReg(RcGp);
-    emit(Load(out, pay, 0, Lw64));
+    emit(Load(out, pay, 0, Lw64, MemAny));
     emitTerm(Ret(Some((out, RetScalar(RcGp)))));
     finishFn(false, [(n, RcGp)], Some(RcGp))
   });
@@ -851,8 +860,8 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
   for (i = 0) {
     if (i < vecLen(bSroa.lbInsts)) {
       match vecGet(bSroa.lbInsts, i) {
-        Some(Load(_, _, _, _)) -> anyMemLeft <- true,
-        Some(Store(_, _, _, _)) -> anyMemLeft <- true,
+        Some(Load(_, _, _, _, _)) -> anyMemLeft <- true,
+        Some(Store(_, _, _, _, _)) -> anyMemLeft <- true,
         _ -> (),
       };
       continue(i + 1)
@@ -874,13 +883,13 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
     emitTerm(Jump(hdr));
     setBlock(hdr);
     let lenV = freshVReg(RcGp);
-    emit(Load(lenV, arr, 0, Lw64)); // header unconditional load -> safe to hoist!
+    emit(Load(lenV, arr, 0, Lw64, MemAny)); // header unconditional load -> safe to hoist!
     let cF0 = freshVReg(RcFp64);
     emit(ConstF64(cF0, 4576918229304087675)); // hoisted from hdr -> body's duplicate ConstF64 becomes equal-length Mov!
     emitTerm(BranchIntCmp(IcSLt, idx, lenV, false, body, exitB));
     setBlock(body);
     let elem0 = freshVReg(RcGp);
-    emit(Load(elem0, arr, 8, Lw64)); // guarded body load -> MUST NOT hoist!
+    emit(Load(elem0, arr, 8, Lw64, MemAny)); // guarded body load -> MUST NOT hoist!
     let cF2 = freshVReg(RcFp64);
     emit(ConstF64(cF2, 4576918229304087675)); // ONLY rewrite in body (equal-length ConstF64 -> Mov)!
     let fSum = freshVReg(RcFp64);
@@ -913,8 +922,8 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
   for (i = 0) {
     if (i < vecLen(bPre.lbInsts)) {
       match vecGet(bPre.lbInsts, i) {
-        Some(Load(_, _, 0, Lw64)) -> preSawHeaderLoad0 <- true,
-        Some(Load(_, _, 8, Lw64)) -> preSawUnsafeBodyLoad8 <- true,
+        Some(Load(_, _, 0, Lw64, _)) -> preSawHeaderLoad0 <- true,
+        Some(Load(_, _, 8, Lw64, _)) -> preSawUnsafeBodyLoad8 <- true,
         Some(ConstF64(_, 4576918229304087675)) -> preConstF64Count <- @preConstF64Count + 1,
         _ -> (),
       };
@@ -1169,4 +1178,164 @@ def test_roast_wave_n4_opt_and_regalloc_kernels(): Void = {
     }
   };
   if (mapLen(x64TargetsSeen) != 5) panic("expected 5 distinct x86_64 jump-table case targets")
+}
+
+/// Wave N5 unit tests: verified kernels (`MemKind`, inliner, SSA mem2reg, GVN store-back,
+/// counted-loop BCE/SIMD/unroll, cold-weighted regalloc) + ARM64 NEON / x86_64 SSE2 `FpDot4Step`
+/// and `LoadIdx`/`StoreIdx` `ldp`/`stp` codegen checks.
+def test_wave_n5_roast_opt(): Void = {
+  // 1. N5.1 Inliner + SSA mem2reg + ForeignPtr + CGU kernels
+  if (roastForeignPtrRawOff() != 0) panic("ForeignPtr raw_ptr offset must be 0");
+  if (!roastCanZeroInitArrayAlloc(true, true) || roastCanZeroInitArrayAlloc(false, true)) {
+    panic("roastCanZeroInitArrayAlloc gate mismatch")
+  };
+  if (optInlineMaxCalleeInsts(true) != 80 || optInlineMaxCalleeInsts(false) != 48) {
+    panic("optInlineMaxCalleeInsts budget mismatch")
+  };
+  if (optCanInlineCallee(false, false, false, false, true, true, false, false, false, true, true, false, 16, 48, 80, 2400, 0, 0, 16384, 0, 24)) {
+    panic("loop-bearing callee must not inline at non-loop call site")
+  };
+  if (!optCanInlineCallee(false, false, false, false, true, true, false, false, false, true, false, false, 16, 48, 80, 2400, 0, 0, 16384, 0, 24)) {
+    panic("small loop-free callee must inline cleanly")
+  };
+  let (cBase, cEnd) = optInlineRemapStackOff(24, 16);
+  if (cBase != 32 || cEnd != 48) panic("optInlineRemapStackOff alignment mismatch");
+  if (optInlineRemapId(100, 7) != 107) panic("optInlineRemapId mismatch");
+  if (!cguCanCarryInlineCandidate(true, false, false, false, false, false, false, false, false, 40, 128)
+    || cguCanCarryInlineCandidate(false, false, false, false, false, false, false, false, false, 40, 128)
+    || cguCanCarryInlineCandidate(true, true, false, false, false, false, false, false, false, 40, 128)) {
+    panic("cguCanCarryInlineCandidate gate mismatch")
+  };
+  if (optFoldStackAddrCmpImm(IcEq, 0, false) != 0 || optFoldStackAddrCmpImm(IcNe, 0, false) != 1) {
+    panic("optFoldStackAddrCmpImm must fold StackAddr != 0")
+  };
+  if (!optPhiEdgeNeedsSplit(2) || optPhiEdgeNeedsSplit(1)) {
+    panic("optPhiEdgeNeedsSplit critical edge check mismatch")
+  };
+  if (!optParallelCopySeqSafe(false) || optParallelCopySeqSafe(true)) {
+    panic("optParallelCopySeqSafe cycle check mismatch")
+  };
+
+  // 2. N5.2 MemKind alias matrix + GVN store-back / strided field disjointness / dead sibling load
+  if (optMemMayAlias(MemImm, MemArrayElem) || optMemMayAlias(MemImm, MemCell) || optMemMayAlias(MemArrayElem, MemCell)) {
+    panic("disjoint MemKinds must not alias")
+  };
+  if (!optMemMayAlias(MemImm, MemAny) || !optMemMayAlias(MemArrayElem, MemArrayElem)) {
+    panic("same or MemAny MemKinds must alias")
+  };
+  if (optMemAliasedByWriteMask(MemImm, optMemKindBit(MemArrayElem) | optMemKindBit(MemCell))) {
+    panic("MemImm must survive MemArrayElem|MemCell writes")
+  };
+  if (optCallMayInvalidateLoad(MemImm, true) || !optCallMayInvalidateLoad(MemImm, false)) {
+    panic("optCallMayInvalidateLoad MemImm semantic guarantee mismatch")
+  };
+  if (!optCanFuseLoadBitsToF64(Lw64, CvBitsToF64, 1, true) || !optCanDropFusedGpLoad(true, 1) || optCanDropFusedGpLoad(true, 2)) {
+    panic("GP-to-FP load fusion gate mismatch")
+  };
+  if (!optCanElideRedundantStoreBack(true, true, 1, 1) || !optStridedFieldDisjoint(56, 0, 8, 24, 8) || optStridedFieldDisjoint(56, 24, 8, 24, 8)) {
+    panic("store-back / strided field disjointness mismatch")
+  };
+  if (!optCanInheritDomLoad(true, 1) || !optCanHoistLoopLoadSemantic(true, false, true, 1, true, true, true, true)) {
+    panic("dominator load inherit / semantic LICM gate mismatch")
+  };
+  if (!optCanElideDeadSameBaseLoad(0, 1, true, 16, 0) || optCanElideDeadSameBaseLoad(0, 1, true, 80, 0)) {
+    panic("dead sibling load gate mismatch")
+  };
+  if (!optCanThreadSmallMovBlock(3, true, true) || optCanThreadSmallMovBlock(4, true, true)) {
+    panic("small-Mov jump threading gate mismatch")
+  };
+
+  // 3. N5.3 Loop-weighted regalloc & live-range splitting
+  if (raBlockSpillWeight(3, true) != 1 || raBlockSpillWeight(2, false) <= raBlockSpillWeight(1, false)) {
+    panic("raBlockSpillWeight cold override / monotonicity mismatch")
+  };
+  if (!raIsColdSinkBlockEx(5, true, true, false) || raIsColdSinkBlockEx(5, true, true, true) || raIsColdSinkBlockEx(0, true, false, false)) {
+    panic("raIsColdSinkBlockEx live-in-free trap sinking mismatch")
+  };
+  if (!optCanSplitLoopInvVReg(true, true, 1, false, false, true, 1) || optCanSplitLoopInvVReg(false, true, 1, false, false, true, 1)) {
+    panic("optCanSplitLoopInvVReg gate mismatch")
+  };
+
+  // 4. N5.4 Counted-loop BCE / SIMD / unroll kernels + ARM64 NEON & x86_64 SSE2 `FpDot4Step` emission
+  if (optLoopSafeMaxLimit(1073741824) != 4611686018427387903 - 1073741824) {
+    panic("optLoopSafeMaxLimit mismatch")
+  };
+  let (ve, rem) = optPlanVecLoopTrip(1, 14, 4);
+  if (ve != 13 || rem != 1) panic("optPlanVecLoopTrip partition mismatch");
+  if (optUnroll4SafeLimit(100, 3) != 91) panic("optUnroll4SafeLimit mismatch");
+  if (!optCanHoistLoopBoundsCheck(true, true, true, true, true, 4)) panic("optCanHoistLoopBoundsCheck mismatch");
+  if (!optCanVectorizeF64DotLoop(true, true, true, true, true, true)) panic("optCanVectorizeF64DotLoop mismatch");
+  if (!optCanUnrollCountedLoop4(true, true, true, 4, false)) panic("optCanUnrollCountedLoop4 mismatch");
+
+  // Verify ARM64 NEON `DUP D17, V16.D[1]` encoding (`0x5E180611 = 1578632721`)
+  if (arm64EncNeonDupD1(16, 17) != 1578632721) panic("arm64EncNeonDupD1(16, 17) encoding mismatch");
+
+  // Build a Roast function containing `FpDot4Step` + paired `LoadIdx`/`StoreIdx` and codegen for ARM64 & x86_64.
+  let dotFn = withRoastFn(newLowerFnCtx("n5_dot4_and_pair"), () -> {
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let idx = freshVReg(RcGp);
+    let acc0 = freshVReg(RcFp64);
+    let acc1 = freshVReg(RcFp64);
+    let p0 = freshVReg(RcGp);
+    let p1 = freshVReg(RcGp);
+    emit(LoadIdx(p0, baseA, idx, 4, 0, Lw64, MemArrayElem));
+    emit(LoadIdx(p1, baseA, idx, 4, 8, Lw64, MemArrayElem));
+    emit(StoreIdx(p0, baseB, idx, 4, 0, Lw64, MemArrayElem));
+    emit(StoreIdx(p1, baseB, idx, 4, 8, Lw64, MemArrayElem));
+    emit(FpDot4Step(acc1, acc0, baseA, baseB, idx));
+    emitTerm(Ret(Some((acc1, RetScalar(RcFp64)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (idx, RcGp), (acc0, RcFp64)], Some(RcFp64))
+  });
+  let dotMod = Module {
+    lmTarget: NtDarwinArm64,
+    lmMachOBuildVer: defaultMachOBuildVersion(),
+    lmFns: [dotFn],
+    lmConsts: Nil,
+    lmData: Nil,
+    lmInitFuncs: Nil,
+  };
+  let armObj = codegenArm64Module(dotMod);
+  let armBytes = armObj.omiTextBytes;
+  let armWords = bytesLen(armBytes) / 4;
+  let readU32 = (bs: Bytes, off: Int) ->
+    bytesGet(bs, off)
+    | (bytesGet(bs, off + 1) << 8)
+    | (bytesGet(bs, off + 2) << 16)
+    | (bytesGet(bs, off + 3) << 24);
+  let sawDupD1 = cell false;
+  let sawFmul2d = cell false;
+  let sawLdp = cell false;
+  let sawStp = cell false;
+  for (wi = 0) {
+    if (wi < armWords) {
+      let w = readU32(armBytes, wi * 4);
+      if (w == 1578632721) sawDupD1 <- true; // `mov d17, v16[1]` (0x5e180611)
+      if (w == 1852956176) sawFmul2d <- true; // `fmul.2d v16, v16, v17` (0x6e71de10)
+      if (((w >>> 22) & 1023) == 677) sawLdp <- true; // 64-bit signed-offset `ldp`
+      if (((w >>> 22) & 1023) == 676) sawStp <- true; // 64-bit signed-offset `stp`
+      continue(wi + 1)
+    }
+  };
+  if (!@sawDupD1 || !@sawFmul2d) panic("expected ARM64 NEON fmul.2d + dup d17, v16.d[1] for FpDot4Step");
+  if (!@sawLdp || !@sawStp) panic("expected ARM64 LoadIdx/StoreIdx ldp/stp pairing");
+
+  let x64Obj = codegenX86_64Module(Module { ..dotMod, lmTarget: NtLinuxX86_64 });
+  let x64Bytes = x64Obj.omiTextBytes;
+  let x64Len = bytesLen(x64Bytes);
+  let sawMulpd = cell false;
+  let sawUnpckhpd = cell false;
+  for (bi = 0) {
+    if (bi + 3 < x64Len) {
+      let b0 = bytesGet(x64Bytes, bi);
+      let b1 = bytesGet(x64Bytes, bi + 1);
+      let b2 = bytesGet(x64Bytes, bi + 2);
+      let b3 = bytesGet(x64Bytes, bi + 3);
+      // `66 45 0f 59` (mulpd xmm14, xmm15) & `66 45 0f 15` (unpckhpd xmm14, xmm14)
+      if (b0 == 102 && b1 == 69 && b2 == 15 && b3 == 89) sawMulpd <- true;
+      if (b0 == 102 && b1 == 69 && b2 == 15 && b3 == 21) sawUnpckhpd <- true;
+      continue(bi + 1)
+    }
+  };
+  if (!@sawMulpd || !@sawUnpckhpd) panic("expected x86_64 SSE2 mulpd + unpckhpd for FpDot4Step")
 }

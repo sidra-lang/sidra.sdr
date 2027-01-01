@@ -18,12 +18,12 @@ use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
-use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapRemove, mapClear}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove, mapClear}
 use std.str.{intToStr}
 use std.eff.{Ask, Emit, runAsk, collectEmit}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
-  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, MemAny, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
   IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
@@ -36,7 +36,7 @@ use backend.roast.types.{
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
-  FpBin, FpUn, FpCmp, Conv, CallDir, CallInd, Select,
+  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
@@ -49,16 +49,78 @@ pub use backend.roast.opt.passes.{
   optStackUseEscapesRoot,
   optStackRangeEscapesStep, optStackByteUniformStep,
   optBitmaskLivenessStep, optBitmaskTestBit,
+  optFoldStackAddrCmpImm, optPhiEdgeNeedsSplit, optParallelCopySeqSafe,
+  optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
+  optCanHoistLoopLoadSemantic,
   optCanDeleteDeadStackStore,
   optCanHoistLoopInst, optPlanSwitchTable, optCanInheritPredMem, optRangeDisjointWide,
+  optCanSplitLoopInvVReg,
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, optDivMagicDoublePair, optSignedDivMagicStep, optFinalizeSignedDivMagic, optSignedDivMagicLoop,
   computeSignedDivMagic64,
-  mergeSinglePredBlocks, promoteStackSlots, hoistLoopInvariants, foldSwitchChains
+  DomTree, computeDomTree, dtDominates,
+  mergeSinglePredBlocks, foldStackAddrNullCmps, promoteStackSlots, hoistLoopInvariants, foldSwitchChains,
+  splitHotLoopLiveRanges
+}
+pub use backend.roast.opt.gvn.{
+  optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optCanElideRedundantStoreBack, optStridedFieldDisjoint, optCanInheritDomLoad,
+  runDomTreeGvn
+}
+pub use backend.roast.opt.inline.{
+  optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
+  inlineSmallFns
+}
+pub use backend.roast.opt.loops.{
+  optLoopSafeMaxLimit, optCanHoistLoopBoundsCheck, optPlanVecLoopTrip,
+  optCanVectorizeF64DotLoop, optUnroll4SafeLimit, optCanUnrollCountedLoop4,
+  hoistLoopBoundsChecks, vectorizeF64DotLoops, unrollCountedLoops4
 }
 
 // ============================================================================
 // 1. Spec-First Verified Optimization Soundness Kernels
 // ============================================================================
+
+/// Verified small-Mov-block constant-predicate jump-threading gate:
+/// a predecessor jumping into a merge block containing `<= 3` pure `Mov` instructions followed
+/// by a constant-resolvable `Branch`/`BranchIntCmpImm` may copy those `<= 3` `Mov`s into the
+/// predecessor and jump directly to the resolved target without altering live phi values.
+pub verified def optCanThreadSmallMovBlock(
+  mergeInstCount: Int,
+  allPureMovs: Bool,
+  condResolvedConst: Bool
+): Bool
+  requires mergeInstCount >= 0
+  ensures ok ->
+  (ok <==> (mergeInstCount <= 3 && allPureMovs && condResolvedConst))
+  && ((mergeInstCount > 3) ==> !ok)
+  && (!allPureMovs ==> !ok)
+  && (!condResolvedConst ==> !ok)
+  = mergeInstCount <= 3 && allPureMovs && condResolvedConst
+
+/// Verified dead same-object load elimination gate:
+/// an unused `Load`/`LoadIdx` (`useCount == 0`) from `[base + off]` may be deleted iff another
+/// surviving `Load`/`Store` in the same basic block dereferences the exact same single-def
+/// base pointer (and same `(idx, scale)` for `LoadIdx`) within `<= 64` bytes (`off >= 0`,
+/// `liveOff >= 0`, `|off - liveOff| <= 64`), guaranteeing the object address is valid.
+pub verified def optCanElideDeadSameBaseLoad(
+  useCount: Int,
+  baseDefCount: Int,
+  hasLiveSibling: Bool,
+  off: Int,
+  liveOff: Int
+): Bool
+  requires useCount >= 0 && baseDefCount >= 0
+  ensures elide -> {
+    let diff = if (off >= liveOff) off - liveOff else liveOff - off;
+    (elide <==> (useCount == 0 && baseDefCount == 1 && hasLiveSibling && off >= 0 && liveOff >= 0 && diff <= 64))
+      && ((useCount != 0) ==> !elide)
+      && ((baseDefCount != 1) ==> !elide)
+      && (!hasLiveSibling ==> !elide)
+      && ((off < 0 || liveOff < 0 || diff > 64) ==> !elide)
+  }
+= {
+  let diff = if (off >= liveOff) off - liveOff else liveOff - off;
+  useCount == 0 && baseDefCount == 1 && hasLiveSibling && off >= 0 && liveOff >= 0 && diff <= 64
+}
 
 /// Verified global SSA copy-propagation soundness gate:
 /// replacing all uses of `dst` with `src` across a function is sound iff both
@@ -495,6 +557,22 @@ pub verified def optCanThreadCondJump(
   && (!sameCondVReg ==> !ok)
   = mergeInstCount == 0 && condUseCount == 1 && sameCondVReg
 
+/// Verified constant-predecessor jump-threading gate:
+/// a predecessor ending in `Jump(mBid)` may jump directly to the statically selected
+/// target of `mBid`'s conditional branch iff `mBid` has zero instructions (`mergeInstCount == 0`)
+/// and the predecessor defines `condV` to a known compile-time constant along that edge
+/// (`predDefinesConst`).
+pub verified def optCanThreadConstPredJump(
+  mergeInstCount: Int,
+  predDefinesConst: Bool
+): Bool
+  requires mergeInstCount >= 0
+  ensures ok ->
+  (ok <==> (mergeInstCount == 0 && predDefinesConst))
+  && ((mergeInstCount != 0) ==> !ok)
+  && (!predDefinesConst ==> !ok)
+  = mergeInstCount == 0 && predDefinesConst
+
 // ============================================================================
 // 2. Closed Internal IR Analysis ADTs & L1 Reader Context
 // ============================================================================
@@ -645,11 +723,11 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   ConstF32(d, _) -> Some(d),
   SymAddr(d, _) -> Some(d),
   StackAddr(d, _) -> Some(d),
-  Load(d, _, _, _) -> Some(d),
-  LoadIdx(d, _, _, _, _, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
   LoadAcquire(d, _, _) -> Some(d),
-  Store(_, _, _, _) -> None,
-  StoreIdx(_, _, _, _, _, _) -> None,
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
   IntBin(d, _, _, _, _) -> Some(d),
   IntBinImm(d, _, _, _, _) -> Some(d),
   IntMadd(d, _, _, _, _, _) -> Some(d),
@@ -659,6 +737,7 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   FpBin(d, _, _, _, _) -> Some(d),
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
   Conv(d, _, _) -> Some(d),
   CallDir(dOpt, _, _, _, _, _) -> dOpt,
   CallInd(dOpt, _, _, _, _, _) -> dOpt,
@@ -680,11 +759,11 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   ConstF32(_, _) -> (),
   SymAddr(_, _) -> (),
   StackAddr(_, _) -> (),
-  Load(_, base, _, _) -> f(base),
-  LoadIdx(_, base, idx, _, _, _) -> { f(base); f(idx) },
+  Load(_, base, _, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _, _) -> { f(base); f(idx) },
   LoadAcquire(_, base, _) -> f(base),
-  Store(v, base, _, _) -> { f(v); f(base) },
-  StoreIdx(v, base, idx, _, _, _) -> { f(v); f(base); f(idx) },
+  Store(v, base, _, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _, _) -> { f(v); f(base); f(idx) },
   IntBin(_, _, l, r, _) -> { f(l); f(r) },
   IntBinImm(_, _, l, _, _) -> f(l),
   IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
@@ -694,6 +773,7 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   FpBin(_, _, l, r, _) -> { f(l); f(r) },
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
   Conv(_, _, s) -> f(s),
   CallDir(_, _, args, _, retBufOpt, _) -> {
     args.forEach(((v, _)) -> f(v));
@@ -739,11 +819,11 @@ def instChecksReadsPair(inst: Inst, vA: Int, vB: Int): (Bool, Bool) = {
     ConstF32(_, _) -> (false, false),
     SymAddr(_, _) -> (false, false),
     StackAddr(_, _) -> (false, false),
-    Load(_, base, _, _) -> u1(base),
-    LoadIdx(_, base, idx, _, _, _) -> u2(base, idx),
+    Load(_, base, _, _, _) -> u1(base),
+    LoadIdx(_, base, idx, _, _, _, _) -> u2(base, idx),
     LoadAcquire(_, base, _) -> u1(base),
-    Store(v, base, _, _) -> u2(v, base),
-    StoreIdx(v, base, idx, _, _, _) -> u3(v, base, idx),
+    Store(v, base, _, _, _) -> u2(v, base),
+    StoreIdx(v, base, idx, _, _, _, _) -> u3(v, base, idx),
     IntBin(_, _, l, r, _) -> u2(l, r),
     IntBinImm(_, _, l, _, _) -> u1(l),
     IntMadd(_, ml, mr, acc, _, _) -> u3(ml, mr, acc),
@@ -753,6 +833,7 @@ def instChecksReadsPair(inst: Inst, vA: Int, vB: Int): (Bool, Bool) = {
     FpBin(_, _, l, r, _) -> u2(l, r),
     FpUn(_, _, s, _) -> u1(s),
     FpCmp(_, _, l, r, _) -> u2(l, r),
+    FpDot4Step(_, acc, bA, bB, idx) -> u4(acc, bA, bB, idx),
     Conv(_, _, s) -> u1(s),
     CallDir(_, _, args, _, retBufOpt, _) -> argsHit(args, false, false, retBufOpt),
     CallInd(_, fp, args, _, retBufOpt, _) -> argsHit(args, fp == vA, fp == vB, retBufOpt),
@@ -790,11 +871,11 @@ def instIsEliminablePure(inst: Inst): Bool = match inst {
   ConstF32(_, _) -> true,
   SymAddr(_, _) -> true,
   StackAddr(_, _) -> true,
-  Load(_, _, _, _) -> false,
-  LoadIdx(_, _, _, _, _, _) -> false,
+  Load(_, _, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _, _) -> false,
   LoadAcquire(_, _, _) -> false,
-  Store(_, _, _, _) -> false,
-  StoreIdx(_, _, _, _, _, _) -> false,
+  Store(_, _, _, _, _) -> false,
+  StoreIdx(_, _, _, _, _, _, _) -> false,
   IntBin(_, op, _, _, _) -> match op {
     IbSDiv -> false,
     IbUDiv -> false,
@@ -836,6 +917,7 @@ def instIsEliminablePure(inst: Inst): Bool = match inst {
   FpBin(_, _, _, _, _) -> true,
   FpUn(_, _, _, _) -> true,
   FpCmp(_, _, _, _, _) -> true,
+  FpDot4Step(_, _, _, _, _) -> false,
   Conv(_, _, _) -> true,
   CallDir(_, _, _, _, _, _) -> false,
   CallInd(_, _, _, _, _, _) -> false,
@@ -859,11 +941,11 @@ def instWithDef(inst: Inst, newDst: Int): Option Inst = match inst {
   ConstF32(_, bits) -> Some(ConstF32(newDst, bits)),
   SymAddr(_, sym) -> Some(SymAddr(newDst, sym)),
   StackAddr(_, off) -> Some(StackAddr(newDst, off)),
-  Load(_, base, off, w) -> Some(Load(newDst, base, off, w)),
-  LoadIdx(_, base, idx, sc, off, w) -> Some(LoadIdx(newDst, base, idx, sc, off, w)),
+  Load(_, base, off, w, mk) -> Some(Load(newDst, base, off, w, mk)),
+  LoadIdx(_, base, idx, sc, off, w, mk) -> Some(LoadIdx(newDst, base, idx, sc, off, w, mk)),
   LoadAcquire(_, base, is64) -> Some(LoadAcquire(newDst, base, is64)),
-  Store(_, _, _, _) -> None,
-  StoreIdx(_, _, _, _, _, _) -> None,
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
   IntBin(_, op, l, r, is32) -> Some(IntBin(newDst, op, l, r, is32)),
   IntBinImm(_, op, l, imm, is32) -> Some(IntBinImm(newDst, op, l, imm, is32)),
   IntMadd(_, ml, mr, acc, isSub, is32) -> Some(IntMadd(newDst, ml, mr, acc, isSub, is32)),
@@ -873,6 +955,7 @@ def instWithDef(inst: Inst, newDst: Int): Option Inst = match inst {
   FpBin(_, op, l, r, isF64) -> Some(FpBin(newDst, op, l, r, isF64)),
   FpUn(_, op, s, isF64) -> Some(FpUn(newDst, op, s, isF64)),
   FpCmp(_, cond, l, r, isF64) -> Some(FpCmp(newDst, cond, l, r, isF64)),
+  FpDot4Step(_, acc, bA, bB, idx) -> Some(FpDot4Step(newDst, acc, bA, bB, idx)),
   Conv(_, op, s) -> Some(Conv(newDst, op, s)),
   CallDir(Some(_), sym, args, rk, rb, isC) -> Some(CallDir(Some(newDst), sym, args, rk, rb, isC)),
   CallDir(None, _, _, _, _, _) -> None,
@@ -1086,7 +1169,7 @@ def redirectEmptyJumps(blocks: Vec Block): Void = {
 
 def emitOpt(inst: Inst): Void / Emit Inst = Emit.emit(inst)
 
-def optimizeFn(fn: Fn): Fn = {
+def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
   let nBlocks = fn.lfBlocks.len();
   let nVRegs0 = fn.lfNextVReg;
   let dummyBlk = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
@@ -1155,7 +1238,11 @@ def optimizeFn(fn: Fn): Fn = {
       ofiNextVReg: cell nVRegs0,
     };
 
-    // Pass 0 (Wave N4): Non-escaping stack-slot SROA / mem2reg & dead stack-store removal.
+    // Pass 0a (Wave N5): Fold non-null / RC-tag comparisons on `StackAddr` pointers
+    // before stack-slot escape analysis so stack containers never falsely escape at null guards.
+    foldStackAddrNullCmps(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
+
+    // Pass 0b (Wave N5): Multi-predecessor Pruned SSA `mem2reg` + dead stack-store removal.
     promoteStackSlots(
       workBlocks,
       fn.lfParams,
@@ -1165,6 +1252,14 @@ def optimizeFn(fn: Fn): Fn = {
       info.ofiDefCount,
       info.ofiNextVReg
     );
+
+    // Recompute RPO after critical-edge splitting and null-branch folding so Pass 1 visits all live blocks.
+    let rpo0 = computeRpoForOpt(workBlocks);
+
+    // Pass 0c (Wave N5): Dominator-tree Global GVN/CSE + semantic `MemKind` load CSE + GP-to-FP load fusion.
+    if (runHeavy) {
+      runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+    };
 
     runAsk(info, () -> {
       // Global SSA tables for single-def vregs (defCount == 1): valid across all dominated blocks.
@@ -1639,7 +1734,7 @@ def optimizeFn(fn: Fn): Fn = {
                       IbLShr -> optImmFitsShift(imm, is32),
                       IbXor -> imm == 1,
                       IbOr -> false,
-                      IbMul -> optImmFitsMul(imm),
+                      IbMul -> optImmFitsMul(imm) && imm >= -65535 && imm <= 65535,
                       IbSMulH -> false,
                       IbUMulH -> false,
                       IbSDiv -> false,
@@ -1772,7 +1867,7 @@ def optimizeFn(fn: Fn): Fn = {
                   }
                 },
 
-                Load(d, base0, off0, w) -> {
+                Load(d, base0, off0, w, mk) -> {
                   let br = resolveVReg(base0);
                   let (effBase, effIdxOpt, effSc, effOff) = match knownAddrOf(br) {
                     KaBaseOff(b, aOff) if (optAddrOffsetFits(off0, aOff)) -> (b, None, 0, off0 + aOff),
@@ -1782,7 +1877,7 @@ def optimizeFn(fn: Fn): Fn = {
                   match effIdxOpt {
                     Some(idx) -> {
                       recordDefReset(d);
-                      emitOpt(LoadIdx(d, effBase, idx, effSc, effOff, w));
+                      emitOpt(LoadIdx(d, effBase, idx, effSc, effOff, w, mk));
                       if (defCountOf(d) == 1) {
                         match w {
                           Lw8U -> globZextBits.insert(d, 8),
@@ -1805,7 +1900,7 @@ def optimizeFn(fn: Fn): Fn = {
                             ) -> emitMovResolved(d, cachedV, regClassOfLoadWidth(w)),
                             _ -> {
                               recordDefReset(d);
-                              emitOpt(Load(d, effBase, effOff, w));
+                              emitOpt(Load(d, effBase, effOff, w, mk));
                               registerStackMem(absOff, loadWidthBytes(w), sKey, d, verOf(d), w, false);
                               if (defCountOf(d) == 1) {
                                 match w {
@@ -1828,7 +1923,7 @@ def optimizeFn(fn: Fn): Fn = {
                             ) -> emitMovResolved(d, cachedV, regClassOfLoadWidth(w)),
                             _ -> {
                               recordDefReset(d);
-                              emitOpt(Load(d, effBase, effOff, w));
+                              emitOpt(Load(d, effBase, effOff, w, mk));
                               localMem.insert(mKey, (d, verOf(d), w, false));
                               if (defCountOf(effBase) == 1 && defCountOf(d) == 1) {
                                 localSsaMem <- Cons((effBase, effOff, w, d, false), @localSsaMem)
@@ -1850,11 +1945,11 @@ def optimizeFn(fn: Fn): Fn = {
                   }
                 },
 
-                LoadIdx(d, base0, idx0, sc, off0, w) -> {
+                LoadIdx(d, base0, idx0, sc, off0, w, mk) -> {
                   let br = resolveVReg(base0);
                   let ir = resolveVReg(idx0);
                   recordDefReset(d);
-                  emitOpt(LoadIdx(d, br, ir, sc, off0, w));
+                  emitOpt(LoadIdx(d, br, ir, sc, off0, w, mk));
                   if (defCountOf(d) == 1) {
                     match w {
                       Lw8U -> globZextBits.insert(d, 8),
@@ -1873,7 +1968,7 @@ def optimizeFn(fn: Fn): Fn = {
                   emitOpt(LoadAcquire(d, br, is64))
                 },
 
-                Store(v0, base0, off0, w) -> {
+                Store(v0, base0, off0, w, mk) -> {
                   let vr = resolveVReg(v0);
                   let br = resolveVReg(base0);
                   let (effBase, effIdxOpt, effSc, effOff) = match knownAddrOf(br) {
@@ -1889,12 +1984,12 @@ def optimizeFn(fn: Fn): Fn = {
                   match effIdxOpt {
                     Some(idx) -> {
                       clearAllMem();
-                      emitOpt(StoreIdx(effVal, effBase, idx, effSc, effOff, effW))
+                      emitOpt(StoreIdx(effVal, effBase, idx, effSc, effOff, effW, mk))
                     },
                     None -> {
                       mapClear(localMem);
                       localSsaMem <- Nil;
-                      emitOpt(Store(effVal, effBase, effOff, effW));
+                      emitOpt(Store(effVal, effBase, effOff, effW, mk));
                       match globStackOff.get(effBase) {
                         Some(sBase) if (sBase + effOff >= 0 && sBase + effOff <= 1073741824) -> {
                           let absOff = sBase + effOff;
@@ -1923,12 +2018,12 @@ def optimizeFn(fn: Fn): Fn = {
                   }
                 },
 
-                StoreIdx(v0, base0, idx0, sc, off0, w) -> {
+                StoreIdx(v0, base0, idx0, sc, off0, w, mk) -> {
                   let vr = resolveVReg(v0);
                   let br = resolveVReg(base0);
                   let ir = resolveVReg(idx0);
                   clearAllMem();
-                  emitOpt(StoreIdx(vr, br, ir, sc, off0, w))
+                  emitOpt(StoreIdx(vr, br, ir, sc, off0, w, mk))
                 },
 
                 IntBin(d, op, l0, r0, is32) -> {
@@ -2184,6 +2279,15 @@ def optimizeFn(fn: Fn): Fn = {
                   recordBool01(d)
                 },
 
+                FpDot4Step(d, acc0, bA0, bB0, idx0) -> {
+                  let accR = resolveVReg(acc0);
+                  let bAR = resolveVReg(bA0);
+                  let bBR = resolveVReg(bB0);
+                  let idxR = resolveVReg(idx0);
+                  recordDefReset(d);
+                  emitOpt(FpDot4Step(d, accR, bAR, bBR, idxR))
+                },
+
                 Conv(d, op, s0) -> {
                   let sr = resolveVReg(s0);
                   match (op, localConv.get(sr)) {
@@ -2358,55 +2462,271 @@ def optimizeFn(fn: Fn): Fn = {
         termForEachUse(@blk.lbTerm, incUse)
       });
 
-      // Thread predecessors jumping into empty `Branch(condV, t, f)` merge blocks.
-      rpo1.forEach(bid -> {
-        let blk = workBlocks.getOr(bid, dummyBlk);
-        match @blk.lbTerm {
-          Jump(mBid) if (mBid != bid && mBid >= 0 && mBid < nBlocks) -> {
-            let mBlk = workBlocks.getOr(mBid, dummyBlk);
-            match @mBlk.lbTerm {
-              Branch(condV, mT, mF) -> {
-                let nP = blk.lbInsts.len();
-                if (nP >= 1 && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), true)) {
-                  let lastInst = blk.lbInsts.getOr(nP - 1, ConstI64(0, 0));
-                  match lastInst {
-                    ConstI64(d, k) if (optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
-                      blk.lbTerm <- Jump(if (k != 0) mT else mF),
-                    Mov(d, src, _) if (optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) -> {
-                      // Check if `src` is a single-use IntCmp/IntCmpImm right before this Mov
-                      let fusedPrev =
-                        if (nP >= 2 && useCount.getOr(src, 0) == 1) {
-                          match blk.lbInsts.getOr(nP - 2, ConstI64(0, 0)) {
-                            IntCmp(cd, cond, l, r, is32) if (cd == src && cd != l && cd != r) -> Some(BranchIntCmp(cond, l, r, is32, mT, mF)),
-                            IntCmpImm(cd, cond, l, imm, is32) if (cd == src && cd != l) -> Some(BranchIntCmpImm(cond, l, imm, is32, mT, mF)),
-                            FpCmp(cd, cond, l, r, isF64) if (cd == src && cd != l && cd != r) -> Some(BranchFpCmp(cond, l, r, isF64, mT, mF)),
-                            _ -> None,
+      // Thread predecessors jumping into empty or small-Mov (`<= 3` pure `Mov`s)
+      // `Branch(condV, t, f)` / `BranchIntCmpImm` merge blocks.
+      let resolvePredConst = (pBlk: Block, targetV: Int) -> {
+        let nP = pBlk.lbInsts.len();
+        for (idx = nP - 1, curV = targetV) {
+          if (idx >= 0) {
+            let inst = pBlk.lbInsts.getOr(idx, ConstI64(0, 0));
+            match instDefOpt(inst) {
+              Some(d) if (d == curV) -> match inst {
+                ConstI64(_, k) -> Some(k),
+                Mov(_, src, _) ->
+                  match globConst.get(src) {
+                    Some(k) -> Some(k),
+                    None -> continue(idx - 1, src),
+                  },
+                _ -> None,
+              },
+              _ -> continue(idx - 1, curV),
+            }
+          } else globConst.get(curV)
+        }
+      };
+
+      let checkSmallMovMerge = (mBlk: Block) -> {
+        let nM = mBlk.lbInsts.len();
+        if (nM > 3) false
+        else {
+          let ok = cell true;
+          for (mi = 0) {
+            if (mi < nM && @ok) {
+              match mBlk.lbInsts.getOr(mi, ConstI64(0, 0)) {
+                Mov(_, _, _) -> (),
+                _ -> ok <- false,
+              };
+              continue(mi + 1)
+            }
+          };
+          @ok
+        }
+      };
+
+      let resolveThruMerge = (pBlk: Block, mBlk: Block, targetV: Int) -> {
+        let nM = mBlk.lbInsts.len();
+        let afterM = for (mi = nM - 1, curV = targetV) {
+          if (mi >= 0) {
+            match mBlk.lbInsts.getOr(mi, ConstI64(0, 0)) {
+              Mov(d, s, _) if (d == curV) -> continue(mi - 1, s),
+              _ -> continue(mi - 1, curV),
+            }
+          } else curV
+        };
+        resolvePredConst(pBlk, afterM)
+      };
+
+      for (tPass = 0) {
+        if (tPass < 3) {
+          let rpoT = computeRpoForOpt(workBlocks);
+          let nWB = workBlocks.len();
+          let threadedAny = cell false;
+          rpoT.forEach(bid -> {
+            let blk = workBlocks.getOr(bid, dummyBlk);
+            match @blk.lbTerm {
+              Jump(mBid) if (mBid != bid && mBid >= 0 && mBid < nWB) -> {
+                let mBlk = workBlocks.getOr(mBid, dummyBlk);
+                let nM = mBlk.lbInsts.len();
+                let allMovs = checkSmallMovMerge(mBlk);
+                match @mBlk.lbTerm {
+                  Branch(condV, mT, mF) ->
+                    match (if (allMovs) resolveThruMerge(blk, mBlk, condV) else None) {
+                      Some(k) if (nM == 0 && optCanThreadConstPredJump(nM, true)) -> {
+                        blk.lbTerm <- Jump(if (k != 0) mT else mF);
+                        threadedAny <- true
+                      },
+                      Some(k) if (nM > 0 && optCanThreadSmallMovBlock(nM, allMovs, true)) -> {
+                        for (mi = 0) {
+                          if (mi < nM) {
+                            blk.lbInsts.push(mBlk.lbInsts.getOr(mi, ConstI64(0, 0)));
+                            continue(mi + 1)
                           }
-                        } else None;
-                      match fusedPrev {
-                        Some(bt) -> blk.lbTerm <- bt,
-                        None -> blk.lbTerm <- Branch(src, mT, mF),
-                      }
+                        };
+                        blk.lbTerm <- Jump(if (k != 0) mT else mF);
+                        threadedAny <- true
+                      },
+                      _ -> {
+                        let nP = blk.lbInsts.len();
+                        if (nP >= 1 && optCanThreadCondJump(nM, useCount.getOr(condV, 0), true)) {
+                          let lastInst = blk.lbInsts.getOr(nP - 1, ConstI64(0, 0));
+                          match lastInst {
+                            ConstI64(d, k) if (optCanThreadCondJump(nM, useCount.getOr(condV, 0), d == condV)) -> {
+                              blk.lbTerm <- Jump(if (k != 0) mT else mF);
+                              threadedAny <- true
+                            },
+                            Mov(d, src, _) if (optCanThreadCondJump(nM, useCount.getOr(condV, 0), d == condV)) -> {
+                              let fusedPrev =
+                                if (nP >= 2 && useCount.getOr(src, 0) == 1) {
+                                  match blk.lbInsts.getOr(nP - 2, ConstI64(0, 0)) {
+                                    IntCmp(cd, cond, l, r, is32) if (cd == src && cd != l && cd != r) -> Some(BranchIntCmp(cond, l, r, is32, mT, mF)),
+                                    IntCmpImm(cd, cond, l, imm, is32) if (cd == src && cd != l) -> Some(BranchIntCmpImm(cond, l, imm, is32, mT, mF)),
+                                    FpCmp(cd, cond, l, r, isF64) if (cd == src && cd != l && cd != r) -> Some(BranchFpCmp(cond, l, r, isF64, mT, mF)),
+                                    _ -> None,
+                                  }
+                                } else None;
+                              match fusedPrev {
+                                Some(bt) -> blk.lbTerm <- bt,
+                                None -> blk.lbTerm <- Branch(src, mT, mF),
+                              };
+                              threadedAny <- true
+                            },
+                            IntCmp(d, cond, l, r, is32) if (d != l && d != r && optCanThreadCondJump(nM, useCount.getOr(condV, 0), d == condV)) -> {
+                              blk.lbTerm <- BranchIntCmp(cond, l, r, is32, mT, mF);
+                              threadedAny <- true
+                            },
+                            IntCmpImm(d, cond, l, imm, is32) if (d != l && optCanThreadCondJump(nM, useCount.getOr(condV, 0), d == condV)) -> {
+                              blk.lbTerm <- BranchIntCmpImm(cond, l, imm, is32, mT, mF);
+                              threadedAny <- true
+                            },
+                            FpCmp(d, cond, l, r, isF64) if (d != l && d != r && optCanThreadCondJump(nM, useCount.getOr(condV, 0), d == condV)) -> {
+                              blk.lbTerm <- BranchFpCmp(cond, l, r, isF64, mT, mF);
+                              threadedAny <- true
+                            },
+                            _ -> (),
+                          }
+                        }
+                      },
                     },
-                    IntCmp(d, cond, l, r, is32) if (d != l && d != r && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
-                      blk.lbTerm <- BranchIntCmp(cond, l, r, is32, mT, mF),
-                    IntCmpImm(d, cond, l, imm, is32) if (d != l && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
-                      blk.lbTerm <- BranchIntCmpImm(cond, l, imm, is32, mT, mF),
-                    FpCmp(d, cond, l, r, isF64) if (d != l && d != r && optCanThreadCondJump(mBlk.lbInsts.len(), useCount.getOr(condV, 0), d == condV)) ->
-                      blk.lbTerm <- BranchFpCmp(cond, l, r, isF64, mT, mF),
-                    _ -> (),
-                  }
+                  BranchIntCmpImm(cond, condV, imm, is32, mT, mF) ->
+                    match (if (allMovs) resolveThruMerge(blk, mBlk, condV) else None) {
+                      Some(k) if (nM == 0 && optCanThreadConstPredJump(nM, true)) -> {
+                        blk.lbTerm <- Jump(if (foldIntCmpConst(cond, k, imm, is32) != 0) mT else mF);
+                        threadedAny <- true
+                      },
+                      Some(k) if (nM > 0 && optCanThreadSmallMovBlock(nM, allMovs, true)) -> {
+                        for (mi = 0) {
+                          if (mi < nM) {
+                            blk.lbInsts.push(mBlk.lbInsts.getOr(mi, ConstI64(0, 0)));
+                            continue(mi + 1)
+                          }
+                        };
+                        blk.lbTerm <- Jump(if (foldIntCmpConst(cond, k, imm, is32) != 0) mT else mF);
+                        threadedAny <- true
+                      },
+                      _ -> (),
+                    },
+                  _ -> (),
                 }
               },
               _ -> (),
             }
-          },
-          _ -> (),
+          });
+          if (@threadedAny) {
+            redirectEmptyJumps(workBlocks);
+            mergeSinglePredBlocks(workBlocks);
+            continue(tPass + 1)
+          }
         }
-      });
+      };
 
-      // Pass 3: Recompute exact use counts after jump threading, then run backward cascading DCE
-      // + adjacent single-use `def(tmp) + Mov(dst, tmp)` retargeting.
+      // Pass 2b (Wave N5.4): Second GVN sweep after Pass 1 (`IntMadd` + copy-prop canonicalized
+      // struct addresses so `optCanElideRedundantStoreBack` + `optCanElideDeadSameBaseLoad` fire).
+      if (runHeavy) {
+        runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+      };
+
+      // Pass 3: Recompute exact use counts after jump threading, then run reverse-RPO cascading
+      // backward DCE + identical-branch collapse + adjacent single-use `def(tmp) + Mov(dst, tmp)` retargeting.
+      for (dceSweep = 0) {
+        if (dceSweep < 2) {
+          let rpoD = computeRpoForOpt(workBlocks);
+          for (v = 0) {
+            if (v < totalVRegs) { useCount.set(v, 0); continue(v + 1) }
+          };
+          rpoD.forEach(bid -> {
+            let blk = workBlocks.getOr(bid, dummyBlk);
+            let nInsts = blk.lbInsts.len();
+            for (k = 0) {
+              if (k < nInsts) {
+                instForEachUse(blk.lbInsts.getOr(k, ConstI64(0, 0)), incUse);
+                continue(k + 1)
+              }
+            };
+            termForEachUse(@blk.lbTerm, incUse)
+          });
+          let dceDropped = cell false;
+          // Reverse RPO order lets dead-value cascades cross block boundaries in one sweep.
+          rpoD.listRev().forEach(bid -> {
+            let blk = workBlocks.getOr(bid, dummyBlk);
+            let nInsts = blk.lbInsts.len();
+            // Record live single-def base dereferences (`Load`/`Store`/`LoadIdx`/`StoreIdx`) in `blk`
+            // so unused sibling struct-field loads from the exact same object can be elided safely.
+            let liveBaseOff: Map Int Int = mapNew();
+            let liveIdxOff: Map String Int = mapNew();
+            for (li = 0) {
+              if (li < nInsts) {
+                match blk.lbInsts.getOr(li, ConstI64(0, 0)) {
+                  Load(ld, lb, lo, _, _) if (useCount.getOr(ld, 0) > 0 && defCountOf(lb) == 1 && lo >= 0) ->
+                    if (!liveBaseOff.has(lb)) liveBaseOff.insert(lb, lo),
+                  Store(_, sb, so, _, _) if (defCountOf(sb) == 1 && so >= 0) ->
+                    if (!liveBaseOff.has(sb)) liveBaseOff.insert(sb, so),
+                  LoadIdx(ld, lb, lx, sc, lo, _, _) if (useCount.getOr(ld, 0) > 0 && defCountOf(lb) == 1 && defCountOf(lx) == 1 && lo >= 0) -> {
+                    let ik = intToStr(lb) + ":" + intToStr(lx) + ":" + intToStr(sc);
+                    if (!liveIdxOff.has(ik)) liveIdxOff.insert(ik, lo)
+                  },
+                  StoreIdx(_, sb, sx, sc, so, _, _) if (defCountOf(sb) == 1 && defCountOf(sx) == 1 && so >= 0) -> {
+                    let ik = intToStr(sb) + ":" + intToStr(sx) + ":" + intToStr(sc);
+                    if (!liveIdxOff.has(ik)) liveIdxOff.insert(ik, so)
+                  },
+                  _ -> (),
+                };
+                continue(li + 1)
+              }
+            };
+            let keptList = for (idx = nInsts - 1, acc = Nil) {
+              if (idx >= 0) {
+                let inst = blk.lbInsts.getOr(idx, ConstI64(0, 0));
+                let dropIt = match inst {
+                  Mov(d, s, _) if (d == s) -> true,
+                  Load(d, lb, lo, _, _) -> match liveBaseOff.get(lb) {
+                    Some(liveO) -> optCanElideDeadSameBaseLoad(useCount.getOr(d, 0), defCountOf(lb), true, lo, liveO),
+                    None -> false,
+                  },
+                  LoadIdx(d, lb, lx, sc, lo, _, _) ->
+                    if (defCountOf(lx) == 1) {
+                      let ik = intToStr(lb) + ":" + intToStr(lx) + ":" + intToStr(sc);
+                      match liveIdxOff.get(ik) {
+                        Some(liveO) -> optCanElideDeadSameBaseLoad(useCount.getOr(d, 0), defCountOf(lb), true, lo, liveO),
+                        None -> false,
+                      }
+                    } else false,
+                  _ -> match instDefOpt(inst) {
+                    Some(d) if (useCount.getOr(d, 0) == 0 && instIsEliminablePure(inst)) -> true,
+                    _ -> false,
+                  },
+                };
+                if (dropIt) {
+                  instForEachUse(inst, decUse);
+                  dceDropped <- true;
+                  continue(idx - 1, acc)
+                } else {
+                  continue(idx - 1, Cons(inst, acc))
+                }
+              } else acc
+            };
+            vecClear(blk.lbInsts);
+            keptList.forEach(inst -> blk.lbInsts.push(inst))
+          });
+          if (@dceDropped) {
+            redirectEmptyJumps(workBlocks);
+            let collapsed = cell false;
+            let rpoC = computeRpoForOpt(workBlocks);
+            rpoC.forEach(bid -> {
+              let blk = workBlocks.getOr(bid, dummyBlk);
+              match @blk.lbTerm {
+                Branch(_, t, f) if (t == f) -> { blk.lbTerm <- Jump(t); collapsed <- true },
+                BranchIntCmp(_, _, _, _, t, f) if (t == f) -> { blk.lbTerm <- Jump(t); collapsed <- true },
+                BranchIntCmpImm(_, _, _, _, t, f) if (t == f) -> { blk.lbTerm <- Jump(t); collapsed <- true },
+                BranchFpCmp(_, _, _, _, t, f) if (t == f) -> { blk.lbTerm <- Jump(t); collapsed <- true },
+                _ -> (),
+              }
+            });
+            if (@collapsed) mergeSinglePredBlocks(workBlocks);
+            continue(dceSweep + 1)
+          }
+        }
+      };
+
       let rpo2 = computeRpoForOpt(workBlocks);
       for (v = 0) {
         if (v < totalVRegs) { useCount.set(v, 0); continue(v + 1) }
@@ -2423,31 +2743,8 @@ def optimizeFn(fn: Fn): Fn = {
         termForEachUse(@blk.lbTerm, incUse)
       });
 
-      // Pass 3a: Cascading backward DCE first (removes dead parallel-copy temps so
-      // loop-backedge `Mov(param, nextVal)` sees exact post-DCE `useCount == 1`).
       rpo2.forEach(bid -> {
         let blk = workBlocks.getOr(bid, dummyBlk);
-        let nInsts = blk.lbInsts.len();
-        let keptList = for (idx = nInsts - 1, acc = Nil) {
-          if (idx >= 0) {
-            let inst = blk.lbInsts.getOr(idx, ConstI64(0, 0));
-            let dropIt = match inst {
-              Mov(d, s, _) if (d == s) -> true,
-              _ -> match instDefOpt(inst) {
-                Some(d) if (useCount.getOr(d, 0) == 0 && instIsEliminablePure(inst)) -> true,
-                _ -> false,
-              },
-            };
-            if (dropIt) {
-              instForEachUse(inst, decUse);
-              continue(idx - 1, acc)
-            } else {
-              continue(idx - 1, Cons(inst, acc))
-            }
-          } else acc
-        };
-        vecClear(blk.lbInsts);
-        keptList.forEach(inst -> blk.lbInsts.push(inst));
 
         // Pass 3b: Bounded backward slide-retargeting of single-use `def(tmp, ...) ... Mov(dst, tmp)`
         // directly into `def(dst, ...)` across up to 6 non-interfering intermediate instructions.
@@ -2528,14 +2825,27 @@ def optimizeFn(fn: Fn): Fn = {
         }
       });
 
-      // Pass 4 (Wave N4): Natural-loop LICM (hoists loop-invariant pure ops & write-free-loop loads).
-      hoistLoopInvariants(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
+      if (runHeavy) {
+        // Pass 4 (Wave N4): Natural-loop LICM (hoists loop-invariant pure ops & write-free-loop loads).
+        hoistLoopInvariants(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
 
-      // Final empty-block jump forwarding so newly emptied blocks (e.g. threaded `OpOr` arms) disappear.
-      redirectEmptyJumps(workBlocks);
+        // Pass 4b (Wave N5.4): Counted-loop bounds-check hoisting, bit-exact 4-wide F64 dot-product
+        // SIMD vectorization (ARM64 NEON / x86_64 SSE2), and 4x counted-loop unrolling.
+        let _ = hoistLoopBoundsChecks(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        let _ = vectorizeF64DotLoops(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        let _ = unrollCountedLoops4(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
 
-      // Pass 5 (Wave N4): Collapse dense integer BranchIntCmpImm chains into PC-relative `Term.Switch`.
-      foldSwitchChains(workBlocks, info.ofiDefCount, useCount);
+        // Final empty-block jump forwarding so newly emptied blocks (e.g. threaded `OpOr` arms) disappear.
+        redirectEmptyJumps(workBlocks);
+
+        // Pass 5 (Wave N4): Collapse dense integer BranchIntCmpImm chains into PC-relative `Term.Switch`.
+        foldSwitchChains(workBlocks, info.ofiDefCount, useCount);
+
+        // Pass 6 (Wave N5.3): Split call-free inner-loop invariant vregs into caller-saved loop copies.
+        splitHotLoopLiveRanges(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses)
+      } else {
+        redirectEmptyJumps(workBlocks)
+      };
 
       Fn {
         ..fn,
@@ -2547,9 +2857,11 @@ def optimizeFn(fn: Fn): Fn = {
   }
 }
 
-/// Optimize every function in a Roast `Module` in linear time.
-pub def optimizeModule(m: Module): Module =
+/// Optimize every function in a Roast `Module` (bottom-up small/hot inlining + full per-function SSA opt).
+pub def optimizeModule(m: Module): Module = {
+  let afterInline = inlineSmallFns(m.lmFns, f -> optimizeFnEx(f, false));
   Module {
     ..m,
-    lmFns: m.lmFns.map(optimizeFn),
+    lmFns: afterInline.map(f -> optimizeFnEx(f, true)),
   }
+}

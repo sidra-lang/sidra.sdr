@@ -1,0 +1,747 @@
+// Roast Bottom-Up Small/Hot Function Inliner (`backend.roast.opt.inline`)
+//
+// Inlines small, non-recursive, simple-ABI Roast functions bottom-up across the
+// module call graph (including cross-CGU `lfInlineOnly` templates lowered from
+// small external callees such as `std.vec.vecPush`, `std.bytes.bytesPushByte`,
+// and iterator/parser helpers), then drops `lfInlineOnly` templates so zero
+// duplicate symbols or binary bloat are emitted.
+
+use std.control.{forEach, len, map}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapEntries}
+use backend.roast.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
+  CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32, CakArgSysVStruct, CakArgStackMem, CakArgWin64RegStruct,
+  callArgRegClass,
+  RetKind, RetVoid, RetScalar, RetCIntStruct, RetCHfaF64, RetCHfaF32, RetSysVStruct, RetWin64RegStruct, RetCSret,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  MemAny, Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block, Fn
+}
+
+// ============================================================================
+// 1. Spec-First Verified Inlining Soundness & Budget Kernels
+// ============================================================================
+
+/// Verified per-call-site callee instruction budget:
+/// hot loop call sites allow up to `80` Roast instructions (covering `vecPush`,
+/// `bytesPushByte`, `Cursor.next`, `parse.peek`, `hasMatch`, `skipWs`, `heapPush`),
+/// while non-loop call sites allow up to `48` instructions (covering loop-free
+/// plan helpers like `bytesAppendPlan` and `vecPushPlan`, while `optCanInlineCallee`
+/// rejects loop-bearing callees at non-loop sites to prevent dispatcher bloat).
+pub verified def optInlineMaxCalleeInsts(callInLoop: Bool): Int
+  ensures lim ->
+  (callInLoop ==> (lim == 80))
+  && (!callInLoop ==> (lim == 48))
+  && (lim >= 48 && lim <= 80)
+  = if (callInLoop) 80 else 48
+
+/// Verified whole-call-site inlining admissibility & budget gate:
+/// guarantees zero self/mutual recursion, simple scalar ABI compatibility,
+/// non-panic termination, rejection of loop-bearing callees at non-loop call sites
+/// (preserving tight inner-loop register allocation), bounded callee & post-inline
+/// caller instruction counts, bounded stack frame growth, and bounded per-caller inlines.
+pub verified def optCanInlineCallee(
+  sameFn: Bool,
+  calleeIsCAbi: Bool,
+  calleeHasSret: Bool,
+  calleeHasCompositeParam: Bool,
+  calleeSimpleRet: Bool,
+  calleeArgArityMatches: Bool,
+  calleeCallsSelf: Bool,
+  calleeOnActiveStack: Bool,
+  calleeIsColdPanic: Bool,
+  calleeHasBlocks: Bool,
+  calleeHasLoop: Bool,
+  callInLoop: Bool,
+  calleeInsts: Int,
+  maxCalleeInsts: Int,
+  callerInsts: Int,
+  maxCallerAfterInsts: Int,
+  callerLocalBytes: Int,
+  calleeLocalBytes: Int,
+  maxLocalBytes: Int,
+  callerInlineCount: Int,
+  maxCallerInlines: Int
+): Bool
+  requires calleeInsts >= 0 && maxCalleeInsts >= 0
+  requires callerInsts >= 0 && maxCallerAfterInsts >= 0
+  requires callerLocalBytes >= 0 && calleeLocalBytes >= 0 && maxLocalBytes >= 0
+  requires callerInlineCount >= 0 && maxCallerInlines >= 0
+  ensures ok ->
+  (ok <==> (
+    !sameFn
+    && !calleeIsCAbi
+    && !calleeHasSret
+    && !calleeHasCompositeParam
+    && calleeSimpleRet
+    && calleeArgArityMatches
+    && !calleeCallsSelf
+    && !calleeOnActiveStack
+    && !calleeIsColdPanic
+    && calleeHasBlocks
+    && (!calleeHasLoop || callInLoop)
+    && calleeInsts <= maxCalleeInsts
+    && callerInsts + calleeInsts <= maxCallerAfterInsts
+    && callerLocalBytes + calleeLocalBytes + 16 <= maxLocalBytes
+    && callerInlineCount < maxCallerInlines
+  ))
+  && (sameFn ==> !ok)
+  && (calleeIsCAbi ==> !ok)
+  && (calleeHasSret ==> !ok)
+  && (calleeHasCompositeParam ==> !ok)
+  && (!calleeSimpleRet ==> !ok)
+  && (!calleeArgArityMatches ==> !ok)
+  && ((calleeCallsSelf || calleeOnActiveStack) ==> !ok)
+  && (calleeIsColdPanic ==> !ok)
+  && (!calleeHasBlocks ==> !ok)
+  && ((calleeHasLoop && !callInLoop) ==> !ok)
+  && ((calleeInsts > maxCalleeInsts) ==> !ok)
+  && ((callerInsts + calleeInsts > maxCallerAfterInsts) ==> !ok)
+  && ((callerLocalBytes + calleeLocalBytes + 16 > maxLocalBytes) ==> !ok)
+  && ((callerInlineCount >= maxCallerInlines) ==> !ok)
+  = !sameFn
+  && !calleeIsCAbi
+  && !calleeHasSret
+  && !calleeHasCompositeParam
+  && calleeSimpleRet
+  && calleeArgArityMatches
+  && !calleeCallsSelf
+  && !calleeOnActiveStack
+  && !calleeIsColdPanic
+  && calleeHasBlocks
+  && (!calleeHasLoop || callInLoop)
+  && calleeInsts <= maxCalleeInsts
+  && callerInsts + calleeInsts <= maxCallerAfterInsts
+  && callerLocalBytes + calleeLocalBytes + 16 <= maxLocalBytes
+  && callerInlineCount < maxCallerInlines
+
+/// Verified 16-byte-aligned stack-frame relocation for an inlined callee:
+/// maps every callee local slot offset `calleeOff` strictly above the caller's
+/// `[0, callerLocalBytes)` region while preserving 16-byte base alignment.
+pub verified def optInlineRemapStackOff(callerLocalBytes: Int, calleeOff: Int): (Int, Int)
+  requires 0 <= callerLocalBytes && callerLocalBytes <= 1048576
+  requires 0 <= calleeOff && calleeOff <= 1048576
+  ensures res -> match res {
+    (alignedBase, mappedOff) ->
+      alignedBase >= callerLocalBytes
+      && (alignedBase - callerLocalBytes) < 16
+      && (alignedBase & 15) == 0
+      && mappedOff == alignedBase + calleeOff
+      && mappedOff >= callerLocalBytes
+  }
+= {
+  let alignedBase = (callerLocalBytes + 15) & (0 - 16);
+  (alignedBase, alignedBase + calleeOff)
+}
+
+/// Verified disjoint ID relocation for inlined callee VRegs and Block IDs:
+/// maps `localId >= 0` injectively into `[baseId, baseId + localId]`, strictly
+/// disjoint from all caller IDs `< baseId`.
+pub verified def optInlineRemapId(baseId: Int, localId: Int): Int
+  requires 0 <= baseId && baseId <= 1048576
+  requires 0 <= localId && localId <= 1048576
+  ensures mapped -> mapped == baseId + localId && mapped >= baseId
+= baseId + localId
+
+// ============================================================================
+// 2. Call-Graph Helpers & Instruction/Terminator Remapping
+// ============================================================================
+
+def dummyInlineBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def isScalarCallArgKind(k: CallArgKind): Bool = match k {
+  CakArgGp64 -> true,
+  CakArgGp32 -> true,
+  CakArgGp8 -> true,
+  CakArgFp64 -> true,
+  CakArgFp32 -> true,
+  CakArgCIntStruct(_) -> false,
+  CakArgCHfaF64(_) -> false,
+  CakArgCHfaF32(_) -> false,
+  CakArgSysVStruct(_, _) -> false,
+  CakArgStackMem(_) -> false,
+  CakArgWin64RegStruct -> false,
+}
+
+def isSimpleRetKind(rk: RetKind): Bool = match rk {
+  RetVoid -> true,
+  RetScalar(_) -> true,
+  RetCIntStruct(_) -> false,
+  RetCHfaF64(_) -> false,
+  RetCHfaF32(_) -> false,
+  RetSysVStruct(_, _) -> false,
+  RetWin64RegStruct -> false,
+  RetCSret -> false,
+}
+
+def fnHasCompositeParam(params: List (Int, CallArgKind, Option Int)): Bool = match params {
+  Nil -> false,
+  Cons((_, cak, slotOpt), rest) ->
+    !isScalarCallArgKind(cak)
+    || match slotOpt { Some(_) -> true, None -> false }
+    || fnHasCompositeParam(rest),
+}
+
+def countFnInsts(fn: Fn): Int = {
+  let dummy = dummyInlineBlock();
+  let nB = fn.lfBlocks.len();
+  for (i = 0, tot = 0) {
+    if (i < nB) continue(i + 1, tot + fn.lfBlocks.getOr(i, dummy).lbInsts.len())
+    else tot
+  }
+}
+
+def fnIsColdPanic(fn: Fn): Bool = {
+  let dummy = dummyInlineBlock();
+  let nB = fn.lfBlocks.len();
+  let hasRet = cell false;
+  for (i = 0) {
+    if (i < nB && !@hasRet) {
+      match @(fn.lfBlocks.getOr(i, dummy).lbTerm) {
+        Ret(_) -> hasRet <- true,
+        Jump(_) -> (),
+        Branch(_, _, _) -> (),
+        BranchIntCmp(_, _, _, _, _, _) -> (),
+        BranchIntCmpImm(_, _, _, _, _, _) -> (),
+        BranchFpCmp(_, _, _, _, _, _) -> (),
+        Switch(_, _, _, _) -> (),
+        Unreachable -> (),
+      };
+      continue(i + 1)
+    }
+  };
+  !@hasRet
+}
+
+def fnCallsSelf(fn: Fn): Bool = {
+  let dummy = dummyInlineBlock();
+  let nB = fn.lfBlocks.len();
+  let hit = cell false;
+  for (i = 0) {
+    if (i < nB && !@hit) {
+      let blk = fn.lfBlocks.getOr(i, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI && !@hit) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            CallDir(_, sym, _, _, _, _) if (sym == fn.lfName) -> hit <- true,
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      };
+      continue(i + 1)
+    }
+  };
+  @hit
+}
+
+def termForEachSuccInline(term: Term, f: Int -> Void): Void = match term {
+  Jump(t) -> f(t),
+  Branch(_, t, fBid) -> { f(t); f(fBid) },
+  BranchIntCmp(_, _, _, _, t, fBid) -> { f(t); f(fBid) },
+  BranchIntCmpImm(_, _, _, _, t, fBid) -> { f(t); f(fBid) },
+  BranchFpCmp(_, _, _, _, t, fBid) -> { f(t); f(fBid) },
+  Switch(_, _, targets, defBid) -> { f(defBid); targets.forEach(f) },
+  Ret(_) -> (),
+  Unreachable -> (),
+}
+
+/// Compute which blocks of `blocks` belong to any RPO back-edge loop (fast O(V+E)).
+def computeLoopBlocks(blocks: Vec Block): Map Int Bool = {
+  let nB = blocks.len();
+  let inLoop: Map Int Bool = mapNew();
+  if (nB == 0) inLoop
+  else {
+    let dummy = dummyInlineBlock();
+    let vis: Vec Bool = vecNew();
+    for (i = 0) { if (i < nB) { vis.push(false); continue(i + 1) } };
+    let postRev: Cell (List Int) = cell Nil;
+    let dfs = (bid: Int) -> {
+      if (bid >= 0 && bid < nB && !vis.getOr(bid, false)) {
+        vis.set(bid, true);
+        let blk = blocks.getOr(bid, dummy);
+        termForEachSuccInline(@blk.lbTerm, s -> dfs(s));
+        postRev <- Cons(bid, @postRev)
+      }
+    };
+    dfs(0);
+    let rpo = @postRev;
+    let blkToRpo: Vec Int = vecNew();
+    for (i = 0) { if (i < nB) { blkToRpo.push(-1); continue(i + 1) } };
+    let rpoVec: Vec Int = vecNew();
+    let ri = cell 0;
+    rpo.forEach(bid -> {
+      blkToRpo.set(bid, @ri);
+      rpoVec.push(bid);
+      ri <- @ri + 1
+    });
+    let nRpo = rpoVec.len();
+    for (r = 0) {
+      if (r < nRpo) {
+        let bid = rpoVec.getOr(r, 0);
+        let blk = blocks.getOr(bid, dummy);
+        termForEachSuccInline(@blk.lbTerm, s -> {
+          let sR = blkToRpo.getOr(s, -1);
+          if (sR >= 0 && sR <= r) {
+            for (k = sR) {
+              if (k <= r) {
+                inLoop.insert(rpoVec.getOr(k, 0), true);
+                continue(k + 1)
+              }
+            }
+          }
+        });
+        continue(r + 1)
+      }
+    };
+    inLoop
+  }
+}
+
+def remapInst(inst: Inst, vBase: Int, callerLocalBytes: Int): Inst = {
+  let rv = (v: Int) -> optInlineRemapId(vBase, v);
+  match inst {
+    Mov(d, s, rc) -> Mov(rv(d), rv(s), rc),
+    ConstI64(d, imm) -> ConstI64(rv(d), imm),
+    ConstF64(d, bits) -> ConstF64(rv(d), bits),
+    ConstF32(d, bits) -> ConstF32(rv(d), bits),
+    SymAddr(d, nm) -> SymAddr(rv(d), nm),
+    StackAddr(d, off) -> {
+      let (_, mappedOff) = optInlineRemapStackOff(callerLocalBytes, off);
+      StackAddr(rv(d), mappedOff)
+    },
+    Load(d, base, off, w, mk) -> Load(rv(d), rv(base), off, w, mk),
+    LoadIdx(d, base, idx, sc, off, w, mk) -> LoadIdx(rv(d), rv(base), rv(idx), sc, off, w, mk),
+    LoadAcquire(d, base, is64) -> LoadAcquire(rv(d), rv(base), is64),
+    Store(valV, base, off, w, mk) -> Store(rv(valV), rv(base), off, w, mk),
+    StoreIdx(valV, base, idx, sc, off, w, mk) -> StoreIdx(rv(valV), rv(base), rv(idx), sc, off, w, mk),
+    IntBin(d, op, l, r, is32) -> IntBin(rv(d), op, rv(l), rv(r), is32),
+    IntBinImm(d, op, l, imm, is32) -> IntBinImm(rv(d), op, rv(l), imm, is32),
+    IntMadd(d, ml, mr, acc, isSub, is32) -> IntMadd(rv(d), rv(ml), rv(mr), rv(acc), isSub, is32),
+    IntUn(d, op, s, is32) -> IntUn(rv(d), op, rv(s), is32),
+    IntCmp(d, cond, l, r, is32) -> IntCmp(rv(d), cond, rv(l), rv(r), is32),
+    IntCmpImm(d, cond, l, imm, is32) -> IntCmpImm(rv(d), cond, rv(l), imm, is32),
+    FpBin(d, op, l, r, isF64) -> FpBin(rv(d), op, rv(l), rv(r), isF64),
+    FpUn(d, op, s, isF64) -> FpUn(rv(d), op, rv(s), isF64),
+    FpCmp(d, cond, l, r, isF64) -> FpCmp(rv(d), cond, rv(l), rv(r), isF64),
+    FpDot4Step(d, acc, bA, bB, idx) -> FpDot4Step(rv(d), rv(acc), rv(bA), rv(bB), rv(idx)),
+    Conv(d, op, s) -> Conv(rv(d), op, rv(s)),
+    CallDir(dOpt, sym, args, rk, rbOpt, isCAbi) ->
+      CallDir(
+        match dOpt { Some(d) -> Some(rv(d)), None -> None },
+        sym,
+        args.map(((av, cak)) -> (rv(av), cak)),
+        rk,
+        match rbOpt { Some(rb) -> Some(rv(rb)), None -> None },
+        isCAbi
+      ),
+    CallInd(dOpt, fp, args, rk, rbOpt, isCAbi) ->
+      CallInd(
+        match dOpt { Some(d) -> Some(rv(d)), None -> None },
+        rv(fp),
+        args.map(((av, cak)) -> (rv(av), cak)),
+        rk,
+        match rbOpt { Some(rb) -> Some(rv(rb)), None -> None },
+        isCAbi
+      ),
+    Select(d, c, t, f, rc) -> Select(rv(d), rv(c), rv(t), rv(f), rc),
+    SimdBin128(d, l, r, off, op, isF, isU, eb) -> SimdBin128(rv(d), rv(l), rv(r), off, op, isF, isU, eb),
+    SimdUn128(d, s, off, op, isF, eb) -> SimdUn128(rv(d), rv(s), off, op, isF, eb),
+    SimdCmp128(d, l, r, off, op, isF, isU, eb) -> SimdCmp128(rv(d), rv(l), rv(r), off, op, isF, isU, eb),
+    SimdShift128(d, s, amt, off, op, eb) -> SimdShift128(rv(d), rv(s), rv(amt), off, op, eb),
+    SimdTer128(d, a, b, c, off, isBsl, isF64) -> SimdTer128(rv(d), rv(a), rv(b), rv(c), off, isBsl, isF64),
+    SimdDupGp128(d, g, off, eb) -> SimdDupGp128(rv(d), rv(g), off, eb),
+    SimdTbl128(d, t, idx, off) -> SimdTbl128(rv(d), rv(t), rv(idx), off),
+    SimdReduce128(d, s, off, op, eb) -> SimdReduce128(rv(d), rv(s), off, op, eb),
+  }
+}
+
+def checkCallArgsCompatible(
+  callArgs: List (Int, CallArgKind),
+  calleeParams: List (Int, CallArgKind, Option Int),
+  callerClasses: Vec RegClass,
+  calleeClasses: Vec RegClass
+): Bool = match (callArgs, calleeParams) {
+  (Nil, Nil) -> true,
+  (Cons((av, cCak), aRest), Cons((pv, pCak, None), pRest)) ->
+    isScalarCallArgKind(cCak)
+    && isScalarCallArgKind(pCak)
+    && callArgRegClass(cCak) == callArgRegClass(pCak)
+    && callerClasses.getOr(av, RcGp) == calleeClasses.getOr(pv, RcGp)
+    && checkCallArgsCompatible(aRest, pRest, callerClasses, calleeClasses),
+  _ -> false,
+}
+
+def checkCallRetCompatible(
+  callDstOpt: Option Int,
+  callRetKind: RetKind,
+  calleeRetKind: RetKind,
+  callerClasses: Vec RegClass
+): Bool =
+  isSimpleRetKind(callRetKind)
+  && isSimpleRetKind(calleeRetKind)
+  && callRetKind == calleeRetKind
+  && match (callDstOpt, callRetKind) {
+    (None, RetVoid) -> true,
+    (None, RetScalar(_)) -> true,
+    (Some(dv), RetScalar(rc)) -> callerClasses.getOr(dv, RcGp) == rc,
+    (Some(_), RetVoid) -> false,
+    _ -> false,
+  }
+
+// ============================================================================
+// 3. Bottom-Up Module Inliner (`inlineSmallFns`)
+// ============================================================================
+
+/// Inline small, non-recursive Roast functions bottom-up across `fns` and drop
+/// `lfInlineOnly` templates afterward. Calls `simplifyFn` on every function
+/// before it is considered as a callee so multi-level chains (`vecPushPlan` ->
+/// `vecPushFast` -> `vecPush` -> caller) collapse cleanly before size gating.
+pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
+  let fnVec: Vec Fn = vecNew();
+  let nameToIdx: Map String Int = mapNew();
+  fns.forEach((f: Fn) -> {
+    let idx = fnVec.len();
+    nameToIdx.insert(f.lfName, idx);
+    fnVec.push(simplifyFn(f))
+  });
+  let nFns = fnVec.len();
+  if (nFns <= 1) {
+    let outRev: Cell (List Fn) = cell Nil;
+    for (i = 0) {
+      if (i < nFns) {
+        let f = fnVec.getOr(i, match fns { Cons(h, _) -> h, Nil -> Fn {
+          lfName: "", lfGlobal: false, lfInlineOnly: true, lfParams: Nil, lfIsCAbi: false,
+          lfSretVReg: None, lfRetKind: RetVoid, lfBlocks: vecNew(), lfNextVReg: 0,
+          lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(),
+        } });
+        if (!f.lfInlineOnly) outRev <- Cons(f, @outRev);
+        continue(i + 1)
+      }
+    };
+    (@outRev).listRev()
+  } else {
+    let dummyFn = fnVec.getOr(0, match fns { Cons(h, _) -> h, Nil -> Fn {
+      lfName: "", lfGlobal: false, lfInlineOnly: true, lfParams: Nil, lfIsCAbi: false,
+      lfSretVReg: None, lfRetKind: RetVoid, lfBlocks: vecNew(), lfNextVReg: 0,
+      lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(),
+    } });
+    let dummyBlk = dummyInlineBlock();
+
+    // 0 = unvisited, 1 = on active DFS stack, 2 = finished
+    let visitState: Vec Int = vecNew();
+    let selfRecVec: Vec Bool = vecNew();
+    let coldPanicVec: Vec Bool = vecNew();
+    let compParamVec: Vec Bool = vecNew();
+    let instCountVec: Vec Int = vecNew();
+    let hasLoopVec: Vec Bool = vecNew();
+    for (i = 0) {
+      if (i < nFns) {
+        let f = fnVec.getOr(i, dummyFn);
+        visitState.push(0);
+        selfRecVec.push(fnCallsSelf(f));
+        coldPanicVec.push(fnIsColdPanic(f));
+        compParamVec.push(fnHasCompositeParam(f.lfParams));
+        instCountVec.push(countFnInsts(f));
+        let lm = computeLoopBlocks(f.lfBlocks);
+        let anyLoop = cell false;
+        let nFB = f.lfBlocks.len();
+        for (bi = 0) {
+          if (bi < nFB && !@anyLoop) {
+            if (lm.has(bi)) anyLoop <- true;
+            continue(bi + 1)
+          }
+        };
+        hasLoopVec.push(@anyLoop);
+        continue(i + 1)
+      }
+    };
+
+    let inlineIntoFn = (callerIdx: Int) -> {
+      let f0 = fnVec.getOr(callerIdx, dummyFn);
+      let blocks = f0.lfBlocks;
+      let vregClasses = f0.lfVRegClasses;
+      let nextVReg = cell f0.lfNextVReg;
+      let callerLocalBytes = cell f0.lfLocalBytes;
+      let slotMaxSizes = f0.lfSlotMaxSizes;
+      let callerInsts = cell instCountVec.getOr(callerIdx, 0);
+      let inlineCount = cell 0;
+      let inLoopMap = computeLoopBlocks(blocks);
+
+      // Process each block (including newly split continuation blocks via queue).
+      let workQ: Vec Int = vecNew();
+      let initNB = blocks.len();
+      for (b = 0) {
+        if (b < initNB) { workQ.push(b); continue(b + 1) }
+      };
+
+      for (qi = 0) {
+        if (qi < workQ.len()) {
+          let bid = workQ.getOr(qi, 0);
+          let blk = blocks.getOr(bid, dummyBlk);
+          let callInLoop = inLoopMap.has(bid);
+          let nI = blk.lbInsts.len();
+          let splitAt = cell -1;
+          let splitCalleeIdx = cell -1;
+          let splitDstOpt: Cell (Option Int) = cell None;
+          let splitArgs: Cell (List (Int, CallArgKind)) = cell Nil;
+
+          for (k = 0) {
+            if (k < nI && @splitAt < 0) {
+              match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                CallDir(dstOpt, sym, args, retKind, None, false) ->
+                  match nameToIdx.get(sym) {
+                    Some(cIdx) -> {
+                      let callee = fnVec.getOr(cIdx, dummyFn);
+                      let onActiveStack = visitState.getOr(cIdx, 0) != 2;
+                      let argsOk =
+                        checkCallArgsCompatible(args, callee.lfParams, vregClasses, callee.lfVRegClasses)
+                        && checkCallRetCompatible(dstOpt, retKind, callee.lfRetKind, vregClasses);
+                      let maxC = optInlineMaxCalleeInsts(callInLoop);
+                      let cInsts = instCountVec.getOr(cIdx, 0);
+                      let cHasSret = match callee.lfSretVReg { Some(_) -> true, None -> false };
+                      if (optCanInlineCallee(
+                        cIdx == callerIdx,
+                        callee.lfIsCAbi,
+                        cHasSret,
+                        compParamVec.getOr(cIdx, true),
+                        isSimpleRetKind(callee.lfRetKind),
+                        argsOk,
+                        selfRecVec.getOr(cIdx, true),
+                        onActiveStack,
+                        coldPanicVec.getOr(cIdx, true),
+                        callee.lfBlocks.len() > 0,
+                        hasLoopVec.getOr(cIdx, true),
+                        callInLoop,
+                        cInsts,
+                        maxC,
+                        @callerInsts,
+                        2400,
+                        @callerLocalBytes,
+                        callee.lfLocalBytes,
+                        16384,
+                        @inlineCount,
+                        24
+                      )) {
+                        splitAt <- k;
+                        splitCalleeIdx <- cIdx;
+                        splitDstOpt <- dstOpt;
+                        splitArgs <- args
+                      }
+                    },
+                    None -> (),
+                  },
+                _ -> (),
+              };
+              continue(k + 1)
+            }
+          };
+
+          if (@splitAt >= 0) {
+            let k = @splitAt;
+            let callee = fnVec.getOr(@splitCalleeIdx, dummyFn);
+            let dstOpt = @splitDstOpt;
+            let callArgs = @splitArgs;
+
+            // 1. Allocate continuation block `contBid` holding suffix instructions `k+1..nI-1`
+            let contBid = blocks.len();
+            let contInsts: Vec Inst = vecNew();
+            for (j = k + 1) {
+              if (j < nI) {
+                contInsts.push(blk.lbInsts.getOr(j, ConstI64(0, 0)));
+                continue(j + 1)
+              }
+            };
+            let contBlk = Block {
+              lbId: contBid,
+              lbInsts: contInsts,
+              lbTerm: cell (@blk.lbTerm),
+              lbHasTerm: cell true,
+            };
+            blocks.push(contBlk);
+            if (callInLoop) inLoopMap.insert(contBid, true);
+
+            // 2. Relocate callee VRegs, stack slots, and blocks
+            let vBase = @nextVReg;
+            let cNV = callee.lfNextVReg;
+            for (cv = 0) {
+              if (cv < cNV) {
+                vregClasses.push(callee.lfVRegClasses.getOr(cv, RcGp));
+                continue(cv + 1)
+              }
+            };
+            nextVReg <- vBase + cNV;
+
+            let origCallerLocal = @callerLocalBytes;
+            if (callee.lfLocalBytes > 0) {
+              let (_, newLocalEnd) = optInlineRemapStackOff(origCallerLocal, callee.lfLocalBytes);
+              callerLocalBytes <- newLocalEnd;
+              mapEntries(callee.lfSlotMaxSizes).forEach(((sOff, sSz)) -> {
+                let (_, mOff) = optInlineRemapStackOff(origCallerLocal, sOff);
+                let prev = slotMaxSizes.get(mOff) ?? 0;
+                if (sSz > prev) slotMaxSizes.insert(mOff, sSz)
+              })
+            };
+
+            let calleeBlkBase = blocks.len();
+            let nCB = callee.lfBlocks.len();
+
+            // 3. Rewrite prefix of `blk`: keep `0..k-1`, emit parameter `Mov`s, jump to callee entry
+            let prefixInsts: Vec Inst = vecNew();
+            for (j = 0) {
+              if (j < k) {
+                prefixInsts.push(blk.lbInsts.getOr(j, ConstI64(0, 0)));
+                continue(j + 1)
+              }
+            };
+            let emitParamCopies = (cArgs: List (Int, CallArgKind), cParams: List (Int, CallArgKind, Option Int)) ->
+              match (cArgs, cParams) {
+                (Cons((av, _), aRest), Cons((pv, _, _), pRest)) -> {
+                  let mp = optInlineRemapId(vBase, pv);
+                  let rc = vregClasses.getOr(mp, RcGp);
+                  prefixInsts.push(Mov(mp, av, rc));
+                  emitParamCopies(aRest, pRest)
+                },
+                _ -> (),
+              };
+            emitParamCopies(callArgs, callee.lfParams);
+            blocks.set(bid, Block {
+              lbId: bid,
+              lbInsts: prefixInsts,
+              lbTerm: cell Jump(optInlineRemapId(calleeBlkBase, 0)),
+              lbHasTerm: cell true,
+            });
+
+            // 4. Clone all callee blocks with remapped IDs & `Ret -> Jump(contBid)`
+            for (cb = 0) {
+              if (cb < nCB) {
+                let cBlk = callee.lfBlocks.getOr(cb, dummyBlk);
+                let newBid = optInlineRemapId(calleeBlkBase, cb);
+                let cInsts: Vec Inst = vecNew();
+                let nCI = cBlk.lbInsts.len();
+                for (ci = 0) {
+                  if (ci < nCI) {
+                    cInsts.push(remapInst(cBlk.lbInsts.getOr(ci, ConstI64(0, 0)), vBase, origCallerLocal));
+                    continue(ci + 1)
+                  }
+                };
+                let rb = (t: Int) -> optInlineRemapId(calleeBlkBase, t);
+                let rv = (v: Int) -> optInlineRemapId(vBase, v);
+                let newTerm = match @cBlk.lbTerm {
+                  Jump(t) -> Jump(rb(t)),
+                  Branch(c, t, fB) -> Branch(rv(c), rb(t), rb(fB)),
+                  BranchIntCmp(cond, l, r, is32, t, fB) -> BranchIntCmp(cond, rv(l), rv(r), is32, rb(t), rb(fB)),
+                  BranchIntCmpImm(cond, l, imm, is32, t, fB) -> BranchIntCmpImm(cond, rv(l), imm, is32, rb(t), rb(fB)),
+                  BranchFpCmp(cond, l, r, isF64, t, fB) -> BranchFpCmp(cond, rv(l), rv(r), isF64, rb(t), rb(fB)),
+                  Switch(s, minVal, targets, defBid) -> Switch(rv(s), minVal, targets.map(rb), rb(defBid)),
+                  Ret(retOpt) -> {
+                    match (dstOpt, retOpt) {
+                      (Some(dstV), Some((retV, _))) -> {
+                        let rc = vregClasses.getOr(dstV, RcGp);
+                        cInsts.push(Mov(dstV, rv(retV), rc))
+                      },
+                      _ -> (),
+                    };
+                    Jump(contBid)
+                  },
+                  Unreachable -> Unreachable,
+                };
+                blocks.push(Block {
+                  lbId: newBid,
+                  lbInsts: cInsts,
+                  lbTerm: cell newTerm,
+                  lbHasTerm: cell true,
+                });
+                continue(cb + 1)
+              }
+            };
+
+            callerInsts <- @callerInsts + instCountVec.getOr(@splitCalleeIdx, 0);
+            inlineCount <- @inlineCount + 1;
+            workQ.push(contBid)
+          };
+          continue(qi + 1)
+        }
+      };
+
+      if (@inlineCount > 0) {
+        let updated = Fn {
+          ..f0,
+          lfBlocks: blocks,
+          lfNextVReg: @nextVReg,
+          lfVRegClasses: vregClasses,
+          lfLocalBytes: @callerLocalBytes,
+          lfSlotMaxSizes: slotMaxSizes,
+        };
+        // Re-simplify small/template callers immediately so cascaded bottom-up inlining
+        // (e.g. `vecPushPlan` -> `vecPushFast` -> `vecPush` -> caller) sees minimal callee size.
+        let finalFn = if (updated.lfInlineOnly || @callerInsts <= 200) simplifyFn(updated) else updated;
+        fnVec.set(callerIdx, finalFn);
+        instCountVec.set(callerIdx, countFnInsts(finalFn));
+        coldPanicVec.set(callerIdx, fnIsColdPanic(finalFn))
+      }
+    };
+
+    // Postorder DFS over the intra-module call graph so leaves finish before callers.
+    let visitFn = (idx: Int) -> {
+      if (visitState.getOr(idx, 0) == 0) {
+        visitState.set(idx, 1);
+        let f = fnVec.getOr(idx, dummyFn);
+        let nB = f.lfBlocks.len();
+        let calleesRev: Cell (List Int) = cell Nil;
+        let seenC: Map Int Bool = mapNew();
+        for (b = 0) {
+          if (b < nB) {
+            let blk = f.lfBlocks.getOr(b, dummyBlk);
+            let nI = blk.lbInsts.len();
+            for (k = 0) {
+              if (k < nI) {
+                match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                  CallDir(_, sym, _, _, None, false) ->
+                    match nameToIdx.get(sym) {
+                      Some(cIdx) if (cIdx != idx && !seenC.has(cIdx)) -> {
+                        seenC.insert(cIdx, true);
+                        calleesRev <- Cons(cIdx, @calleesRev)
+                      },
+                      _ -> (),
+                    },
+                  _ -> (),
+                };
+                continue(k + 1)
+              }
+            };
+            continue(b + 1)
+          }
+        };
+        (@calleesRev).listRev().forEach(cIdx -> visitFn(cIdx));
+        inlineIntoFn(idx);
+        visitState.set(idx, 2)
+      }
+    };
+
+    for (i = 0) {
+      if (i < nFns) { visitFn(i); continue(i + 1) }
+    };
+
+    let outRev: Cell (List Fn) = cell Nil;
+    for (i = 0) {
+      if (i < nFns) {
+        let f = fnVec.getOr(i, dummyFn);
+        if (!f.lfInlineOnly) outRev <- Cons(f, @outRev);
+        continue(i + 1)
+      }
+    };
+    (@outRev).listRev()
+  }
+}

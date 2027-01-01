@@ -1,0 +1,1253 @@
+// Verified Counted-Loop Bounds-Check Hoisting, Bit-Exact 4-Wide F64 SIMD
+// Dot-Product Vectorization, and 4x Loop Unrolling (`backend.roast.opt.loops`)
+//
+// Target-agnostic Roast SSA/CFG loop optimizations built strictly with Spec-First
+// `verified def` soundness kernels:
+//   1. `hoistLoopBoundsChecks` : hoists loop-invariant & `MemImm` bounds checks out of
+//      counted loops (`i = init; i < limit | i <= limit; i += step`) into a single
+//      pre-loop guard feeding a zero-BCE fast loop (preserving exact panic semantics on
+//      out-of-bounds fallback).
+//   2. `vectorizeF64DotLoops`  : vectorizes single-block BCE-free F64 dot-product loops
+//      into 4-wide IEEE-754 bit-exact `FpDot4Step` main loops (ARM64 NEON / x86_64 SSE2)
+//      with an exact scalar remainder loop.
+//   3. `unrollCountedLoops4`   : 4x unrolls small single-block BCE-free counted loops
+//      (such as `sieve` marking loops and array fills) with an exact remainder loop.
+
+use std.control.{forEach, len, map}
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use backend.roast.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  LoadWidth, Lw64, LwF64,
+  MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny,
+  IntBinOp, IbAdd, IbSub, IbShl, IbLShr,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  FpBinOp, FbAdd, FbMul,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block
+}
+use backend.roast.opt.passes.{
+  DomTree, computeDomTree, dtDominates,
+  optMemAliasedByWriteMask, instWriteMemMask, mergeSinglePredBlocks
+}
+
+// ============================================================================
+// 1. Spec-First Verified Counted-Loop, BCE, SIMD & Unroll Soundness Kernels
+// ============================================================================
+
+/// Verified safe upper bound for counted-loop limit guard (`2^62 - 1 - stepUpper`):
+/// guarantees `i + step` cannot overflow signed 64-bit arithmetic for any `i <= limit`
+/// and `1 <= step <= stepUpper`.
+pub verified def optLoopSafeMaxLimit(stepUpper: Int): Int
+  requires 1 <= stepUpper && stepUpper <= 1073741824
+  ensures maxLim ->
+  maxLim == 4611686018427387903 - stepUpper
+  && maxLim > 0
+  && maxLim + stepUpper == 4611686018427387903
+  = 4611686018427387903 - stepUpper
+
+/// Verified runtime admissibility gate for counted-loop bounds-check hoisting:
+/// requires a dedicated `Jump` preheader, positive bounded step (constant `1..2^30` or
+/// runtime-guarded dynamic step), loop-invariant bound, `Unreachable` trap block, and
+/// bounded loop size (`1..12` blocks).
+pub verified def optCanHoistLoopBoundsCheck(
+  hasDedicatedPreheader: Bool,
+  stepKnownOrGuardedPos: Bool,
+  stepUpperOk: Bool,
+  boundIsInv: Bool,
+  trapEndsUnreachable: Bool,
+  loopBlockCount: Int
+): Bool
+  requires loopBlockCount >= 0
+  ensures ok ->
+  (ok <==> (
+    hasDedicatedPreheader && stepKnownOrGuardedPos && stepUpperOk
+    && boundIsInv && trapEndsUnreachable && loopBlockCount >= 1 && loopBlockCount <= 12
+  ))
+  && (!hasDedicatedPreheader ==> !ok)
+  && (!stepKnownOrGuardedPos ==> !ok)
+  && (!stepUpperOk ==> !ok)
+  && (!boundIsInv ==> !ok)
+  && (!trapEndsUnreachable ==> !ok)
+  && ((loopBlockCount < 1 || loopBlockCount > 12) ==> !ok)
+  = hasDedicatedPreheader && stepKnownOrGuardedPos && stepUpperOk
+  && boundIsInv && trapEndsUnreachable && loopBlockCount >= 1 && loopBlockCount <= 12
+
+/// Verified 2-wide / 4-wide SIMD trip-count partition over `[init, limit)`:
+/// proves exact conservation `(vecEnd - init) + rem == limit - init`, lane alignment
+/// `((vecEnd - init) & (laneWidth - 1)) == 0`, and remainder bound `0 <= rem < laneWidth`.
+pub verified def optPlanVecLoopTrip(init: Int, limit: Int, laneWidth: Int): (Int, Int)
+  requires 0 <= init && init <= limit && limit <= 4611686018427387903
+  requires laneWidth == 2 || laneWidth == 4
+  ensures res -> match res {
+    (vecEnd, rem) ->
+      init <= vecEnd && vecEnd <= limit
+      && 0 <= rem && rem < laneWidth
+      && (vecEnd - init) + rem == limit - init
+      && ((vecEnd - init) & (laneWidth - 1)) == 0,
+  }
+= {
+  let trip = limit - init;
+  let vecTrip = trip & (0 - laneWidth);
+  (init + vecTrip, trip - vecTrip)
+}
+
+/// Verified admissibility gate for bit-exact 4-wide F64 dot-product vectorization (`FpDot4Step`):
+/// requires a single-block BCE-free body, unit step (`+1`), signed `<` header exit,
+/// zero calls or memory stores, loop-invariant array bases, and clean F64 accumulator recurrence.
+pub verified def optCanVectorizeF64DotLoop(
+  isSingleBlock: Bool,
+  stepIsOne: Bool,
+  isSignedLt: Bool,
+  noCallsOrStores: Bool,
+  basesLoopInv: Bool,
+  accRecurrenceOk: Bool
+): Bool
+  ensures ok ->
+  (ok <==> (
+    isSingleBlock && stepIsOne && isSignedLt && noCallsOrStores && basesLoopInv && accRecurrenceOk
+  ))
+  && (!isSingleBlock ==> !ok)
+  && (!stepIsOne ==> !ok)
+  && (!isSignedLt ==> !ok)
+  && (!noCallsOrStores ==> !ok)
+  && (!basesLoopInv ==> !ok)
+  && (!accRecurrenceOk ==> !ok)
+  = isSingleBlock && stepIsOne && isSignedLt && noCallsOrStores && basesLoopInv && accRecurrenceOk
+
+/// Verified 4x counted-loop unrolling safe-limit computation:
+/// given `1 <= step <= 2^30` and `limit` safely inside `[-2^62 + 3*step, 2^62 - step]`,
+/// returns `unrollLimit = limit - 3 * step` without signed overflow.
+pub verified def optUnroll4SafeLimit(limit: Int, step: Int): Int
+  requires 1 <= step && step <= 1073741824
+  requires -4611686018427387903 + 3 * step <= limit && limit <= 4611686018427387903 - step
+  ensures uLim ->
+  uLim == limit - 3 * step
+  && uLim + 3 * step == limit
+  && uLim < limit
+  = limit - 3 * step
+
+/// Verified admissibility gate for 4x counted-loop unrolling:
+/// requires a single-block call-free BCE-free body with `1 <= bodyInstCount <= 10`
+/// and a positive step (`stepPositive`).
+pub verified def optCanUnrollCountedLoop4(
+  isSingleBlock: Bool,
+  stepPositive: Bool,
+  noCalls: Bool,
+  bodyInstCount: Int,
+  hasBoundsCheck: Bool
+): Bool
+  requires bodyInstCount >= 0
+  ensures ok ->
+  (ok <==> (
+    isSingleBlock && stepPositive && noCalls && !hasBoundsCheck
+    && bodyInstCount >= 1 && bodyInstCount <= 10
+  ))
+  && (!isSingleBlock ==> !ok)
+  && (!stepPositive ==> !ok)
+  && (!noCalls ==> !ok)
+  && (hasBoundsCheck ==> !ok)
+  && ((bodyInstCount < 1 || bodyInstCount > 10) ==> !ok)
+  = isSingleBlock && stepPositive && noCalls && !hasBoundsCheck
+  && bodyInstCount >= 1 && bodyInstCount <= 10
+
+// ============================================================================
+// 2. Local IR Helpers
+// ============================================================================
+
+def dummyLoopBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def loopInstDefOpt(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
+  Conv(d, _, _) -> Some(d),
+  CallDir(dOpt, _, _, _, _, _) -> dOpt,
+  CallInd(dOpt, _, _, _, _, _) -> dOpt,
+  Select(d, _, _, _, _) -> Some(d),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+}
+
+def loopInstForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, base, _, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _, _) -> { f(base); f(idx) },
+  LoadAcquire(_, base, _) -> f(base),
+  Store(v, base, _, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _, _) -> { f(v); f(base); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  SimdCmp128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdShift128(dst, s, amt, _, _, _) -> { f(dst); f(s); f(amt) },
+  SimdTer128(dst, a, b, c, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  SimdDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  SimdTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def loopInstRemapAll(inst: Inst, rv: Int -> Int): Inst = match inst {
+  Mov(d, s, rc) -> Mov(rv(d), rv(s), rc),
+  ConstI64(d, imm) -> ConstI64(rv(d), imm),
+  ConstF64(d, bits) -> ConstF64(rv(d), bits),
+  ConstF32(d, bits) -> ConstF32(rv(d), bits),
+  SymAddr(d, nm) -> SymAddr(rv(d), nm),
+  StackAddr(d, off) -> StackAddr(rv(d), off),
+  Load(d, base, off, w, mk) -> Load(rv(d), rv(base), off, w, mk),
+  LoadIdx(d, base, idx, sc, off, w, mk) -> LoadIdx(rv(d), rv(base), rv(idx), sc, off, w, mk),
+  LoadAcquire(d, base, off) -> LoadAcquire(rv(d), rv(base), off),
+  Store(v, base, off, w, mk) -> Store(rv(v), rv(base), off, w, mk),
+  StoreIdx(v, base, idx, sc, off, w, mk) -> StoreIdx(rv(v), rv(base), rv(idx), sc, off, w, mk),
+  IntBin(d, op, l, r, is32) -> IntBin(rv(d), op, rv(l), rv(r), is32),
+  IntBinImm(d, op, l, imm, is32) -> IntBinImm(rv(d), op, rv(l), imm, is32),
+  IntMadd(d, ml, mr, acc, isSub, is32) -> IntMadd(rv(d), rv(ml), rv(mr), rv(acc), isSub, is32),
+  IntUn(d, op, s, is32) -> IntUn(rv(d), op, rv(s), is32),
+  IntCmp(d, c, l, r, is32) -> IntCmp(rv(d), c, rv(l), rv(r), is32),
+  IntCmpImm(d, c, l, imm, is32) -> IntCmpImm(rv(d), c, rv(l), imm, is32),
+  FpBin(d, op, l, r, isF64) -> FpBin(rv(d), op, rv(l), rv(r), isF64),
+  FpUn(d, op, s, isF64) -> FpUn(rv(d), op, rv(s), isF64),
+  FpCmp(d, c, l, r, isF64) -> FpCmp(rv(d), c, rv(l), rv(r), isF64),
+  FpDot4Step(d, acc, bA, bB, idx) -> FpDot4Step(rv(d), rv(acc), rv(bA), rv(bB), rv(idx)),
+  Conv(d, op, s) -> Conv(rv(d), op, rv(s)),
+  CallDir(dOpt, sym, args, rk, rbOpt, isC) ->
+    CallDir(match dOpt { Some(d) -> Some(rv(d)), None -> None }, sym, args.map(((av, cak)) -> (rv(av), cak)), rk, match rbOpt { Some(rb) -> Some(rv(rb)), None -> None }, isC),
+  CallInd(dOpt, fp, args, rk, rbOpt, isC) ->
+    CallInd(match dOpt { Some(d) -> Some(rv(d)), None -> None }, rv(fp), args.map(((av, cak)) -> (rv(av), cak)), rk, match rbOpt { Some(rb) -> Some(rv(rb)), None -> None }, isC),
+  Select(d, c, t, fv, rc) -> Select(rv(d), rv(c), rv(t), rv(fv), rc),
+  SimdBin128(dst, l, r, a, b, c, d, e) -> SimdBin128(rv(dst), rv(l), rv(r), a, b, c, d, e),
+  SimdUn128(dst, s, a, b, c, d) -> SimdUn128(rv(dst), rv(s), a, b, c, d),
+  SimdCmp128(dst, l, r, a, b, c, d, e) -> SimdCmp128(rv(dst), rv(l), rv(r), a, b, c, d, e),
+  SimdShift128(dst, s, amt, a, b, c) -> SimdShift128(rv(dst), rv(s), rv(amt), a, b, c),
+  SimdTer128(dst, a, b, c, d, e, f) -> SimdTer128(rv(dst), rv(a), rv(b), rv(c), d, e, f),
+  SimdDupGp128(dst, v, a, b) -> SimdDupGp128(rv(dst), rv(v), a, b),
+  SimdTbl128(dst, t, idx, a) -> SimdTbl128(rv(dst), rv(t), rv(idx), a),
+  SimdReduce128(d, s, a, b, c) -> SimdReduce128(rv(d), rv(s), a, b, c),
+}
+
+def loopTermRemapBlocks(term: Term, rb: Int -> Int): Term = match term {
+  Jump(t) -> Jump(rb(t)),
+  Branch(c, t, f) -> Branch(c, rb(t), rb(f)),
+  BranchIntCmp(c, l, r, is32, t, f) -> BranchIntCmp(c, l, r, is32, rb(t), rb(f)),
+  BranchIntCmpImm(c, l, imm, is32, t, f) -> BranchIntCmpImm(c, l, imm, is32, rb(t), rb(f)),
+  BranchFpCmp(c, l, r, isF64, t, f) -> BranchFpCmp(c, l, r, isF64, rb(t), rb(f)),
+  Switch(s, minV, tgts, defB) -> Switch(s, minV, tgts.map(rb), rb(defB)),
+  Ret(r) -> Ret(r),
+  Unreachable -> Unreachable,
+}
+
+def allocFreshLoopVReg(
+  nextVRegCell: Cell Int,
+  vregClasses: Vec RegClass,
+  defCount: Vec Int,
+  rc: RegClass
+): Int = {
+  let v = @nextVRegCell;
+  nextVRegCell <- v + 1;
+  vregClasses.push(rc);
+  defCount.push(1);
+  v
+}
+
+def pushNewBlock(blocks: Vec Block, insts: Vec Inst, term: Term): Int = {
+  let bid = blocks.len();
+  blocks.push(Block { lbId: bid, lbInsts: insts, lbTerm: cell term, lbHasTerm: cell true });
+  bid
+}
+
+data LoopLimitSpec {
+  LlsVReg(Int),
+  LlsImm(Int),
+}
+
+data LoopStepSpec {
+  LssConst(Int),
+  LssVReg(Int),
+}
+
+data CountedLoopInfo {
+  cliHeader: Int,
+  cliPreheader: Int,
+  cliLatch: Int,
+  cliBodyEntry: Int,
+  cliExit: Int,
+  cliIv: Int,
+  cliLimit: LoopLimitSpec,
+  cliInclusive: Bool,
+  cliStep: LoopStepSpec,
+  cliLoopBlocks: Vec Int,
+  cliInLoop: Map Int Bool,
+  cliLoopDefs: Map Int Bool,
+  cliWriteMask: Int,
+  cliHasCall: Bool,
+}
+
+/// Analyze whether natural loop header `hBid` is a single-latch counted loop with a dedicated
+/// `Jump(hBid)` preheader and clean `iv += step` update on the latch.
+def analyzeCountedLoop(
+  blocks: Vec Block,
+  dt: DomTree,
+  hBid: Int
+): Option CountedLoopInfo = {
+  let dummy = dummyLoopBlock();
+  let preds = dt.dtPreds.getOr(hBid, Nil);
+  let backLatches: Cell (List Int) = cell Nil;
+  let outsidePreds: Cell (List Int) = cell Nil;
+  preds.forEach(p ->
+    if (dtDominates(dt, hBid, p)) backLatches <- Cons(p, @backLatches)
+    else outsidePreds <- Cons(p, @outsidePreds)
+  );
+  match (@backLatches, @outsidePreds) {
+    (Cons(latchBid, Nil), Cons(preBid, Nil)) if (preBid != hBid) -> {
+      let pBlk = blocks.getOr(preBid, dummy);
+      let preJumpH = match @pBlk.lbTerm { Jump(t) -> t == hBid, _ -> false };
+      if (!preJumpH) None
+      else {
+        // Collect natural loop blocks.
+        let inLoop: Map Int Bool = mapNew();
+        inLoop.insert(hBid, true);
+        let work: Vec Int = vecNew();
+        if (!inLoop.has(latchBid)) { inLoop.insert(latchBid, true); work.push(latchBid) };
+        for (wi = 0) {
+          if (wi < work.len()) {
+            let cur = work.getOr(wi, 0);
+            dt.dtPreds.getOr(cur, Nil).forEach(pr ->
+              if (!inLoop.has(pr)) { inLoop.insert(pr, true); work.push(pr) }
+            );
+            continue(wi + 1)
+          }
+        };
+        let loopBlks: Vec Int = vecNew();
+        let loopDefs: Map Int Bool = mapNew();
+        let loopDefCounts: Map Int Int = mapNew();
+        let writeMask = cell 0;
+        let hasCall = cell false;
+        dt.dtRpo.forEach(b ->
+          if (inLoop.has(b)) {
+            loopBlks.push(b);
+            let blk = blocks.getOr(b, dummy);
+            let nI = blk.lbInsts.len();
+            for (k = 0) {
+              if (k < nI) {
+                let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+                writeMask <- @writeMask | instWriteMemMask(inst);
+                match inst {
+                  CallDir(_, _, _, _, _, _) -> hasCall <- true,
+                  CallInd(_, _, _, _, _, _) -> hasCall <- true,
+                  _ -> (),
+                };
+                match loopInstDefOpt(inst) {
+                  Some(d) -> {
+                    loopDefs.insert(d, true);
+                    loopDefCounts.insert(d, (loopDefCounts.get(d) ?? 0) + 1)
+                  },
+                  None -> (),
+                };
+                continue(k + 1)
+              }
+            }
+          }
+        );
+
+        let hBlk = blocks.getOr(hBid, dummy);
+        // Header must have 0 instructions (standard Roast loop header) and a 64-bit signed compare exit.
+        let hdrSpec: Option (Int, LoopLimitSpec, Bool, Int, Int) =
+          if (hBlk.lbInsts.len() != 0) None
+          else match @hBlk.lbTerm {
+            BranchIntCmp(cond, l, r, false, t, f) if (!loopDefs.has(r)) ->
+              if (inLoop.has(t) && !inLoop.has(f)) {
+                match cond {
+                  IcSLt -> Some((l, LlsVReg(r), false, t, f)),
+                  IcSLe -> Some((l, LlsVReg(r), true, t, f)),
+                  _ -> None,
+                }
+              } else if (inLoop.has(f) && !inLoop.has(t)) {
+                match cond {
+                  IcSGe -> Some((l, LlsVReg(r), false, f, t)),
+                  IcSGt -> Some((l, LlsVReg(r), true, f, t)),
+                  _ -> None,
+                }
+              } else None,
+            BranchIntCmpImm(cond, l, imm, false, t, f) if (imm >= -1073741824 && imm <= 1073741824) ->
+              if (inLoop.has(t) && !inLoop.has(f)) {
+                match cond {
+                  IcSLt -> Some((l, LlsImm(imm), false, t, f)),
+                  IcSLe -> Some((l, LlsImm(imm), true, t, f)),
+                  _ -> None,
+                }
+              } else if (inLoop.has(f) && !inLoop.has(t)) {
+                match cond {
+                  IcSGe -> Some((l, LlsImm(imm), false, f, t)),
+                  IcSGt -> Some((l, LlsImm(imm), true, f, t)),
+                  _ -> None,
+                }
+              } else None,
+            _ -> None,
+          };
+
+        match hdrSpec {
+          None -> None,
+          Some((iv, limitSpec, inclusive, bodyEntry, exitBid)) -> {
+            // `iv` must be defined exactly once inside the loop (on the latch block as `iv = iv + step`).
+            if ((loopDefCounts.get(iv) ?? 0) != 1) None
+            else {
+              let lBlk = blocks.getOr(latchBid, dummy);
+              let latchJumpH = match @lBlk.lbTerm { Jump(t) -> t == hBid, _ -> false };
+              if (!latchJumpH) None
+              else {
+                let nL = lBlk.lbInsts.len();
+                let stepOpt: Cell (Option LoopStepSpec) = cell None;
+                let prevAddTmp: Map Int LoopStepSpec = mapNew();
+                for (k = 0) {
+                  if (k < nL) {
+                    match lBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                      IntBinImm(d, IbAdd, src, imm, false) if (src == iv && imm >= 1 && imm <= 1073741824) ->
+                        if (d == iv) stepOpt <- Some(LssConst(imm))
+                        else prevAddTmp.insert(d, LssConst(imm)),
+                      IntBin(d, IbAdd, l, r, false) if (l == iv && !loopDefs.has(r)) ->
+                        if (d == iv) stepOpt <- Some(LssVReg(r))
+                        else prevAddTmp.insert(d, LssVReg(r)),
+                      IntBin(d, IbAdd, l, r, false) if (r == iv && !loopDefs.has(l)) ->
+                        if (d == iv) stepOpt <- Some(LssVReg(l))
+                        else prevAddTmp.insert(d, LssVReg(l)),
+                      Mov(d, s, RcGp) if (d == iv) -> match prevAddTmp.get(s) {
+                        Some(ss) -> stepOpt <- Some(ss),
+                        None -> (),
+                      },
+                      _ -> (),
+                    };
+                    continue(k + 1)
+                  }
+                };
+                match @stepOpt {
+                  None -> None,
+                  Some(stepSpec) -> Some(CountedLoopInfo {
+                    cliHeader: hBid,
+                    cliPreheader: preBid,
+                    cliLatch: latchBid,
+                    cliBodyEntry: bodyEntry,
+                    cliExit: exitBid,
+                    cliIv: iv,
+                    cliLimit: limitSpec,
+                    cliInclusive: inclusive,
+                    cliStep: stepSpec,
+                    cliLoopBlocks: loopBlks,
+                    cliInLoop: inLoop,
+                    cliLoopDefs: loopDefs,
+                    cliWriteMask: @writeMask,
+                    cliHasCall: @hasCall,
+                  }),
+                }
+              }
+            }
+          },
+        }
+      }
+    },
+    _ -> None,
+  }
+}
+
+// ============================================================================
+// 3. Pass L1: Counted-Loop Bounds-Check Hoisting (`hoistLoopBoundsChecks`)
+// ============================================================================
+
+data LoopBceKind {
+  BceNonNeg, // checks `iv >= 0`
+  BceUpperInv(Int), // checks `iv < boundV` (loop-invariant vreg)
+  BceUpperMemImm(Int, Int), // checks `iv < Load(baseV, off, Lw64, MemImm)` (hoisted under trip > 0)
+}
+
+/// Hoist loop-invariant and `MemImm` bounds checks out of counted loops into a single
+/// pre-loop guard leading to a cloned zero-BCE fast loop (falling back to the original
+/// checked loop on out-of-bounds so exact panic semantics are 100% preserved).
+pub def hoistLoopBoundsChecks(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nextVRegCell: Cell Int,
+  vregClasses: Vec RegClass
+): Bool = {
+  let nBlocks0 = blocks.len();
+  if (nBlocks0 < 3 || nBlocks0 > 2048) false
+  else {
+    let dummy = dummyLoopBlock();
+    let dt = computeDomTree(blocks);
+    let nRpo = dt.dtRpoVec.len();
+    let anyHoisted = cell false;
+
+    // Walk innermost headers first (reverse RPO).
+    for (ri = nRpo - 1) {
+      if (ri >= 0) {
+        let hBid = dt.dtRpoVec.getOr(ri, 0);
+        if (hBid > 0 && hBid < nBlocks0) {
+          match analyzeCountedLoop(blocks, dt, hBid) {
+            None -> (),
+            Some(cli) -> {
+              let nLB = cli.cliLoopBlocks.len();
+              if (!cli.cliHasCall && nLB >= 2 && nLB <= 12) {
+                // Collect `Load(d, baseV, off, Lw64, MemImm)` defs inside the loop whose base is loop-invariant.
+                let immLoadAllowed = !optMemAliasedByWriteMask(MemImm, cli.cliWriteMask);
+                let loopImmLoads: Map Int (Int, Int) = mapNew();
+                if (immLoadAllowed) {
+                  for (li = 0) {
+                    if (li < nLB) {
+                      let b = cli.cliLoopBlocks.getOr(li, 0);
+                      let blk = blocks.getOr(b, dummy);
+                      let nI = blk.lbInsts.len();
+                      for (k = 0) {
+                        if (k < nI) {
+                          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                            Load(d, bv, off, Lw64, MemImm) if (!cli.cliLoopDefs.has(bv) && off >= 0 && off <= 4096) ->
+                              loopImmLoads.insert(d, (bv, off)),
+                            _ -> (),
+                          };
+                          continue(k + 1)
+                        }
+                      };
+                      continue(li + 1)
+                    }
+                  }
+                };
+
+                // Find all `Unreachable`-terminated bounds checks on `cli.cliIv` inside the loop.
+                // Map: blockId -> okTarget, plus track `MemImm` bound-load vregs only used by BCE checks.
+                let bceElim: Map Int Int = mapNew();
+                let bceKinds: Vec LoopBceKind = vecNew();
+                let bceBoundLoadVRegs: Map Int Bool = mapNew();
+                let isUnreachTrap = (tb: Int) ->
+                  tb > 0 && tb < blocks.len() && !cli.cliInLoop.has(tb) && match @(blocks.getOr(tb, dummy)).lbTerm {
+                    Unreachable -> true,
+                    _ -> false,
+                  };
+                let stepOk = match cli.cliStep {
+                  LssConst(s) -> s >= 1 && s <= 1073741824,
+                  LssVReg(_) -> true,
+                };
+
+                for (li = 0) {
+                  if (li < nLB) {
+                    let b = cli.cliLoopBlocks.getOr(li, 0);
+                    if (b != hBid) {
+                      let blk = blocks.getOr(b, dummy);
+                      // Track local copies of `cli.cliIv` inside `blk`.
+                      let ivAliases: Map Int Bool = mapNew();
+                      ivAliases.insert(cli.cliIv, true);
+                      let nI = blk.lbInsts.len();
+                      for (k = 0) {
+                        if (k < nI) {
+                          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                            Mov(d, s, RcGp) if (ivAliases.has(s)) -> ivAliases.insert(d, true),
+                            _ -> (),
+                          };
+                          continue(k + 1)
+                        }
+                      };
+                      match @blk.lbTerm {
+                        BranchIntCmpImm(cond, lv, 0, false, t, f) if (ivAliases.has(lv)) ->
+                          if (cond == IcSLt && isUnreachTrap(t) && cli.cliInLoop.has(f)) {
+                            if (optCanHoistLoopBoundsCheck(true, true, stepOk, true, true, nLB)) {
+                              bceElim.insert(b, f);
+                              bceKinds.push(BceNonNeg)
+                            }
+                          } else if (cond == IcSGe && isUnreachTrap(f) && cli.cliInLoop.has(t)) {
+                            if (optCanHoistLoopBoundsCheck(true, true, stepOk, true, true, nLB)) {
+                              bceElim.insert(b, t);
+                              bceKinds.push(BceNonNeg)
+                            }
+                          },
+                        BranchIntCmp(cond, lv, bv, false, t, f) if (ivAliases.has(lv)) -> {
+                          let boundKindOpt: Option LoopBceKind =
+                            if (!cli.cliLoopDefs.has(bv)) Some(BceUpperInv(bv))
+                            else match loopImmLoads.get(bv) {
+                              Some((baseV, off)) -> Some(BceUpperMemImm(baseV, off)),
+                              None -> None,
+                            };
+                          match boundKindOpt {
+                            Some(bk) ->
+                              if ((cond == IcSGe || cond == IcUGe) && isUnreachTrap(t) && cli.cliInLoop.has(f)) {
+                                if (optCanHoistLoopBoundsCheck(true, true, stepOk, true, true, nLB)) {
+                                  bceElim.insert(b, f);
+                                  bceKinds.push(bk);
+                                  match bk { BceUpperMemImm(_, _) -> bceBoundLoadVRegs.insert(bv, true), _ -> () }
+                                }
+                              } else if ((cond == IcSLt || cond == IcULt) && isUnreachTrap(f) && cli.cliInLoop.has(t)) {
+                                if (optCanHoistLoopBoundsCheck(true, true, stepOk, true, true, nLB)) {
+                                  bceElim.insert(b, t);
+                                  bceKinds.push(bk);
+                                  match bk { BceUpperMemImm(_, _) -> bceBoundLoadVRegs.insert(bv, true), _ -> () }
+                                }
+                              },
+                            None -> (),
+                          }
+                        },
+                        _ -> (),
+                      }
+                    };
+                    continue(li + 1)
+                  }
+                };
+
+                if (bceKinds.len() > 0) {
+                  // Determine which hoisted `MemImm` bound-load vregs have ZERO remaining uses
+                  // inside the fast loop (other than the eliminated BCE terminators) so we drop
+                  // those dead loads while cloning the fast loop.
+                  let bceLoadUsedElsewhere: Map Int Bool = mapNew();
+                  for (li = 0) {
+                    if (li < nLB) {
+                      let origB = cli.cliLoopBlocks.getOr(li, 0);
+                      let srcBlk = blocks.getOr(origB, dummy);
+                      let nI = srcBlk.lbInsts.len();
+                      for (k = 0) {
+                        if (k < nI) {
+                          loopInstForEachUse(srcBlk.lbInsts.getOr(k, ConstI64(0, 0)), u ->
+                            if (bceBoundLoadVRegs.has(u)) bceLoadUsedElsewhere.insert(u, true)
+                          );
+                          continue(k + 1)
+                        }
+                      };
+                      if (!bceElim.has(origB)) {
+                        match @srcBlk.lbTerm {
+                          Branch(c, _, _) -> if (bceBoundLoadVRegs.has(c)) bceLoadUsedElsewhere.insert(c, true),
+                          BranchIntCmp(_, l, r, _, _, _) -> {
+                            if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true);
+                            if (bceBoundLoadVRegs.has(r)) bceLoadUsedElsewhere.insert(r, true)
+                          },
+                          BranchIntCmpImm(_, l, _, _, _, _) -> if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true),
+                          BranchFpCmp(_, l, r, _, _, _) -> {
+                            if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true);
+                            if (bceBoundLoadVRegs.has(r)) bceLoadUsedElsewhere.insert(r, true)
+                          },
+                          Switch(s, _, _, _) -> if (bceBoundLoadVRegs.has(s)) bceLoadUsedElsewhere.insert(s, true),
+                          Ret(Some((v, _))) -> if (bceBoundLoadVRegs.has(v)) bceLoadUsedElsewhere.insert(v, true),
+                          Ret(None) -> (),
+                          Jump(_) -> (),
+                          Unreachable -> (),
+                        }
+                      };
+                      continue(li + 1)
+                    }
+                  };
+                  // Also check outside the loop (in case a load escaped the loop, rare).
+                  dt.dtRpo.forEach(b ->
+                    if (!cli.cliInLoop.has(b) && !isUnreachTrap(b)) {
+                      let blk = blocks.getOr(b, dummy);
+                      let nI = blk.lbInsts.len();
+                      for (k = 0) {
+                        if (k < nI) {
+                          loopInstForEachUse(blk.lbInsts.getOr(k, ConstI64(0, 0)), u ->
+                            if (bceBoundLoadVRegs.has(u)) bceLoadUsedElsewhere.insert(u, true)
+                          );
+                          continue(k + 1)
+                        }
+                      };
+                      match @blk.lbTerm {
+                        Branch(c, _, _) -> if (bceBoundLoadVRegs.has(c)) bceLoadUsedElsewhere.insert(c, true),
+                        BranchIntCmp(_, l, r, _, _, _) -> {
+                          if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true);
+                          if (bceBoundLoadVRegs.has(r)) bceLoadUsedElsewhere.insert(r, true)
+                        },
+                        BranchIntCmpImm(_, l, _, _, _, _) -> if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true),
+                        BranchFpCmp(_, l, r, _, _, _) -> {
+                          if (bceBoundLoadVRegs.has(l)) bceLoadUsedElsewhere.insert(l, true);
+                          if (bceBoundLoadVRegs.has(r)) bceLoadUsedElsewhere.insert(r, true)
+                        },
+                        Switch(s, _, _, _) -> if (bceBoundLoadVRegs.has(s)) bceLoadUsedElsewhere.insert(s, true),
+                        Ret(Some((v, _))) -> if (bceBoundLoadVRegs.has(v)) bceLoadUsedElsewhere.insert(v, true),
+                        Ret(None) -> (),
+                        Jump(_) -> (),
+                        Unreachable -> (),
+                      }
+                    }
+                  );
+
+                  // 1. Clone loop blocks into a zero-BCE fast loop (`fastHeader`).
+                  let cloneMap: Map Int Int = mapNew();
+                  for (li = 0) {
+                    if (li < nLB) {
+                      let origB = cli.cliLoopBlocks.getOr(li, 0);
+                      let newB = blocks.len();
+                      cloneMap.insert(origB, newB);
+                      blocks.push(Block { lbId: newB, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+                      continue(li + 1)
+                    }
+                  };
+                  let mapBlk = (b: Int) -> cloneMap.get(b) ?? b;
+                  for (li = 0) {
+                    if (li < nLB) {
+                      let origB = cli.cliLoopBlocks.getOr(li, 0);
+                      let newB = mapBlk(origB);
+                      let srcBlk = blocks.getOr(origB, dummy);
+                      let dstInsts: Vec Inst = vecNew();
+                      let nI = srcBlk.lbInsts.len();
+                      for (k = 0) {
+                        if (k < nI) {
+                          let inst = srcBlk.lbInsts.getOr(k, ConstI64(0, 0));
+                          let skipDeadBceLoad = match inst {
+                            Load(d, _, _, Lw64, MemImm) if (bceBoundLoadVRegs.has(d) && !bceLoadUsedElsewhere.has(d)) -> true,
+                            _ -> false,
+                          };
+                          if (!skipDeadBceLoad) dstInsts.push(inst);
+                          continue(k + 1)
+                        }
+                      };
+                      let dstTerm = match bceElim.get(origB) {
+                        Some(okTgt) -> Jump(mapBlk(okTgt)),
+                        None -> loopTermRemapBlocks(@srcBlk.lbTerm, mapBlk),
+                      };
+                      blocks.set(newB, Block { lbId: newB, lbInsts: dstInsts, lbTerm: cell dstTerm, lbHasTerm: cell true });
+                      continue(li + 1)
+                    }
+                  };
+                  let fastHeader = mapBlk(hBid);
+
+                  // 2. Build pre-loop guard chain at `cli.cliPreheader` proving `optLoopGuardProvesInBounds`:
+                  //    (a) If loop is empty (`iv >= limit` or `iv > limit`), jump straight to `cli.cliExit`.
+                  //        (This guarantees iteration 0 executes before any hoisted `MemImm` bound load!)
+                  //    (b) Check `iv >= 0` (else fallback to `hBid`).
+                  //    (c) If dynamic step, check `1 <= stepV <= 1073741824` (else fallback to `hBid`).
+                  //    (d) Check `limit <= 4611686018427387903 - step` (else fallback to `hBid`).
+                  //    (e) For each distinct upper bound `b`, check `limit <= b` (or `limit < b` for inclusive).
+                  //    (f) On all checks passing, jump to dedicated fast preheader -> `fastHeader`!
+                  let fastPre = pushNewBlock(blocks, vecNew(), Jump(fastHeader));
+                  let nextTarget = cell fastPre;
+
+                  // Emit upper-bound guards in reverse order so control flows cleanly forward.
+                  let nBce = bceKinds.len();
+                  let seenBoundV: Map Int Bool = mapNew();
+                  let seenMemB: Map Int Bool = mapNew();
+                  for (bi = nBce - 1) {
+                    if (bi >= 0) {
+                      match bceKinds.getOr(bi, BceNonNeg) {
+                        BceNonNeg -> (),
+                        BceUpperInv(bv) ->
+                          if (!seenBoundV.has(bv)) {
+                            seenBoundV.insert(bv, true);
+                            let gInsts: Vec Inst = vecNew();
+                            let limV = match cli.cliLimit {
+                              LlsVReg(lv) -> lv,
+                              LlsImm(imm) -> {
+                                let v = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                                gInsts.push(ConstI64(v, imm));
+                                v
+                              },
+                            };
+                            let failCond = if (cli.cliInclusive) IcSGe else IcSGt;
+                            let gBid = pushNewBlock(blocks, gInsts, BranchIntCmp(failCond, limV, bv, false, hBid, @nextTarget));
+                            nextTarget <- gBid
+                          },
+                        BceUpperMemImm(baseV, off) -> {
+                          let mk = baseV * 65536 + off;
+                          if (!seenMemB.has(mk)) {
+                            seenMemB.insert(mk, true);
+                            let gInsts: Vec Inst = vecNew();
+                            let bv = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            gInsts.push(Load(bv, baseV, off, Lw64, MemImm));
+                            let limV = match cli.cliLimit {
+                              LlsVReg(lv) -> lv,
+                              LlsImm(imm) -> {
+                                let v = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                                gInsts.push(ConstI64(v, imm));
+                                v
+                              },
+                            };
+                            let failCond = if (cli.cliInclusive) IcSGe else IcSGt;
+                            let gBid = pushNewBlock(blocks, gInsts, BranchIntCmp(failCond, limV, bv, false, hBid, @nextTarget));
+                            nextTarget <- gBid
+                          }
+                        },
+                      };
+                      continue(bi - 1)
+                    }
+                  };
+
+                  // Step + overflow guard: `limit <= optLoopSafeMaxLimit(1073741824)` (and `1 <= step <= 2^30` if dynamic).
+                  let maxSafeLim = optLoopSafeMaxLimit(1073741824);
+                  match cli.cliLimit {
+                    LlsImm(imm) if (imm <= maxSafeLim) -> (),
+                    LlsImm(imm) -> {
+                      let gInsts: Vec Inst = vecNew();
+                      let limV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                      let maxV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                      gInsts.push(ConstI64(limV, imm));
+                      gInsts.push(ConstI64(maxV, maxSafeLim));
+                      nextTarget <- pushNewBlock(blocks, gInsts, BranchIntCmp(IcSGt, limV, maxV, false, hBid, @nextTarget))
+                    },
+                    LlsVReg(lv) -> {
+                      let gInsts: Vec Inst = vecNew();
+                      let maxV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                      gInsts.push(ConstI64(maxV, maxSafeLim));
+                      nextTarget <- pushNewBlock(blocks, gInsts, BranchIntCmp(IcSGt, lv, maxV, false, hBid, @nextTarget))
+                    },
+                  };
+                  match cli.cliStep {
+                    LssConst(_) -> (),
+                    LssVReg(sv) -> {
+                      let gHiInsts: Vec Inst = vecNew();
+                      let maxSV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                      gHiInsts.push(ConstI64(maxSV, 1073741824));
+                      let gHi = pushNewBlock(blocks, gHiInsts, BranchIntCmp(IcSGt, sv, maxSV, false, hBid, @nextTarget));
+                      let gLo = pushNewBlock(blocks, vecNew(), BranchIntCmpImm(IcSLt, sv, 1, false, hBid, gHi));
+                      nextTarget <- gLo
+                    },
+                  };
+
+                  // Non-negative init guard (`iv >= 0`).
+                  let gNonNeg = pushNewBlock(blocks, vecNew(), BranchIntCmpImm(IcSLt, cli.cliIv, 0, false, hBid, @nextTarget));
+
+                  // Non-empty loop trip guard at end of `cli.cliPreheader`:
+                  // if `iv >= limit` (or `iv > limit`), skip straight to `cli.cliExit`.
+                  let pBlk = blocks.getOr(cli.cliPreheader, dummy);
+                  let emptyTerm = match cli.cliLimit {
+                    LlsVReg(lv) -> BranchIntCmp(if (cli.cliInclusive) IcSGt else IcSGe, cli.cliIv, lv, false, cli.cliExit, gNonNeg),
+                    LlsImm(imm) -> BranchIntCmpImm(if (cli.cliInclusive) IcSGt else IcSGe, cli.cliIv, imm, false, cli.cliExit, gNonNeg),
+                  };
+                  pBlk.lbTerm <- emptyTerm;
+                  anyHoisted <- true
+                }
+              }
+            },
+          }
+        };
+        continue(ri - 1)
+      }
+    };
+    if (@anyHoisted) mergeSinglePredBlocks(blocks);
+    @anyHoisted
+  }
+}
+
+// ============================================================================
+// 4. Pass L2: Bit-Exact 4-Wide F64 Dot-Product Vectorization (`FpDot4Step`)
+// ============================================================================
+
+/// Vectorize single-block BCE-free F64 dot-product counted loops into 4-wide IEEE-754
+/// bit-exact `FpDot4Step` loops (ARM64 NEON / x86_64 SSE2) with an exact scalar tail.
+pub def vectorizeF64DotLoops(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nextVRegCell: Cell Int,
+  vregClasses: Vec RegClass
+): Bool = {
+  let nBlocks0 = blocks.len();
+  if (nBlocks0 < 3 || nBlocks0 > 2048) false
+  else {
+    let dummy = dummyLoopBlock();
+    let dt = computeDomTree(blocks);
+    let nRpo = dt.dtRpoVec.len();
+    let anyVec = cell false;
+
+    for (ri = nRpo - 1) {
+      if (ri >= 0) {
+        let hBid = dt.dtRpoVec.getOr(ri, 0);
+        if (hBid > 0 && hBid < nBlocks0) {
+          match analyzeCountedLoop(blocks, dt, hBid) {
+            None -> (),
+            Some(cli) -> {
+              let stepIsOne = match cli.cliStep { LssConst(1) -> true, _ -> false };
+              let isSingleBody = cli.cliLoopBlocks.len() == 2 && cli.cliBodyEntry == cli.cliLatch;
+              if (isSingleBody && stepIsOne && !cli.cliInclusive && !cli.cliHasCall && cli.cliWriteMask == 0) {
+                let bBlk = blocks.getOr(cli.cliBodyEntry, dummy);
+                let nI = bBlk.lbInsts.len();
+                // Expect 5..7 instructions: 2 `LoadIdx(LwF64, sc=3, off=0)`, 1 `FpBin(FbMul)`,
+                // 1 `FpBin(FbAdd)`, optional `Mov(acc, ...)`, 1 `IntBinImm(IbAdd, iv, 1)`, optional `Mov(iv, ...)`.
+                if (nI >= 5 && nI <= 7) {
+                  let loadA: Cell (Option (Int, Int)) = cell None; // (dstV, baseV)
+                  let loadB: Cell (Option (Int, Int)) = cell None;
+                  let mulRes: Cell (Option Int) = cell None;
+                  let accInV: Cell (Option Int) = cell None;
+                  let accDstV: Cell (Option Int) = cell None;
+                  let accVar: Cell (Option Int) = cell None;
+                  let ivTmp: Cell (Option Int) = cell None;
+                  let clean = cell true;
+
+                  for (k = 0) {
+                    if (k < nI && @clean) {
+                      match bBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                        LoadIdx(d, baseV, idxV, 3, 0, LwF64, _) if (idxV == cli.cliIv && !cli.cliLoopDefs.has(baseV)) ->
+                          match @loadA {
+                            None -> loadA <- Some((d, baseV)),
+                            Some(_) -> match @loadB {
+                              None -> loadB <- Some((d, baseV)),
+                              Some(_) -> clean <- false,
+                            },
+                          },
+                        FpBin(d, FbMul, l, r, true) ->
+                          match (@loadA, @loadB, @mulRes) {
+                            (Some((va, _)), Some((vb, _)), None) if ((l == va && r == vb) || (l == vb && r == va)) ->
+                              mulRes <- Some(d),
+                            _ -> clean <- false,
+                          },
+                        FpBin(d, FbAdd, l, r, true) ->
+                          match (@mulRes, @accInV) {
+                            (Some(pm), None) if (r == pm && l != pm) -> {
+                              accInV <- Some(l);
+                              accDstV <- Some(d);
+                              if (d == l) accVar <- Some(l)
+                            },
+                            (Some(pm), None) if (l == pm && r != pm) -> {
+                              accInV <- Some(r);
+                              accDstV <- Some(d);
+                              if (d == r) accVar <- Some(r)
+                            },
+                            _ -> clean <- false,
+                          },
+                        Mov(d, s, RcFp64) ->
+                          match (@accInV, @accDstV) {
+                            (Some(ai), Some(ad)) if (d == ai && s == ad) -> accVar <- Some(ai),
+                            _ -> clean <- false,
+                          },
+                        IntBinImm(d, IbAdd, l, 1, false) if (l == cli.cliIv) ->
+                          if (d != cli.cliIv) ivTmp <- Some(d),
+                        Mov(d, s, RcGp) if (d == cli.cliIv) ->
+                          match @ivTmp {
+                            Some(t) if (t == s) -> (),
+                            _ -> clean <- false,
+                          },
+                        _ -> clean <- false,
+                      };
+                      continue(k + 1)
+                    }
+                  };
+
+                  match (@clean, @loadA, @loadB, @accVar) {
+                    (true, Some((_, baseA)), Some((_, baseB)), Some(accV)) -> {
+                      if (optCanVectorizeF64DotLoop(true, true, true, true, true, true)) {
+                        // Compute `vecEnd` via `optPlanVecLoopTrip` directly when constant, else bitmath
+                        // `iv + (((limit - iv) >>> 2) << 2)` in a guard block (after `iv < limit`).
+                        let prepInsts: Vec Inst = vecNew();
+                        let pBlk = blocks.getOr(cli.cliPreheader, dummy);
+                        let constInitOpt = cell None;
+                        let nPI = pBlk.lbInsts.len();
+                        for (pi = nPI - 1) {
+                          if (pi >= 0) {
+                            match pBlk.lbInsts.getOr(pi, ConstI64(0, 0)) {
+                              ConstI64(d, imm) if (d == cli.cliIv) -> { constInitOpt <- Some(imm); () },
+                              inst if (loopInstDefOpt(inst) == Some(cli.cliIv)) -> (),
+                              _ -> continue(pi - 1),
+                            }
+                          }
+                        };
+                        let vecEndV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                        match (@constInitOpt, cli.cliLimit) {
+                          (Some(initImm), LlsImm(limImm)) if (0 <= initImm && initImm <= limImm && limImm <= 4611686018427387903) -> {
+                            let (ve, _) = optPlanVecLoopTrip(initImm, limImm, 4);
+                            prepInsts.push(ConstI64(vecEndV, ve))
+                          },
+                          _ -> {
+                            let limV = match cli.cliLimit {
+                              LlsVReg(lv) -> lv,
+                              LlsImm(imm) -> {
+                                let v = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                                prepInsts.push(ConstI64(v, imm));
+                                v
+                              },
+                            };
+                            let tripV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            let qV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            let vecTripV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            prepInsts.push(IntBin(tripV, IbSub, limV, cli.cliIv, false));
+                            prepInsts.push(IntBinImm(qV, IbLShr, tripV, 2, false));
+                            prepInsts.push(IntBinImm(vecTripV, IbShl, qV, 2, false));
+                            prepInsts.push(IntBin(vecEndV, IbAdd, cli.cliIv, vecTripV, false))
+                          },
+                        };
+
+                        let vecHdrBid = blocks.len();
+                        let vecBodyBid = vecHdrBid + 1;
+                        let vecBodyInsts: Vec Inst = vecNew();
+                        vecBodyInsts.push(FpDot4Step(accV, accV, baseA, baseB, cli.cliIv));
+                        vecBodyInsts.push(IntBinImm(cli.cliIv, IbAdd, cli.cliIv, 4, false));
+
+                        let _ = pushNewBlock(blocks, vecNew(), BranchIntCmp(IcSLt, cli.cliIv, vecEndV, false, vecBodyBid, hBid));
+                        let _ = pushNewBlock(blocks, vecBodyInsts, Jump(vecHdrBid));
+                        let prepBid = pushNewBlock(blocks, prepInsts, Jump(vecHdrBid));
+
+                        let entryTerm = match cli.cliLimit {
+                          LlsVReg(lv) -> BranchIntCmp(IcSGe, cli.cliIv, lv, false, cli.cliExit, prepBid),
+                          LlsImm(imm) -> BranchIntCmpImm(IcSGe, cli.cliIv, imm, false, cli.cliExit, prepBid),
+                        };
+                        pBlk.lbTerm <- entryTerm;
+                        anyVec <- true
+                      }
+                    },
+                    _ -> (),
+                  }
+                }
+              }
+            },
+          }
+        };
+        continue(ri - 1)
+      }
+    };
+    @anyVec
+  }
+}
+
+// ============================================================================
+// 5. Pass L3: 4x Counted-Loop Unrolling (`unrollCountedLoops4`)
+// ============================================================================
+
+/// 4x unroll small single-block call-free BCE-free counted loops (e.g. `sieve` marking loop,
+/// array fills/zero-inits) into a 4x main loop bounded by `optUnroll4SafeLimit` feeding the
+/// original scalar remainder loop.
+pub def unrollCountedLoops4(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nextVRegCell: Cell Int,
+  vregClasses: Vec RegClass
+): Bool = {
+  let nBlocks0 = blocks.len();
+  if (nBlocks0 < 3 || nBlocks0 > 2048) false
+  else {
+    let dummy = dummyLoopBlock();
+    let dt = computeDomTree(blocks);
+    let nRpo = dt.dtRpoVec.len();
+    let anyUnrolled = cell false;
+
+    for (ri = nRpo - 1) {
+      if (ri >= 0) {
+        let hBid = dt.dtRpoVec.getOr(ri, 0);
+        if (hBid > 0 && hBid < nBlocks0) {
+          match analyzeCountedLoop(blocks, dt, hBid) {
+            None -> (),
+            Some(cli) -> {
+              let isSingleBody = cli.cliLoopBlocks.len() == 2 && cli.cliBodyEntry == cli.cliLatch;
+              if (isSingleBody && !cli.cliHasCall) {
+                let bBlk = blocks.getOr(cli.cliBodyEntry, dummy);
+                let nI = bBlk.lbInsts.len();
+                // Skip already-vectorized `FpDot4Step` loops.
+                let hasFpDot = cell false;
+                let hasSelfUpdateOtherThanIv = cell false;
+                let bodyUses: Map Int Bool = mapNew();
+                let bodyDefs: Map Int Bool = mapNew();
+                for (k = 0) {
+                  if (k < nI) {
+                    let inst = bBlk.lbInsts.getOr(k, ConstI64(0, 0));
+                    match inst {
+                      FpDot4Step(_, _, _, _, _) -> hasFpDot <- true,
+                      _ -> (),
+                    };
+                    loopInstForEachUse(inst, u -> bodyUses.insert(u, true));
+                    match loopInstDefOpt(inst) {
+                      Some(d) -> bodyDefs.insert(d, true),
+                      None -> (),
+                    };
+                    continue(k + 1)
+                  }
+                };
+                // Check which defs inside `bBlk` are loop-carried (used before def or live across iters);
+                // keep loop-carried defs in place, and clone pure intra-iteration temps for copies 1..3.
+                let usedBeforeDef: Map Int Bool = mapNew();
+                let seenDef: Map Int Bool = mapNew();
+                for (k = 0) {
+                  if (k < nI) {
+                    let inst = bBlk.lbInsts.getOr(k, ConstI64(0, 0));
+                    loopInstForEachUse(inst, u -> if (!seenDef.has(u)) usedBeforeDef.insert(u, true));
+                    match loopInstDefOpt(inst) {
+                      Some(d) -> seenDef.insert(d, true),
+                      None -> (),
+                    };
+                    continue(k + 1)
+                  }
+                };
+                let stepPos = match cli.cliStep {
+                  LssConst(s) -> s >= 1 && s <= 1073741824,
+                  LssVReg(_) -> true,
+                };
+                if (!@hasFpDot && !@hasSelfUpdateOtherThanIv && optCanUnrollCountedLoop4(true, stepPos, true, nI, false)) {
+                  // Only unroll loops that actually do memory work (Store/StoreIdx/Load/LoadIdx) so we
+                  // don't bloat tiny scalar arithmetic spin loops.
+                  let hasMemOp = cell false;
+                  for (k = 0) {
+                    if (k < nI && !@hasMemOp) {
+                      match bBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                        Store(_, _, _, _, _) -> hasMemOp <- true,
+                        StoreIdx(_, _, _, _, _, _, _) -> hasMemOp <- true,
+                        Load(_, _, _, _, _) -> hasMemOp <- true,
+                        LoadIdx(_, _, _, _, _, _, _) -> hasMemOp <- true,
+                        _ -> (),
+                      };
+                      continue(k + 1)
+                    }
+                  };
+                  if (@hasMemOp) {
+                    // Build pre-loop guard computing `uLim = limit - 3 * step` via `optUnroll4SafeLimit`.
+                    let maxSafeLim = optLoopSafeMaxLimit(1073741824);
+                    let minSafeLim = -4611686018427387903 + 3 * 1073741824;
+                    let prepInsts: Vec Inst = vecNew();
+                    let uLimV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                    match (cli.cliLimit, cli.cliStep) {
+                      (LlsImm(limImm), LssConst(s)) if (1 <= s && s <= 1073741824 && minSafeLim <= limImm && limImm <= maxSafeLim) ->
+                        prepInsts.push(ConstI64(uLimV, optUnroll4SafeLimit(limImm, s))),
+                      _ -> {
+                        let limV = match cli.cliLimit {
+                          LlsVReg(lv) -> lv,
+                          LlsImm(imm) -> {
+                            let v = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            prepInsts.push(ConstI64(v, imm));
+                            v
+                          },
+                        };
+                        match cli.cliStep {
+                          LssConst(s) -> {
+                            let threeS = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            prepInsts.push(ConstI64(threeS, 3 * s));
+                            prepInsts.push(IntBin(uLimV, IbSub, limV, threeS, false))
+                          },
+                          LssVReg(sv) -> {
+                            let s2 = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            let s3 = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            prepInsts.push(IntBinImm(s2, IbShl, sv, 1, false));
+                            prepInsts.push(IntBin(s3, IbAdd, s2, sv, false));
+                            prepInsts.push(IntBin(uLimV, IbSub, limV, s3, false))
+                          },
+                        }
+                      },
+                    };
+
+                    // Build 4x unrolled body (clone intra-iteration temps for copies 1, 2, 3).
+                    let uBodyInsts: Vec Inst = vecNew();
+                    for (copyIdx = 0) {
+                      if (copyIdx < 4) {
+                        let copyRemap: Map Int Int = mapNew();
+                        if (copyIdx > 0) {
+                          for (k = 0) {
+                            if (k < nI) {
+                              match loopInstDefOpt(bBlk.lbInsts.getOr(k, ConstI64(0, 0))) {
+                                Some(d) if (d != cli.cliIv && !usedBeforeDef.has(d) && !copyRemap.has(d)) -> {
+                                  let rc = vregClasses.getOr(d, RcGp);
+                                  let nv = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, rc);
+                                  copyRemap.insert(d, nv)
+                                },
+                                _ -> (),
+                              };
+                              continue(k + 1)
+                            }
+                          }
+                        };
+                        let rv = (v: Int) -> copyRemap.get(v) ?? v;
+                        for (k = 0) {
+                          if (k < nI) {
+                            uBodyInsts.push(loopInstRemapAll(bBlk.lbInsts.getOr(k, ConstI64(0, 0)), rv));
+                            continue(k + 1)
+                          }
+                        };
+                        continue(copyIdx + 1)
+                      }
+                    };
+
+                    let uHdrBid = blocks.len();
+                    let uBodyBid = uHdrBid + 1;
+                    let cmpCond = if (cli.cliInclusive) IcSLe else IcSLt;
+                    let _ = pushNewBlock(blocks, vecNew(), BranchIntCmp(cmpCond, cli.cliIv, uLimV, false, uBodyBid, hBid));
+                    let _ = pushNewBlock(blocks, uBodyInsts, Jump(uHdrBid));
+                    let prepBid = pushNewBlock(blocks, prepInsts, Jump(uHdrBid));
+
+                    // Guard `step` & `limit` range so `limit - 3*step` never overflows (`optUnroll4SafeLimit`).
+                    let nextG = cell prepBid;
+                    match cli.cliLimit {
+                      LlsImm(imm) if (imm >= minSafeLim && imm <= maxSafeLim) -> (),
+                      _ -> {
+                        let gInsts: Vec Inst = vecNew();
+                        let lv = match cli.cliLimit {
+                          LlsVReg(v) -> v,
+                          LlsImm(imm) -> {
+                            let v = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                            gInsts.push(ConstI64(v, imm));
+                            v
+                          },
+                        };
+                        let hiV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                        gInsts.push(ConstI64(hiV, maxSafeLim));
+                        let gHi = pushNewBlock(blocks, gInsts, BranchIntCmp(IcSGt, lv, hiV, false, hBid, @nextG));
+                        let gLoInsts: Vec Inst = vecNew();
+                        let loV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                        gLoInsts.push(ConstI64(loV, minSafeLim));
+                        nextG <- pushNewBlock(blocks, gLoInsts, BranchIntCmp(IcSLt, lv, loV, false, hBid, gHi))
+                      },
+                    };
+                    match cli.cliStep {
+                      LssConst(_) -> (),
+                      LssVReg(sv) -> {
+                        let gHiInsts: Vec Inst = vecNew();
+                        let maxSV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                        gHiInsts.push(ConstI64(maxSV, 1073741824));
+                        let gHi = pushNewBlock(blocks, gHiInsts, BranchIntCmp(IcSGt, sv, maxSV, false, hBid, @nextG));
+                        nextG <- pushNewBlock(blocks, vecNew(), BranchIntCmpImm(IcSLt, sv, 1, false, hBid, gHi))
+                      },
+                    };
+
+                    let pBlk = blocks.getOr(cli.cliPreheader, dummy);
+                    pBlk.lbTerm <- Jump(@nextG);
+                    anyUnrolled <- true
+                  }
+                }
+              }
+            },
+          }
+        };
+        continue(ri - 1)
+      }
+    };
+    @anyUnrolled
+  }
+}

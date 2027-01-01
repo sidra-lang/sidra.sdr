@@ -1,0 +1,987 @@
+// Dominator-Tree Global GVN/CSE & Sidra Semantic Alias Dividend (`backend.roast.opt.gvn`)
+//
+// Exploits Sidra's Core type guarantees via `MemKind` (`MemImm`, `MemArrayElem`,
+// `MemCell`, `MemRcHdr`, `MemAny`) across the Cooper-Harvey-Kennedy dominator
+// tree:
+//   1. Verified `MemKind` alias matrix (`optMemMayAlias`, `optMemAliasedByWriteMask`,
+//      `optCallMayInvalidateLoad`) proving immutable ADT fields & array/string headers
+//      survive mutable array/cell/RC writes and non-freeing runtime calls.
+//   2. Scoped dominator-tree DFS GVN/CSE for pure expressions & non-clobbered heap loads
+//      (propagating across multi-pred joins/loops whenever every path from `idom(B)` to
+//      `B` is provably free of aliasing writes).
+//   3. Local GP-to-FP load fusion (`Load(Lw64) + Conv(CvBitsToF64) -> Load(LwF64)`),
+//      eliminating redundant GP loads + `fmov` sequences on float-bearing structs (`nbody`).
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
+use std.str.{intToStr}
+use backend.roast.types.{
+  RegClass, RcGp, RcFp64, RcFp32,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  FpBinOp, FbAdd, FbSub, FbMul, FbDiv, FbMinNum, FbMaxNum,
+  FpUnOp, FuNeg, FuAbs, FuSqrt,
+  ConvOp, CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvU64ToF64, CvU64ToF32, CvF64ToU64, CvF32ToU64,
+  CvI32ToF64, CvF64ToI32, CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block
+}
+use backend.roast.opt.passes.{
+  DomTree, computeDomTree, dtDominates,
+  optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad, optRangeDisjointWide,
+  isKnownNoFreeCallSym, instWriteMemMask, allPathsCleanFromIdom
+}
+
+// ============================================================================
+// 1. Spec-First Verified GVN & GP-to-FP Load-Fusion Kernels
+// ============================================================================
+
+/// Verified GP-to-FP load fusion gate:
+/// rewriting `Conv(dst, CvBitsToF64, tmp)` to a direct `Load(dst, base, off, LwF64, mk)` is
+/// sound iff `tmp` was defined by `Load(tmp, base, off, Lw64, mk)` (`loadWidth == Lw64`),
+/// the conversion is `CvBitsToF64`, `tmp` has a single definition, and no aliasing write or
+/// call occurred between the load and the conversion in the same block.
+pub verified def optCanFuseLoadBitsToF64(
+  loadWidth: LoadWidth,
+  convOp: ConvOp,
+  loadDefCount: Int,
+  sameBlockNoClobber: Bool
+): Bool
+  requires loadDefCount >= 0
+  ensures ok ->
+  (ok <==> (loadWidth == Lw64 && convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber))
+  && ((loadWidth != Lw64) ==> !ok)
+  && ((convOp != CvBitsToF64) ==> !ok)
+  && ((loadDefCount != 1) ==> !ok)
+  && (!sameBlockNoClobber ==> !ok)
+  = loadWidth == Lw64 && convOp == CvBitsToF64 && loadDefCount == 1 && sameBlockNoClobber
+
+/// Verified dead-load elimination gate after GP-to-FP load fusion:
+/// deleting the superseded `Load(tmp, base, off, Lw64, mk)` after fusing `Conv(dst, CvBitsToF64, tmp)`
+/// into `Load(dst, base, off, LwF64, mk)` in the same basic block is trap-preserving and sound iff
+/// fusion was approved (`fusedOk`) and `tmp` has exactly one total use across the function
+/// (`tmpUseCount == 1`, namely this `Conv`), so the exact same 8-byte address `[base + off]`
+/// is still unconditionally dereferenced in the same block.
+pub verified def optCanDropFusedGpLoad(fusedOk: Bool, tmpUseCount: Int): Bool
+  requires tmpUseCount >= 0
+  ensures drop ->
+  (drop <==> (fusedOk && tmpUseCount == 1))
+  && (!fusedOk ==> !drop)
+  && ((tmpUseCount != 1) ==> !drop)
+  = fusedOk && tmpUseCount == 1
+
+/// Verified strided-array struct-field non-aliasing theorem:
+/// given two element pointers `base + i * stride` and `base + j * stride` in the same
+/// `stride`-byte struct array (`1 <= stride <= 4096`), accesses at in-struct offsets
+/// `[off1, off1 + sz1)` and `[off2, off2 + sz2)` (`0 <= offk && offk + szk <= stride`)
+/// NEVER overlap for ANY indices `i, j` whenever `off1 + sz1 <= off2 || off2 + sz2 <= off1`.
+pub verified def optStridedFieldDisjoint(
+  stride: Int,
+  off1: Int,
+  sz1: Int,
+  off2: Int,
+  sz2: Int
+): Bool
+  requires stride >= 1 && stride <= 4096
+  requires 1 <= sz1 && sz1 <= 16 && 1 <= sz2 && sz2 <= 16
+  ensures disj ->
+  (disj <==> (
+    off1 >= 0 && off1 <= stride - sz1
+    && off2 >= 0 && off2 <= stride - sz2
+    && (off1 + sz1 <= off2 || off2 + sz2 <= off1)
+  ))
+  && ((off1 < 0 || off2 < 0 || off1 > stride - sz1 || off2 > stride - sz2) ==> !disj)
+  && ((off1 == off2) ==> !disj)
+  && (disj ==> (off1 + sz1 <= stride && off2 + sz2 <= stride))
+  = off1 >= 0 && off1 <= stride - sz1
+  && off2 >= 0 && off2 <= stride - sz2
+  && (off1 + sz1 <= off2 || off2 + sz2 <= off1)
+
+/// Verified redundant store-back elimination gate:
+/// a `Store(val, base, off, w, mk)` may be elided as a no-op iff the exact same `(base, off, w)`
+/// location already holds `val` via a live dominating non-clobbered load (`hasMatchingLoad`),
+/// both `base` and `val` are single-def SSA values (`baseDefCount == 1 && valDefCount == 1`),
+/// and widths match (`sameWidth`). Eliminates unchanged field writebacks on functional record
+/// updates (`{ ..r, field: v }`).
+pub verified def optCanElideRedundantStoreBack(
+  hasMatchingLoad: Bool,
+  sameWidth: Bool,
+  baseDefCount: Int,
+  valDefCount: Int
+): Bool
+  requires baseDefCount >= 0 && valDefCount >= 0
+  ensures elide ->
+  (elide <==> (hasMatchingLoad && sameWidth && baseDefCount == 1 && valDefCount == 1))
+  && (!hasMatchingLoad ==> !elide)
+  && (!sameWidth ==> !elide)
+  && ((baseDefCount != 1 || valDefCount != 1) ==> !elide)
+  = hasMatchingLoad && sameWidth && baseDefCount == 1 && valDefCount == 1
+
+/// Verified dominator-tree load-CSE inheritance gate:
+/// a block `B` may inherit a cached heap load of `base` from its immediate dominator `idom(B)`
+/// iff `base` is single-def (`baseDefCount == 1`) and every CFG path from `idom(B)` to `B`
+/// contains zero aliasing writes or calls (`domAllPathsClean`).
+pub verified def optCanInheritDomLoad(domAllPathsClean: Bool, baseDefCount: Int): Bool
+  requires baseDefCount >= 0
+  ensures ok ->
+  (ok <==> (domAllPathsClean && baseDefCount == 1))
+  && (!domAllPathsClean ==> !ok)
+  && ((baseDefCount != 1) ==> !ok)
+  = domAllPathsClean && baseDefCount == 1
+
+// ============================================================================
+// 2. Helper Value-Numbering Keys
+// ============================================================================
+
+def lwKey(w: LoadWidth): Int = match w {
+  Lw8S -> 0,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 3,
+  Lw32S -> 4,
+  Lw32U -> 5,
+  Lw64 -> 6,
+  LwF32 -> 7,
+  LwF64 -> 8,
+}
+
+def ibKey(op: IntBinOp): Int = match op {
+  IbAdd -> 0,
+  IbSub -> 1,
+  IbMul -> 2,
+  IbSMulH -> 3,
+  IbUMulH -> 4,
+  IbSDiv -> 5,
+  IbUDiv -> 6,
+  IbSRem -> 7,
+  IbURem -> 8,
+  IbAnd -> 9,
+  IbOr -> 10,
+  IbXor -> 11,
+  IbShl -> 12,
+  IbAShr -> 13,
+  IbLShr -> 14,
+}
+
+def ibComm(op: IntBinOp): Bool = match op {
+  IbAdd -> true,
+  IbMul -> true,
+  IbSMulH -> true,
+  IbUMulH -> true,
+  IbAnd -> true,
+  IbOr -> true,
+  IbXor -> true,
+  IbSub -> false,
+  IbSDiv -> false,
+  IbUDiv -> false,
+  IbSRem -> false,
+  IbURem -> false,
+  IbShl -> false,
+  IbAShr -> false,
+  IbLShr -> false,
+}
+
+def iuKey(op: IntUnOp): Int = match op {
+  IuNeg -> 0,
+  IuNot -> 1,
+  IuClz -> 2,
+  IuCtz -> 3,
+  IuPopCnt -> 4,
+  IuSext32 -> 5,
+  IuZext32 -> 6,
+  IuZext8 -> 7,
+  IuZext16 -> 8,
+  IuSext8 -> 9,
+  IuSext16 -> 10,
+}
+
+def icKey(c: IntCmpCond): Int = match c {
+  IcEq -> 0,
+  IcNe -> 1,
+  IcSLt -> 2,
+  IcSLe -> 3,
+  IcSGt -> 4,
+  IcSGe -> 5,
+  IcULt -> 6,
+  IcULe -> 7,
+  IcUGt -> 8,
+  IcUGe -> 9,
+}
+
+def fbKey(op: FpBinOp): Int = match op {
+  FbAdd -> 0,
+  FbSub -> 1,
+  FbMul -> 2,
+  FbDiv -> 3,
+  FbMinNum -> 4,
+  FbMaxNum -> 5,
+}
+
+def fuKey(op: FpUnOp): Int = match op {
+  FuNeg -> 0,
+  FuAbs -> 1,
+  FuSqrt -> 2,
+}
+
+def cvKey(op: ConvOp): Int = match op {
+  CvI64ToF64 -> 0,
+  CvF64ToI64 -> 1,
+  CvI64ToF32 -> 2,
+  CvF32ToI64 -> 3,
+  CvU64ToF64 -> 4,
+  CvU64ToF32 -> 5,
+  CvF64ToU64 -> 6,
+  CvF32ToU64 -> 7,
+  CvI32ToF64 -> 8,
+  CvF64ToI32 -> 9,
+  CvF64ToF32 -> 10,
+  CvF32ToF64 -> 11,
+  CvF64ToBits -> 12,
+  CvBitsToF64 -> 13,
+  CvF32ToBits -> 14,
+  CvBitsToF32 -> 15,
+}
+
+def rcOfLw(w: LoadWidth): RegClass = match w {
+  LwF64 -> RcFp64,
+  LwF32 -> RcFp32,
+  Lw8S -> RcGp,
+  Lw8U -> RcGp,
+  Lw16S -> RcGp,
+  Lw16U -> RcGp,
+  Lw32S -> RcGp,
+  Lw32U -> RcGp,
+  Lw64 -> RcGp,
+}
+
+def bytesOfLw(w: LoadWidth): Int = match w {
+  Lw8S -> 1,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 2,
+  Lw32S -> 4,
+  Lw32U -> 4,
+  Lw64 -> 8,
+  LwF32 -> 4,
+  LwF64 -> 8,
+}
+
+def dummyGvnBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def gvnInstForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, base, _, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _, _) -> { f(base); f(idx) },
+  LoadAcquire(_, base, _) -> f(base),
+  Store(v, base, _, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _, _) -> { f(v); f(base); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  SimdCmp128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdShift128(dst, s, amt, _, _, _) -> { f(dst); f(s); f(amt) },
+  SimdTer128(dst, a, b, c, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  SimdDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  SimdTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def gvnTermForEachUse(term: Term, f: Int -> Void): Void = match term {
+  Jump(_) -> (),
+  Branch(c, _, _) -> f(c),
+  BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
+  BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  Switch(s, _, _, _) -> f(s),
+  Ret(Some((v, _))) -> f(v),
+  Ret(None) -> (),
+  Unreachable -> (),
+}
+
+// ============================================================================
+// 3. Dominator-Tree Global GVN/CSE & Local GP-to-FP Load Fusion (`runDomTreeGvn`)
+// ============================================================================
+
+/// Global dominator-tree GVN/CSE + semantic `MemKind` load CSE + GP-to-FP load fusion.
+/// Rewrites redundant dominated pure expressions and non-clobbered heap loads to `Mov(dst, prevV)`
+/// (which subsequent copy-prop and DCE eliminate completely).
+pub def runDomTreeGvn(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  vregClasses: Vec RegClass,
+  nVRegs: Int
+): Void = {
+  let nBlocks = blocks.len();
+  if (nBlocks == 0 || nBlocks > 2048 || nVRegs <= 0) ()
+  else {
+    let dummy = dummyGvnBlock();
+    let dt = computeDomTree(blocks);
+    if (dt.dtRpoVec.len() == 0) ()
+    else {
+      // Precompute 5-bit `MemKind` write bitmask for every block and exact vreg use counts.
+      let blkWriteMask: Vec Int = vecNew();
+      for (i = 0) { if (i < nBlocks) { blkWriteMask.push(0); continue(i + 1) } };
+      let useCount: Vec Int = vecNew();
+      for (v = 0) { if (v < nVRegs) { useCount.push(0); continue(v + 1) } };
+      let incUse = (v: Int) -> if (v >= 0 && v < nVRegs) useCount.set(v, useCount.getOr(v, 0) + 1);
+      dt.dtRpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        let wm = cell 0;
+        for (k = 0) {
+          if (k < nI) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            wm <- @wm | instWriteMemMask(inst);
+            gvnInstForEachUse(inst, incUse);
+            continue(k + 1)
+          }
+        };
+        gvnTermForEachUse(@blk.lbTerm, incUse);
+        blkWriteMask.set(bid, @wm)
+      });
+
+      let isSingleDef = (v: Int) -> v >= 0 && v < nVRegs && defCount.getOr(v, 0) == 1;
+
+      // Scoped pure expression table: exprKey -> vreg (with undo log on block exit).
+      let pureTab: Map String Int = mapNew();
+      // Scoped SSA alias table (`v -> canonicalV`) so CSE'd base pointers (`IntMadd`) immediately
+      // match dominating loads for redundant store-back elimination in the same pass.
+      let gvnAlias: Map Int Int = mapNew();
+      let resolveAlias = (v0: Int) ->
+        for (cur = v0, steps = 0) {
+          if (steps < 8) {
+            match gvnAlias.get(cur) {
+              Some(nxt) if (nxt != cur) -> continue(nxt, steps + 1),
+              _ -> cur,
+            }
+          } else cur
+        };
+      // Path-sensitive dominator-tree zero / non-zero facts (`knownState`: 0 = zero, 1 = non-zero).
+      let knownZeroState: Map Int Int = mapNew();
+      // Single-def integer constant values so `IntMadd` / `IntBin` with two separate `ConstI64(56)`
+      // vregs normalize to identical value-numbering keys (`nbody` struct address CSE).
+      let gvnConstI64: Map Int Int = mapNew();
+      // Single-def strided array element addresses: `v -> (arrBaseV, stride)` from `IntMadd(v, idx, stride, arrBase)`.
+      let gvnStridedAddr: Map Int (Int, Int) = mapNew();
+      dt.dtRpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              ConstI64(d, imm) if (isSingleDef(d)) -> gvnConstI64.insert(d, imm),
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+      dt.dtRpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              IntMadd(d, ml, mr, acc, false, false) if (isSingleDef(d) && isSingleDef(acc)) ->
+                match gvnConstI64.get(mr) {
+                  Some(st) if (st >= 8 && st <= 4096) -> gvnStridedAddr.insert(d, (acc, st)),
+                  _ -> match gvnConstI64.get(ml) {
+                    Some(st) if (st >= 8 && st <= 4096) -> gvnStridedAddr.insert(d, (acc, st)),
+                    _ -> (),
+                  },
+                },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+      let opValKey = (v: Int) -> match gvnConstI64.get(v) {
+        Some(imm) -> "c" + intToStr(imm),
+        None -> "v" + intToStr(v),
+      };
+
+      // Per-region load tables passed down the dominator tree (small lists per block,
+      // invalidated precisely by `optMemMayAlias` / `optCallMayInvalidateLoad` / `allPathsCleanFromIdom`).
+      // Entry: `(baseV, off, width, dstV, memKind)` for `Load`, and
+      // `(baseV, idxV, sc, off, width, dstV, memKind)` for `LoadIdx`.
+      // `inChainMadds`: `(ml, mr, acc, isSub, is32, dstV)` propagated ONLY across unique-pred
+      // chains (e.g. bounds-check splits) and invalidated on any def of `ml`, `mr`, or `acc`,
+      // enabling `IntMadd` CSE even when `ml` is an outer-loop induction variable (`defCount >= 2`).
+      let dfs = (
+        bid: Int,
+        idomBid: Int,
+        inLoads: List(Int, Int, LoadWidth, Int, MemKind),
+        inIdxLoads: List(Int, Int, Int, Int, LoadWidth, Int, MemKind),
+        inChainMadds: List(Int, Int, Int, Bool, Bool, Int)
+      ) -> {
+        let isUniquePred = idomBid >= 0 && match dt.dtPreds.getOr(bid, Nil) {
+          Cons(onlyP, Nil) -> onlyP == idomBid,
+          _ -> false,
+        };
+        let curChainMadds: Cell (List (Int, Int, Int, Bool, Bool, Int)) =
+          cell (if (isUniquePred) inChainMadds else Nil);
+        let invalidateChainOnDef = (defV: Int) -> {
+          let keptM: Cell (List (Int, Int, Int, Bool, Bool, Int)) = cell Nil;
+          (@curChainMadds).forEach(entry -> {
+            let (eml, emr, eacc, _, _, ed) = entry;
+            if (eml != defV && emr != defV && eacc != defV && ed != defV) keptM <- Cons(entry, @keptM)
+          });
+          curChainMadds <- @keptM
+        };
+        let undoZero: Cell (List (Int, Option Int)) = cell Nil;
+        let bindZeroState = (v: Int, st: Int) ->
+          if (isSingleDef(v)) {
+            undoZero <- Cons((v, knownZeroState.get(v)), @undoZero);
+            knownZeroState.insert(v, st)
+          };
+        // Record branch-implied zero/non-zero fact when `bid` has `idomBid` as its unique predecessor.
+        if (idomBid >= 0) {
+          match dt.dtPreds.getOr(bid, Nil) {
+            Cons(onlyP, Nil) if (onlyP == idomBid) -> {
+              let pBlk = blocks.getOr(idomBid, dummy);
+              match @pBlk.lbTerm {
+                Branch(cv, t, f) if (t != f) ->
+                  if (bid == t) bindZeroState(cv, 1)
+                  else if (bid == f) bindZeroState(cv, 0),
+                BranchIntCmpImm(IcEq, lv, 0, false, t, f) if (t != f) ->
+                  if (bid == t) bindZeroState(lv, 0)
+                  else if (bid == f) bindZeroState(lv, 1),
+                BranchIntCmpImm(IcNe, lv, 0, false, t, f) if (t != f) ->
+                  if (bid == t) bindZeroState(lv, 1)
+                  else if (bid == f) bindZeroState(lv, 0),
+                _ -> (),
+              }
+            },
+            _ -> (),
+          }
+        };
+        // 1. Filter inherited loads at block entry using `allPathsCleanFromIdom` + `optCanInheritDomLoad`.
+        let immClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemImm);
+        let arrClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemArrayElem);
+        let cellClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemCell);
+        let rcClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemRcHdr);
+        let unkClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemAny);
+
+        let regionClean = (mk: MemKind) -> match mk {
+          MemImm -> immClean,
+          MemArrayElem -> arrClean,
+          MemCell -> cellClean,
+          MemRcHdr -> rcClean,
+          MemAny -> unkClean,
+        };
+
+        let curLoads: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+        inLoads.forEach(entry -> {
+          let (_, _, _, _, mk) = entry;
+          if (optCanInheritDomLoad(regionClean(mk), 1)) curLoads <- Cons(entry, @curLoads)
+        });
+        let curIdxLoads: Cell (List (Int, Int, Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+        inIdxLoads.forEach(entry -> {
+          let (_, _, _, _, _, _, mk) = entry;
+          if (optCanInheritDomLoad(regionClean(mk), 1)) curIdxLoads <- Cons(entry, @curIdxLoads)
+        });
+
+        let undoPure: Cell (List (String, Option Int)) = cell Nil;
+        let bindPure = (k: String, v: Int) -> {
+          undoPure <- Cons((k, pureTab.get(k)), @undoPure);
+          pureTab.insert(k, v)
+        };
+        let undoAlias: Cell (List (Int, Option Int)) = cell Nil;
+        let bindAlias = (d: Int, prevV: Int) ->
+          if (isSingleDef(d) && isSingleDef(prevV) && d != prevV) {
+            undoAlias <- Cons((d, gvnAlias.get(d)), @undoAlias);
+            gvnAlias.insert(d, prevV)
+          };
+
+        // Track local `Load(tmp, base, off, Lw64, mk)` inside this block for GP->FP load fusion.
+        // Entry: `(loadInstIdx, tmpV, baseV, off, mk)`
+        let localLoad64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+
+        let loadSurvivesStore = (
+          loadBase: Int,
+          loadOff: Int,
+          loadSz: Int,
+          loadMk: MemKind,
+          storeBaseOpt: Option Int,
+          storeOff: Int,
+          storeSz: Int,
+          storeMk: MemKind
+        ) ->
+          if (!optMemMayAlias(loadMk, storeMk)) true
+          else match storeBaseOpt {
+            None -> false,
+            Some(sBase) ->
+              if (loadBase == sBase && isSingleDef(sBase) && loadOff >= 0 && loadOff <= 1073741824 && storeOff >= 0 && storeOff <= 1073741824) {
+                optRangeDisjointWide(loadOff, loadSz, storeOff, storeSz)
+              } else match (gvnStridedAddr.get(loadBase), gvnStridedAddr.get(sBase)) {
+                (Some((lbArr, lSt)), Some((sbArr, sSt))) if (lbArr == sbArr && lSt == sSt) ->
+                  optStridedFieldDisjoint(lSt, loadOff, loadSz, storeOff, storeSz),
+                _ -> false,
+              },
+          };
+
+        let clobberLoadsByStoreAt = (storeBaseOpt: Option Int, storeOff: Int, storeSz: Int, storeMk: MemKind) -> {
+          let keptL: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+          (@curLoads).forEach(entry -> {
+            let (lb, lo, lw, _, lmk) = entry;
+            if (loadSurvivesStore(lb, lo, bytesOfLw(lw), lmk, storeBaseOpt, storeOff, storeSz, storeMk)) {
+              keptL <- Cons(entry, @keptL)
+            }
+          });
+          curLoads <- @keptL;
+          let keptI: Cell (List (Int, Int, Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+          (@curIdxLoads).forEach(entry -> {
+            let (_, _, _, _, _, _, lmk) = entry;
+            if (!optMemMayAlias(lmk, storeMk)) keptI <- Cons(entry, @keptI)
+          });
+          curIdxLoads <- @keptI;
+          let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+          (@localLoad64).forEach(entry -> {
+            let (_, _, lb, lo, lmk) = entry;
+            if (loadSurvivesStore(lb, lo, 8, lmk, storeBaseOpt, storeOff, storeSz, storeMk)) {
+              kept64 <- Cons(entry, @kept64)
+            }
+          });
+          localLoad64 <- @kept64
+        };
+
+        let clobberLoadsByStore = (storeMk: MemKind) ->
+          clobberLoadsByStoreAt(None, 0, 8, storeMk);
+
+        let clobberLoadsByCall = (isNoFree: Bool) -> {
+          let keptL: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+          (@curLoads).forEach(entry -> {
+            let (_, _, _, _, lmk) = entry;
+            if (!optCallMayInvalidateLoad(lmk, isNoFree)) keptL <- Cons(entry, @keptL)
+          });
+          curLoads <- @keptL;
+          let keptI: Cell (List (Int, Int, Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+          (@curIdxLoads).forEach(entry -> {
+            let (_, _, _, _, _, _, lmk) = entry;
+            if (!optCallMayInvalidateLoad(lmk, isNoFree)) keptI <- Cons(entry, @keptI)
+          });
+          curIdxLoads <- @keptI;
+          let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+          (@localLoad64).forEach(entry -> {
+            let (_, _, _, _, lmk) = entry;
+            if (!optCallMayInvalidateLoad(lmk, isNoFree)) kept64 <- Cons(entry, @kept64)
+          });
+          localLoad64 <- @kept64
+        };
+
+        let lookupLoad = (base: Int, off: Int, w: LoadWidth) -> {
+          let hit: Cell (Option Int) = cell None;
+          (@curLoads).forEach(((eb, eo, ew, ed, _)) ->
+            match @hit {
+              None if (eb == base && eo == off && ew == w) -> hit <- Some(ed),
+              _ -> (),
+            }
+          );
+          @hit
+        };
+
+        let lookupIdxLoad = (base: Int, idx: Int, sc: Int, off: Int, w: LoadWidth) -> {
+          let hit: Cell (Option Int) = cell None;
+          (@curIdxLoads).forEach(((eb, ei, es, eo, ew, ed, _)) ->
+            match @hit {
+              None if (eb == base && ei == idx && es == sc && eo == off && ew == w) -> hit <- Some(ed),
+              _ -> (),
+            }
+          );
+          @hit
+        };
+
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            match inst {
+              Mov(d, _, _) -> invalidateChainOnDef(d),
+              ConstI64(d, _) -> invalidateChainOnDef(d),
+              ConstF64(d, _) -> invalidateChainOnDef(d),
+              ConstF32(d, _) -> invalidateChainOnDef(d),
+              SymAddr(d, _) -> invalidateChainOnDef(d),
+              StackAddr(d, _) -> invalidateChainOnDef(d),
+              Load(d, _, _, _, _) -> invalidateChainOnDef(d),
+              LoadIdx(d, _, _, _, _, _, _) -> invalidateChainOnDef(d),
+              LoadAcquire(d, _, _) -> invalidateChainOnDef(d),
+              IntBin(d, _, _, _, _) -> invalidateChainOnDef(d),
+              IntBinImm(d, _, _, _, _) -> invalidateChainOnDef(d),
+              IntUn(d, _, _, _) -> invalidateChainOnDef(d),
+              IntCmp(d, _, _, _, _) -> invalidateChainOnDef(d),
+              IntCmpImm(d, _, _, _, _) -> invalidateChainOnDef(d),
+              FpBin(d, _, _, _, _) -> invalidateChainOnDef(d),
+              FpUn(d, _, _, _) -> invalidateChainOnDef(d),
+              FpCmp(d, _, _, _, _) -> invalidateChainOnDef(d),
+              FpDot4Step(d, _, _, _, _) -> invalidateChainOnDef(d),
+              Conv(d, _, _) -> invalidateChainOnDef(d),
+              CallDir(Some(d), _, _, _, _, _) -> invalidateChainOnDef(d),
+              CallInd(Some(d), _, _, _, _, _) -> invalidateChainOnDef(d),
+              Select(d, _, _, _, _) -> invalidateChainOnDef(d),
+              SimdReduce128(d, _, _, _, _) -> invalidateChainOnDef(d),
+              IntMadd(_, _, _, _, _, _) -> (),
+              Store(_, _, _, _, _) -> (),
+              StoreIdx(_, _, _, _, _, _, _) -> (),
+              CallDir(None, _, _, _, _, _) -> (),
+              CallInd(None, _, _, _, _, _) -> (),
+              SimdBin128(_, _, _, _, _, _, _, _) -> (),
+              SimdUn128(_, _, _, _, _, _) -> (),
+              SimdCmp128(_, _, _, _, _, _, _, _) -> (),
+              SimdShift128(_, _, _, _, _, _) -> (),
+              SimdTer128(_, _, _, _, _, _, _) -> (),
+              SimdDupGp128(_, _, _, _) -> (),
+              SimdTbl128(_, _, _, _) -> (),
+            };
+            match inst {
+              Load(d, base0, off, w, mk) -> {
+                let base = resolveAlias(base0);
+                if (isSingleDef(base)) {
+                  match lookupLoad(base, off, w) {
+                    Some(prevV) if (prevV != d) -> {
+                      blk.lbInsts.set(k, Mov(d, prevV, rcOfLw(w)));
+                      bindAlias(d, prevV);
+                      incUse(prevV)
+                    },
+                    _ -> {
+                      if (base != base0) blk.lbInsts.set(k, Load(d, base, off, w, mk));
+                      if (isSingleDef(d)) {
+                        curLoads <- Cons((base, off, w, d, mk), @curLoads);
+                        if (w == Lw64) localLoad64 <- Cons((k, d, base, off, mk), @localLoad64)
+                      }
+                    },
+                  }
+                }
+              },
+              LoadIdx(d, base0, idx0, sc, off, w, mk) -> {
+                let base = resolveAlias(base0);
+                let idx = resolveAlias(idx0);
+                if (isSingleDef(base) && isSingleDef(idx)) {
+                  match lookupIdxLoad(base, idx, sc, off, w) {
+                    Some(prevV) if (prevV != d) -> {
+                      blk.lbInsts.set(k, Mov(d, prevV, rcOfLw(w)));
+                      bindAlias(d, prevV);
+                      incUse(prevV)
+                    },
+                    _ -> {
+                      if (base != base0 || idx != idx0) blk.lbInsts.set(k, LoadIdx(d, base, idx, sc, off, w, mk));
+                      if (isSingleDef(d)) curIdxLoads <- Cons((base, idx, sc, off, w, d, mk), @curIdxLoads)
+                    },
+                  }
+                }
+              },
+              Store(sv0, base0, off, w, mk) -> {
+                let sv = resolveAlias(sv0);
+                let base = resolveAlias(base0);
+                let isRedundant =
+                  if (isSingleDef(base) && isSingleDef(sv)) {
+                    match lookupLoad(base, off, w) {
+                      Some(prevV) if (prevV == sv && optCanElideRedundantStoreBack(true, true, defCount.getOr(base, 0), defCount.getOr(sv, 0))) -> true,
+                      _ -> false,
+                    }
+                  } else false;
+                if (isRedundant) {
+                  blk.lbInsts.set(k, Mov(sv, sv, rcOfLw(w)))
+                } else {
+                  if (sv != sv0 || base != base0) blk.lbInsts.set(k, Store(sv, base, off, w, mk));
+                  clobberLoadsByStoreAt(Some(base), off, bytesOfLw(w), mk);
+                  if (isSingleDef(base) && isSingleDef(sv)) {
+                    curLoads <- Cons((base, off, w, sv, mk), @curLoads)
+                  }
+                }
+              },
+              StoreIdx(sv0, base0, idx0, sc, off, w, mk) -> {
+                let sv = resolveAlias(sv0);
+                let base = resolveAlias(base0);
+                let idx = resolveAlias(idx0);
+                let isRedundant =
+                  if (isSingleDef(base) && isSingleDef(idx) && isSingleDef(sv)) {
+                    match lookupIdxLoad(base, idx, sc, off, w) {
+                      Some(prevV) if (prevV == sv && optCanElideRedundantStoreBack(true, true, defCount.getOr(base, 0), defCount.getOr(sv, 0))) -> true,
+                      _ -> false,
+                    }
+                  } else false;
+                if (isRedundant) {
+                  blk.lbInsts.set(k, Mov(sv, sv, rcOfLw(w)))
+                } else {
+                  if (sv != sv0 || base != base0 || idx != idx0) blk.lbInsts.set(k, StoreIdx(sv, base, idx, sc, off, w, mk));
+                  clobberLoadsByStore(mk);
+                  if (isSingleDef(base) && isSingleDef(idx) && isSingleDef(sv)) {
+                    curIdxLoads <- Cons((base, idx, sc, off, w, sv, mk), @curIdxLoads)
+                  }
+                }
+              },
+              CallDir(_, sym, _, _, _, isCAbi) -> clobberLoadsByCall(!isCAbi && isKnownNoFreeCallSym(sym)),
+              CallInd(_, _, _, _, _, _) -> clobberLoadsByCall(false),
+              SimdBin128(_, _, _, _, _, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdUn128(_, _, _, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdCmp128(_, _, _, _, _, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdShift128(_, _, _, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdTer128(_, _, _, _, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdDupGp128(_, _, _, _) -> clobberLoadsByStore(MemAny),
+              SimdTbl128(_, _, _, _) -> clobberLoadsByStore(MemAny),
+              Conv(d, op, s) -> {
+                // First try GP-to-FP load fusion (`Load(Lw64) + CvBitsToF64 -> Load(LwF64)`).
+                let fused = cell false;
+                if (op == CvBitsToF64 && isSingleDef(s)) {
+                  let hit64: Cell (Option (Int, Int, Int, Int, MemKind)) = cell None;
+                  (@localLoad64).forEach(((lIdx, lv, lb, lo, lmk)) ->
+                    match @hit64 {
+                      None if (lv == s && optCanFuseLoadBitsToF64(Lw64, op, defCount.getOr(lv, 0), true)) ->
+                        hit64 <- Some((lIdx, lv, lb, lo, lmk)),
+                      _ -> (),
+                    }
+                  );
+                  match @hit64 {
+                    Some((lIdx, lv, lb, lo, lmk)) -> {
+                      blk.lbInsts.set(k, Load(d, lb, lo, LwF64, lmk));
+                      if (optCanDropFusedGpLoad(true, useCount.getOr(lv, 0))) {
+                        blk.lbInsts.set(lIdx, Mov(lv, lv, RcGp));
+                        // Remove superseded `lv` from load caches so no later instruction aliases it.
+                        let keptL: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
+                        (@curLoads).forEach(entry -> {
+                          let (_, _, _, ed, _) = entry;
+                          if (ed != lv) keptL <- Cons(entry, @keptL)
+                        });
+                        curLoads <- @keptL;
+                        let kept64: Cell (List (Int, Int, Int, Int, MemKind)) = cell Nil;
+                        (@localLoad64).forEach(entry -> {
+                          let (_, elv, _, _, _) = entry;
+                          if (elv != lv) kept64 <- Cons(entry, @kept64)
+                        });
+                        localLoad64 <- @kept64
+                      };
+                      if (isSingleDef(d) && isSingleDef(lb)) curLoads <- Cons((lb, lo, LwF64, d, lmk), @curLoads);
+                      fused <- true
+                    },
+                    None -> (),
+                  }
+                };
+                if (!@fused && isSingleDef(s)) {
+                  let key = "cv:" + intToStr(cvKey(op)) + ":" + intToStr(s);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, vregClasses.getOr(d, RcGp))),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                }
+              },
+              IntBin(d, op, l, r, is32) ->
+                if (op != IbSDiv && op != IbUDiv && op != IbSRem && op != IbURem && isSingleDef(l) && isSingleDef(r)) {
+                  let (a, b) = if (ibComm(op) && l > r) (r, l) else (l, r);
+                  let key = "ib:" + intToStr(ibKey(op)) + ":" + (if (is32) "1:" else "0:") + intToStr(a) + ":" + intToStr(b);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              IntBinImm(d, op, l, imm, is32) ->
+                if (op != IbSDiv && op != IbUDiv && op != IbSRem && op != IbURem && isSingleDef(l)) {
+                  let key = "ibi:" + intToStr(ibKey(op)) + ":" + (if (is32) "1:" else "0:") + intToStr(l) + ":" + intToStr(imm);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              IntUn(d, op, s, is32) ->
+                if (isSingleDef(s)) {
+                  let key = "iu:" + intToStr(iuKey(op)) + ":" + (if (is32) "1:" else "0:") + intToStr(s);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              IntCmp(d, cond, l, r, is32) ->
+                if (isSingleDef(l) && isSingleDef(r)) {
+                  let key = "ic:" + intToStr(icKey(cond)) + ":" + (if (is32) "1:" else "0:") + intToStr(l) + ":" + intToStr(r);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              IntCmpImm(d, cond, l, imm, is32) ->
+                if (isSingleDef(l)) {
+                  let key = "ici:" + intToStr(icKey(cond)) + ":" + (if (is32) "1:" else "0:") + intToStr(l) + ":" + intToStr(imm);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              FpBin(d, op, l, r, isF64) ->
+                if (isSingleDef(l) && isSingleDef(r)) {
+                  let key = "fb:" + intToStr(fbKey(op)) + ":" + (if (isF64) "1:" else "0:") + intToStr(l) + ":" + intToStr(r);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, if (isF64) RcFp64 else RcFp32)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              FpUn(d, op, s, isF64) ->
+                if (isSingleDef(s)) {
+                  let key = "fu:" + intToStr(fuKey(op)) + ":" + (if (isF64) "1:" else "0:") + intToStr(s);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, if (isF64) RcFp64 else RcFp32)),
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                },
+              SymAddr(d, nm) -> {
+                let key = "sym:" + nm;
+                match pureTab.get(key) {
+                  Some(prevV) if (prevV != d) -> blk.lbInsts.set(k, Mov(d, prevV, RcGp)),
+                  _ -> if (isSingleDef(d)) bindPure(key, d),
+                }
+              },
+              Mov(d, s0, _) -> {
+                let s = resolveAlias(s0);
+                bindAlias(d, s)
+              },
+              ConstI64(_, _) -> (),
+              ConstF64(_, _) -> (),
+              ConstF32(_, _) -> (),
+              StackAddr(_, _) -> (),
+              LoadAcquire(_, _, _) -> (),
+              IntMadd(d, ml0, mr0, acc0, isSub, is32) -> {
+                let ml = resolveAlias(ml0);
+                let mr = resolveAlias(mr0);
+                let acc = resolveAlias(acc0);
+                let kl = opValKey(ml);
+                let kr = opValKey(mr);
+                let (ka, kb) = if (kl <= kr) (kl, kr) else (kr, kl);
+                let matched = cell false;
+                if (isSingleDef(ml) && isSingleDef(mr) && isSingleDef(acc)) {
+                  let key = "im:" + (if (isSub) "1:" else "0:") + (if (is32) "1:" else "0:") + ka + ":" + kb + ":" + opValKey(acc);
+                  match pureTab.get(key) {
+                    Some(prevV) if (prevV != d) -> {
+                      blk.lbInsts.set(k, Mov(d, prevV, RcGp));
+                      bindAlias(d, prevV);
+                      matched <- true
+                    },
+                    _ -> if (isSingleDef(d)) bindPure(key, d),
+                  }
+                };
+                if (!@matched) {
+                  let hitChain: Cell (Option Int) = cell None;
+                  (@curChainMadds).forEach(((eml, emr, eacc, eSub, e32, ed)) ->
+                    match @hitChain {
+                      None if (eSub == isSub && e32 == is32 && eacc == acc) -> {
+                        let ekl = opValKey(eml);
+                        let ekr = opValKey(emr);
+                        let (eka, ekb) = if (ekl <= ekr) (ekl, ekr) else (ekr, ekl);
+                        if (eka == ka && ekb == kb && ed != d) hitChain <- Some(ed)
+                      },
+                      _ -> (),
+                    }
+                  );
+                  match @hitChain {
+                    Some(prevV) -> {
+                      blk.lbInsts.set(k, Mov(d, prevV, RcGp));
+                      bindAlias(d, prevV)
+                    },
+                    None -> {
+                      invalidateChainOnDef(d);
+                      if (isSingleDef(d)) curChainMadds <- Cons((ml, mr, acc, isSub, is32, d), @curChainMadds)
+                    },
+                  }
+                }
+              },
+              FpCmp(_, _, _, _, _) -> (),
+              FpDot4Step(_, _, _, _, _) -> (),
+              Select(_, _, _, _, _) -> (),
+              SimdReduce128(_, _, _, _, _) -> (),
+            };
+            continue(k + 1)
+          }
+        };
+
+        // Path-sensitive branch folding from dominated zero / non-zero facts.
+        match @blk.lbTerm {
+          Branch(cv, t, f) -> match knownZeroState.get(cv) {
+            Some(0) -> blk.lbTerm <- Jump(f),
+            Some(1) -> blk.lbTerm <- Jump(t),
+            _ -> (),
+          },
+          BranchIntCmpImm(cond, lv, imm, false, t, f) -> match knownZeroState.get(lv) {
+            Some(0) -> {
+              let taken = match cond {
+                IcEq -> 0 == imm,
+                IcNe -> 0 != imm,
+                IcSLt -> 0 < imm,
+                IcSLe -> 0 <= imm,
+                IcSGt -> 0 > imm,
+                IcSGe -> 0 >= imm,
+                IcULt -> imm != 0,
+                IcULe -> true,
+                IcUGt -> false,
+                IcUGe -> imm == 0,
+              };
+              blk.lbTerm <- Jump(if (taken) t else f)
+            },
+            Some(1) if (imm == 0) -> match cond {
+              IcEq -> blk.lbTerm <- Jump(f),
+              IcNe -> blk.lbTerm <- Jump(t),
+              _ -> (),
+            },
+            _ -> (),
+          },
+          _ -> (),
+        };
+
+        // Recurse into dominator-tree children, then roll back scoped tables.
+        let outLoads = @curLoads;
+        let outIdxLoads = @curIdxLoads;
+        let outChainMadds = @curChainMadds;
+        dt.dtChildren.getOr(bid, Nil).forEach(cBid -> dfs(cBid, bid, outLoads, outIdxLoads, outChainMadds));
+        (@undoPure).forEach(((k, prevOpt)) -> match prevOpt {
+          Some(pv) -> pureTab.insert(k, pv),
+          None -> { let _ = mapRemove(pureTab, k); () },
+        });
+        (@undoZero).forEach(((v, prevOpt)) -> match prevOpt {
+          Some(ps) -> knownZeroState.insert(v, ps),
+          None -> { let _ = mapRemove(knownZeroState, v); () },
+        });
+        (@undoAlias).forEach(((v, prevOpt)) -> match prevOpt {
+          Some(pa) -> gvnAlias.insert(v, pa),
+          None -> { let _ = mapRemove(gvnAlias, v); () },
+        })
+      };
+
+      dfs(0, -1, Nil, Nil, Nil)
+    }
+  }
+}
