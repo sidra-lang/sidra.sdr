@@ -114,6 +114,7 @@ Browse everything online — including the live client-side Playground, API refe
 | [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Git/MVS packages, `sidra.local.toml`, `--backend=native`, `wasm-gc`, `js`, and Apple bundles |
 | [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`sidra_lldb.py`), GDB, and VS Code |
 | [**Agent Quick Reference**](AGENT_GUIDE.md) | Compact syntax, pitfalls, and `std.*`/`sys.*` index (built into `sidra guide`) |
+| [**Agent Skill (`skills/sidra`)**](skills/sidra/SKILL.md) | Distributable Agent Skills workflow (PDD, pure-Sidra tests, multi-target builds; packaged at `share/skills/sidra/SKILL.md` in release archives) |
 | [**Formal Semantics (`formal/`)**](formal/SPEC.md) | Machine-checked Lean 4 proofs & Core translation validation |
 
 ---
