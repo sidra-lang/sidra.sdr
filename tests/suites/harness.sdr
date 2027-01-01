@@ -89,7 +89,10 @@ pub def resolveSidraRuntime(): String = absIfPath(match getEnv("SIDRA_RUNTIME") 
 })
 
 pub def resolveCc(): String = absIfPath(match getEnv("CC") {
-  Some(p) if (strLen(p) > 0) -> p,
+  Some(p) if (strLen(p) > 0) -> {
+    if (strContains(p, "/") || strContains(p, "\\")) p
+    else match findTool(p) { Some(full) -> full, None -> p }
+  },
   _ -> match findTool("clang") {
     Some(p) -> p,
     None -> match findTool("cc") { Some(p) -> p, None -> "clang" },
@@ -365,6 +368,20 @@ def exitCodeOf(st: ExitStatus): Int = match st {
   Signaled(s) -> 128 + s,
 }
 
+/// Cleanup decision for `tryRunCmdStdinTimeout` so an already-reaped PID is never
+/// signaled or waited on a second time.
+pub data StdinExecCleanup {
+  DcNone,
+  DcKillAndWait,
+  DcWaitOnly,
+} : Eq
+
+pub def decideStdinExecCleanup(timedOut: Bool, hasIoErr: Bool, childReaped: Bool): StdinExecCleanup =
+  if (childReaped) DcNone
+  else if (timedOut) DcKillAndWait
+  else if (hasIoErr) DcWaitOnly
+  else DcNone
+
 def tryRunCmdDirect(
   prog: String,
   args: List String,
@@ -456,6 +473,7 @@ pub def tryRunCmdStdinTimeout(
         let outOpen = cell true;
         let errOpen = cell true;
         let waitDone = cell false;
+        let childReaped = cell false;
         let waitStatus: Cell (Option ExitStatus) = cell None;
         let ioErrOpt: Cell (Option String) = cell None;
         let outBuf = bytesNew();
@@ -565,6 +583,7 @@ pub def tryRunCmdStdinTimeout(
               if (!@waitDone) {
                 match childTryWait(child) {
                   Ok(Some(st)) -> {
+                    childReaped <- true;
                     waitDone <- true;
                     waitStatus <- Some(st);
                     progressed <- true
@@ -588,15 +607,23 @@ pub def tryRunCmdStdinTimeout(
         if (@inOpen) pipeClose(pin);
         if (@outOpen) pipeClose(pout);
         if (@errOpen) pipeClose(perr);
+        let hasIoErr = match @ioErrOpt { Some(_) -> true, None -> false };
+        match decideStdinExecCleanup(@timedOut, hasIoErr, @childReaped) {
+          DcNone -> (),
+          DcKillAndWait -> {
+            let _ = childSignal(child, SigKill);
+            let _ = childWait(child);
+            childReaped <- true
+          },
+          DcWaitOnly -> {
+            let _ = childWait(child);
+            childReaped <- true
+          },
+        };
         if (@timedOut) {
-          let _ = childSignal(child, SigKill);
-          let _ = childWait(child);
           Err("command timed out after " + intToStr(timeoutMs) + "ms: " + prog)
         } else match @ioErrOpt {
-          Some(e) -> {
-            if (!@waitDone) { let _ = childWait(child); };
-            Err(e)
-          },
+          Some(e) -> Err(e),
           None -> match @waitStatus {
             Some(st) -> Ok(CmdOut { rc: exitCodeOf(st), stdout: bytesToString(outBuf), stderr: bytesToString(errBuf) }),
             None -> Err("missing exit status for " + prog),
@@ -1512,10 +1539,11 @@ pub def assertEqLf(label: String, expected: String, actual: String): Void / Test
 pub def assertEqInt(label: String, expected: Int, actual: Int): Void / TestFail =
   if (expected != actual) failTest(f"FAIL [{label}]: expected {expected}, got {actual}")
 
-/// True when any line in `text` (after stripping trailing `\r`) starts with `prefix`.
+/// True when any raw LF-delimited line in `text` starts with `prefix`
+/// (does not strip CR bytes so `\rOK: done\n` cannot match `"OK: "`).
 pub def hasLineStartingWith(text: String, prefix: String): Bool = {
   let found = cell false;
-  for raw in strSplitChar(stripCrBytes(text), '\n') {
+  for raw in strSplitChar(text, '\n') {
     if (!@found && strStartsWith(raw, prefix)) found <- true
   };
   @found
@@ -1795,9 +1823,11 @@ def test_harness_smoke(): Void = {
       assertEqInt("stdin_rc", 0, si.rc);
       assertEqExact("stdin_echo", "hello\nstdin", si.stdout);
       // Concurrent 3-way I/O regression: child keeps stdout open while writing 512 KiB to stderr.
+      let headBin = match findTool("head") { Some(p) -> p, None -> failTest("missing head") };
+      let trBin = match findTool("tr") { Some(p) -> p, None -> failTest("missing tr") };
       let bigErr = match tryRunCmdStdinTimeout(
         "/bin/sh",
-        ["-c", "head -c 524288 /dev/zero | tr '\\0' 'E' >&2; echo OUT_OK"],
+        ["-c", "\"" + headBin + "\" -c 524288 /dev/zero | \"" + trBin + "\" '\\0' 'E' >&2; echo OUT_OK"],
         None,
         InheritEnv,
         "",
@@ -1808,7 +1838,19 @@ def test_harness_smoke(): Void = {
       };
       assertEqInt("big_stderr_rc", 0, bigErr.rc);
       assertEqInt("big_stderr_len", 524288, strLen(bigErr.stderr));
-      assertEqExact("big_stderr_stdout", "OUT_OK\n", bigErr.stdout)
+      assertEqExact("big_stderr_stdout", "OUT_OK\n", bigErr.stdout);
+      // Cleanup decision & reaped-child timeout regression (grandchild keeps pipe open after leader exits).
+      assertTrue("cleanup_reaped_timeout", decideStdinExecCleanup(true, false, true) == DcNone, "must not signal/wait reaped child");
+      assertTrue("cleanup_live_timeout", decideStdinExecCleanup(true, false, false) == DcKillAndWait, "must kill/wait live child on timeout");
+      assertTrue("cleanup_reaped_ioerr", decideStdinExecCleanup(false, true, true) == DcNone, "must not wait reaped child on ioerr");
+      assertTrue("cleanup_live_ioerr", decideStdinExecCleanup(false, true, false) == DcWaitOnly, "must wait live child on ioerr");
+      assertTrue("has_line_rejects_lead_cr", !hasLineStartingWith("\rOK: done\n", "OK: "), "leading CR must not match line prefix");
+      assertTrue("has_line_accepts_crlf", hasLineStartingWith("OK: done\r\n", "OK: "), "CRLF line should match prefix");
+      let sleepBin = match findTool("sleep") { Some(p) -> p, None -> failTest("missing sleep") };
+      match tryRunCmdStdinTimeout("/bin/sh", ["-c", "\"" + sleepBin + "\" 0.3 & exit 0"], None, InheritEnv, "", 120) {
+        Err(msg) -> assertContains("reaped_timeout_msg", msg, "timed out"),
+        Ok(r) -> failTest("expected timeout with descendant holding pipe open, got rc=" + intToStr(r.rc)),
+      }
     };
     match winBuildCmdCallArgs("C:\\Program Files (x86)\\my tool.exe", ["-o", "C:\\tmp\\a b\\x.ll", "a & b"]) {
       Ok(xs) -> assertEqExact("win_cmd_call_args", "/d|/c|call|C:\\Program Files (x86)\\my tool.exe|-o|C:\\tmp\\a b\\x.ll|a & b|2>&1", strJoin(xs, "|")),
