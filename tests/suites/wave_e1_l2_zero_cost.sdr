@@ -1,0 +1,349 @@
+// Migrated from tests/wave_e1_l2_zero_cost.sh (Wave 5D, non-platform).
+// Wave E1 L2 zero-cost optimization: inline/runFail/defer/mixed/multi-op IR checks,
+// cross-fn $effspec$, specialization budget guard (12 -> 8), fiber L2 loop IR,
+// cross-module JOBS=1/4, $ev$heap$ GC stress, and 4-backend parity.
+
+use std.option.{Some, None}
+use std.list
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.str.{strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt, intToStr}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, findTool,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdStdin, runOkStdout, runWgc,
+  verifyLlvmIrOrFail, requireLlvmFnExact, findSubstr, fnHeaderLine,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def isHws(c: Int): Bool = c == 32 || c == 9
+
+def isLlvmIdentChar(c: Int): Bool =
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 46 || c == 36
+
+def findCallKeywordEnd(l: String): Int = {
+  let n = strLen(l);
+  for (i = 0) {
+    if (i >= n) -1
+    else if (strStartsWith(strSlice(l, i, n), "call")) {
+      let prevOk = i == 0 || isHws(strByteAt(l, i - 1)) || strByteAt(l, i - 1) == 61;
+      let nextPos = i + 4;
+      let nextOk = nextPos < n && isHws(strByteAt(l, nextPos));
+      if (prevOk && nextOk) nextPos else continue(i + 1)
+    } else if (strStartsWith(strSlice(l, i, n), "invoke")) {
+      let prevOk = i == 0 || isHws(strByteAt(l, i - 1)) || strByteAt(l, i - 1) == 61;
+      let nextPos = i + 6;
+      let nextOk = nextPos < n && isHws(strByteAt(l, nextPos));
+      if (prevOk && nextOk) nextPos else continue(i + 1)
+    } else continue(i + 1)
+  }
+}
+
+def lineHasIndirectCall(raw: String): Bool = {
+  let l = strTrim(raw);
+  if (strStartsWith(l, ";") || strContains(l, " asm ")) false
+  else {
+    let start = findCallKeywordEnd(l);
+    if (start < 0) false
+    else {
+      let n = strLen(l);
+      let afterKw = for (i = start) {
+        if (i < n && !strStartsWith(strSlice(l, i, n), ";")) {
+          let c = strByteAt(l, i);
+          if (c == 37 || c == 64) {
+            // Candidate callee/type operand starting with `%` or `@`.
+            let isIndirect = c == 37;
+            let endIdx = if (i + 1 < n && strByteAt(l, i + 1) == 34) {
+              for (j = i + 2) {
+                if (j >= n) n
+                else if (strByteAt(l, j) == 34) j + 1
+                else continue(j + 1)
+              }
+            } else {
+              for (j = i + 1) {
+                if (j < n && isLlvmIdentChar(strByteAt(l, j))) continue(j + 1) else j
+              }
+            };
+            let afterTok = for (j = endIdx) {
+              if (j < n && isHws(strByteAt(l, j))) continue(j + 1) else j
+            };
+            if (afterTok < n && strByteAt(l, afterTok) == 40) {
+              // Followed by `(`: this token is the call/invoke callee.
+              if (isIndirect) 1 else 0
+            } else {
+              continue(endIdx)
+            }
+          } else if (c == 40) {
+            // Parenthesized function-type signature list `( ... )`: skip to matching `)`.
+            let closeIdx = for (j = i + 1, depth = 1) {
+              if (j >= n) n
+              else {
+                let ch = strByteAt(l, j);
+                if (ch == 40) continue(j + 1, depth + 1)
+                else if (ch == 41) {
+                  if (depth == 1) j + 1 else continue(j + 1, depth - 1)
+                } else continue(j + 1, depth)
+              }
+            };
+            continue(closeIdx)
+          } else continue(i + 1)
+        } else 0
+      };
+      afterKw == 1
+    }
+  }
+}
+
+def hasIndirectCall(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found && lineHasIndirectCall(raw)) found <- true
+  };
+  @found
+}
+
+def hasScannedRcAllocSmall(fnBlock: String): Bool = {
+  let tag = "@rc_alloc_small(i64 ";
+  let tl = strLen(tag);
+  let n = strLen(fnBlock);
+  for (i = 0) {
+    if (i + tl >= n) false
+    else if (strSlice(fnBlock, i, i + tl) == tag) {
+      let comma = findSubstr(strSlice(fnBlock, i + tl, n), ",");
+      if (comma < 0) continue(i + tl)
+      else {
+        let numStart = i + tl + comma + 1;
+        let trimmedStart = for (j = numStart) {
+          if (j < n && (strByteAt(fnBlock, j) == 32 || strByteAt(fnBlock, j) == 9)) continue(j + 1) else j
+        };
+        let numStrStart = if (strStartsWith(strSlice(fnBlock, trimmedStart, n), "i64 ")) trimmedStart + 4 else trimmedStart;
+        let numEnd = for (j = numStrStart) {
+          if (j < n && strByteAt(fnBlock, j) >= 48 && strByteAt(fnBlock, j) <= 57) continue(j + 1) else j
+        };
+        if (numEnd > numStart) {
+          match parseInt(strSlice(fnBlock, numStrStart, numEnd)) {
+            Ok(v) if (v >= 17592186044416) -> true,
+            _ -> continue(numEnd),
+          }
+        } else continue(i + tl)
+      }
+    } else continue(i + 1)
+  }
+}
+
+def findFnsMatchingPrefix(ir: String, prefix: String): List (String, String) = {
+  let outRev: Cell (List (String, String)) = cell Nil;
+  for (sym, body) in extractLlvmFnBlocks(ir) {
+    if (strStartsWith(sym, prefix)) outRev <- Cons((sym, body), @outRev)
+  };
+  std.list.listRev(@outRev)
+}
+
+def listLenA(xs: List a): Int = match xs { Nil -> 0, Cons(_, t) -> 1 + listLenA(t) }
+
+def test_wave_e1_l2_zero_cost(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("wave_e1", tmp -> {
+    let coreSrc = pathJoin(tmp, "e1_core.sdr");
+    let coreLl = pathJoin(tmp, "e1_core.ll");
+    let coreCode = "use std.eff.{State, Ask, Emit, Fail, Yield, runState, runAsk, forEachEmit, runFail, mapFail, takeYield}\n"
+      + "use std.option.{Option, Some, None}\nuse std.result.{Result, Ok, Err}\nuse std.control.len\nuse std.str.intToStr\n"
+      + "effect Check { def check(x: Int): Int }\neffect ParseErr { def syntaxErr(pos: Int): Never, def eof(): Never }\neffect PairFail { def failPair(code: Int, line: Int): Never }\n"
+      + "pub def directInlineLoop(n: Int, bad: Int): Result Int Int = match { let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; if (x == bad) Fail.fail(x); let acc = acc + x; continue(acc, x + 1) } else acc }; acc } { v -> Ok(v), effect Fail.fail(e) -> Err(e) }\n"
+      + "pub def runFailInlineLoop(n: Int, bad: Int): Result Int Int = runFail(() -> { let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; if (x == bad) Fail.fail(x); let acc = acc + x; continue(acc, x + 1) } else acc }; acc })\n"
+      + "def l2Layer2(n: Int, bad: Int, bias: Int): Int / Fail Int = { let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; let v = if (x % 3 == 0) x + bias else if (x % 3 == 1) x - bias else x * 2; if (x == bad) Fail.fail(v); let acc = acc + v; continue(acc, x + 1) } else acc }; acc }\n"
+      + "def l2Layer1(n: Int, bad: Int, tag: Int): Int / Fail Int = { let b = match tag { 0 -> 1, 1 -> 2, 2 -> 3, 3 -> 5, 4 -> 7, _ -> 11 }; let a = l2Layer2(n, bad, b); let c = l2Layer2(n / 2, bad, b + 1); a + c }\n"
+      + "pub def crossFnFail(n: Int, bad: Int): Result Int Int = runFail(() -> l2Layer1(n, bad, 2))\n"
+      + "pub def directInlineDefer(n: Int, bad: Int): (Result Int Int, Int) = { let cleaned = cell 0; let r = match { defer { cleaned <- @cleaned + 100 }; let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; defer { cleaned <- @cleaned + 1 }; if (x == bad) Fail.fail(x); let acc = acc + x; continue(acc, x + 1) } else acc }; acc } { v -> Ok(v), effect Fail.fail(e) -> Err(e * 1000 + @cleaned) }; (r, @cleaned) }\n"
+      + "pub def mixedL2Inline(n: Int, bad: Int): Int = match { let acc = for (acc = 0, i = 0) { if (i < n) { let v = Check.check(i); let acc = acc + v; continue(acc, i + 1) } else acc }; acc } { v -> v, effect Check.check(x) -> if (x == bad) -1 else resume(x * 2) }\n"
+      + "def testMixedHygiene(): Int = { let bad = 5; match { let bad = 99; let a = Check.check(2); let b = Check.check(5); a + b + bad } { v -> v, effect Check.check(x) -> if (x == bad) -bad else resume(x * 10) } }\n"
+      + "pub def multiOpInline(n: Int, bad: Int): Int = match { let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; if (x == bad) ParseErr.syntaxErr(x); if (x > 1000000) ParseErr.eof(); let acc = acc + x; continue(acc, x + 1) } else acc }; acc } { v -> v, effect ParseErr.syntaxErr(p) -> -p - 1, effect ParseErr.eof() -> -999 }\n"
+      + "def testMultiArgInline(k: Int): Int = match { if (k < 0) PairFail.failPair(k, 42); k * 2 } { v -> v, effect PairFail.failPair(c, ln) -> c * 100 - ln }\n"
+      + "def deferLeaf(tr: Cell String, failNow: Bool): Int / Fail String = { defer { tr <- @tr + \"leaf;\" }; if (failNow) Fail.fail(\"boom\"); 7 }\n"
+      + "def deferMid(tr: Cell String, failNow: Bool): Int / Fail String = { defer { tr <- @tr + \"mid;\" }; deferLeaf(tr, failNow) + 1 }\n"
+      + "def testDeferSoundness(): String = {\n"
+      + "    let tr1 = cell \"\"; let r1 = match { defer { tr1 <- @tr1 + \"top;\" }; deferMid(tr1, true) } { v -> \"ok:\" + intToStr(v), effect Fail.fail(m) -> m + \"@\" + @tr1 };\n"
+      + "    let log2 = cell 0; let r2 = runFail(() -> { defer { log2 <- @log2 + 10 }; for (i = 0) { if (i < 6) { defer { log2 <- @log2 + 1 }; if (i == 3) Fail.fail(@log2); continue(i + 1) } }; 99 });\n"
+      + "    let s2 = match r2 { Ok(v) -> \"ok:\" + intToStr(v), Err(e) -> \"e:\" + intToStr(e) + \"/\" + intToStr(@log2) };\n"
+      + "    let g3 = cell 0; let r3 = match { defer { g3 <- @g3 + 10 }; Fail.fail(1) } { v -> v, effect Fail.fail(_) if (@g3 == 0) -> @g3 + 1, effect Fail.fail(_) -> @g3 + 99 };\n"
+      + "    let r4 = match { defer { Fail.fail(\"from_defer\") }; 123 } { v -> \"ok:\" + intToStr(v), effect Fail.fail(m) -> m };\n"
+      + "    r1 + \"|\" + s2 + \"|\" + intToStr(r3) + \"|\" + r4\n}\n"
+      + "def failAtZero(n: Int): Int / Fail Int = if (n <= 0) Fail.fail(n) else 1 + failAtZero(n - 1)\n"
+      + "def nestedDynamicFail(depth: Int): Int / Fail Int = if (depth <= 0) Fail.fail(99) else { let inner = runFail(() -> { if (depth == 2) Fail.fail(depth * 10); nestedDynamicFail(depth - 1) }); match inner { Ok(v) -> v + 1, Err(e) -> if (depth == 3) Fail.fail(e + 1) else e + depth } }\n"
+      + "def testNestedShadowing(): String = {\n"
+      + "    let directSh = match { let inner = match { if (true) Fail.fail(11); 0 } { v -> v, effect Fail.fail(e) -> e + 100 }; if (inner == 111) Fail.fail(222); inner } { v -> v, effect Fail.fail(e) -> e + 1 };\n"
+      + "    let mapped = runFail(() -> mapFail(e -> e * 10, () -> failAtZero(4))); let dyn = runFail(() -> nestedDynamicFail(3));\n"
+      + "    let showR = (r: Result Int Int) -> match r { Ok(v) -> \"O\" + intToStr(v), Err(e) -> \"E\" + intToStr(e) };\n"
+      + "    intToStr(directSh) + \":\" + showR(mapped) + \":\" + showR(dyn)\n}\n"
+      + "def workL1L2(n: Int, limit: Int): Int / {State Int, Ask Int, Emit Int, Fail Int} = { defer { Emit.emit(-10) }; for (i = 0) { if (i < n) { let next = State.get() + i * Ask.ask(); if (next > limit) { Emit.emit(next); Fail.fail(next) }; State.put(next); continue(i + 1) } }; State.get() }\n"
+      + "def testL1L2AndL2L3(): String = {\n"
+      + "    let emitted = cell 0;\n"
+      + "    let a = runFail(() -> match runAsk(2, () -> runState(0, () -> workL1L2(8, 100))) { effect Emit.emit(x) -> { emitted <- @emitted + x; resume(()) } });\n"
+      + "    let b = forEachEmit(() -> runFail(() -> runAsk(2, () -> runState(0, () -> workL1L2(8, 15)))), x -> emitted <- @emitted + x);\n"
+      + "    let yLog = cell 0; let yRes = runFail(() -> { let ys = takeYield(5, () -> { defer { yLog <- @yLog + 100 }; Yield.yield(1); Yield.yield(2); Fail.fail(77) }); len(ys) });\n"
+      + "    let showPair = (r: Result (Int, Int) Int) -> match r { Ok((v, s)) -> intToStr(v) + \"/\" + intToStr(s), Err(e) -> \"E\" + intToStr(e) };\n"
+      + "    let showY = match yRes { Ok(v) -> \"O\" + intToStr(v), Err(e) -> \"E\" + intToStr(e) };\n"
+      + "    showPair(a) + \"|\" + showPair(b) + \"|\" + intToStr(@emitted) + \"|\" + showY + \":\" + intToStr(@yLog) + \"|0:0\"\n}\n"
+      + "def runDynamicFail(flag: Bool, n: Int, bad: Int): Int = { let runner: (() -> Int / Fail Int) -> Int = if (flag) (body) -> match body() { v -> v, effect Fail.fail(e) -> e + 1000 } else (body) -> match body() { v -> v, effect Fail.fail(e) -> e + 2000 }; runner(() -> l2Layer2(n, bad, 3)) }\n"
+      + "effect MixShadow { def go(x: Int): Int }\neffect MixShadow2 { def go2(x: Int, y: Int): Int }\n"
+      + "pub def testMixedParamShadow(): String = {\n"
+      + "    let runOne = (doAbort: Bool) -> match MixShadow.go(42) + 3 { v -> v, effect MixShadow.go(x) -> { let x = \"two\"; if (doAbort) 99 else resume(strLen(x)) } };\n"
+      + "    let runTwo = (doAbort: Bool) -> match MixShadow2.go2(10, 70) + 1 { v -> v, effect MixShadow2.go2(x, y) -> { let x = \"four\"; if (doAbort) y + 5 else resume(strLen(x)) } };\n"
+      + "    let runLetElse = (doAbort: Bool) -> match MixShadow.go(7) + 1 { v -> v, effect MixShadow.go(x) -> { let Some(x) = Some(\"abc\") else { panic(\"unreachable\") }; if (doAbort) 88 else resume(strLen(x)) } };\n"
+      + "    intToStr(runOne(true)) + \":\" + intToStr(runOne(false)) + \":\" + intToStr(runTwo(true)) + \":\" + intToStr(runTwo(false)) + \":\" + intToStr(runLetElse(true)) + \":\" + intToStr(runLetElse(false))\n}\n"
+      + "pub def testDeadCellNestedSelfWrite(): String = { let trace = cell \"\"; let runTrailing = () -> { let c = cell 0; c <- { c <- 1; trace <- @trace + \"T\"; 2 } }; let runNested = () -> { let c = cell 0; c <- { c <- { c <- 10; trace <- @trace + \"A\"; 20 }; trace <- @trace + \"B\"; 30 }; c <- { c <- 40; trace <- @trace + \"C\"; 50 } }; runTrailing(); runNested(); @trace }\n"
+      + "def main(): Void = {\n"
+      + "    let showR = (r: Result Int Int) -> match r { Ok(v) -> \"Ok(\" + intToStr(v) + \")\", Err(e) -> \"Err(\" + intToStr(e) + \")\" };\n"
+      + "    let r1a = directInlineLoop(10, -1); let r1b = directInlineLoop(10, 6); let r2a = runFailInlineLoop(10, -1); let r2b = runFailInlineLoop(10, 5);\n"
+      + "    let r3a = crossFnFail(10, -1); let r3b = crossFnFail(10, 4); let (r4a, c4a) = directInlineDefer(5, -1); let (r4b, c4b) = directInlineDefer(10, 4);\n"
+      + "    let r5a = mixedL2Inline(10, -1); let r5b = mixedL2Inline(10, 4); let r5h = testMixedHygiene();\n"
+      + "    let r6a = multiOpInline(10, -1); let r6b = multiOpInline(10, 7); let r6p = testMultiArgInline(-3);\n"
+      + "    let d1 = runDynamicFail(true, 10, 4); let d2 = runDynamicFail(false, 10, 4);\n"
+      + "    printLn(showR(r1a) + \",\" + showR(r1b) + \"|\" + showR(r2a) + \",\" + showR(r2b) + \"|\" + showR(r3a) + \",\" + showR(r3b) + \"|\" + showR(r4a) + \":\" + intToStr(c4a) + \",\" + showR(r4b) + \":\" + intToStr(c4b) + \"|\" + intToStr(r5a) + \",\" + intToStr(r5b) + \",\" + intToStr(r5h) + \"|\" + intToStr(r6a) + \",\" + intToStr(r6b) + \",\" + intToStr(r6p) + \"|\" + testDeferSoundness() + \"|\" + testNestedShadowing() + \"|\" + testL1L2AndL2L3() + \"|\" + intToStr(d1) + \":\" + intToStr(d2) + \"|\" + testMixedParamShadow() + \"|\" + testDeadCellNestedSelfWrite())\n}\n";
+    writeFileOrFail(coreSrc, coreCode);
+    let _ = runOkStdout("e1_core_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", coreLl, coreSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(coreLl);
+    let ir = readFileOrFail(coreLl);
+    for name in ["directInlineLoop", "runFailInlineLoop", "directInlineDefer", "mixedL2Inline", "multiOpInline"] {
+      // Match old regex: r'@"?__sdr_fn_' + name + r'[^"\s(]*"?\('
+      let fns = findFnsMatchingPrefix(ir, "__sdr_fn_" + name);
+      assertEqInt(name + "_collapsed", 1, listLenA(fns));
+      let fn = match fns { Cons((_, b), _) -> b, Nil -> "" };
+      assertNotContains(name + "_no_rc_alloc", fn, "@rc_alloc");
+      assertNotContains(name + "_no_stack_cls", fn, "alloca { ptr,");
+      assertTrue(name + "_no_ind_call", !hasIndirectCall(fn), name + " kept indirect call");
+      let jp = findSubstr(fn, "joinrec.");
+      assertTrue(name + "_has_joinrec", jp >= 0, name + " missing joinrec.");
+      let loopPart = strSlice(fn, jp, strLen(fn));
+      assertNotContains(name + "_no_loop_poll", loopPart, "@.poll()");
+      if (name != "runFailInlineLoop") {
+        assertNotContains(name + "_no_poll", fn, "@.poll()");
+        assertContains(name + "_has_join", fn, "join.")
+      }
+    };
+    let l2Specs = findFnsMatchingPrefix(ir, "__sdr_fn_l2Layer2$effspec$");
+    assertTrue("l2_specs_present", listLenA(l2Specs) >= 1, "expected Wave E1 specialization for l2Layer2");
+    for (_, fn) in l2Specs {
+      let sig = fnHeaderLine(fn);
+      assertNotContains("l2spec_no_rec1", sig, "{ ptr }");
+      assertNotContains("l2spec_no_rec2", sig, "{ ptr, ptr }");
+      assertNotContains("l2spec_no_poll", fn, "@.poll()");
+      assertNotContains("l2spec_no_rc_alloc", fn, "@rc_alloc");
+      assertTrue("l2spec_no_ind", !hasIndirectCall(fn), "l2Layer2$effspec$ kept indirect call")
+    };
+    let cf = requireLlvmFnExact(ir, "__sdr_fn_crossFnFail");
+    assertTrue("cf_no_ind", !hasIndirectCall(cf), "crossFnFail kept indirect call");
+    assertTrue("cf_no_scanned_alloc", !hasScannedRcAllocSmall(cf), "crossFnFail kept scanned/closure heap alloc");
+    assertNotContains("cf_no_dyn_alloc", cf, "@rc_alloc(");
+    let dcs = requireLlvmFnExact(ir, "__sdr_fn_testDeadCellNestedSelfWrite");
+    assertNotContains("dcs_no_null_store", dcs, ", ptr null");
+
+    let expCore = "Ok(45),Err(6)|Ok(45),Err(5)|Ok(75),Err(1)|Ok(10):105,Err(4105):105|90,-1,-5|45,-8,-342|boom@leaf;mid;top;|e:3/14|11|from_defer|223:E0:O23|56/56|E20|0|E77:100|0:0|1001:2001|99:6:75:5:88:4|TABC";
+    let coreO2 = exePath(tmp, "e1_core_o2");
+    let coreDev = exePath(tmp, "e1_core_dev");
+    let _ = runOkStdout("core_o2_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", coreO2, coreSrc], None, InheritEnv);
+    assertEqCmdSubst("e1_core_native_o2", expCore, runOkStdout("core_o2_r", coreO2, Nil, None, InheritEnv));
+    let _ = runOkStdout("core_dev_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "--dev", "-o", coreDev, coreSrc], None, InheritEnv);
+    assertEqCmdSubst("e1_core_native_dev", expCore, runOkStdout("core_dev_r", coreDev, Nil, None, InheritEnv));
+    let ev = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, InheritEnv, coreCode);
+    assertEqInt("core_eval_rc", 0, ev.rc);
+    assertEqCmdSubst("e1_core_eval", expCore, ev.stdout);
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jOut = pathJoin(tmp, "e1_core_o2.mjs");
+        let _ = runOkStdout("core_js_b", sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-O2", "-o", jOut, coreSrc], None, InheritEnv);
+        assertEqCmdSubst("e1_core_js_o2", expCore, runOkStdout("core_js_r", nodeBin, [jOut], None, InheritEnv));
+        let wOut = pathJoin(tmp, "e1_core_o2.wasm");
+        let wMjs = pathJoin(tmp, "e1_core_o2.mjs");
+        let _ = runOkStdout("core_wgc_b", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O2", "-o", wOut, coreSrc], None, InheritEnv);
+        let rw = runWgc(nodeBin, wOut, wMjs);
+        assertEqInt("core_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("e1_core_wasmgc_o2", expCore, rw.stdout)
+      },
+      None -> (),
+    };
+
+    // 2. Fiber L2 loop IR
+    let fibSrc = pathJoin(tmp, "e1_fiber.sdr");
+    let fibLl = pathJoin(tmp, "e1_fiber.ll");
+    writeFileOrFail(
+      fibSrc,
+      "use std.conc.{fiberScope, scopeSpawn, fiberAwait, fiberYield}\nuse std.eff.{Fail, runFail}\nuse std.result.{Result, Ok, Err}\nuse std.str.intToStr\n"
+      + "pub def fiberL2Loop(n: Int, bad: Int): Int = match runFail(() -> { let acc = for (acc = 0, i = 0) { if (i < n) { if (i == bad) Fail.fail(i); let acc = acc + i; continue(acc, i + 1) } else acc }; acc }) { Ok(v) -> v, Err(e) -> -e }\n"
+      + "def main(): Void = { let ans = fiberScope(sc -> { let t1 = scopeSpawn(sc, () -> { fiberYield(); fiberL2Loop(100, -1) }); let t2 = scopeSpawn(sc, () -> { fiberYield(); fiberL2Loop(100, 17) }); fiberAwait(t1) + fiberAwait(t2) }); printLn(intToStr(ans)) }\n"
+    );
+    let _ = runOkStdout("fib_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", fibLl, fibSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(fibLl);
+    let fibFn = suites.harness.requireLlvmFnExact(readFileOrFail(fibLl), "__sdr_fn_fiberL2Loop");
+    assertNotContains("fib_no_poll", fibFn, "@.poll()");
+    assertNotContains("fib_no_alloc", fibFn, "@rc_alloc");
+    assertTrue("fib_no_ind", !hasIndirectCall(fibFn), "fiberL2Loop kept indirect call");
+
+    // 3. Cross-module L2 calls (JOBS=1 vs 4)
+    let xmSrc = pathJoin(tmp, "xm_proj/src");
+    let _ = mkdirAll(xmSrc);
+    writeFileOrFail(
+      pathJoin(xmSrc, "worker.sdr"),
+      "use std.eff.Fail\npub def scanSum(n: Int, bad: Int): Int / Fail Int = { let acc = for (acc = 0, i = 0) { if (i < n) { let x = i; let step = if (x % 2 == 0) x + 1 else x * 2; if (x == bad) Fail.fail(step); let acc = acc + step; continue(acc, x + 1) } else acc }; acc }\n"
+    );
+    let xmMain = pathJoin(xmSrc, "main.sdr");
+    writeFileOrFail(xmMain, "use std.eff.{Fail, runFail}\nuse std.result.{Result, Ok, Err}\nuse std.str.intToStr\nuse worker.scanSum\ndef main(): Void = { let a = runFail(() -> scanSum(20, -1)); let b = runFail(() -> scanSum(20, 7)); let showR = (r: Result Int Int) -> match r { Ok(v) -> \"O\" + intToStr(v), Err(e) -> \"E\" + intToStr(e) }; printLn(showR(a) + \":\" + showR(b)) }\n");
+    let xmJ1 = exePath(tmp, "xm_j1");
+    let xmJ4 = exePath(tmp, "xm_j4");
+    let _ = runOkStdout("xm_j1_b", sidra, ["build", "--no-project", "--src-root", xmSrc, "--runtime", rt, "-O2", "-o", xmJ1, xmMain], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("xm_j4_b", sidra, ["build", "--no-project", "--src-root", xmSrc, "--runtime", rt, "-O2", "-o", xmJ4, xmMain], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+    assertEqCmdSubst("e1_crossmod_j1", "O300:E14", runOkStdout("xm_j1_r", xmJ1, Nil, None, InheritEnv));
+    assertEqCmdSubst("e1_crossmod_j4", "O300:E14", runOkStdout("xm_j4_r", xmJ4, Nil, None, InheritEnv));
+
+    // 4. Specialization budget guard (12 -> 8)
+    let budSrc = pathJoin(tmp, "e1_budget.sdr");
+    let budLl = pathJoin(tmp, "e1_budget.ll");
+    let budBin = exePath(tmp, "e1_budget");
+    writeFileOrFail(
+      budSrc,
+      "use std.str.intToStr\neffect BFail { def abortA(x: Int): Never, def abortB(x: Int): Never }\n"
+      + "def recFail(n: Int): Int / BFail = if (n < 0) BFail.abortB(2) else if (n == 0) BFail.abortA(1) else 1 + recFail(n - 1)\n"
+      + "def h(k: Int, n: Int): Int = match k {\n"
+      + "    0 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 0, effect BFail.abortB(x) -> x * 2 + 0 },\n"
+      + "    1 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 1, effect BFail.abortB(x) -> x * 2 + 1 },\n"
+      + "    2 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 2, effect BFail.abortB(x) -> x * 2 + 2 },\n"
+      + "    3 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 3, effect BFail.abortB(x) -> x * 2 + 3 },\n"
+      + "    4 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 4, effect BFail.abortB(x) -> x * 2 + 4 },\n"
+      + "    5 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 5, effect BFail.abortB(x) -> x * 2 + 5 },\n"
+      + "    6 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 6, effect BFail.abortB(x) -> x * 2 + 6 },\n"
+      + "    7 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 7, effect BFail.abortB(x) -> x * 2 + 7 },\n"
+      + "    8 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 8, effect BFail.abortB(x) -> x * 2 + 8 },\n"
+      + "    9 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 9, effect BFail.abortB(x) -> x * 2 + 9 },\n"
+      + "    10 -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 10, effect BFail.abortB(x) -> x * 2 + 10 },\n"
+      + "    _ -> match recFail(n) { v -> v, effect BFail.abortA(x) -> x + 11, effect BFail.abortB(x) -> x * 2 + 11 },\n}\n"
+      + "def main(): Void = { let s = for (s = 0, i = 0) { if (i < 12) continue(s + h(i, 5) + h(i, -1), i + 1) else s }; printLn(intToStr(s)) }\n"
+    );
+    let _ = runOkStdout("bud_ll", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", budLl, budSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(budLl);
+    let budIr = readFileOrFail(budLl);
+    assertEqInt("e1_budget_specs", 8, listLenA(findFnsMatchingPrefix(budIr, "__sdr_fn_recFail$effspec$")));
+    let hBody = suites.harness.requireLlvmFnExact(budIr, "__sdr_fn_h");
+    assertTrue("e1_budget_fallback", suites.harness.countIrCallsExact(hBody, "__sdr_fn_recFail") >= 1, "expected post-budget fallback call to __sdr_fn_recFail");
+    let _ = runOkStdout("bud_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", budBin, budSrc], None, InheritEnv);
+    assertEqCmdSubst("e1_budget_exec", "192", runOkStdout("bud_r", budBin, Nil, None, InheritEnv));
+
+    // 6. L2 + L3 `$ev$heap$` GC stress test
+    let hpSrc = pathJoin(tmp, "e1_l2_l3_heap.sdr");
+    let hpBin = exePath(tmp, "e1_l2_l3_heap");
+    writeFileOrFail(
+      hpSrc,
+      "use std.option.{Option, Some, None}\nuse std.result.{Result, Ok, Err}\nuse std.eff.{Fail, runFail}\nuse std.str.intToStr\n"
+      + "effect Suspend { def askVal(x: Int): Int }\n"
+      + "def l2InsideL3Worker(saved: Cell (Option (Resume Int (Result Int Int) (Fail Int))), tag: Int): Result Int Int / Fail Int = {\n"
+      + "    let extra = match tag { 0 -> 1, 1 -> 2, 2 -> 3, 3 -> 5, _ -> 7 };\n"
+      + "    match { let resumed = Suspend.askVal(extra); if (resumed < 0) Fail.fail(resumed - extra); resumed + extra } { v -> Ok(v), effect Suspend.askVal(_), k -> { saved <- Some(k); Ok(0) } }\n}\n"
+      + "def clobberStack(n: Int): Int = if (n <= 0) 0 else { let a = n * 7 + 3; clobberStack(n - 1) + (a & 1) }\n"
+      + "def main(): Void = { let saved: Cell (Option (Resume Int (Result Int Int) (Fail Int))) = cell None; let r = runFail(() -> { let _ = l2InsideL3Worker(saved, 2); let _ = clobberStack(200); match @saved { Some(k) -> resumeWith(k, -10), None -> Ok(0) } }); let s = match r { Ok(Ok(v)) -> \"OO:\" + intToStr(v), Ok(Err(e)) -> \"OE:\" + intToStr(e), Err(e) -> \"E:\" + intToStr(e) }; printLn(s) }\n"
+    );
+    let _ = runOkStdout("hp_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", hpBin, hpSrc], None, InheritEnv);
+    assertEqCmdSubst("e1_l2_l3_heap_gc_verify", "E:-13", runOkStdout("hp_r", hpBin, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1")])))
+  })
+}

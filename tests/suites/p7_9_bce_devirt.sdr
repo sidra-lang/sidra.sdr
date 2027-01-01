@@ -1,0 +1,432 @@
+// Migrated from tests/p7_9_bce_devirt.sh (Wave 5D, non-platform).
+// Zero-Z3 lightweight BCE (positive zero-OOB IR, freestanding, 20 negative trap cases),
+// HOF small-closure devirtualization & multi-CGU IR verification, and C extLink collision check.
+
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, isWinHost}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.list.{listAppend}
+use sys.fs.{mkdirAll, readDir, chmod}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks, stripCrBytes}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, exePath, findTool,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, withTempDir, writeFileOrFail,
+  readFileOrFail, runCmd, runOkStdout, runWgc, verifyLlvmIrOrFail, linkLlvmIr,
+  findSubstr, countSubstr, assertEqInt, assertEqLf, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def stripSdrFnPrefix(sym: String): String =
+  if (strStartsWith(sym, "__sdr_fn_")) strSlice(sym, 9, strLen(sym)) else sym
+
+def isHwsB(c: Int): Bool = c == 32 || c == 9
+
+def isCallOrInvokeRhs(rhs: String): Bool = {
+  let n = strLen(rhs);
+  for (pos = 0) {
+    let i = for (j = pos) { if (j < n && isHwsB(strByteAt(rhs, j))) continue(j + 1) else j };
+    let rest = strSlice(rhs, i, n);
+    if (strStartsWith(rest, "tail") && i + 4 < n && isHwsB(strByteAt(rhs, i + 4))) continue(i + 4)
+    else if (strStartsWith(rest, "musttail") && i + 8 < n && isHwsB(strByteAt(rhs, i + 8))) continue(i + 8)
+    else if (strStartsWith(rest, "notail") && i + 6 < n && isHwsB(strByteAt(rhs, i + 6))) continue(i + 6)
+    else if (strStartsWith(rest, "call") && i + 4 < n && isHwsB(strByteAt(rhs, i + 4))) true
+    else if (strStartsWith(rest, "invoke") && i + 6 < n && isHwsB(strByteAt(rhs, i + 6))) true
+    else false
+  }
+}
+
+def hasIndirectSsaCall(fnBlock: String): Bool = {
+  let found = cell false;
+  for raw in strSplitChar(stripCrBytes(fnBlock), '\n') {
+    if (!@found) {
+      let l = strTrim(raw);
+      if (!strStartsWith(l, ";") && !strContains(l, " asm ")) {
+        let rhs = if (strStartsWith(l, "%")) {
+          let eq = findSubstr(l, "=");
+          if (eq >= 0) strTrim(strSlice(l, eq + 1, strLen(l))) else l
+        } else l;
+        if (isCallOrInvokeRhs(rhs)) {
+          match suites.harness.extractIrCallTarget(l) {
+            Some(_) -> (),
+            None -> found <- true,
+          }
+        }
+      }
+    }
+  };
+  @found
+}
+
+def parseBceStats(stderrText: String): (Int, Int) / TestFail = {
+  let tag = "[sidra-bce] arr_elided=";
+  let p = findSubstr(stderrText, tag);
+  if (p < 0) failTest("Missing [sidra-bce] stats in stderr:\n" + stderrText);
+  let s1 = p + strLen(tag);
+  let n = strLen(stderrText);
+  let e1 = for (i = s1) { if (i < n && strByteAt(stderrText, i) >= 48 && strByteAt(stderrText, i) <= 57) continue(i + 1) else i };
+  if (e1 <= s1) failTest("Malformed arr_elided in:\n" + stderrText);
+  let arrEl = match parseInt(strSlice(stderrText, s1, e1)) { Ok(v) -> v, Err(_) -> failTest("Bad arr_elided int") };
+  let nlPos = findSubstr(strSlice(stderrText, e1, n), "\n");
+  let lineEnd = if (nlPos >= 0) e1 + nlPos else n;
+  let sameLineRest = strSlice(stderrText, e1, lineEnd);
+  let mid = " str_elided=";
+  if (!strStartsWith(sameLineRest, mid)) failTest("Missing ' str_elided=' immediately after arr_elided on same line:\n" + sameLineRest);
+  let s2 = e1 + strLen(mid);
+  let e2 = for (i = s2) { if (i < lineEnd && strByteAt(stderrText, i) >= 48 && strByteAt(stderrText, i) <= 57) continue(i + 1) else i };
+  if (e2 <= s2) failTest("Malformed str_elided in:\n" + sameLineRest);
+  let strEl = match parseInt(strSlice(stderrText, s2, e2)) { Ok(v) -> v, Err(_) -> failTest("Bad str_elided int") };
+  (arrEl, strEl)
+}
+
+def test_p7_9_bce_devirt(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("p7_9_bce_devirt", tmp -> {
+    // 1. Positive BCE IR verification & cross-target execution
+    let posSrc = pathJoin(tmp, "p79_bce_pos.sdr");
+    let posLl = pathJoin(tmp, "p79_bce_pos_o2.ll");
+    let posExeLl = pathJoin(tmp, "p79_bce_pos_exe_o2.ll");
+    writeFileOrFail(
+      posSrc,
+      "use std.str.{intToStr, strStartsWith}\nuse std.control.{forEach}\nuse std.map.{Map, mapNew, mapInsert, mapKeys}\nuse std.vec.{Vec, vecLen}\n"
+      + "pub def sumArrWhile(a: MutArray Int): Int = for (i = 0, acc = 0) { if (i < arrayLen(a)) { let slot = i; continue(slot + 1, acc + arrayGet(a, slot)) } else acc }\n"
+      + "pub def fillAndReadImm(n: Int): Int = { let arr = arrayNew(n, 0); let len = arrayLen(arr); for (i = 0) { if (i < len) { arraySet(arr, i, i * 3 + 1); continue(i + 1) } }; let imm = arrayFreeze(arr); for (j = 0, sum = 0) { if (j < immArrayLen(imm)) { let slot = j; continue(slot + 1, sum + immArrayGet(imm, slot)) } else sum } }\n"
+      + "pub def sumArrRev(a: MutArray Int): Int = for (i = (arrayLen(a) - 1), acc = 0) { if (i >= 0) { let slot = i; continue(slot - 1, acc + arrayGet(a, slot)) } else acc }\n"
+      + "pub def sumArrRevNamed(a: MutArray Int): Int = { let start = arrayLen(a) - 1; for (acc = 0, i = start) { if (i >= 0) continue(acc + arrayGet(a, i), i - 1) else acc } }\n"
+      + "pub def sumStrWhile(s: String): Int = for (i = 0, acc = 0) { if (i < strLen(s)) continue(i + 1, acc + strByteAt(s, i)) else acc }\n"
+      + "pub def guardIfAnd(a: MutArray Int, idx: Int): Int = { let n = arrayLen(a); let aliasN = n; if (0 <= idx && idx < aliasN) arrayGet(a, idx) else -1 }\n"
+      + "pub def guardEarlyExit(a: MutArray Int, idx: Int): Int = { if (idx < 0 || idx >= arrayLen(a)) panic(\"bad index\") else arrayGet(a, idx) }\n"
+      + "pub def guardSeqPanic(a: MutArray Int, idx: Int): Int = { if (idx < 0 || idx >= arrayLen(a)) panic(\"bad index\") else (); arrayGet(a, idx) }\n"
+      + "pub def guardNestedAndOffset(a: MutArray Int, idx: Int): Int = { let n = arrayLen(a); if (0 <= idx) { if (idx < n - 1) arrayGet(a, idx) + arrayGet(a, idx + 1) else 0 } else 0 }\n"
+      + "pub def guardAddNoOverflow(a: MutArray Int, idx: Int): Int = { let n = arrayLen(a); if (0 <= idx && idx < n && idx + 1 < n) arrayGet(a, idx) + arrayGet(a, idx + 1) else 0 }\n"
+      + "pub def constSizedArray(): Int = { let a = arrayNew(4, 10); arraySet(a, 0, 5); arraySet(a, 3, 20); arrayGet(a, 0) + arrayGet(a, 1) + arrayGet(a, 3) }\n"
+      + "pub def stdlibTraversals(s: String): Int = { let a = arrayNew(5, 7); let arrSum = cell 0; forEach(a, x -> arrSum <- @arrSum + x); let m: Map String Int = mapNew(); mapInsert(m, \"k1\", 10); mapInsert(m, \"k2\", 20); let ks = mapKeys(m); let starts = if (strStartsWith(s, \"he\")) 1 else 0; @arrSum + vecLen(ks) + starts }\n"
+      + "def main(): Void = { let a = arrayNew(4, 0); arraySet(a, 0, 2); arraySet(a, 1, 4); arraySet(a, 2, 6); arraySet(a, 3, 8); let r3 = sumArrRev(a); if (sumArrRevNamed(a) != r3) panic(\"reverse induction mismatch\"); printLn(intToStr(sumArrWhile(a)) + \":\" + intToStr(fillAndReadImm(5)) + \":\" + intToStr(r3) + \":\" + intToStr(sumStrWhile(\"ABC\")) + \":\" + intToStr(guardIfAnd(a, 2)) + \":\" + intToStr(guardIfAnd(a, 9)) + \":\" + intToStr(guardEarlyExit(a, 1)) + \":\" + intToStr(guardSeqPanic(a, 3)) + \":\" + intToStr(guardNestedAndOffset(a, 2)) + \":\" + intToStr(guardAddNoOverflow(a, 1)) + \":\" + intToStr(constSizedArray()) + \":\" + intToStr(stdlibTraversals(\"hello\"))) }\n"
+    );
+    let _ = runOkStdout("bce_pos_ll", sidra, ["-O2", "-c", "-e", "-o", posLl, posSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(posLl);
+    let rStats = runCmd(sidra, ["-O2", "-e", "-o", posExeLl, posSrc], None, OverrideEnv([("SIDRA_BCE_STATS", "1")]));
+    assertEqInt("bce_stats_rc", 0, rStats.rc);
+    let (arrEl, strEl) = parseBceStats(rStats.stderr);
+    assertTrue("bce_stats_counts", arrEl >= 10 && strEl >= 1, f"Unexpected BCE stats: arr={arrEl} str={strEl}");
+
+    let posBlocks = extractLlvmFnBlocks(readFileOrFail(posLl));
+    let zeroOobTargets = [
+      "sumArrWhile", "sumArrRev", "sumArrRevNamed", "sumStrWhile",
+      "guardIfAnd", "guardEarlyExit", "guardSeqPanic",
+      "guardNestedAndOffset", "guardAddNoOverflow",
+    ];
+    for t in zeroOobTargets {
+      let matched = cell 0;
+      for (sym, body) in posBlocks {
+        let nm = stripSdrFnPrefix(sym);
+        if (nm == t || strEndsWith(nm, "." + t)) {
+          matched <- @matched + 1;
+          assertEqInt("bce_0_oob_" + nm, 0, countSubstr(body, "sdr_bounds_fail64"))
+        }
+      };
+      assertTrue("bce_found_" + t, @matched >= 1, "Missing function " + t)
+    };
+    for t in ["fillAndReadImm", "constSizedArray"] {
+      let matched = cell 0;
+      for (sym, body) in posBlocks {
+        let nm = stripSdrFnPrefix(sym);
+        if (nm == t || strEndsWith(nm, "." + t)) {
+          matched <- @matched + 1;
+          assertNotContains("bce_0_trap_" + nm, body, "arr.oob_trap")
+        }
+      };
+      assertTrue("bce_found_" + t, @matched >= 1, "Missing function " + t)
+    };
+    for pat in ["std.str.strStartsWith", "Foldable_MutArray_std.control.forEach"] {
+      let matched = cell 0;
+      for (sym, body) in posBlocks {
+        let nm = stripSdrFnPrefix(sym);
+        if (strContains(nm, pat) && !strContains(nm, "$flat$") && !strContains(nm, "$spec$")) {
+          matched <- @matched + 1;
+          assertEqInt("bce_std_0_oob_" + nm, 0, countSubstr(body, "sdr_bounds_fail64"))
+        }
+      };
+      assertTrue("bce_std_found_" + pat, @matched >= 1, "Missing stdlib traversal " + pat)
+    };
+    let mapMatched = cell 0;
+    for (sym, body) in posBlocks {
+      let nm = stripSdrFnPrefix(sym);
+      if (strContains(nm, "std.map.mapProject") && !strContains(nm, "$flat$") && !strContains(nm, "$spec$")) {
+        mapMatched <- @mapMatched + 1;
+        assertNotContains("bce_map_proj_" + nm, body, "arr.oob_trap")
+      }
+    };
+    assertTrue("bce_map_proj_found", @mapMatched >= 1, "Missing std.map.mapProject");
+
+    let posO0 = exePath(tmp, "p79_bce_pos_o0");
+    let posO2 = exePath(tmp, "p79_bce_pos_o2");
+    let _ = runOkStdout("pos_o0_b", sidra, ["-O0", "--runtime", rt, "-o", posO0, posSrc], None, InheritEnv);
+    linkLlvmIr(["-O2"], posExeLl, posO2);
+    let expPos = runOkStdout("pos_o0_r", posO0, Nil, None, InheritEnv);
+    assertEqCmdSubst("p79_bce_pos_o0_vs_o2", expPos, runOkStdout("pos_o2_r", posO2, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jOut = pathJoin(tmp, "p79_bce_pos.mjs");
+        let _ = runOkStdout("pos_js_b", sidra, ["--target", "js", "-O2", "-o", jOut, posSrc], None, InheritEnv);
+        assertEqCmdSubst("p79_bce_pos_js", expPos, runOkStdout("pos_js_r", nodeBin, [jOut], None, InheritEnv));
+        let wOut = pathJoin(tmp, "p79_bce_pos_wgc.wasm");
+        let wMjs = pathJoin(tmp, "p79_bce_pos_wgc.mjs");
+        let _ = runOkStdout("pos_wgc_b", sidra, ["--target", "wasm-gc", "-O2", "-o", wOut, posSrc], None, InheritEnv);
+        let rw = runWgc(nodeBin, wOut, wMjs);
+        assertEqInt("pos_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("p79_bce_pos_wasmgc", expPos, rw.stdout)
+      },
+      None -> (),
+    };
+
+    // Debug (-g) + Freestanding compatibility
+    let dbgLl = pathJoin(tmp, "p79_bce_dbg.ll");
+    let dbgExe = exePath(tmp, "p79_bce_dbg");
+    let _ = runOkStdout("dbg_ll", sidra, ["-O2", "-g", "-e", "-o", dbgLl, posSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(dbgLl);
+    linkLlvmIr(["-O2", "-g"], dbgLl, dbgExe);
+    assertEqCmdSubst("p79_bce_debug_exec", expPos, runOkStdout("dbg_r", dbgExe, Nil, None, InheritEnv));
+
+    let fsSrc = pathJoin(tmp, "p79_fs.sdr");
+    let fsC = pathJoin(tmp, "p79_fs_main.c");
+    let fsLl = pathJoin(tmp, "p79_fs.ll");
+    let fsExe = exePath(tmp, "p79_fs");
+    writeFileOrFail(fsSrc, "pub extern \"p79_fs_sum\" def fsSum(n: Int): Int = { let s = \"SidraBCE\"; let acc = for (i = 0, acc = 0) { if (i < strLen(s)) continue(i + 1, acc + strByteAt(s, i)) else acc }; acc + n }\n");
+    writeFileOrFail(fsC, "#include <stdio.h>\n#include <stdint.h>\nextern int64_t p79_fs_sum(int64_t n);\nint main(void) { printf(\"%lld\\n\", (long long)p79_fs_sum(5)); return 0; }\n");
+    let _ = runOkStdout("fs_ll", sidra, ["--freestanding", "-O2", "-e", fsSrc, "-o", fsLl], None, InheritEnv);
+    verifyLlvmIrOrFail(fsLl);
+    assertNotContains("fs_0_oob", readFileOrFail(fsLl), "call void @sdr_bounds_fail64");
+    let _ = runOkStdout("fs_cc", cc, listAppend(hostCcTargetFlags(), ["-O2", "-Wno-override-module", "-x", "ir", fsLl, "-x", "c", fsC, "-o", fsExe]), None, InheritEnv);
+    assertEqLf("p79_bce_freestanding", "706", runOkStdout("fs_r", fsExe, Nil, None, InheritEnv));
+
+    // 2. Adversarial BCE negative tests (20 cases must retain sdr_bounds_fail64 & trap)
+    let negSrc = pathJoin(tmp, "p79_bce_neg.sdr");
+    let negLl = pathJoin(tmp, "p79_bce_neg_o2.ll");
+    let negExe = exePath(tmp, "p79_bce_neg");
+    writeFileOrFail(
+      negSrc,
+      "use std.str.intToStr\nuse sys.env.{argCount, argAt}\n"
+      + "pub def revDifferentArray(a: MutArray Int, other: MutArray Int): Int = for (a = other, i = arrayLen(a) - 1, acc = 0) { if (i >= 0) continue(a, i - 1, acc + arrayGet(a, i)) else acc }\n"
+      + "pub def revAtLength(a: MutArray Int): Int = for (i = arrayLen(a), acc = 0) { if (i >= 0) continue(i - 1, acc + arrayGet(a, i)) else acc }\n"
+      + "def negIdx(a: MutArray Int): Int = arrayGet(a, -1)\n"
+      + "def eqLenIdx(a: MutArray Int): Int = { let n = arrayLen(a); arrayGet(a, n) }\n"
+      + "def readAfterInc(a: MutArray Int): Int = for (i = 0, acc = 0) { if (i < arrayLen(a)) { let i = i + 1; continue(i, acc + arrayGet(a, i)) } else acc }\n"
+      + "def tamperCell(c: Cell Int): Void = { c <- -1 }\n"
+      + "def escapedCell(a: MutArray Int): Int = { let i = cell 0; for (acc = 0) { if (@i < arrayLen(a)) { tamperCell(i); let acc = acc + arrayGet(a, @i); i <- @i + 1; continue(acc) } else acc } }\n"
+      + "def escapedViaClosure(a: MutArray Int): Int = { let i = cell 0; let evil = () -> { i <- -1 }; for (acc = 0) { if (@i < arrayLen(a)) { evil(); let acc = acc + arrayGet(a, @i); i <- @i + 1; continue(acc) } else acc } }\n"
+      + "def stepTwoWrap(a: MutArray Int): Int = { let acc = cell 0; for (i = 9223372036854775806) { if (i < arrayLen(a)) { acc <- @acc + arrayGet(a, i); continue(i + 2) } }; let n = arrayLen(a); for (j = 0) { if (j < n) { let j = j + 2; acc <- @acc + arrayGet(a, j - 1); continue(j) } }; @acc }\n"
+      + "def shadowVar(a: MutArray Int): Int = { let n = arrayLen(a); let n = 9999; arrayGet(a, n) }\n"
+      + "def overflowGuardAdd(a: MutArray Int, idx: Int): Int = if (0 <= idx && idx + 1 < arrayLen(a)) arrayGet(a, idx) else 0\n"
+      + "def nestedWhileMut(a: MutArray Int): Int = { let i = cell 0; let n = arrayLen(a); for (acc = 0) { if (@i < n) { for (k = 0) { if (k < 1) { i <- @i + n; continue(k + 1) } }; let acc = acc + arrayGet(a, @i); i <- @i + 1; continue(acc) } else acc } }\n"
+      + "def negMaskBitAnd(a: MutArray Int, h: Int): Int = { let mask = -1; if (arrayLen(a) > 0) arrayGet(a, h & mask) else 0 }\n"
+      + "def subZeroMaskBitAnd(a: MutArray Int, x: Int, h: Int): Int = { let mask = x - 1; if (arrayLen(a) > 0 && x <= arrayLen(a)) arrayGet(a, h & mask) else 0 }\n"
+      + "def sideEffectLhsBitAnd(a: MutArray Int, h: Int): Int = { let m = cell 0; if (0 <= @m && @m < arrayLen(a)) arrayGet(a, ({ m <- -1; h }) & @m) else 0 }\n"
+      + "def incWrapWhile(a: MutArray Int): Int = for (i = 9223372036854775807, step = 0, acc = 0) { if (step < 2) { let acc = if (i < arrayLen(a)) acc + arrayGet(a, i) else acc; continue(i + 1, step + 1, acc) } else acc }\n"
+      + "def decWrapWhile(a: MutArray Int): Int = { let minVal = (-9223372036854775807) - 1; for (i = minVal, step = 0, acc = 0) { if (step < 2) { let acc = if (i >= 0) acc + arrayGet(a, i) else acc; continue(i - 1, step + 1, acc) } else acc } }\n"
+      + "def matchGuardMutate(a: MutArray Int, x: Int): Int = { let i = cell 0; if (0 <= @i && @i < arrayLen(a)) match x { k if ({ i <- -1; k == 999 }) -> 1, _ -> arrayGet(a, @i) } else 0 }\n"
+      + "data BoxChain { BCNil, BCCons(Int, BoxChain) }\n"
+      + "def trmcShadowPat(a: MutArray Int, idx: Int, xs: BoxChain): BoxChain = if (0 <= idx && idx < arrayLen(a)) match xs { BCNil -> BCNil, BCCons(idx, rest) -> BCCons(arrayGet(a, idx), trmcShadowPat(a, 0, rest)) } else BCNil\n"
+      + "def sumBoxChain(xs: BoxChain): Int = match xs { BCNil -> 0, BCCons(h, t) -> h + sumBoxChain(t) }\n"
+      + "def whileCondMutEmptyCell(a: MutArray Int, start: Int): Int = { let i = cell start; for (acc = 0) { if (@i >= 0 && @i < arrayLen(a) && { i <- -1; true }) continue(acc + arrayGet(a, @i)) else acc } }\n"
+      + "def sideEffectLhsAddNegMask(a: MutArray Int, h: Int): Int = { let m = cell 1; if (1 <= @m && @m <= arrayLen(a)) arrayGet(a, ({ m <- -1; h }) & (@m + (-1))) else 0 }\n"
+      + "def main(): Void = {\n    let mode = if (argCount() > 1) argAt(1) else \"none\"; let a = arrayNew(3, 11);\n"
+      + "    let res = if (mode == \"rev_other\") revDifferentArray(a, arrayNew(1, 7)) else if (mode == \"rev_length\") revAtLength(a) else if (mode == \"neg\") negIdx(a) else if (mode == \"eqlen\") eqLenIdx(a) else if (mode == \"after_inc\") readAfterInc(a) else if (mode == \"escape_fn\") escapedCell(a) else if (mode == \"escape_cls\") escapedViaClosure(a) else if (mode == \"step2\") stepTwoWrap(a) else if (mode == \"shadow\") shadowVar(a) else if (mode == \"ovf_add\") overflowGuardAdd(a, 9223372036854775807) else if (mode == \"nested_while\") nestedWhileMut(a) else if (mode == \"neg_mask\") negMaskBitAnd(a, -5) else if (mode == \"subzero_mask\") subZeroMaskBitAnd(a, 0, -5) else if (mode == \"lhs_effect_mask\") sideEffectLhsBitAnd(a, -5) else if (mode == \"inc_wrap\") incWrapWhile(a) else if (mode == \"dec_wrap\") decWrapWhile(a) else if (mode == \"match_guard\") matchGuardMutate(a, 1) else if (mode == \"trmc_shadow\") sumBoxChain(trmcShadowPat(a, 0, BCCons(-1, BCNil))) else if (mode == \"while_cond_mut\") whileCondMutEmptyCell(a, 0) else if (mode == \"lhs_add_neg_mask\") sideEffectLhsAddNegMask(a, -5) else 42;\n"
+      + "    printLn(intToStr(res))\n}\n"
+    );
+    let _ = runOkStdout("neg_ll", sidra, ["-O2", "-c", "-e", "-o", negLl, negSrc], None, InheritEnv);
+    verifyLlvmIrOrFail(negLl);
+    let negBlocks = extractLlvmFnBlocks(readFileOrFail(negLl));
+    let mustKeep = [
+      "revDifferentArray", "revAtLength", "negIdx", "eqLenIdx", "readAfterInc", "escapedCell",
+      "escapedViaClosure", "stepTwoWrap", "shadowVar", "overflowGuardAdd", "nestedWhileMut",
+      "negMaskBitAnd", "subZeroMaskBitAnd", "sideEffectLhsBitAnd", "incWrapWhile", "decWrapWhile",
+      "matchGuardMutate", "trmcShadowPat", "whileCondMutEmptyCell", "sideEffectLhsAddNegMask",
+    ];
+    for t in mustKeep {
+      let matched = cell 0;
+      for (sym, body) in negBlocks {
+        let nm = stripSdrFnPrefix(sym);
+        if (nm == t || strEndsWith(nm, "." + t)) {
+          matched <- @matched + 1;
+          assertTrue("neg_keep_oob_" + nm, countSubstr(body, "sdr_bounds_fail64") >= 1, "SAFETY BUG: " + nm + " elided sdr_bounds_fail64")
+        }
+      };
+      assertTrue("neg_found_" + t, @matched >= 1, "Missing adversarial fn " + t)
+    };
+    let _ = runOkStdout("neg_b", sidra, ["-O2", "--runtime", rt, "-o", negExe, negSrc], None, InheritEnv);
+    assertEqCmdSubst("p79_bce_neg_baseline_ok", "42", runOkStdout("neg_base", negExe, Nil, None, InheritEnv));
+    for cn in [
+      "rev_other", "rev_length", "neg", "eqlen", "after_inc", "escape_fn", "escape_cls",
+      "step2", "shadow", "ovf_add", "nested_while", "neg_mask", "subzero_mask",
+      "lhs_effect_mask", "inc_wrap", "dec_wrap", "match_guard", "trmc_shadow",
+      "while_cond_mut", "lhs_add_neg_mask",
+    ] {
+      let rn = runCmd(negExe, [cn], None, InheritEnv);
+      assertTrue("neg_trap_rc_" + cn, rn.rc != 0, cn + ": expected non-zero bounds trap");
+      assertContains("neg_trap_msg_" + cn, rn.stderr, "Runtime error: array index")
+    };
+
+    // 3. HOF small-closure devirtualization & multi-CGU IR verification
+    let hofDir = pathJoin(tmp, "hof_proj");
+    let _ = mkdirAll(pathJoin(hofDir, "src"));
+    writeFileOrFail(pathJoin(hofDir, "sidra.toml"), "[package]\nname = \"p79_hof_proj\"\nversion = \"0.1.0\"\nedition = \"2024\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(hofDir, "src/mod_hof.sdr"),
+      "use std.control.map\n"
+      + "pub def applyPairStep(n: Int, f: Int -> Int, g: Int -> Int): Int = { let a = f(n); let b = g(a); let c = f(b); let d = g(c); if (d > 1000) d - 7 else d + 3 }\n"
+      + "pub def accumRange(limit: Int, init: Int, step: (Int, Int) -> Int): Int = for (i = 0, acc = init) { if (i < limit) continue(i + 1, step(acc, i)) else acc }\n"
+      + "pub def foldRangeRec(cur: Int, end: Int, acc: Int, step: (Int, Int) -> Int): Int = if (cur >= end) acc else foldRangeRec(cur + 1, end, step(acc, cur), step)\n"
+      + "pub def mapSumList(xs: List Int, f: Int -> Int): Int = { let ys = map(xs, f); let cur = cell ys; let sum = cell 0; for () { if (match @cur { Nil -> false, Cons(_, _) -> true }) { match @cur { Nil -> (), Cons(h, t) -> { sum <- @sum + h; cur <- t } }; continue() } }; @sum }\n"
+    );
+    let hofMain = pathJoin(hofDir, "src/main.sdr");
+    writeFileOrFail(
+      hofMain,
+      "use std.str.intToStr\nuse mod_hof.{applyPairStep, accumRange, foldRangeRec, mapSumList}\n"
+      + "def runCrossModuleHof(k1: Int, k2: Int, k3: Int, k4: Int, flag: Bool): Int = {\n"
+      + "    let f1 = (x: Int) -> x * k1 + k2; let fAlias = f1; let f1 = 999; let _ = f1;\n"
+      + "    let g1 = { let bias = k3 + k4; (x: Int) -> x + bias - k1 }; let rA = applyPairStep(5, fAlias, g1);\n"
+      + "    let h4 = (acc: Int, idx: Int) -> acc + idx * k1 + k2 - k3 + k4; let hAlias = h4; let rB = accumRange(6, 10, hAlias);\n"
+      + "    let rC = foldRangeRec(0, 5, 1, (acc: Int, i: Int) -> acc + i * k2 + k3);\n"
+      + "    let rD = (if (flag) ((x: Int) -> x + k1 + k4) else ((x: Int) -> x + k2))(10);\n    rA + rB + rC + rD\n}\n"
+      + "def runBranchHof(k1: Int, k2: Int, k4: Int, flag: Bool): Int = { let mFn = if (flag) ((x: Int) -> x + k1 + k4) else ((x: Int) -> x + k2); mapSumList([1, 2, 3, 4], mFn) + mFn(10) }\n"
+      + "def main(): Void = printLn(intToStr(runCrossModuleHof(2, 3, 5, 7, true)) + \":\" + intToStr(runCrossModuleHof(2, 3, 5, 7, false)) + \":\" + intToStr(runBranchHof(2, 3, 7, true)) + \":\" + intToStr(runBranchHof(2, 3, 7, false)))\n"
+    );
+    let hofLl = pathJoin(tmp, "p79_hof_single.ll");
+    let hofStats = runCmd(sidra, ["--src-root", pathJoin(hofDir, "src"), "-O2", "-e", "-o", hofLl, hofMain], None, OverrideEnv([("SIDRA_HOF_STATS", "1")]));
+    assertEqInt("hof_stats_rc", 0, hofStats.rc);
+    assertContains("hof_stats_tag", hofStats.stderr, "[sidra-hof]");
+    verifyLlvmIrOrFail(hofLl);
+
+    let hofBlocks = extractLlvmFnBlocks(readFileOrFail(hofLl));
+    let hitRun = cell false;
+    let hitApply = cell false;
+    let hitAccum = cell false;
+    let hitFold = cell false;
+    let runBodies: Cell (List String) = cell Nil;
+    for (sym, body) in hofBlocks {
+      let nm = stripSdrFnPrefix(sym);
+      if (nm == "runCrossModuleHof" || strEndsWith(nm, ".runCrossModuleHof")) {
+        hitRun <- true;
+        runBodies <- Cons(body, @runBodies);
+        assertTrue("hof_run_no_ind", !hasIndirectSsaCall(body), "indirect call in " + nm);
+        assertTrue("hof_run_no_cls_store", !(strContains(body, "store ptr") && strContains(body, ".inner.closure.")), "closure heap store in " + nm)
+      };
+      if (strContains(nm, "applyPairStep") && strContains(nm, "$spec$")) {
+        hitApply <- true;
+        assertTrue("hof_apply_no_ind", !hasIndirectSsaCall(body), "indirect call in " + nm)
+      };
+      if (strContains(nm, "accumRange") && strContains(nm, "$spec$")) {
+        hitAccum <- true;
+        assertTrue("hof_accum_no_ind", !hasIndirectSsaCall(body), "indirect call in " + nm)
+      };
+      if (strContains(nm, "foldRangeRec") && strContains(nm, "$spec$")) {
+        hitFold <- true;
+        assertTrue("hof_fold_no_ind", !hasIndirectSsaCall(body), "indirect call in " + nm)
+      }
+    };
+    if (!@hitApply) {
+      for rb in @runBodies { assertNotContains("apply_inlined", rb, "applyPairStep(") };
+      hitApply <- true
+    };
+    if (!@hitAccum) {
+      for rb in @runBodies { assertNotContains("accum_inlined", rb, "accumRange(") };
+      hitAccum <- true
+    };
+    assertTrue("hof_hit_all", @hitRun && @hitApply && @hitAccum && @hitFold, "missing HOF target fn");
+
+    let hofO0 = exePath(tmp, "p79_hof_o0");
+    let _ = runOkStdout("hof_o0_b", sidra, ["--src-root", pathJoin(hofDir, "src"), "-O0", "--runtime", rt, "-o", hofO0, hofMain], None, InheritEnv);
+    let expHof = runOkStdout("hof_o0_r", hofO0, Nil, None, InheritEnv);
+
+    let mcguExe = exePath(hofDir, "app_mcgu");
+    let hofCache = pathJoin(hofDir, "cache");
+    let _ = mkdirAll(hofCache);
+    if (isWinHost()) {
+      let _ = runOkStdout("hof_mcgu_b", sidra, ["build", "-O2", "--runtime", rt, "-o", mcguExe], Some(hofDir), OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", hofCache), ("CC", cc)]))
+    } else {
+      let irDir = pathJoin(hofDir, "cgu_ir");
+      let _ = mkdirAll(irDir);
+      let wrap = pathJoin(hofDir, "cc_wrap.sh");
+      let cpBin = match findTool("cp") { Some(p) -> p, None -> failTest("missing cp") };
+      let baseBin = match findTool("basename") { Some(p) -> p, None -> failTest("missing basename") };
+      let catBin = match findTool("cat") { Some(p) -> p, None -> failTest("missing cat") };
+      writeFileOrFail(
+        wrap,
+        "#!/bin/sh\nis_ir=0\nhas_dash=0\nout_o=\"\"\nprev=\"\"\n"
+        + "for a in \"$@\"; do\n  if [ \"$prev\" = \"-x\" ] && [ \"$a\" = \"ir\" ]; then is_ir=1; fi\n"
+        + "  if [ \"$a\" = \"-\" ]; then has_dash=1; fi\n  if [ \"$prev\" = \"-o\" ]; then out_o=\"$a\"; fi\n"
+        + "  case \"$a\" in *.ll) \"" + cpBin + "\" \"$a\" \"$P79_IR_DIR/$(\"" + baseBin + "\" \"$a\")\" ;; esac\n  prev=\"$a\"\ndone\n"
+        + "if [ \"$is_ir\" = \"1\" ] && [ \"$has_dash\" = \"1\" ]; then\n  ll_file=\"$P79_IR_DIR/$(\"" + baseBin + "\" \"${out_o:-cgu}\").ll\"\n  \"" + catBin + "\" > \"$ll_file\"\n  exec \"$REAL_CC\" \"$@\" < \"$ll_file\"\nfi\n"
+        + "exec \"$REAL_CC\" \"$@\"\n"
+      );
+      let _ = chmod(wrap, 493);
+      let _ = runOkStdout("hof_mcgu_b", sidra, ["build", "-O2", "--runtime", rt, "-o", mcguExe], Some(hofDir), OverrideEnv([("SIDRA_JOBS", "4"), ("SIDRA_CACHE_DIR", hofCache), ("REAL_CC", cc), ("P79_IR_DIR", irDir), ("CC", wrap)]));
+      let llCnt = cell 0;
+      match readDir(irDir) {
+        Ok(entries) -> for name in entries {
+          if (strEndsWith(name, ".ll")) {
+            llCnt <- @llCnt + 1;
+            verifyLlvmIrOrFail(pathJoin(irDir, name))
+          }
+        },
+        Err(e) -> failTest("failed reading cgu_ir: " + e),
+      };
+      assertTrue("hof_mcgu_captured_ir", @llCnt >= 1, "no CGU IR files captured")
+    };
+    assertEqCmdSubst("p79_hof_mcgu_vs_o0", expHof, runOkStdout("hof_mcgu_r", mcguExe, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jOut = pathJoin(tmp, "p79_hof.mjs");
+        let _ = runOkStdout("hof_js_b", sidra, ["--src-root", pathJoin(hofDir, "src"), "--target", "js", "-O2", "-o", jOut, hofMain], None, InheritEnv);
+        assertEqCmdSubst("p79_hof_js", expHof, runOkStdout("hof_js_r", nodeBin, [jOut], None, InheritEnv));
+        let wOut = pathJoin(tmp, "p79_hof_wgc.wasm");
+        let wMjs = pathJoin(tmp, "p79_hof_wgc.mjs");
+        let _ = runOkStdout("hof_wgc_b", sidra, ["--src-root", pathJoin(hofDir, "src"), "--target", "wasm-gc", "-O2", "-o", wOut, hofMain], None, InheritEnv);
+        let rw = runWgc(nodeBin, wOut, wMjs);
+        assertEqInt("hof_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("p79_hof_wasmgc", expHof, rw.stdout)
+      },
+      None -> (),
+    };
+
+    // 4. C `extern` `extLink` collision avoidance test
+    let cHlp = pathJoin(tmp, "p79_c_helper.c");
+    let symLl = pathJoin(tmp, "p79_collide_syms.ll");
+    let colSdr = pathJoin(tmp, "p79_collide_use.sdr");
+    let colLl = pathJoin(tmp, "p79_collide.ll");
+    let sdrO = pathJoin(tmp, "p79_collide_sdr.o");
+    let symO = pathJoin(tmp, "p79_collide_sym.o");
+    let cO = pathJoin(tmp, "p79_c_helper.o");
+    let colExe = exePath(tmp, "p79_collide_bin");
+    writeFileOrFail(cHlp, "#include <stdint.h>\nint64_t p79_c_add100(int64_t x) { return x + 100; }\n");
+    writeFileOrFail(
+      symLl,
+      "define i64 @\"p79Hof$spec$0\"(i64 %x) { %r = add i64 %x, 700\n ret i64 %r }\n"
+      + "define i64 @\"p79Hof$spec$1\"(i64 %x) { %r = add i64 %x, 701\n ret i64 %r }\n"
+      + "define i64 @\"p79Hof$spec$2\"(i64 %x) { %r = add i64 %x, 702\n ret i64 %r }\n"
+      + "define i64 @\"p79Hof$spec$3\"(i64 %x) { %r = add i64 %x, 703\n ret i64 %r }\n"
+      + "define i64 @\"p79Hof$spec$4\"(i64 %x) { %r = add i64 %x, 704\n ret i64 %r }\n"
+      + "define i64 @\"p79_cb$flat$0\"(i64 %x) { %r = add i64 %x, 800\n ret i64 %r }\n"
+    );
+    writeFileOrFail(
+      colSdr,
+      "use std.str.intToStr\nextern \"p79Hof$spec$0\" def cSpec0(x: Int): Int\nextern \"p79Hof$spec$1\" def cSpec1(x: Int): Int\n"
+      + "extern \"p79Hof$spec$2\" def cSpec2(x: Int): Int\nextern \"p79Hof$spec$3\" def cSpec3(x: Int): Int\n"
+      + "extern \"p79Hof$spec$4\" def cSpec4(x: Int): Int\nextern \"p79_cb$flat$0\" def cFlat0(x: Int): Int\n"
+      + "extern \"p79_c_add100\" def cHelper(x: Int): Int\n"
+      + "def p79Hof(n: Int, f: Int -> Int): Int = if (n <= 0) 0 else f(n) + p79Hof(n - 1, f)\n"
+      + "def main(): Void = { let k = cHelper(5); let r1 = p79Hof(3, x -> x + k); let r2 = cSpec0(1) + cSpec1(2) + cSpec2(3) + cSpec3(4) + cSpec4(5) + cFlat0(3); printLn(intToStr(r1) + \":\" + intToStr(r2)) }\n"
+    );
+    let _ = runOkStdout("col_ll", sidra, ["-O2", "-e", "-o", colLl, colSdr], None, InheritEnv);
+    verifyLlvmIrOrFail(colLl);
+    let tf = hostCcTargetFlags();
+    let _ = runOkStdout("col_sdr_o", cc, listAppend(tf, ["-O2", "-Wno-override-module", "-c", "-x", "ir", colLl, "-o", sdrO]), None, InheritEnv);
+    let _ = runOkStdout("col_sym_o", cc, listAppend(tf, ["-O2", "-Wno-override-module", "-c", "-x", "ir", symLl, "-o", symO]), None, InheritEnv);
+    let _ = runOkStdout("col_c_o", cc, listAppend(tf, ["-O2", "-c", cHlp, "-o", cO]), None, InheritEnv);
+    let _ = runOkStdout("col_link", cc, listAppend(tf, listAppend(["-O2"], listAppend(hostCcPthreadFlags(), listAppend([sdrO, symO, cO, rt], listAppend(hostCcLibsFlags(), ["-o", colExe]))))), None, InheritEnv);
+    assertEqCmdSubst("p79_c_extlink_collision_link", "321:4328", runOkStdout("col_r", colExe, Nil, None, InheritEnv))
+  })
+}

@@ -1,0 +1,256 @@
+// Migrated from tests/infer_eff_fundep_ergonomics.sh (Wave 5D, non-platform).
+// Effect inference for concept-constrained lambdas, effect-poly HOF forwarding, FunDep
+// capability-var propagation across 4 backends, .sdri cache consistency, and R2 verify checks.
+
+use std.option.{Some, None}
+use std.path.{pathJoin}
+use std.str.{strContains}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, exePath, findTool,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdMerged, runCmdStdin, runOkStdout, runWgc,
+  strReplaceAll, assertEqInt, assertEqCmdSubst, assertContains, assertTrue, hasLineStartingWith,
+}
+
+def copyDirSimple(src: String, dst: String): Void / TestFail = {
+  let _ = mkdirAll(pathJoin(dst, "src"));
+  writeFileOrFail(pathJoin(dst, "sidra.toml"), readFileOrFail(pathJoin(src, "sidra.toml")));
+  writeFileOrFail(pathJoin(dst, "src/lib.sdr"), readFileOrFail(pathJoin(src, "src/lib.sdr")));
+  writeFileOrFail(pathJoin(dst, "src/main.sdr"), readFileOrFail(pathJoin(src, "src/main.sdr")))
+}
+
+def run4Backends(sidra: String, rt: String, tmp: String, name: String, file: String, expected: String): Void / TestFail = {
+  let bin = exePath(tmp, name + "_o2");
+  let _ = runOkStdout(name + "_nat_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", file, "-o", bin], None, InheritEnv);
+  assertEqCmdSubst(name + "_native", expected, runOkStdout(name + "_nat_r", bin, Nil, None, InheritEnv));
+
+  let ev = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, InheritEnv, readFileOrFail(file));
+  assertEqInt(name + "_eval_rc", 0, ev.rc);
+  assertEqCmdSubst(name + "_eval", expected, ev.stdout);
+
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let jsOut = pathJoin(tmp, name + ".mjs");
+      let _ = runOkStdout(name + "_js_b", sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-O2", file, "-o", jsOut], None, InheritEnv);
+      assertEqCmdSubst(name + "_js", expected, runOkStdout(name + "_js_r", nodeBin, [jsOut], None, InheritEnv));
+
+      let wgcWasm = pathJoin(tmp, name + "_wgc.wasm");
+      let wgcMjs = pathJoin(tmp, name + "_wgc.mjs");
+      let _ = runOkStdout(name + "_wgc_b", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O2", file, "-o", wgcWasm], None, InheritEnv);
+      let rw = runWgc(nodeBin, wgcWasm, wgcMjs);
+      assertEqInt(name + "_wgc_rc", 0, rw.rc);
+      assertEqCmdSubst(name + "_wasmgc", expected, rw.stdout)
+    },
+    None -> (),
+  }
+}
+
+def test_infer_eff_fundep_ergonomics(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let migDir = "tests/cases/migrated/infer_eff_fundep_ergonomics";
+  withTempDir("infer_eff_fundep", tmp -> {
+    // 1. Concept-constrained lambda effect inference
+    let t01 = pathJoin(tmp, "t01_live_eff_lambda.sdr");
+    writeFileOrFail(
+      t01,
+      "effect ReadEnv { def theme(): String }\n"
+      + "concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv }\n"
+      + "instance Live String String { def liveRead(s: String): String / ReadEnv = s }\n"
+      + "instance Live (() -> a) a { def liveRead(f: () -> a): a / ReadEnv = f() }\n"
+      + "instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }\n"
+      + "def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)\n"
+      + "def testPure(): String / ReadEnv = label(() -> \"lit\")\n"
+      + "def testUnannEff(): String / ReadEnv = label(() -> ReadEnv.theme())\n"
+      + "def testAnnEff(): String / ReadEnv = label((): String / ReadEnv -> ReadEnv.theme())\n"
+      + "def testLetAnn(): String / ReadEnv = { let f: () -> String / ReadEnv = () -> ReadEnv.theme(); label(f) }\n"
+      + "def testTransitive(): String / ReadEnv = { let f = () -> ReadEnv.theme(); let g = () -> f(); label(g) }\n"
+      + "def testLiteral(): String / ReadEnv = label(\"raw\")\n"
+      + "def main(): Void = {\n    let out = match (testPure() + \"|\" + testUnannEff() + \"|\" + testAnnEff() + \"|\" + testLetAnn() + \"|\" + testTransitive() + \"|\" + testLiteral()) { v -> v, effect ReadEnv.theme() -> resume(\"dark\") };\n    printLn(out)\n}\n"
+    );
+    let _ = runOkStdout("t01_chk", sidra, ["check", "--no-project", "--no-cache", t01], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t01_live_eff_lambda", t01, "lit|dark|dark|dark|dark|raw");
+
+    // 2. Effect-polymorphic HOF forwarding (`batchEff` pattern)
+    let t02 = pathJoin(tmp, "t02_batch_fwd.sdr");
+    writeFileOrFail(
+      t02,
+      "use std.str.intToStr\neffect Reactive { def reactor(): Int }\neffect Other { def ping(): Int }\n"
+      + "def batchEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = { let _ = Reactive.reactor(); body() }\n"
+      + "def setEff(x: Int): Int / Reactive = Reactive.reactor() + x\n"
+      + "def outerDirect(body: () -> a / e): a / {Reactive | e} = body()\n"
+      + "def outerFwd(body: () -> a / e): a / {Reactive | e} = batchEff(body)\n"
+      + "def outerLocal(body: () -> a / e): a / {Reactive | e} = { let f = () -> body(); batchEff(f) }\n"
+      + "def outerLocal2(body: () -> a / e): a / {Reactive | e} = { let f = () -> { let _ = Reactive.reactor(); body() }; batchEff(f) }\n"
+      + "def outerPair(a: () -> Int / e, b: () -> Int / e): Int / {Reactive | e} = batchEff(() -> a() + b())\n"
+      + "def runBoth(f: () -> Int / {Reactive, Other}): Int = match f() { v -> v, effect Reactive.reactor() -> resume(10), effect Other.ping() -> resume(5) }\n"
+      + "def main(): Void = {\n"
+      + "    let r1 = runBoth(() -> outerDirect(() -> setEff(1)));\n    let r2 = runBoth(() -> outerFwd(() -> setEff(2)));\n"
+      + "    let r3 = runBoth(() -> outerFwd(() -> { let _ = Other.ping(); setEff(3) }));\n    let r4 = runBoth(() -> outerFwd(() -> Other.ping()));\n"
+      + "    let r5 = runBoth(() -> outerFwd(() -> 4));\n    let r6 = runBoth(() -> outerLocal(() -> setEff(5)));\n"
+      + "    let r7 = runBoth(() -> outerLocal2(() -> setEff(6)));\n    let r8 = runBoth(() -> outerPair(() -> 7, () -> setEff(8)));\n"
+      + "    let r9 = runBoth(() -> outerPair(() -> setEff(8), () -> 7));\n    let r10 = runBoth(() -> outerPair(() -> Other.ping(), () -> setEff(1)));\n"
+      + "    let r11 = runBoth(() -> outerPair(() -> setEff(1), () -> Other.ping()));\n    let r12 = runBoth(() -> { let f = () -> setEff(9); batchEff(f) });\n"
+      + "    printLn(intToStr(r1+r2+r3+r4+r5+r6+r7+r8+r9+r10+r11+r12))\n}\n"
+    );
+    let _ = runOkStdout("t02_chk", sidra, ["check", "--no-project", "--no-cache", t02], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t02_batch_fwd", t02, "177");
+
+    // 3. FunDep improvement on closure-bearing ADT capability variables
+    let t03 = pathJoin(tmp, "t03_fundep_cap_adt.sdr");
+    writeFileOrFail(
+      t03,
+      "use std.str.intToStr\ndata SelectionAction { label: String, onTrigger: String -> Void }\n"
+      + "data ActionItem a { val: a, onRun: a -> Int }\ndata Box a { inner: a }\n"
+      + "concept Live s a | s -> a { def liveRead(src: s): a }\n"
+      + "instance Live (List a) (List a) { def liveRead(xs: List a): List a = xs }\n"
+      + "instance Live (Box a) a { def liveRead(b: Box a): a = b.inner }\n"
+      + "def (Live s (List SelectionAction)) => selectionActions(src: s): Int = match liveRead(src) { Nil -> 0, Cons(act, rest) -> strLen(act.label) + (match rest { Nil -> 0, Cons(a2, _) -> strLen(a2.label) }) }\n"
+      + "def (Live s (List SelectionAction)) => wrapSelectionActions(src: s): Int = selectionActions(src)\n"
+      + "def (Live s (ActionItem Int)) => runItem(src: s): Int = { let it = liveRead(src); it.onRun(it.val) }\n"
+      + "def callerParam(acts: List SelectionAction): Int = selectionActions(acts)\n"
+      + "def callerSend(f: String ->[Send] Void): Int = selectionActions([SelectionAction { label: \"Copy\", onTrigger: f }])\n"
+      + "def callerMut(c: Cell Int): Int = selectionActions([SelectionAction { label: \"Bump\", onTrigger: _ -> { c <- @c + 1 } }])\n"
+      + "def callerMixed(f: String ->[Send] Void, c: Cell Int): Int = selectionActions([SelectionAction { label: \"A\", onTrigger: f }, SelectionAction { label: \"BB\", onTrigger: _ -> { c <- @c + 1 } }])\n"
+      + "def main(): Void = {\n    let c = cell 0;\n"
+      + "    let a = selectionActions([SelectionAction { label: \"Hi\", onTrigger: _ -> () }]);\n"
+      + "    let b = callerParam([SelectionAction { label: \"Hey\", onTrigger: _ -> () }]);\n"
+      + "    let d = callerSend(_ -> ());\n    let e = callerMut(c);\n    let g = callerMixed(_ -> (), c);\n"
+      + "    let h = wrapSelectionActions([SelectionAction { label: \"Ok\", onTrigger: _ -> () }]);\n"
+      + "    let k = runItem(Box { inner: ActionItem { val: 7, onRun: x -> x * 2 } });\n"
+      + "    printLn(intToStr(a + b + d + e + g + h + k + @c))\n}\n"
+    );
+    let _ = runOkStdout("t03_chk", sidra, ["check", "--no-project", "--no-cache", t03], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t03_fundep_cap_adt", t03, "32");
+
+    // 4a. Order independence
+    let t04a = pathJoin(tmp, "t04a_order_swapped.sdr");
+    writeFileOrFail(
+      t04a,
+      "use std.str.intToStr\n"
+      + "def (Live s (List SelectionAction)) => selectionActions(src: s): Int / ReadEnv = match liveRead(src) { Nil -> 0, Cons(act, _) -> strLen(act.label) }\n"
+      + "def test(): String / ReadEnv = label(() -> ReadEnv.theme())\n"
+      + "def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)\n"
+      + "instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }\n"
+      + "instance Live (List a) (List a) { def liveRead(xs: List a): List a = xs }\n"
+      + "instance Live (() -> a) a { def liveRead(f: () -> a): a / ReadEnv = f() }\n"
+      + "data SelectionAction { onTrigger: String -> Void, label: String }\n"
+      + "concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv }\n"
+      + "effect ReadEnv { def theme(): String }\n"
+      + "def main(): Void = { let t = match test() { v -> v, effect ReadEnv.theme() -> resume(\"light\") }; let n = match selectionActions([SelectionAction { onTrigger: _ -> (), label: \"Pin\" }]) { v -> v, effect ReadEnv.theme() -> resume(\"light\") }; printLn(t + \":\" + intToStr(n)) }\n"
+    );
+    let _ = runOkStdout("t04a_chk", sidra, ["check", "--no-project", "--no-cache", t04a], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t04a_order_swapped", t04a, "light:3");
+
+    // 4b. Diamond DAG closure chain & unbound RHS mode var termination
+    let t04b = pathJoin(tmp, "t04b_dag_and_unbound_mode.sdr");
+    writeFileOrFail(
+      t04b,
+      "use std.str.intToStr\neffect ReadEnv { def theme(): String }\n"
+      + "concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv }\n"
+      + "instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }\n"
+      + "def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)\n"
+      + "concept MkCb k v | k -> v { def mkCb(k: k): v }\ninstance MkCb Int (String -> Void) { def mkCb(_: Int): String -> Void = _ -> () }\n"
+      + "def diamond(): String / ReadEnv = { let f0 = () -> ReadEnv.theme(); let f1 = () -> f0() + f0(); let f2 = () -> if (strLen(f1()) > 0) f1() else f0(); let f3 = () -> f2(); let f4 = () -> f3(); label(f4) }\n"
+      + "def useMkCb(x: Int): Int = { let cb = mkCb(x); cb(\"ok\"); 1 }\n"
+      + "def main(): Void = { let s = match diamond() { v -> v, effect ReadEnv.theme() -> resume(\"d\") }; printLn(s + \":\" + intToStr(useMkCb(1))) }\n"
+    );
+    let _ = runOkStdout("t04b_chk", sidra, ["check", "--no-project", "--no-cache", t04b], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t04b_dag_and_unbound_mode", t04b, "dd:1");
+
+    // 4d. User-defined shadowing
+    let t04d = pathJoin(tmp, "t04d_shadowing.sdr");
+    writeFileOrFail(
+      t04d,
+      "use std.str.intToStr\ndata Act { name: String, run: String -> Void }\n"
+      + "concept Live s a | s -> a { def liveRead(src: s): a }\ninstance Live (List a) (List a) { def liveRead(xs: List a): List a = xs }\n"
+      + "def (Live s (List Act)) => countActs(src: s): Int = match liveRead(src) { Nil -> 0, Cons(a, _) -> strLen(a.name) }\n"
+      + "def main(): Void = { let liveRead = (n: Int) -> n + 10; let total = liveRead(5) + countActs([Act { name: \"Copy\", run: _ -> () }]); printLn(intToStr(total)) }\n"
+    );
+    let _ = runOkStdout("t04d_chk", sidra, ["check", "--no-project", "--no-cache", t04d], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t04d_shadowing", t04d, "19");
+
+    // 4e. JOBS=1 vs JOBS=4 & cross-module .sdri cache consistency
+    let baseProj = pathJoin(tmp, "proj_cache");
+    let _ = mkdirAll(pathJoin(baseProj, "src"));
+    writeFileOrFail(pathJoin(baseProj, "sidra.toml"), "[package]\nname = \"eff_fundep_proj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(baseProj, "src/lib.sdr"),
+      "pub effect ReadEnv { def theme(): String }\npub effect Reactive { def reactor(): Int }\n"
+      + "pub data SelectionAction { label: String, onTrigger: String -> Void }\n"
+      + "pub concept Live s a | s -> a { def liveRead(src: s): a / ReadEnv }\n"
+      + "instance Live (() -> a) a { def liveRead(f: () -> a): a / ReadEnv = f() }\n"
+      + "instance Live (() -> a / ReadEnv) a { def liveRead(f: () -> a / ReadEnv): a / ReadEnv = f() }\n"
+      + "instance Live (List a) (List a) { def liveRead(xs: List a): List a / ReadEnv = xs }\n"
+      + "pub def (Live s String) => label(src: s): String / ReadEnv = liveRead(src)\n"
+      + "pub def (Live s (List SelectionAction)) => selectionActions(src: s): Int / ReadEnv = match liveRead(src) { Nil -> 0, Cons(a, _) -> strLen(a.label) }\n"
+      + "pub def batchEff(body: () -> a / {Reactive | e}): a / {Reactive | e} = { let _ = Reactive.reactor(); body() }\n"
+      + "pub def outerFwd(body: () -> a / e): a / {Reactive | e} = batchEff(body)\n"
+    );
+    writeFileOrFail(
+      pathJoin(baseProj, "src/main.sdr"),
+      "use std.str.intToStr\nuse lib.{ReadEnv, Reactive, SelectionAction, label, selectionActions, outerFwd}\n"
+      + "def main(): Void = {\n    let s = match (label(() -> ReadEnv.theme())) { v -> v, effect ReadEnv.theme() -> resume(\"nord\") };\n"
+      + "    let n = match (selectionActions([SelectionAction { label: \"Quote\", onTrigger: _ -> () }])) { v -> v, effect ReadEnv.theme() -> resume(\"nord\") };\n"
+      + "    let k = match (outerFwd(() -> Reactive.reactor())) { v -> v, effect Reactive.reactor() -> resume(7) };\n"
+      + "    printLn(s + \":\" + intToStr(n + k))\n}\n"
+    );
+    for j in ["1", "4"] {
+      let pj = pathJoin(tmp, "proj_cache_j" + j);
+      let cj = pathJoin(tmp, "cache_j" + j);
+      let _ = mkdirAll(cj);
+      copyDirSimple(baseProj, pj);
+      let envStats = OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cj), ("SIDRA_JOBS", j)]);
+      let cold = runCmdMerged(sidra, ["check"], Some(pj), envStats);
+      assertEqInt("t04e_cold_rc_j" + j, 0, cold.rc);
+      assertContains("t04e_cold_j" + j, cold.output, "check=miss");
+      let hit = runCmdMerged(sidra, ["check"], Some(pj), envStats);
+      assertEqInt("t04e_hit_rc_j" + j, 0, hit.rc);
+      assertContains("t04e_hit_j" + j, hit.output, "check=hit");
+      let mainP = pathJoin(pj, "src/main.sdr");
+      writeFileOrFail(mainP, strReplaceAll(readFileOrFail(mainP), "\"Quote\"", "\"Quotes\""));
+      let sdri = runCmdMerged(sidra, ["check"], Some(pj), envStats);
+      assertEqInt("t04e_sdri_rc_j" + j, 0, sdri.rc);
+      if (j == "1") {
+        assertContains("t04e_sdri_j1", sdri.output, "check=sdri_hit dirty_mods=1")
+      } else {
+        assertTrue("t04e_sdri_j4", strContains(sdri.output, "check=sdri_hit dirty_mods=1") || strContains(sdri.output, "check=miss meta_pkg_hit=1"), sdri.output)
+      };
+      let nc = runCmdMerged(sidra, ["check", "--no-cache"], Some(pj), OverrideEnv([("SIDRA_JOBS", j)]));
+      assertEqInt("t04e_nc_rc_j" + j, 0, nc.rc);
+      assertTrue("t04e_nc_ok_j" + j, hasLineStartingWith(nc.output, "OK: "), nc.output);
+      let bx = exePath(tmp, "proj_j" + j);
+      let bxNc = exePath(tmp, "proj_j" + j + "_nc");
+      let _ = runOkStdout("t04e_b_j" + j, sidra, ["build", "--runtime", rt, "-O2", "-o", bx], Some(pj), OverrideEnv([("SIDRA_CACHE_DIR", cj), ("SIDRA_JOBS", j)]));
+      let _ = runOkStdout("t04e_bnc_j" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", bxNc], Some(pj), OverrideEnv([("SIDRA_JOBS", j)]));
+      assertEqCmdSubst("t04e_j" + j, "nord:13", runOkStdout("t04e_r_j" + j, bx, Nil, None, InheritEnv));
+      assertEqCmdSubst("t04e_j" + j + "_nc", "nord:13", runOkStdout("t04e_rnc_j" + j, bxNc, Nil, None, InheritEnv))
+    };
+
+    // 6. Round 2 build -e + unconditional verify checks (runs even under SIDRA_SKIP_VERIFY=1)
+    let r2Pairs = [
+      "t06a_eff_param_pair_pos_first",
+      "t06b_eff_param_pair_neg_first",
+      "t06d_eff_param_pair_only_neg_pass",
+      "t06i_var_pair_disjoint_ok",
+    ];
+    for stem in r2Pairs {
+      let srcP = pathJoin(migDir, stem + "_check.sdr");
+      let _ = runOkStdout(stem + "_build_e", sidra, ["build", "--no-project", "--no-cache", "-e", srcP, "-o", pathJoin(tmp, stem + ".ll")], None, InheritEnv);
+      let _ = runOkStdout(stem + "_verify", sidra, ["verify", "--no-project", "--no-cache", srcP], None, InheritEnv)
+    };
+
+    // 6j. Ordinary (non-auto) concepts distinguish pure vs effectful arrows strictly
+    let t06j = pathJoin(tmp, "t06j_ordinary_concept_eff_distinct.sdr");
+    writeFileOrFail(
+      t06j,
+      "use std.str.intToStr\neffect ReadEnv { def read(): Int }\nconcept Tag a { def tagOf(x: a): Int }\n"
+      + "instance Tag (() -> Int) { def tagOf(_: () -> Int): Int = 1 }\n"
+      + "instance Tag (() -> Int / ReadEnv) { def tagOf(_: () -> Int / ReadEnv): Int = 2 }\n"
+      + "def main(): Void = { let a = tagOf((): Int / {} -> 0); let b = tagOf((): Int / ReadEnv -> ReadEnv.read()); printLn(intToStr(a) + \":\" + intToStr(b)) }\n"
+    );
+    let _ = runOkStdout("t06j_chk", sidra, ["check", "--no-project", "--no-cache", t06j], None, InheritEnv);
+    run4Backends(sidra, rt, tmp, "t06j_ordinary_concept_eff_distinct", t06j, "1:2")
+  })
+}

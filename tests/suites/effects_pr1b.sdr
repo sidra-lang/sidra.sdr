@@ -1,0 +1,245 @@
+// Migrated from tests/effects_pr1b.sh (Wave 5D, non-platform).
+// Layer 1 IR folding/unpacking, one-shot double-resume panic, order-independent main signature,
+// cross-module shadowing across Native/JS/WasmGC, pure arrow fundep, and verify pure-only check.
+
+use std.option.{Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.str.{strContains, strSplitChar, strJoin}
+use std.list.{listRev}
+use sys.fs.{mkdirAll, renameFile}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  resolveSidraBin, resolveSidraRuntime, exePath, findTool, withTempDir, writeFileOrFail, failTest,
+  readFileOrFail, runCmdMerged, runOkStdout, runWgc, verifyLlvmIrOrFail,
+  requireLlvmFnExact, fnHeaderLine, findSubstr, assertEqInt, assertEqExact, assertEqCmdSubst,
+  assertContains, assertNotContains, assertTrue,
+}
+
+def firstNLines(s: String, n: Int): String = {
+  let outRev: Cell (List String) = cell Nil;
+  let cnt = cell 0;
+  for line in strSplitChar(stripCrBytes(s), '\n') {
+    if (@cnt < n) {
+      outRev <- Cons(line, @outRev);
+      cnt <- @cnt + 1
+    }
+  };
+  strJoin(listRev(@outRev), "\n")
+}
+
+def hasRcAllocSmallNonZero(s: String): Bool = {
+  let tag = "@rc_alloc_small(i64 ";
+  let tl = strLen(tag);
+  let sn = strLen(s);
+  for (i = 0) {
+    if (i + tl >= sn) false
+    else if (strSlice(s, i, i + tl) == tag) {
+      let b = strByteAt(s, i + tl);
+      if (b >= 49 && b <= 57) true else continue(i + tl)
+    } else continue(i + 1)
+  }
+}
+
+def test_effects_pr1b(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  withTempDir("effects_pr1b", tmp -> {
+    // 3. Pure L1 LLVM IR verification (inlining + Wave E0 closure elimination)
+    let t03 = pathJoin(tmp, "t03_ir.sdr");
+    let t03Ll = pathJoin(tmp, "t03_ir.ll");
+    writeFileOrFail(
+      t03,
+      "effect Clock { def nowMs(): Int }\n"
+      + "effect State s { def get(): s, def put(v: s): Void }\n\n"
+      + "def addClock(x: Int): Int / Clock = x + Clock.nowMs()\n"
+      + "def countUp(n: Int): Int / State Int = {\n"
+      + "    for (i = 0) { if (i < n) { State.put(State.get() + 1); continue(i + 1) } };\n"
+      + "    State.get()\n"
+      + "}\n\n"
+      + "pub def testPureClock(x: Int): Int =\n"
+      + "    match addClock(x) { effect Clock.nowMs() -> resume(42) }\n\n"
+      + "pub def testPureState(n: Int): Int = {\n"
+      + "    let st = cell 0;\n"
+      + "    match countUp(n) {\n"
+      + "        effect State.get() -> resume(@st),\n"
+      + "        effect State.put(v) -> { st <- v; resume(()) },\n"
+      + "    }\n"
+      + "}\n\n"
+      + "def main(): Int = testPureClock(10) + testPureState(5)\n"
+    );
+    let _ = runOkStdout("t03_emit", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", t03Ll, t03], None, InheritEnv);
+    verifyLlvmIrOrFail(t03Ll);
+    let t03Ir = readFileOrFail(t03Ll);
+    let clkWin = firstNLines(requireLlvmFnExact(t03Ir, "__sdr_fn_testPureClock"), 7);
+    assertContains("t03_ir_clock_folded", clkWin, "add i64 %arg0, 42");
+    let stWin = firstNLines(requireLlvmFnExact(t03Ir, "__sdr_fn_testPureState"), 21);
+    assertNotContains("t03_ir_state_no_alloca", stWin, "alloca { ptr, { ptr } }");
+    assertNotContains("t03_ir_state_no_rc_alloc", stWin, "@rc_alloc(");
+    assertTrue("t03_ir_state_no_rc_alloc_small", !hasRcAllocSmallNonZero(stWin), "unexpected @rc_alloc_small(i64 [1-9] in testPureState:\n" + stWin);
+    assertContains("t03_ir_state_effspec", stWin, "countUp$effspec$");
+
+    // 4e2. One-shot double-resume runtime panic
+    let t04e = pathJoin(tmp, "t04e2_l3_oneshot_double_resume.sdr");
+    let t04eBin = exePath(tmp, "t04e2_bin");
+    writeFileOrFail(
+      t04e,
+      "effect Clock { def nowMs(): Int }\n"
+      + "def main(): Int = match Clock.nowMs() { effect Clock.nowMs(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) } }\n"
+    );
+    let _ = runOkStdout("t04e_build", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", t04e, "-o", t04eBin], None, InheritEnv);
+    let r04e = runCmdMerged(t04eBin, Nil, None, InheritEnv);
+    assertTrue("t04e_double_resume_rc", r04e.rc != 0, "expected non-zero panic exit");
+    assertContains("t04e_double_resume_msg", r04e.output, "continuation already resumed");
+
+    // 5. Order independence: identical @main signature in LLVM IR
+    let ordA = pathJoin(tmp, "t05_ord_a.sdr");
+    let ordB = pathJoin(tmp, "t05_ord_b.sdr");
+    writeFileOrFail(
+      ordA,
+      "use std.str.intToStr\neffect Alpha { def a(): Int }\neffect Beta { def b(): Int }\n"
+      + "def run(f: () -> Int / {Alpha, Beta}): Int / {Alpha, Beta} = f() + Alpha.a() + Beta.b()\n"
+      + "def main(): Void = {\n"
+      + "    let v = match run(() -> Alpha.a() * 10 + Beta.b()) {\n"
+      + "        effect Alpha.a() -> resume(2),\n        effect Beta.b() -> resume(3),\n    };\n"
+      + "    printLn(intToStr(v))\n}\n"
+    );
+    writeFileOrFail(
+      ordB,
+      "use std.str.intToStr\neffect Beta { def b(): Int }\neffect Alpha { def a(): Int }\n"
+      + "def run(f: () -> Int / {Beta, Alpha}): Int / {Beta, Alpha} = f() + Alpha.a() + Beta.b()\n"
+      + "def main(): Void = {\n"
+      + "    let v = match run(() -> Alpha.a() * 10 + Beta.b()) {\n"
+      + "        effect Beta.b() -> resume(3),\n        effect Alpha.a() -> resume(2),\n    };\n"
+      + "    printLn(intToStr(v))\n}\n"
+    );
+    let llA = pathJoin(tmp, "t05_a.ll");
+    let llB = pathJoin(tmp, "t05_b.ll");
+    let _ = runOkStdout("t05_emit_a", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", llA, ordA], None, InheritEnv);
+    let _ = runOkStdout("t05_emit_b", sidra, ["build", "--no-project", "--no-cache", "-O2", "-e", "-o", llB, ordB], None, InheritEnv);
+    assertEqExact(
+      "t05_order_ir_main_sig",
+      fnHeaderLine(requireLlvmFnExact(readFileOrFail(llA), "main")),
+      fnHeaderLine(requireLlvmFnExact(readFileOrFail(llB), "main"))
+    );
+
+    // 7. Cross-module shadowing, .sdri cache, SIDRA_JOBS=1 vs 4
+    let proj = pathJoin(tmp, "proj");
+    let pSrc = pathJoin(proj, "src");
+    let _ = mkdirAll(pSrc);
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "[package]\nname = \"effproj\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(pSrc, "eff_a.sdr"),
+      "pub effect Clock {\n    def nowMs(): Int,\n}\n"
+      + "pub effect State s {\n    def get(): s,\n    def put(v: s): Void,\n}\n"
+      + "pub def withState(init: s, body: () -> a / {State s | e}): (a, s) / e = {\n"
+      + "    let st = cell init;\n"
+      + "    let res = match body() {\n"
+      + "        effect State.get() -> resume(@st),\n"
+      + "        effect State.put(v) -> { st <- v; resume(()) },\n"
+      + "    };\n"
+      + "    (res, @st)\n"
+      + "}\n"
+    );
+    writeFileOrFail(
+      pathJoin(pSrc, "eff_b.sdr"),
+      "pub effect Clock {\n    def nowMs(): Int,\n}\n"
+      + "pub def readB(): Int / Clock = Clock.nowMs() * 10\n"
+    );
+    writeFileOrFail(
+      pathJoin(pSrc, "main.sdr"),
+      "use std.control.map\nuse std.str.intToStr\nuse eff_a.{Clock, State, withState}\nuse eff_b\n\n"
+      + "def main(): Void = {\n"
+      + "    let (xs, st) = match (\n"
+      + "        match withState(5, () ->\n"
+      + "            map([1, 2], x -> {\n"
+      + "                let c = State.get();\n"
+      + "                State.put(c + x);\n"
+      + "                Clock.nowMs() + eff_b.readB() + c\n"
+      + "            })\n"
+      + "        ) {\n"
+      + "            effect Clock.nowMs() -> resume(3),\n"
+      + "        }\n"
+      + "    ) {\n"
+      + "        effect eff_b.Clock.nowMs() -> resume(7),\n"
+      + "    };\n"
+      + "    let s = match xs { Cons(a, Cons(b, Nil)) -> a + b, _ -> 0 };\n"
+      + "    printLn(intToStr(s) + \":\" + intToStr(st))\n"
+      + "}\n"
+    );
+    let expProj = "157:8";
+    let pj1 = exePath(tmp, "proj_j1");
+    let pj4a = exePath(tmp, "proj_j4_a");
+    let pj4b = exePath(tmp, "proj_j4_b");
+    let _ = runOkStdout("t07_j1_build", sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", pj1], Some(proj), OverrideEnv([("SIDRA_JOBS", "1")]));
+    assertEqCmdSubst("t07_crossmod_j1_cold", expProj, runOkStdout("t07_j1_run", pj1, Nil, None, InheritEnv));
+    let _ = runOkStdout("t07_j4a_build", sidra, ["build", "--runtime", rt, "-O2", "-o", pj4a], Some(proj), OverrideEnv([("SIDRA_JOBS", "4")]));
+    let _ = runOkStdout("t07_j4b_build", sidra, ["build", "--runtime", rt, "-O2", "-o", pj4b], Some(proj), OverrideEnv([("SIDRA_JOBS", "4")]));
+    assertEqCmdSubst("t07_crossmod_j4_cached", expProj, runOkStdout("t07_j4b_run", pj4b, Nil, None, InheritEnv));
+
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let jsOut = pathJoin(tmp, "proj.mjs");
+        let _ = runOkStdout("t07_js_build", sidra, ["build", "--target", "js", "-O2", "-o", jsOut], Some(proj), InheritEnv);
+        assertEqCmdSubst("t07_crossmod_js", expProj, runOkStdout("t07_js_run", nodeBin, [jsOut], None, InheritEnv));
+        let wgcWasm = pathJoin(tmp, "proj_wgc.wasm");
+        let wgcMjs = pathJoin(tmp, "proj_wgc.mjs");
+        let _ = runOkStdout("t07_wgc_build", sidra, ["build", "--target", "wasm-gc", "-O2", "-o", wgcWasm], Some(proj), InheritEnv);
+        let rw = runWgc(nodeBin, wgcWasm, wgcMjs);
+        assertEqInt("t07_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("t07_crossmod_wasmgc", expProj, rw.stdout)
+      },
+      None -> (),
+    };
+
+    // Pure closure instance heads must match Core arrows even when an unrelated effect is active
+    let rows = pathJoin(tmp, "rows");
+    let rowsSrc = pathJoin(rows, "src");
+    let rowsTests = pathJoin(rows, "tests");
+    let rowsCache = pathJoin(rows, "cache");
+    let _ = mkdirAll(rowsSrc);
+    let _ = mkdirAll(rowsTests);
+    let _ = mkdirAll(rowsCache);
+    writeFileOrFail(pathJoin(rows, "sidra.toml"), "name = \"rowtest\"\nversion = \"0.1.0\"\ntests = [\"tests/rows.sdr\"]\n");
+    writeFileOrFail(
+      pathJoin(rowsSrc, "source.sdr"),
+      "pub concept Read s a | s -> a { def read(src: s): a }\n"
+      + "instance Read (() -> a) a { def read(src: () -> a): a = src() }\n"
+      + "instance Read Int Int { def read(src: Int): Int = src }\n"
+      + "pub def (Read s a, Eq a) => same(src: s): Bool = read(src) == read(src)\n"
+    );
+    writeFileOrFail(
+      pathJoin(rowsTests, "rows.sdr"),
+      "use source.same\nuse std.conc.numCpu\neffect Clock { def tick(): Int }\n"
+      + "def main(): Void = {\n"
+      + "    let resume = numCpu();\n"
+      + "    let n = cell resume;\n"
+      + "    let equal = same(() -> { n <- @n + 1; @n });\n"
+      + "    if (equal || @n != resume + 2 || !same(42)) panic(\"incorrect Read dispatch\")\n"
+      + "}\n"
+    );
+    for mode in ["--single-cgu", ""] {
+      let args1 = if (mode == "") ["test", "--runtime", rt] else ["test", "--runtime", rt, mode];
+      let _ = runOkStdout("t07_rows_j1_" + mode, sidra, args1, Some(rows), OverrideEnv([("SIDRA_CACHE_DIR", rowsCache), ("SIDRA_JOBS", "1")]));
+      match renameFile(pathJoin(rows, "build/tests"), pathJoin(rows, "build/cold" + mode)) {
+        Ok(()) -> (),
+        Err(e) -> failTest(f"t07_rows_mv_{mode}: failed to move build/tests: {e}"),
+      };
+      let _ = runOkStdout("t07_rows_j4_" + mode, sidra, args1, Some(rows), OverrideEnv([("SIDRA_CACHE_DIR", rowsCache), ("SIDRA_JOBS", "4")]))
+    };
+
+    // 8. `verify` enforces pure-only `/ {}`
+    let t08 = pathJoin(tmp, "t08_verify_pure.sdr");
+    writeFileOrFail(
+      t08,
+      "effect Clock { def nowMs(): Int }\n"
+      + "pub verified def badVerified(): Int / Clock\n"
+      + "    ensures r -> r >= 0\n"
+      + "= Clock.nowMs()\n"
+    );
+    let vr = runCmdMerged(sidra, ["verify", "--no-project", "--no-cache", t08], None, InheritEnv);
+    assertTrue("t08_verify_rc", vr.rc != 0, "expected verify failure for effectful verified def");
+    assertContains("t08_verify_rejects_effects", vr.output, "error[effect]")
+  })
+}

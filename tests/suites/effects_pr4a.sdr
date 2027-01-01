@@ -1,0 +1,296 @@
+// Migrated from tests/effects_pr4a.sh (Wave 5D, non-platform).
+// Selective CPS Layer 3 panic contracts across 4 backends, zero-CPS Core IR guarantee,
+// REPL tail-resume & post-panic recovery, nested 3,000-yield trampoline, and inv4 .sdri cache.
+
+use std.option.{Some, None}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains}
+use sys.fs.{mkdirAll}
+use sys.proc.{InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, exePath, findTool, hasTool, skipVerify,
+  withTempDir, writeFileOrFail, readFileOrFail, runCmdMerged, runCmdStdin, runOkStdout, runWgc,
+  assertEqInt, assertEqCmdSubst, assertContains, assertNotContains, assertTrue,
+}
+
+def expectPanicAllTargets(
+  sidra: String,
+  rt: String,
+  tmp: String,
+  name: String,
+  srcPath: String,
+  matchFn: String -> Bool,
+  patDesc: String
+): Void / TestFail = {
+  let code = readFileOrFail(srcPath);
+  let ev = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, InheritEnv, code);
+  let evComb = ev.stdout + ev.stderr;
+  assertTrue(name + "_eval_rc", ev.rc != 0 && matchFn(evComb), f"{name}_eval: expected panic matching {patDesc}, rc={ev.rc} out={evComb}");
+
+  let natBin = exePath(tmp, name + "_nat");
+  let _ = runOkStdout(name + "_nat_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", srcPath, "-o", natBin], None, InheritEnv);
+  let rn = runCmdMerged(natBin, Nil, None, InheritEnv);
+  assertTrue(name + "_nat_rc", rn.rc != 0 && matchFn(rn.output), f"{name}_native: expected panic matching {patDesc}, rc={rn.rc} out={rn.output}");
+
+  match findTool("node") {
+    Some(nodeBin) -> {
+      let jsOut = pathJoin(tmp, name + "_js.mjs");
+      let _ = runOkStdout(name + "_js_b", sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-O2", srcPath, "-o", jsOut], None, InheritEnv);
+      let rj = runCmdMerged(nodeBin, [jsOut], None, InheritEnv);
+      assertTrue(name + "_js_rc", rj.rc != 0 && matchFn(rj.output), f"{name}_js: expected panic matching {patDesc}, rc={rj.rc} out={rj.output}");
+
+      let wgcWasm = pathJoin(tmp, name + "_wgc.wasm");
+      let wgcMjs = pathJoin(tmp, name + "_wgc.mjs");
+      let _ = runOkStdout(name + "_wgc_b", sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O2", srcPath, "-o", wgcWasm], None, InheritEnv);
+      let rw = runWgc(nodeBin, wgcWasm, wgcMjs);
+      let rwComb = rw.stdout + rw.stderr;
+      assertTrue(name + "_wgc_rc", rw.rc != 0 && matchFn(rwComb), f"{name}_wgc: expected panic matching {patDesc}, rc={rw.rc} out={rwComb}")
+    },
+    None -> (),
+  }
+}
+
+def test_effects_pr4a(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let migDir = "tests/cases/migrated/effects_pr4a";
+  withTempDir("effects_pr4a", tmp -> {
+    // 3. Fail-Closed Runtime Panic Contracts across all 4 backends
+    let pAlready = (s: String) -> strContains(s, "continuation already resumed");
+    let pExited = (s: String) -> strContains(s, "already exited");
+    let pUnwind = (s: String) -> strContains(s, "suspend") || strContains(s, "unwind") || strContains(s, "discontinue");
+
+    let cases3: List (String, String, String -> Bool, String) = [
+      (
+        "t03a_double_resume",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { effect Ask.ask(), k -> { let _ = resumeWith(k, 1); resumeWith(k, 2) } }\n",
+        pAlready,
+        "continuation already resumed",
+      ),
+      (
+        "t03b_double_discontinue",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { effect Ask.ask(), k -> { discontinue(k); discontinue(k); 0 } }\n",
+        pAlready,
+        "continuation already resumed",
+      ),
+      (
+        "t03c_resume_after_discontinue",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match Ask.ask() { effect Ask.ask(), k -> { discontinue(k); resumeWith(k, 1) } }\n",
+        pAlready,
+        "continuation already resumed",
+      ),
+      (
+        "t03d_exited_l2_prompt",
+        "use std.option.{Option, Some, None}\neffect Fail { def fail(): Never }\neffect Yield { def yield(): Void }\n"
+        + "def main(): Int = {\n    let saved: Cell (Option (Resume Void Int Fail)) = cell None;\n"
+        + "    let _ = match { match { Yield.yield(); Fail.fail() } { effect Yield.yield(), k -> { saved <- Some(k); 0 } } } { effect Fail.fail() -> 1 };\n"
+        + "    match @saved { Some(k) -> match resumeWith(k, ()) { effect Fail.fail() -> 2 }, None -> 0 }\n}\n",
+        pExited,
+        "already exited",
+      ),
+      (
+        "t03e_exited_outer_l3_prompt",
+        "use std.option.{Option, Some, None}\neffect Outer { def out(): Int }\neffect Inner { def inn(): Int }\n"
+        + "def main(): Int = {\n    let saved: Cell (Option (Resume Int Int Outer)) = cell None;\n"
+        + "    let _ = match { match { let a = Inner.inn(); let b = Outer.out(); a + b } { effect Inner.inn(), k -> { saved <- Some(k); 0 } } } { effect Outer.out(), k -> resumeWith(k, 10) };\n"
+        + "    match @saved { Some(k) -> match resumeWith(k, 1) { effect Outer.out(), k2 -> resumeWith(k2, 2) }, None -> 0 }\n}\n",
+        pExited,
+        "already exited",
+      ),
+      (
+        "t03f_suspend_during_unwind",
+        "effect Ask { def ask(): Int }\ndef main(): Int = match { defer { let _ = Ask.ask(); () }; Ask.ask() } { effect Ask.ask(), k -> { discontinue(k); 0 } }\n",
+        pUnwind,
+        "suspend|unwind|discontinue",
+      ),
+    ];
+    for (name, srcCode, mfn, desc) in cases3 {
+      let sp = pathJoin(tmp, name + ".sdr");
+      writeFileOrFail(sp, srcCode);
+      expectPanicAllTargets(sidra, rt, tmp, name, sp, mfn, desc)
+    };
+
+    // 4. Zero-Overhead Core IR Guarantee (with positive control)
+    for (tgt, ext) in [("js", "mjs"), ("wasm-gc", "wasm")] {
+      let posCore = pathJoin(tmp, "t04_pos_" + tgt + ".core");
+      let negCore = pathJoin(tmp, "t04_neg_" + tgt + ".core");
+      let _ = runOkStdout("t04_pos_" + tgt, sidra, ["build", "--no-project", "--no-cache", "--target", tgt, "-O2", "--dump-core", posCore, pathJoin(migDir, "t01_core_l3_cps_o2.sdr"), "-o", pathJoin(tmp, "t04_pos_" + tgt + "." + ext)], None, InheritEnv);
+      let posTxt = readFileOrFail(posCore);
+      assertContains("t04_pos_step_" + tgt, posTxt, "$EffCpsStep");
+      assertContains("t04_pos_cps_" + tgt, posTxt, "$eff$cps$");
+
+      let _ = runOkStdout("t04_neg_" + tgt, sidra, ["build", "--no-project", "--no-cache", "--target", tgt, "-O2", "--dump-core", negCore, pathJoin(migDir, "t04_pure_l1_l2_o2.sdr"), "-o", pathJoin(tmp, "t04_neg_" + tgt + "." + ext)], None, InheritEnv);
+      let negTxt = readFileOrFail(negCore);
+      assertNotContains("t04_neg_step_" + tgt, negTxt, "$EffCpsStep");
+      assertNotContains("t04_neg_cps_" + tgt, negTxt, "$eff$cps$");
+      assertNotContains("t04_neg_susp_" + tgt, negTxt, "$CpsSuspend")
+    };
+
+    // 4b. REPL unified tail-resume check
+    let replTailIn = ":load " + pathJoin(migDir, "t04b_p1_3_unified_tail_cps_o2.sdr") + "\nmain()\n:quit\n";
+    let replTail = runCmdStdin(sidra, ["repl", "--no-project"], None, InheritEnv, replTailIn);
+    assertEqInt("t04b_p1_3_unified_tail_cps_repl_rc", 0, replTail.rc);
+    assertContains("t04b_p1_3_unified_tail_cps_repl", replTail.stdout + replTail.stderr, "3000:-7:-1:3000:3000:3000:93|D2:D1:H2:H1:");
+
+    // 4b. Nested 2-level L3 1,500-yield trampoline
+    let nestSrc = pathJoin(tmp, "t04b_p1_3_nested_3000.sdr");
+    let nestCode = "use std.str.intToStr\neffect Yield { def send(x: Int): Void }\neffect Tick { def tick(): Void }\n"
+      + "def main(): Void = {\n    let n3 = cell 0;\n"
+      + "    let r3 = match (match { for () { if (@n3 < 1500) { Yield.send(@n3); Tick.tick(); n3 <- @n3 + 1; continue() } }; @n3 } { v -> v, effect Yield.send(_), k -> resumeWith(k, ()) }) { v -> v, effect Tick.tick(), k -> resumeWith(k, ()) };\n"
+      + "    printLn(intToStr(r3))\n}\n";
+    writeFileOrFail(nestSrc, nestCode);
+    let nestEv = runCmdStdin(sidra, ["eval", "--no-project", "--no-cache", "-"], None, InheritEnv, nestCode);
+    assertEqInt("nest_ev_rc", 0, nestEv.rc);
+    assertEqCmdSubst("t04b_p1_3_nested_eval", "1500", nestEv.stdout);
+    let nestBin = exePath(tmp, "p1_3_nest_o2");
+    let _ = runOkStdout("nest_nat_b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", nestSrc, "-o", nestBin], None, InheritEnv);
+    assertEqCmdSubst("t04b_p1_3_nested_native_o2", "1500", runOkStdout("nest_nat_r", nestBin, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> for opt in ["2", "0"] {
+        let jOut = pathJoin(tmp, "p1_3_nest_js" + opt + ".mjs");
+        let _ = runOkStdout("nest_js_b_" + opt, sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-O" + opt, nestSrc, "-o", jOut], None, InheritEnv);
+        assertEqCmdSubst("t04b_p1_3_nested_js_o" + opt, "1500", runOkStdout("nest_js_r_" + opt, nodeBin, [jOut], None, InheritEnv));
+        let wOut = pathJoin(tmp, "p1_3_nest_wgc" + opt + ".wasm");
+        let wMjs = pathJoin(tmp, "p1_3_nest_wgc" + opt + ".mjs");
+        let _ = runOkStdout("nest_wgc_b_" + opt, sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O" + opt, nestSrc, "-o", wOut], None, InheritEnv);
+        let rw = runWgc(nodeBin, wOut, wMjs);
+        assertEqInt("nest_wgc_rc_" + opt, 0, rw.rc);
+        assertEqCmdSubst("t04b_p1_3_nested_wgc_o" + opt, "1500", rw.stdout)
+      },
+      None -> (),
+    };
+
+    // 4b. P1-4 Post-unwind-panic recovery in same JS / WasmGC module instance & REPL
+    let recSrc = pathJoin(tmp, "t04b_p1_4_recover.sdr");
+    writeFileOrFail(
+      recSrc,
+      "effect Ask { def ask(n: Int): Int }\neffect Inner { def ping(): Int }\n"
+      + "pub def good(): Int = match Ask.ask(2) { effect Ask.ask(n), k -> resumeWith(k, n) }\n"
+      + "pub def bad(): Int = match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } { effect Ask.ask(_), k -> { discontinue(k); 0 } }\n"
+      + "pub def badNested(): Int = match (match { defer { let _ = Inner.ping(); () }; Ask.ask(1) } { v -> v, effect Inner.ping(), k -> resumeWith(k, 7) }) { v -> v, effect Ask.ask(_), k -> { discontinue(k); 0 } }\n"
+      + "def main(): Void = ()\n"
+    );
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let runner = pathJoin(tmp, "t04b_p1_4_run.mjs");
+        writeFileOrFail(
+          runner,
+          "const api = await import('./' + process.argv[2] + '.mjs');\n"
+          + "const out = [];\n"
+          + "for (const fn of ['good', 'bad', 'good', 'badNested', 'good']) {\n"
+          + "    try { out.push(fn + ':' + String(api[fn]())); }\n"
+          + "    catch (e) { out.push(fn + ':caught:' + (String(e.message || e).includes('discontinue/unwind') ? 'unwind' : String(e.message || e))); }\n"
+          + "}\nconsole.log(out.join('|'));\n"
+        );
+        let expRec = "good:2|bad:caught:unwind|good:2|badNested:caught:unwind|good:2";
+        for opt in ["0", "2"] {
+          let jsOut = pathJoin(tmp, "p1_4_js" + opt + ".mjs");
+          let _ = runOkStdout("p14_js_b_" + opt, sidra, ["build", "--no-project", "--no-cache", "--target", "js", "-O" + opt, "--export", "good", "--export", "bad", "--export", "badNested", recSrc, "-o", jsOut], None, InheritEnv);
+          assertEqCmdSubst("t04b_p1_4_recover_js_o" + opt, expRec, runOkStdout("p14_js_r_" + opt, nodeBin, [runner, "p1_4_js" + opt], Some(tmp), InheritEnv));
+          let wOut = pathJoin(tmp, "p1_4_wgc" + opt + ".wasm");
+          let _ = runOkStdout("p14_wgc_b_" + opt, sidra, ["build", "--no-project", "--no-cache", "--target", "wasm-gc", "-O" + opt, "--export", "good", "--export", "bad", "--export", "badNested", recSrc, "-o", wOut], None, InheritEnv);
+          let rOut = runOkStdout("p14_wgc_r_" + opt, nodeBin, [runner, "p1_4_wgc" + opt], Some(tmp), InheritEnv);
+          assertEqCmdSubst("t04b_p1_4_recover_wgc_o" + opt, expRec, rOut)
+        }
+      },
+      None -> (),
+    };
+    let askSrc = pathJoin(tmp, "t04b_p1_4_ask.sdr");
+    writeFileOrFail(askSrc, "effect Ask { def ask(n: Int): Int }\n");
+    let replRecIn = ":load " + askSrc + "\n"
+      + "match Ask.ask(2) { effect Ask.ask(n), k -> resumeWith(k, n) }\n"
+      + "match { defer { let _ = Ask.ask(3); () }; Ask.ask(1) } { effect Ask.ask(n), k -> { discontinue(k); 0 } }\n"
+      + "match Ask.ask(5) { effect Ask.ask(n), k -> resumeWith(k, n) }\n:quit\n";
+    let replRec = runCmdStdin(sidra, ["repl", "--no-project"], None, InheritEnv, replRecIn);
+    assertEqInt("repl_rec_rc", 0, replRec.rc);
+    let replRecComb = replRec.stdout + replRec.stderr;
+    assertContains("repl_rec_2", replRecComb, "=> 2 : () -> Int");
+    assertContains("repl_rec_unwind", replRecComb, "discontinue/unwind");
+    assertContains("repl_rec_5", replRecComb, "=> 5 : () -> Int");
+
+    // 5. Invariant 4: Multi-module JOBS=1 vs 4 + .sdri cache consistency across Native/JS/WasmGC
+    let inv4 = pathJoin(tmp, "inv4");
+    let inv4Cache = pathJoin(tmp, "inv4_cache");
+    let _ = mkdirAll(pathJoin(inv4, "src"));
+    let _ = mkdirAll(inv4Cache);
+    writeFileOrFail(pathJoin(inv4, "sidra.toml"), "name = \"inv4_pr4a\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(inv4, "src/worker.sdr"),
+      "pub effect State { def get(): Int, def put(v: Int): Void }\n"
+      + "pub effect Yield { def yield(x: Int): Void }\n"
+      + "pub def genAndTick(): Void / {State, Yield} = {\n"
+      + "    State.put(State.get() + 1);\n    Yield.yield(State.get() + 10);\n"
+      + "    State.put(State.get() + 2);\n    Yield.yield(State.get() + 10)\n}\n"
+    );
+    let inv4Main = (initVal: Int) ->
+      "use std.str.{intToStr, strJoin}\nuse std.control.map\nuse std.list.listRev\nuse worker.{State, Yield, genAndTick}\n"
+      + "def main(): Void = {\n    let st = cell " + intToStr(initVal) + ";\n    let ys: Cell (List Int) = cell Nil;\n"
+      + "    let _ = match (match genAndTick() { () -> (), effect Yield.yield(x), k -> { ys <- Cons(x, @ys); resumeWith(k, ()) } }) {\n"
+      + "        effect State.get() -> resume(@st),\n        effect State.put(v) -> { st <- v; resume(()) },\n    };\n"
+      + "    printLn(strJoin(map(listRev(@ys), intToStr), \",\") + \"|\" + intToStr(@st))\n}\n";
+    writeFileOrFail(pathJoin(inv4, "src/main.sdr"), inv4Main(5));
+    let _ = runOkStdout("inv4_j1", sidra, ["check", "--no-cache"], Some(inv4), OverrideEnv([("SIDRA_CACHE_DIR", inv4Cache), ("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("inv4_j4", sidra, ["check", "--no-cache"], Some(inv4), OverrideEnv([("SIDRA_CACHE_DIR", inv4Cache), ("SIDRA_JOBS", "4")]));
+    let inv4Stats = OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", inv4Cache), ("SIDRA_JOBS", "4")]);
+    let inv4Miss = runCmdMerged(sidra, ["check"], Some(inv4), inv4Stats);
+    assertEqInt("inv4_miss_rc", 0, inv4Miss.rc);
+    let inv4Hit = runCmdMerged(sidra, ["check"], Some(inv4), inv4Stats);
+    assertEqInt("inv4_hit_rc", 0, inv4Hit.rc);
+    assertContains("inv4_miss", inv4Miss.output, "check=miss");
+    assertContains("inv4_hit", inv4Hit.output, "check=hit");
+    let inv4Env = OverrideEnv([("SIDRA_CACHE_DIR", inv4Cache)]);
+    let inv4Nat = exePath(tmp, "inv4_nat");
+    let _ = runOkStdout("inv4_nat_b", sidra, ["build", "--runtime", rt, "-O2", "-o", inv4Nat], Some(inv4), inv4Env);
+    assertEqCmdSubst("t08d_inv4_native", "16,18|8", runOkStdout("inv4_nat_r", inv4Nat, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let j1 = pathJoin(tmp, "inv4_js.mjs");
+        let _ = runOkStdout("inv4_js_b", sidra, ["build", "--target", "js", "-O2", "-o", j1], Some(inv4), inv4Env);
+        assertEqCmdSubst("t08d_inv4_js", "16,18|8", runOkStdout("inv4_js_r", nodeBin, [j1], None, InheritEnv));
+        let w1 = pathJoin(tmp, "inv4_wgc.wasm");
+        let m1 = pathJoin(tmp, "inv4_wgc.mjs");
+        let _ = runOkStdout("inv4_wgc_b", sidra, ["build", "--target", "wasm-gc", "-O2", "-o", w1], Some(inv4), inv4Env);
+        let rw = runWgc(nodeBin, w1, m1);
+        assertEqInt("inv4_wgc_rc", 0, rw.rc);
+        assertEqCmdSubst("t08d_inv4_wgc", "16,18|8", rw.stdout)
+      },
+      None -> (),
+    };
+
+    writeFileOrFail(pathJoin(inv4, "src/main.sdr"), inv4Main(7));
+    let inv4Sdri = runCmdMerged(sidra, ["check"], Some(inv4), inv4Stats);
+    assertEqInt("inv4_sdri_rc", 0, inv4Sdri.rc);
+    assertContains("t08d_inv4_cache_stats_sdri", inv4Sdri.output, "check=sdri_hit");
+    let inv4Nat2 = exePath(tmp, "inv4_nat2");
+    let _ = runOkStdout("inv4_nat2_b", sidra, ["build", "--runtime", rt, "-O2", "-o", inv4Nat2], Some(inv4), inv4Env);
+    assertEqCmdSubst("t08d_inv4_dirty_native", "18,20|10", runOkStdout("inv4_nat2_r", inv4Nat2, Nil, None, InheritEnv));
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let j2 = pathJoin(tmp, "inv4_js2.mjs");
+        let _ = runOkStdout("inv4_js2_b", sidra, ["build", "--target", "js", "-O2", "-o", j2], Some(inv4), inv4Env);
+        assertEqCmdSubst("t08d_inv4_dirty_js", "18,20|10", runOkStdout("inv4_js2_r", nodeBin, [j2], None, InheritEnv));
+        let w2 = pathJoin(tmp, "inv4_wgc2.wasm");
+        let m2 = pathJoin(tmp, "inv4_wgc2.mjs");
+        let _ = runOkStdout("inv4_wgc2_b", sidra, ["build", "--target", "wasm-gc", "-O2", "-o", w2], Some(inv4), inv4Env);
+        let rw = runWgc(nodeBin, w2, m2);
+        assertEqInt("inv4_wgc2_rc", 0, rw.rc);
+        assertEqCmdSubst("t08d_inv4_dirty_wgc", "18,20|10", rw.stdout)
+      },
+      None -> (),
+    };
+
+    // Invariant 5: verify rejects effectful calls & preserves pure ensures
+    let vrSrc = pathJoin(tmp, "t08e_verify_reject.sdr");
+    writeFileOrFail(vrSrc, "effect State { def get(): Int }\nverified def bad(x: Int): Int\n    requires x >= 0\n= x + State.get()\n");
+    let rvr = runCmdMerged(sidra, ["verify", "--no-project", "--no-cache", vrSrc], None, InheritEnv);
+    assertTrue("t08e_verify_reject_rc", rvr.rc != 0, "expected verify rejection");
+    assertContains("t08e_verify_reject_msg", rvr.output, "error[effect]");
+
+    if (skipVerify() && hasTool("z3")) {
+      let vok = runCmdMerged(sidra, ["verify", "--no-project", "--no-cache", "--json", pathJoin(migDir, "t08e_verify_pure_ensures.sdr")], None, InheritEnv);
+      assertEqInt("t08e_vok_rc", 0, vok.rc);
+      assertContains("t08e_vok_proved", vok.output, "\"proved\":1");
+      assertContains("t08e_vok_failed", vok.output, "\"failed\":0")
+    }
+  })
+}
