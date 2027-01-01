@@ -1597,6 +1597,16 @@ for perm in "used_first" "used_last"; do
     assert_eq "generic_samehead_${perm}_ok" "Int" "$("$TMP_DIR/t30b_samehead_${perm}$EXE_EXT")"
 done
 
+cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
+use std.generic.Field
+concept Weight a { def weight(x: a): String }
+instance Weight (Field l Int)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_spec_hint.sdr" >/dev/null 2>"$TMP_DIR/t30b_rep_spec_hint.err"; then
+    echo "FAIL [generic_rep_spec_hint]: expected bodyless Field l Int deriving to be rejected" >&2
+    exit 1
+fi
 if ! grep "^  hint:" "$TMP_DIR/t30b_rep_spec_hint.err" | grep -q "Weight (std\.generic\.Field l Int)"; then
     echo "FAIL [generic_rep_spec_hint]: expected exact target hint 'Weight (std.generic.Field l Int)', got: $(cat "$TMP_DIR/t30b_rep_spec_hint.err")" >&2
     exit 1
@@ -4750,6 +4760,20 @@ EMPTY_BYTES="$("$SIDRA_BIN" fmt --stdout "$FMT_DIR/empty.sdr" | wc -c | tr -d ' 
 assert_eq "sidra_fmt_stdout_empty_file" "0" "$EMPTY_BYTES"
 
 # 37i. Adjacent postfix `?` (`Ok(nested()? ?)`) must stay separated and remain valid after formatting
+cat > "$FMT_DIR/double_try.sdr" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+
+def nested(): Result (Result Int String) String = Ok(Ok(42))
+
+def unwrapTwice(): Result Int String = Ok(nested()? ?)
+
+def main(): Void = match unwrapTwice() {
+    Ok(n) -> printLn(intToStr(n)),
+    Err(e) -> printLn(e),
+}
+EOF
+"$SIDRA_BIN" check "$FMT_DIR/double_try.sdr" >/dev/null
 "$SIDRA_BIN" fmt --write "$FMT_DIR/double_try.sdr"
 "$SIDRA_BIN" fmt --check "$FMT_DIR/double_try.sdr"
 "$SIDRA_BIN" check "$FMT_DIR/double_try.sdr" >/dev/null
@@ -10595,6 +10619,70 @@ EOF
 fi
 
 # 522. Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)
+cat > "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr" << 'EOF'
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.hash.Hash
+
+pub concept (Eq a) => MyOrd a {
+    def myLt(x: a, y: a): Bool
+}
+
+instance MyOrd Int {
+    def myLt(x, y) = x < y
+}
+
+pub def (Eq a) => same(x: a, y: a): Bool = x == y
+
+pub def MyOrd a => minOf(x: a, y: a): a = if (myLt(x, y)) x else y
+
+pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = match mapGet(m, key) {
+    Some(v) -> v,
+    None -> fallback,
+}
+
+data Counter {
+    Counter { cnt: Cell Int },
+}
+
+def bump(acc: Cell Int, i: Cell Int): Void
+    requires @i >= 0
+    ensures @acc == old(@acc) + old(@i)
+= acc <- @acc + @i
+
+def sumTo(n: Int): Int = for (acc = 0, i = 1) {
+    if (i <= n) continue(acc + i, i + 1) else acc
+}
+
+def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
+
+def main(): Void = {
+    let s = sumTo(10);
+    let box = Counter { cnt: cell 5 };
+    bump(box.cnt, cell 7);
+    let nested = cell (cell 42);
+    let flag = cell false;
+    let inv = !@flag;
+    let m: Map String Int = mapNew();
+    mapInsert(m, "k", 99);
+    let v1 = lookupOr(m, "k", 0);
+    let v2 = lookupOr(m, "miss", 7);
+    let eqOk = same(3, 3) && !same(3, 4);
+    let mn = minOf(8, 2);
+    let cv = softKwsAsVarName(10, 3);
+    printLn(
+        intToStr(s) + "|" + intToStr(@box.cnt) + "|" + intToStr(@@nested) + "|"
+        + (if (inv && eqOk) "ok" else "bad") + "|" + intToStr(v1) + "," + intToStr(v2)
+        + "|" + intToStr(mn) + "|" + intToStr(cv)
+    )
+}
+EOF
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT" "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr"
+assert_eq "cell_sugar_and_prefix_constraints_native" "55|12|42|ok|99,7|2|7" "$("$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs" "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr"
+    assert_eq "cell_sugar_and_prefix_constraints_js" "55|12|42|ok|99,7|2|7" "$(node "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs")"
+fi
 
 FMT_CELL="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr")"
 if ! printf '%s' "$FMT_CELL" | grep -q 'acc <- @acc + @i'; then
@@ -10762,6 +10850,51 @@ done
 PASS=$((PASS + 1))
 
 # 523. Wave 1B PR B: concept default methods, instance overlap check & Option ? operator
+cat > "$TMP_DIR/t_concept_defaults.sdr" << 'EOF'
+use std.str.{intToStr}
+
+pub concept Greet a {
+    def greet(x: a): String,
+    def greetLoud(x: a): String = greet(x) + "!",
+    def greetTwice(x: a): String = greetLoud(x) + " " + greetLoud(x)
+}
+
+data Person { name: String }
+data Robot { id: Int }
+data Box a (a)
+
+instance Greet Person {
+    def greet(p) = "hi " + p.name
+}
+
+instance Greet Robot {
+    def greet(r) = "unit-" + intToStr(r.id)
+    def greetLoud(r) = "BEEP " + greet(r)
+}
+
+instance (Greet a) => Greet (Box a) {
+    def greet(b) = match b { Box(x) -> "[" + greet(x) + "]" }
+}
+
+pub concept Label a {
+    def label(_: a): String = "default-label"
+}
+
+instance Label Int {}
+
+def main(): Void = {
+    let p = Person { name: "ada" };
+    let r = Robot { id: 7 };
+    let b = Box(p);
+    printLn(greetLoud(p) + "|" + greetTwice(p) + "|" + greetLoud(r) + "|" + greetTwice(r) + "|" + greetLoud(b) + "|" + label(42))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_concept_defaults$EXE_EXT" "$TMP_DIR/t_concept_defaults.sdr"
+assert_eq "concept_defaults_native" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$("$TMP_DIR/t_concept_defaults$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_concept_defaults.mjs" "$TMP_DIR/t_concept_defaults.sdr"
+    assert_eq "concept_defaults_js" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$(node "$TMP_DIR/t_concept_defaults.mjs")"
+fi
 
 DOC_DEF="$("$SIDRA_BIN" doc "$TMP_DIR/t_concept_defaults.sdr")"
 if ! printf '%s' "$DOC_DEF" | grep -q 'def greetLoud(.*(default)'; then
@@ -10820,6 +10953,30 @@ PASS=$((PASS + 1))
 echo "[Test 55] Optional else on if, typed numeric literals (i64/f32 + expected-type), and pub opaque data..."
 
 # (a) Optional `else` on `if` (single, block, dangling-else, else-if, fmt, non-Void reject)
+cat > "$TMP_DIR/t_opt_else.sdr" << 'EOF'
+use std.str.intToStr
+
+def main(): Void = {
+    let acc = cell 0;
+    if (true) acc <- @acc + 10;
+    if (false) acc <- @acc + 100;
+    // Dangling else attaches to inner `if`: outer is false, so inner else must NOT run
+    if (false) if (true) acc <- @acc + 1 else acc <- @acc + 2;
+    // Outer true, inner false -> inner else runs (+20)
+    if (true) if (false) acc <- @acc + 1 else acc <- @acc + 20;
+    // Standard if / else if / else still works
+    let v = if (@acc == 30) 7 else if (@acc == 10) 8 else 9;
+    // if / else if without final else
+    if (@acc == 99) acc <- @acc + 1 else if (@acc == 30) acc <- @acc + 5;
+    printLn(intToStr(@acc) + "|" + intToStr(v))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_opt_else$EXE_EXT" "$TMP_DIR/t_opt_else.sdr"
+assert_eq "opt_else_native" "35|7" "$("$TMP_DIR/t_opt_else$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_opt_else.mjs" "$TMP_DIR/t_opt_else.sdr"
+    assert_eq "opt_else_js" "35|7" "$(node "$TMP_DIR/t_opt_else.mjs")"
+fi
 
 FMT_OPT_ELSE="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_opt_else.sdr")"
 if ! printf '%s' "$FMT_OPT_ELSE" | grep -q 'if (true) acc <- @acc + 10;'; then
@@ -10830,6 +10987,50 @@ PASS=$((PASS + 1))
 
 
 # (b) Numeric literal suffixes (`i64`, `f32`) & expected-type numeric literal typing
+cat > "$TMP_DIR/t_typed_lits.sdr" << 'EOF'
+use std.str.{intToStr, i64ToStr, floatToStr}
+
+data Vec2F { x: Float32, y: Float32 }
+
+def add64(a: Int64, b: Int64): Int64 = a + b + 1
+def scaleF32(v: Vec2F, s: Float32): Float32 = v.x * s + v.y
+def retBig64(): Int64 = 10_000_000_000
+def retSmallF32(): Float32 = 2.5
+
+def matchI64(n: Int64): String = match n {
+    0 -> "zero",
+    10_000_000_000 -> "tenB",
+    -9223372036854775808 -> "min64",
+    _ -> "other",
+}
+
+def main(): Void = {
+    let a = 100;
+    let b = 10_000_000_000;
+    let c = -9223372036854775808;
+    let h = 0xFFFF_FFFF_FFFF;
+    let x: Int64 = 5;
+    let big: Int64 = 10_000_000_000;
+    let f1 = 1.5f32;
+    let f2 = -2.5f32;
+    let f3: Float32 = 1.5;
+    let sum64 = add64(x, 10) + a;
+    let v = Vec2F { x: 1.5, y: 2.0 };
+    let sc = scaleF32(v, 2.0) + f1 + f2 + f3 + retSmallF32();
+    printLn(
+        i64ToStr(sum64) + "|" + i64ToStr(b) + "|" + i64ToStr(big) + "|"
+        + i64ToStr(retBig64()) + "|" + i64ToStr(c) + "|" + i64ToStr(h) + "|"
+        + matchI64(0) + "," + matchI64(b) + "," + matchI64(c) + "|"
+        + intToStr(f32ToInt(sc))
+    )
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_typed_lits$EXE_EXT" "$TMP_DIR/t_typed_lits.sdr"
+assert_eq "typed_lits_native" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$("$TMP_DIR/t_typed_lits$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_typed_lits.mjs" "$TMP_DIR/t_typed_lits.sdr"
+    assert_eq "typed_lits_js" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$(node "$TMP_DIR/t_typed_lits.mjs")"
+fi
 
 FMT_TYPED_LITS="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_typed_lits.sdr")"
 if ! printf '%s' "$FMT_TYPED_LITS" | grep -q '10_000_000_000' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '0xFFFF_FFFF_FFFF' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '1.5f32'; then
@@ -10858,6 +11059,57 @@ fi
 ABS_SIDRA_OPQ="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_OPQ="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 OPAQUE_DIR="$TMP_DIR/t_opaque_mod"
+mkdir -p "$OPAQUE_DIR/src"
+cat > "$OPAQUE_DIR/sidra.toml" << 'EOF'
+name = "opaque_test"
+version = "0.1.0"
+entry = "src/main_ok.sdr"
+EOF
+cat > "$OPAQUE_DIR/src/secret.sdr" << 'EOF'
+pub opaque data Secret {
+    value: Int,
+} : Eq
+
+pub opaque data UserId(Int)
+
+pub opaque data Token a {
+    TokVal(a),
+    TokEmpty,
+}
+
+pub def mkSecret(v: Int): Secret = Secret { value: v }
+pub def reveal(s: Secret): Int = s.value
+pub def bumpSecret(s: Secret, d: Int): Secret = match s {
+    Secret { value: v } -> Secret { value: v + d },
+}
+
+pub def mkUserId(n: Int): UserId = UserId(n)
+pub def userIdRaw(u: UserId): Int = match u { UserId(n) -> n }
+
+pub def mkTok(x: a): Token a = TokVal(x)
+pub def readTok(t: Token Int): Int = match t {
+    TokVal(n) -> n,
+    TokEmpty -> -1,
+}
+EOF
+
+cat > "$OPAQUE_DIR/src/main_ok.sdr" << 'EOF'
+use std.str.intToStr
+use secret.{Secret, UserId, Token, mkSecret, reveal, bumpSecret, mkUserId, userIdRaw, mkTok, readTok}
+
+def main(): Void = {
+    let s1: Secret = mkSecret(10);
+    let s2: Secret = bumpSecret(s1, 5);
+    let eqStr = if (s1 == mkSecret(10) && !(s1 == s2)) "eq" else "neq";
+    let u: UserId = mkUserId(7);
+    let t: Token Int = mkTok(99);
+    // Contextual keyword `opaque` can still be used as a normal identifier
+    let opaque = 3;
+    printLn(intToStr(reveal(s2)) + "|" + eqStr + "|" + intToStr(userIdRaw(u)) + "|" + intToStr(readTok(t)) + "|" + intToStr(opaque))
+}
+EOF
+(cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" build --runtime "$ABS_RT_OPQ" -o "$OPAQUE_DIR/main_ok$EXE_EXT")
+assert_eq "opaque_type_native" "15|eq|7|99|3" "$("$OPAQUE_DIR/main_ok$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     (cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" build --target js -o "$OPAQUE_DIR/main_ok.mjs")
     assert_eq "opaque_type_js" "15|eq|7|99|3" "$(node "$OPAQUE_DIR/main_ok.mjs")"
@@ -10921,6 +11173,24 @@ PASS=$((PASS + 1))
 # (1) Astra #4: Cell expression sugar (`cell e`, `@c`, `c <- e`) cannot be hijacked by local or top-level shadowing
 
 # Verify `old(@c)` still works under `--contracts=check` and `sidra verify`
+cat > "$TMP_DIR/t_cell_sugar_old.sdr" << 'EOF'
+use std.str.intToStr
+
+pub verified def bumpCell(c: Cell Int): Void
+    requires @c >= 0 && @c < 1000
+    ensures _ -> @c == old(@c) + 1
+= {
+    c <- @c + 1
+}
+
+def main(): Void = {
+    let c = cell 41;
+    bumpCell(c);
+    printLn(intToStr(@c))
+}
+EOF
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_old$EXE_EXT" "$TMP_DIR/t_cell_sugar_old.sdr"
+assert_eq "cell_sugar_old_contracts" "42" "$("$TMP_DIR/t_cell_sugar_old$EXE_EXT")"
 if command -v z3 >/dev/null 2>&1; then
     if ! "$SIDRA_BIN" verify "$TMP_DIR/t_cell_sugar_old.sdr" >/dev/null 2>&1; then
         echo "FAIL [cell_sugar_old_verify]: expected sidra verify to prove old(@c) contract" >&2
@@ -11373,6 +11643,28 @@ fi
 ABS_SIDRA_W1B="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_W1B="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 W1B_OPQ_DIR="$TMP_DIR/w1b_opaque_default"
+mkdir -p "$W1B_OPQ_DIR/src"
+cat > "$W1B_OPQ_DIR/sidra.toml" << 'EOF'
+name = "w1b_opaque_default"
+version = "0.1.0"
+entry = "src/main.sdr"
+EOF
+cat > "$W1B_OPQ_DIR/src/api.sdr" << 'EOF'
+pub opaque data Secret { value: Int }
+pub def create(v: Int): Secret = Secret { value: v }
+pub concept Measure a {
+    def weight(x: a, s: Secret): Int = match s { Secret { value: v } -> v }
+}
+EOF
+cat > "$W1B_OPQ_DIR/src/main.sdr" << 'EOF'
+use std.str.intToStr
+use api.{Measure, weight, create}
+data Packet(Int)
+instance Measure Packet
+def main(): Void = printLn(intToStr(weight(Packet(0), create(42))))
+EOF
+(cd "$W1B_OPQ_DIR" && "$ABS_SIDRA_W1B" build --runtime "$ABS_RT_W1B" -o "$W1B_OPQ_DIR/main$EXE_EXT")
+assert_eq "w1b_opaque_concept_default" "42" "$("$W1B_OPQ_DIR/main$EXE_EXT")"
 cat > "$W1B_OPQ_DIR/src/bad_override.sdr" << 'EOF'
 use api.{Measure, weight, create, Secret}
 data Packet(Int)
@@ -11667,6 +11959,58 @@ PASS=$((PASS + 1))
 # 61. D3 sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
 
 # ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
+cat > "$TMP_DIR/t_int32.sdr" << 'EOF'
+use std.str.{intToStr, i32ToStr, parseInt32}
+use std.show.show
+use std.hash.hash
+use std.result.{Ok, Err}
+
+extern data Point32 { x: Int32, y: Int32 }
+
+verified def add32(a: Int32, b: Int32): Int32
+    requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
+    ensures r -> r == a + b && r >= 0
+= a + b
+
+def classify32(x: Int32): String = match x {
+    -2147483648i32 -> "min",
+    0 -> "zero",
+    42i32 -> "answer",
+    _ -> "other",
+}
+
+def main(): Void = {
+    let a: Int32 = 40;
+    let b = 2i32;
+    let c = add32(a, b);
+    let d = (0xFFi32 & 0x0Fi32) | (1i32 << 4);
+    let e = (-10i32) / 3 + (10i32 % 3);
+    let f = i64ToI32(i32ToI64(c) + 10);
+    let g = floatToI32(i32ToFloat(c) + 0.5);
+    let p = Point32 { x: a, y: b };
+    let parsedOk = match parseInt32("-2147483648") { Ok(v) -> v == -2147483648i32, Err(_) -> false };
+    let parsedOob = match parseInt32("2147483648") { Err(_) -> true, Ok(_) -> false };
+    let hashOk = hash(c) == hash(42) && show(c) == i32ToStr(c);
+    let s = show(c)
+        + "|" + i32ToStr(d)
+        + "|" + i32ToStr(e)
+        + "|" + i32ToStr(f)
+        + "|" + i32ToStr(g)
+        + "|" + i32ToStr(p.x + p.y)
+        + "|" + classify32(c)
+        + "|" + classify32(-2147483648i32)
+        + "|" + (if (parsedOk && parsedOob && hashOk) "ok" else "bad");
+    printLn(s)
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.sdr"
+assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|ok" "$("$TMP_DIR/t_int32$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.sdr"
+    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|ok" "$(node "$TMP_DIR/t_int32.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.sdr"
+    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|ok" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
+fi
 if command -v z3 >/dev/null 2>&1; then
     "$SIDRA_BIN" verify "$TMP_DIR/t_int32.sdr" >/dev/null
     PASS=$((PASS + 1))
@@ -11786,6 +12130,41 @@ assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$SIDRA_BIN" eval --no-proj
 
 # 66. Stage 2: Canonical Constraint/Concept/Instance/Eq Syntax & Deprecations
 # (a) Canonical syntax compiles & runs with 0 deprecation warnings, and bare `instance` appears in `sidra doc`
+cat > "$TMP_DIR/t66_canonical.sdr" << 'EOF'
+use std.str.intToStr
+
+pub data Tag { Tag(Int) }
+
+pub concept Named a {
+    def label(x: a): String
+}
+
+pub concept (Named a) => FancyNamed a {
+    def fancy(x: a): String = "[" + label(x) + "]"
+}
+
+instance Eq Tag {
+    def (==)(a, b) = match (a, b) { (Tag(x), Tag(y)) -> x == y }
+}
+
+instance Named Tag {
+    def label(t) = match t { Tag(n) -> "T" + intToStr(n) }
+}
+
+instance FancyNamed Tag {}
+
+pub def (Eq a, FancyNamed a) => renderSame(x: a, y: a): String =
+    if (x == y) fancy(x) else "diff"
+
+def main(): Void = printLn(renderSame(Tag(7), Tag(7)) + "|" + renderSame(Tag(7), Tag(8)))
+EOF
+T66_CANON_WARN="$("$SIDRA_BIN" check "$TMP_DIR/t66_canonical.sdr" 2>&1)"
+if printf '%s' "$T66_CANON_WARN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage2_canonical_0warn]: unexpected deprecation warning: $T66_CANON_WARN" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_canonical$EXE_EXT" "$TMP_DIR/t66_canonical.sdr"
+assert_eq "stage2_canonical_run" "[T7]|diff" "$("$TMP_DIR/t66_canonical$EXE_EXT")"
 T66_DOC="$("$SIDRA_BIN" doc "$TMP_DIR/t66_canonical.sdr")"
 if ! printf '%s' "$T66_DOC" | grep -q "instance Eq Tag"; then
     echo "FAIL [stage2_doc_bare_instance]: expected bare 'instance Eq Tag' in sidra doc output: $T66_DOC" >&2
@@ -12115,6 +12494,26 @@ fi
 PASS=$((PASS + 1))
 
 # `forall` return type followed by dotted contract clauses (`requires flag.enabled` / `ensures` / HKT `forall a`)
+cat > "$TMP_DIR/t67_forall_dotted_contract.sdr" << 'EOF'
+use std.str.intToStr
+
+data Flag { enabled: Bool }
+
+pub def keepFlag(x: forall, flag: Flag): forall
+    requires flag.enabled
+= x
+
+pub def keepFlagHkt(x: forall a, flag: Flag): forall a
+    requires flag.enabled
+= x
+
+def main(): Void = {
+    let a = keepFlag(7, Flag { enabled: true });
+    let b = match keepFlagHkt(Some(5), Flag { enabled: true }) { Some(n) -> n, None -> 0 };
+    printLn(intToStr(a + b))
+}
+EOF
+"$SIDRA_BIN" check "$TMP_DIR/t67_forall_dotted_contract.sdr" >/dev/null
 T67_FDOC="$("$SIDRA_BIN" doc --all "$TMP_DIR/t67_forall_dotted_contract.sdr")"
 if ! printf '%s' "$T67_FDOC" | grep -q "def keepFlag(x: forall, flag: Flag): forall"; then
     echo "FAIL [stage4_forall_dotted_contract_doc]: keepFlag return type corrupted in sidra doc: $T67_FDOC" >&2
@@ -13292,6 +13691,50 @@ assert_eq "stage3_null_str_cabi_outbound" "111|011" "$("$TMP_DIR/t69_null_cabi$E
 assert_eq "stage3_null_str_cabi_outbound_dbg" "111|011" "$("$TMP_DIR/t69_null_cabi_g$EXE_EXT")"
 
 # (i) Astra PR #129 Round 7 regression: @__sidra_main must be `noinline` so stack-promoted locals stay strictly below @main's GC %anchor across multi-CGU -O2 builds
+cat > "$TMP_DIR/t70_main_anchor_gc.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
+extern "rc_trim" def gcCollectMajor(): Void
+data Rec { a: Int, b: String, c: Int }
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let arr: MutArray Rec = arrayNewZeroed(384);
+    for (i = 0) {
+        if (i < 384) {
+            let k = i;
+            let key = "key-" + intToStr(k);
+            mapInsert(m, key, k * 10 + 1);
+            arraySet(arr, k, Rec { a: k, b: "val-" + intToStr(k), c: k * 2 });
+            continue(k + 1)
+        }
+    };
+    gcCollectMajor();
+    gcCollectMajor();
+    let bad = cell 0;
+    let recBad = cell 0;
+    for (j = 0) {
+        if (j < 384) {
+            let k = j;
+            let key = "key-" + intToStr(k);
+            match mapGet(m, key) {
+                Some(v) -> if (v != k * 10 + 1) bad <- @bad + 1 else (),
+                None -> bad <- @bad + 1,
+            };
+            let r = arrayGet(arr, k);
+            if (r.a != k || r.b != "val-" + intToStr(k) || r.c != k * 2) recBad <- @recBad + 1 else ();
+            if ((k & 1) == 0) {
+                let _ = mapRemove(m, key);
+                ()
+            } else ();
+            continue(k + 1)
+        }
+    };
+    printLn(intToStr(@bad) + "|" + intToStr(@recBad) + "|" + intToStr(mapLen(m)))
+}
+EOF
+"$SIDRA_BIN" --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t70_main_anchor_gc$EXE_EXT" "$TMP_DIR/t70_main_anchor_gc.sdr"
+assert_eq "stage3_main_stack_anchor_noinline_gc" "0|0|192" "$("$TMP_DIR/t70_main_anchor_gc$EXE_EXT")"
 "$SIDRA_BIN" -e -o "$TMP_DIR/t70_main_anchor_gc.ll" "$TMP_DIR/t70_main_anchor_gc.sdr"
 if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/t70_main_anchor_gc.ll"; then
     echo "FAIL [stage3_main_noinline_ir]: expected @__sidra_main to carry noinline attribute" >&2
@@ -18905,6 +19348,54 @@ mkdir -p "$T89_ROOT"
 
 # Case A: End-to-end semantic test (mode-polymorphic ADT instance, FunDeps, UIP,
 # nested ExLet/ExField deferred zonking, and chained/recursive unannotated defs)
+cat > "$T89_ROOT/p43_infer.sdr" << 'EOF'
+use std.str.{intToStr}
+
+data Wrap a { Wrap { unwrap: a, fnHold: Int -> a } }
+data Box { Box { inner: Inner } }
+data Inner { Inner { val: Int } }
+
+concept Extract c v | c -> v {
+    def extract(x: c): v
+}
+
+instance Extract (Wrap Int) Int {
+    def extract(w) = w.unwrap + w.fnHold(10)
+}
+
+concept Tag a b {
+    def tagVal(x: a): b
+}
+
+instance Tag Bool Int {
+    def tagVal(b) = if (b) 7 else 3
+}
+
+// Forward-referenced & mutually dependent unannotated defs (tests O(N) Pass 6 watched-slot tracker)
+def unannTop(x) = unannMid(x) + 1
+def unannMid(y) = unannLeaf(y) * 2
+def unannLeaf(z) = z + 5
+
+def nestedLetAndField(b: Box): Int = {
+    let a = b.inner;
+    let c = a.val;
+    let localPoly = x -> x;
+    let d = localPoly(c);
+    let e = localPoly(d + 1);
+    e
+}
+
+def main(): Void = {
+    let w = Wrap { unwrap: 12, fnHold: n -> n * 3 };
+    let r1 = extract(w);
+    let r2 = tagVal(true);
+    let r3 = unannTop(4);
+    let r4 = nestedLetAndField(Box { inner: Inner { val: 8 } });
+    printLn(intToStr(r1) + ":" + intToStr(r2) + ":" + intToStr(r3) + ":" + intToStr(r4))
+}
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_infer$EXE_EXT" "$T89_ROOT/p43_infer.sdr"
+assert_eq "p43_infer_semantics" "42:7:19:9" "$("$T89_ROOT/p43_infer$EXE_EXT")"
 
 # Case B: Occurs check (infinite type) with TyFresh(Int)
 
@@ -18932,6 +19423,17 @@ fi
 
 # Case D: Astra R1 regressions — Pass 6 explicit-annot between unannotated forward refs,
 # generic ADT constructor expected-type propagation (Int32/Float32), >2M slot identity & overlapUnify
+cat > "$T89_ROOT/p43_pass6_blocker.sdr" << 'EOF'
+def getter() = later
+def touch: Int -> Void = x -> { let _ = later(x); () }
+def consume(): Bool = getter()(1)
+def later(x) = 42
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_pass6_blocker.sdr" >"$T89_ROOT/p43_blocker.out" 2>&1; then
+    echo "FAIL [p43_pass6_premature_gen]: expected type error for contradictory forward-ref return type" >&2
+    exit 1
+fi
 if ! grep -q "Bool\|Int" "$T89_ROOT/p43_blocker.out"; then
     echo "FAIL [p43_pass6_premature_gen]: unexpected error output:" >&2
     cat "$T89_ROOT/p43_blocker.out" >&2
@@ -18947,6 +19449,42 @@ fi
 # Astra R5 regressions: simultaneous outer tsNamed["a"] and rigid quantified param `a` must have distinct scoped identities
 
 # Astra R6 regressions: skolem escape via forward placeholder, post-def outer `a`, legal polymorphic forward call, clean diagnostic name
+cat > "$T89_ROOT/p43_rigid_escape.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later
+def bind: Int -> Void = x -> { let _t: a = 42; () }
+def later = true
+def useIt(): Int = pick(0)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rigid_escape.sdr" >"$T89_ROOT/p43_rigid_escape.out" 2>&1; then
+    echo "FAIL [p43_rigid_escape]: expected rigid type parameter escape error" >&2
+    exit 1
+fi
+cat > "$T89_ROOT/p43_post_a.sdr" << 'EOF'
+def (Eq a) => ident(x: a): a = x
+def seed: Int -> Void = x -> { let _t: a = 42; () }
+def main(): Void = printLn(if (ident(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_post_a$EXE_EXT" "$T89_ROOT/p43_post_a.sdr"
+assert_eq "p43_post_a_native" "ok" "$("$T89_ROOT/p43_post_a$EXE_EXT")"
+cat > "$T89_ROOT/p43_legal_fwd.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => pick(x: a): a = later(x)
+def later(y) = y
+def main(): Void = printLn(if (pick(true)) "ok" else "bad")
+EOF
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$T89_ROOT/p43_legal_fwd$EXE_EXT" "$T89_ROOT/p43_legal_fwd.sdr"
+assert_eq "p43_legal_fwd_native" "ok" "$("$T89_ROOT/p43_legal_fwd$EXE_EXT")"
+cat > "$T89_ROOT/p43_rig_diag_name.sdr" << 'EOF'
+def seed: Int -> Void = x -> { let _t: z = 0; () }
+def (Eq a) => bad(x: a): Int = [x]
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check --no-cache "$T89_ROOT/p43_rig_diag_name.sdr" >"$T89_ROOT/p43_rig_diag.out" 2>&1; then
+    echo "FAIL [p43_rig_diag_name]: expected type error" >&2
+    exit 1
+fi
 if grep -q '\$rig_' "$T89_ROOT/p43_rig_diag.out"; then
     echo "FAIL [p43_rig_diag_name]: internal \$rig_ leaked into diagnostic:" >&2
     cat "$T89_ROOT/p43_rig_diag.out" >&2
@@ -19569,6 +20107,21 @@ fi
 # 89t. C export colliding with internal helper `__sdr_str_eq_len` rejected cleanly before Clang
 
 # 89u. Phase 2 freestanding intrinsics: `__rtFnPtr` + `extern ptr` + `__rtKeepAlive` (zero deprecation warnings, zero GC hooks)
+cat > "$T89_DIR/fnptr_keep.sdr" << 'EOF'
+extern ptr def callCb(fn: CFnPtr (Int -> Int), x: Int): Int
+def addTen(x: Int): Int = x + 10
+pub extern "t89_fnptr_keep" def t89_fnptr_keep(p: Ptr, x: Int): Int = {
+    let cb = __rtFnPtr(addTen);
+    let r = callCb(cb, x);
+    __rtKeepAlive(p);
+    r
+}
+EOF
+T89_FNPTR_WARN="$("$SIDRA_BIN" check --freestanding "$T89_DIR/fnptr_keep.sdr" 2>&1)"
+if printf '%s' "$T89_FNPTR_WARN" | grep -q "warning"; then
+    echo "FAIL [t89_fnptr_no_warn]: unexpected warning for __rtFnPtr: $T89_FNPTR_WARN" >&2
+    exit 1
+fi
 "$SIDRA_BIN" --freestanding -e "$T89_DIR/fnptr_keep.sdr" -o "$T89_DIR/fnptr_keep.ll"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/fnptr_keep.ll" -o "$T89_DIR/fnptr_keep.o"
 
