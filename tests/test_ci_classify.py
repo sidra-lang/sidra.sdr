@@ -54,7 +54,7 @@ def main() -> None:
         "scripts/package_release.sh",
         ".github/workflows/ci.yml",
         ".github/actions/build-sidra/action.yml",
-        "tests/fmt_init_lsp.sh",
+        "tests/suites/fmt_init_lsp.sdr",
         "tests/win_path_test.sdr",
     ):
         res = clf.classify("pull_request", [path], set())

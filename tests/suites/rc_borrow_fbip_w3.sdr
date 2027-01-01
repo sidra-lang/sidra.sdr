@@ -1,0 +1,875 @@
+// Migrated from tests/rc_borrow_fbip_w3.sh (Wave 5G).
+// Wave P3 Perceus Interprocedural Borrow Inference, Multi-Branch Drop Factoring,
+// Immortal Elision, Borrowed Container Reads, joinrec FBIP Reuse & CGU Cache Regressions.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use sys.fs.{mkdirAll, removeDirAll, removeFile, fileExists}
+use sys.proc.{OverrideEnv, InheritEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks}
+use suites.harness.{
+  TestFail, CmdOut, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc,
+  exePath, withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  strReplaceAll, findSubstr, countSubstr, assertEqInt, assertEqExact,
+  assertTrue, assertContains, assertNotContains, stripCr, stripAllTrailingLf,
+  fnHeaderLine, fnBodyAfterHeader, resolveLockedPkgSrc,
+  parseStatsLastWinsAfterTag, statsLookupLast,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"mkdirAll failed for {p}: {e}"),
+  }
+
+def isIdentByte(b: Int): Bool =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 46 || b == 36
+
+def containsExactToken(hay: String, tok: String): Bool = {
+  let hn = strLen(hay);
+  let tn = strLen(tok);
+  let found = cell false;
+  for (i = 0) {
+    if (i + tn <= hn && !@found) {
+      if (strSlice(hay, i, i + tn) == tok) {
+        let leftOk = i == 0 || !isIdentByte(strByteAt(hay, i - 1));
+        let rightOk = i + tn == hn || !isIdentByte(strByteAt(hay, i + tn));
+        if (leftOk && rightOk) found <- true
+      };
+      continue(i + 1)
+    }
+  };
+  @found
+}
+
+def endsWithZeroRetained(label: String, out: String): Void / TestFail = {
+  let norm = stripAllTrailingLf(stripCr(out));
+  assertTrue(label, strEndsWith(norm, ":0"), f"expected 0 retained bytes (*:0), got '{norm}'")
+}
+
+def findFnContaining(ir: String, needle: String): String / TestFail = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let found = cell "";
+  for (nm, body) in blocks {
+    if (strLen(@found) == 0 && strContains(nm, needle)) found <- body
+  };
+  if (strLen(@found) == 0) failTest(f"function containing '{needle}' not found in IR");
+  @found
+}
+
+def findFnOneOfExactPair(ir: String, names: List String): (String, String) / TestFail = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let foundNm = cell "";
+  let foundBody = cell "";
+  for want in names {
+    if (strLen(@foundNm) == 0) {
+      for (nm, body) in blocks {
+        if (strLen(@foundNm) == 0 && nm == want) {
+          foundNm <- nm;
+          foundBody <- body
+        }
+      }
+    }
+  };
+  if (strLen(@foundNm) == 0) failTest("none of exact IR symbols found");
+  (@foundNm, @foundBody)
+}
+
+def findFnOneOfExact(ir: String, names: List String): String / TestFail = {
+  let (_, body) = findFnOneOfExactPair(ir, names);
+  body
+}
+
+def collectDropHelpers(ir: String): List String = {
+  let blocks = extractLlvmFnBlocks(ir);
+  let acc = cell Nil;
+  for (nm, body) in blocks {
+    let inner = fnBodyAfterHeader(body);
+    if (strContains(inner, "i64 -8") && strContains(inner, "icmp eq i32")
+      && (strContains(inner, "rc_free") || strContains(inner, "rc_drop") || strContains(inner, "call "))) {
+      acc <- Cons(nm, @acc)
+    }
+  };
+  listRev(@acc)
+}
+
+def listContainsStr(xs: List String, target: String): Bool = {
+  let found = cell false;
+  for x in xs {
+    if (x == target) found <- true
+  };
+  @found
+}
+
+def extractVoidCallTargetAndArgs(line: String): Option (String, String) = {
+  let trimmed = strTrim(line);
+  let atVoid = findSubstr(trimmed, "void @");
+  if (!strContains(trimmed, "call ") || atVoid < 0) None
+  else {
+    let start = atVoid + 6;
+    let rest = strSlice(trimmed, start, strLen(trimmed));
+    let rawSymStart = if (strStartsWith(rest, "\"")) 1 else 0;
+    let openP = findSubstr(rest, "(");
+    if (openP < 0) None
+    else {
+      let rawSymEnd = if (rawSymStart == 1 && openP > 1 && strByteAt(rest, openP - 1) == 34) openP - 1 else openP;
+      let sym = strSlice(rest, rawSymStart, rawSymEnd);
+      let afterOpen = strSlice(rest, openP + 1, strLen(rest));
+      let closeP = findSubstr(afterOpen, ")");
+      let args = if (closeP >= 0) strSlice(afterOpen, 0, closeP) else afterOpen;
+      Some((sym, args))
+    }
+  }
+}
+
+def extractLastPtrArg(line: String): Option String = {
+  let compact = strReplaceAll(strTrim(line), " ", "");
+  let closeP = findSubstr(compact, ")");
+  if (closeP < 0) None
+  else {
+    let before = strSlice(compact, 0, closeP);
+    let pos = cell -1;
+    let bn = strLen(before);
+    for (i = 0) {
+      if (i + 4 <= bn) {
+        if (strSlice(before, i, i + 4) == "ptr%") pos <- i + 3;
+        continue(i + 1)
+      }
+    };
+    if (@pos < 0) None else Some(strTrim(strSlice(before, @pos, bn)))
+  }
+}
+
+def checkNoPostCallDrop(label: String, lines: List String, callIdx: Int, dropNeedle: String): Void / TestFail = {
+  let idx = cell 0;
+  let stopped = cell false;
+  for ln in lines {
+    if (@idx > callIdx && !@stopped) {
+      let s = strTrim(ln);
+      if (strEndsWith(s, ":") || strStartsWith(s, "br ") || strStartsWith(s, "ret ")) {
+        stopped <- true
+      } else {
+        if (strContains(s, "rc_drop") && (strLen(dropNeedle) == 0 || strContains(s, dropNeedle))) {
+          failTest(f"FAIL [{label}]: unexpected post-call drop: {s}")
+        }
+      }
+    };
+    idx <- @idx + 1
+  }
+}
+
+def extractPrevPhiNext(body: String): Option String = {
+  let lines = strSplitChar(stripCr(body), '\n');
+  let found = cell "";
+  for ln in lines {
+    let compact = strReplaceAll(ln, " ", "");
+    if (strLen(@found) == 0 && strContains(compact, "=phiptr[%arg1,%entry],[")) {
+      let marker = "[%arg1,%entry],[";
+      let pos = findSubstr(compact, marker);
+      if (pos >= 0) {
+        let rest = strSlice(compact, pos + strLen(marker), strLen(compact));
+        let comma = findSubstr(rest, ",");
+        if (comma > 0) found <- strTrim(strSlice(rest, 0, comma))
+      }
+    }
+  };
+  if (strLen(@found) == 0) None else Some(@found)
+}
+
+def countDupCallsInBlock(block: String): Int = {
+  let lines = strSplitChar(stripCr(block), '\n');
+  let c = cell 0;
+  for ln in lines {
+    match extractVoidCallTargetAndArgs(ln) {
+      Some((sym, _)) -> if (strStartsWith(sym, "__sdr_rc_dup") || sym == "rc_dup") c <- @c + 1,
+      None -> (),
+    }
+  };
+  @c
+}
+
+def countDropCallsInBlock(block: String, drops: List String): Int = {
+  let lines = strSplitChar(stripCr(block), '\n');
+  let c = cell 0;
+  for ln in lines {
+    match extractVoidCallTargetAndArgs(ln) {
+      Some((sym, _)) -> if (listContainsStr(drops, sym)) c <- @c + 1,
+      None -> (),
+    }
+  };
+  @c
+}
+
+def parseStatsAllTagLines(text: String, tag: String, key: String): Option Int = {
+  let lines = strSplitChar(stripCr(text), '\n');
+  let val = cell None;
+  let kPrefix = key + "=";
+  for ln in lines {
+    if (strContains(ln, tag)) {
+      let toks = strSplitChar(strTrim(ln), ' ');
+      for t in toks {
+        if (strStartsWith(t, kPrefix)) {
+          match parseInt(strSlice(t, strLen(kPrefix), strLen(t))) {
+            Ok(v) -> val <- Some(v),
+            Err(_) -> (),
+          }
+        }
+      }
+    }
+  };
+  @val
+}
+
+def parseCguStatsLast(label: String, text: String, key: String): Int / TestFail =
+  match parseStatsAllTagLines(text, "[sidra-cache]", key) {
+    Some(v) -> v,
+    None -> failTest(f"FAIL [{label}]: missing stat '{key}' in:\n{text}"),
+  }
+
+def test_rc_borrow_fbip_part1(): Void =
+  withTempDir("sidra_rc_w3_a", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let cc = resolveCc();
+
+    // 1. Precision borrow inference + declaration/field order independence
+    let pA = pathJoin(tmp, "borrow_precision_a.sdr");
+    let pB = pathJoin(tmp, "borrow_precision_b.sdr");
+    let bA = exePath(tmp, "borrow_a");
+    let bB = exePath(tmp, "borrow_b");
+    let llA = pathJoin(tmp, "borrow_a.ll");
+    writeFileOrFail(
+      pA,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "data Ctx { cTag: String, cBias: Int }\n" +
+      "data Expr { EInt(Int), EAdd(Expr, Expr), ELen(String), EMakeThunk(Int), ESeq(Expr, Expr) }\n" +
+      "data PairBox { Pb(String, String) }\n" +
+      "def wrapPair(a: String, b: String): PairBox = Pb(a, b)\n" +
+      "def evalCtx(ctx: Ctx, e: Expr, thunks: Cell (Option (Int -> Int))): Int = match e {\n" +
+      "  EInt(n) -> n + ctx.cBias + strLen(ctx.cTag),\n" +
+      "  EAdd(l, r) -> evalCtx(ctx, l, thunks) + evalCtx(ctx, r, thunks),\n" +
+      "  ELen(s) -> strLen(s) + strLen(ctx.cTag),\n" +
+      "  EMakeThunk(k) -> { thunks <- Some((x: Int) -> x + k + ctx.cBias + strLen(ctx.cTag)); k },\n" +
+      "  ESeq(a, b) -> { let _ = evalCtx(ctx, a, thunks); evalCtx(ctx, b, thunks) },\n}\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let acc = for (acc = 0, i = 0) {\n" +
+      "    if (i < 500) {\n" +
+      "      let n = i;\n      let ctx = Ctx { cTag: \"ctx-\" + intToStr(n), cBias: n % 7 };\n" +
+      "      let th: Cell (Option (Int -> Int)) = cell None;\n" +
+      "      let tree = ESeq(EAdd(EInt(1), ELen(\"abc-\" + intToStr(n))), EMakeThunk(n % 11));\n" +
+      "      let v1 = evalCtx(ctx, tree, th);\n" +
+      "      let v2 = match @th { Some(f) -> f(3), None -> 0 };\n" +
+      "      let p = wrapPair(\"a-\" + intToStr(n), \"b-\" + intToStr(n));\n" +
+      "      let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };\n" +
+      "      continue(acc + v1 + v2 + v3, n + 1)\n    } else acc\n  };\n" +
+      "  trim(); let b1 = liveBytes(); printLn(intToStr(acc) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    writeFileOrFail(
+      pB,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "data Ctx { cBias: Int, cTag: String }\n" +
+      "data Expr { ESeq(Expr, Expr), EMakeThunk(Int), ELen(String), EAdd(Expr, Expr), EInt(Int) }\n" +
+      "data PairBox { Pb(String, String) }\n" +
+      "def evalCtx(ctx: Ctx, e: Expr, thunks: Cell (Option (Int -> Int))): Int = match e {\n" +
+      "  EInt(n) -> n + ctx.cBias + strLen(ctx.cTag),\n" +
+      "  EAdd(l, r) -> evalCtx(ctx, l, thunks) + evalCtx(ctx, r, thunks),\n" +
+      "  ELen(s) -> strLen(s) + strLen(ctx.cTag),\n" +
+      "  EMakeThunk(k) -> { thunks <- Some((x: Int) -> x + k + ctx.cBias + strLen(ctx.cTag)); k },\n" +
+      "  ESeq(a, b) -> { let _ = evalCtx(ctx, a, thunks); evalCtx(ctx, b, thunks) },\n}\n" +
+      "def wrapPair(a: String, b: String): PairBox = Pb(a, b)\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let acc = for (acc = 0, i = 0) {\n" +
+      "    if (i < 500) {\n" +
+      "      let n = i;\n      let ctx = Ctx { cBias: n % 7, cTag: \"ctx-\" + intToStr(n) };\n" +
+      "      let th: Cell (Option (Int -> Int)) = cell None;\n" +
+      "      let tree = ESeq(EAdd(EInt(1), ELen(\"abc-\" + intToStr(n))), EMakeThunk(n % 11));\n" +
+      "      let v1 = evalCtx(ctx, tree, th);\n" +
+      "      let v2 = match @th { Some(f) -> f(3), None -> 0 };\n" +
+      "      let p = wrapPair(\"a-\" + intToStr(n), \"b-\" + intToStr(n));\n" +
+      "      let v3 = match p { Pb(x, y) -> strLen(x) + strLen(y) };\n" +
+      "      continue(acc + v1 + v2 + v3, n + 1)\n    } else acc\n  };\n" +
+      "  trim(); let b1 = liveBytes(); printLn(intToStr(acc) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    let _ = runOkStdout("b1a", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bA, pA], None, InheritEnv);
+    let _ = runOkStdout("b1b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bB, pB], None, InheritEnv);
+    let _ = runOkStdout("b1ir", sidra, ["--no-project", "--no-cache", "-e", pA, "-o", llA], None, InheritEnv);
+    let outA = stripAllTrailingLf(stripCr(runOkStdout("r1a", bA, [], None, InheritEnv)));
+    let outB = stripAllTrailingLf(stripCr(runOkStdout("r1b", bB, [], None, InheritEnv)));
+    assertEqExact("w3_order_indep", outA, outB);
+    endsWithZeroRetained("w3_borrow_precision", outA);
+    let ir1 = readFileOrFail(llA);
+    let drops1 = collectDropHelpers(ir1);
+    let evalBlk = findFnContaining(ir1, "evalCtx");
+    let hdr = fnHeaderLine(evalBlk);
+    let p0 = if (containsExactToken(hdr, "%arg0")) "%arg0" else if (containsExactToken(hdr, "%a0")) "%a0" else failTest(f"param 0 not found in header: {hdr}");
+    for ln in strSplitChar(stripCr(fnBodyAfterHeader(evalBlk)), '\n') {
+      match extractVoidCallTargetAndArgs(ln) {
+        Some((sym, args)) -> if (listContainsStr(drops1, sym) && containsExactToken(args, p0)) {
+          failTest(f"evalCtx unexpectedly dropped borrowed ctx param {p0}: {ln}")
+        },
+        None -> (),
+      }
+    };
+
+    // 2. List reversal joinrec FBIP 0-alloc reuse
+    let p2 = pathJoin(tmp, "joinrec_fbip.sdr");
+    let b2 = exePath(tmp, "joinrec_fbip");
+    let ll2 = pathJoin(tmp, "joinrec_fbip.ll");
+    writeFileOrFail(
+      p2,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim, threadAllocCount}\n" +
+      "data IntList { INil, ICons(Int, IntList) }\n" +
+      "def buildList(n: Int, acc: IntList): IntList = if (n <= 0) acc else buildList(n - 1, ICons(n, acc))\n" +
+      "def revLoop(xs: IntList, acc: IntList): IntList = for (xs = xs, acc = acc) { match xs { INil -> acc, ICons(h, t) -> continue(t, ICons(h, acc)) } }\n" +
+      "def sumList(xs: IntList, acc: Int): Int = match xs { INil -> acc, ICons(h, t) -> sumList(t, acc + h) }\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let xs = buildList(2000, INil); let before = threadAllocCount();\n" +
+      "  let rev1 = revLoop(xs, INil); let used = threadAllocCount() - before;\n" +
+      "  let rev2 = revLoop(rev1, INil); let s = sumList(rev2, 0);\n" +
+      "  let xs2 = buildList(200, INil); let rShared = revLoop(xs2, INil);\n" +
+      "  let s2 = sumList(xs2, 0) + sumList(rShared, 0);\n" +
+      "  trim(); let b1 = liveBytes();\n" +
+      "  printLn(intToStr(used) + \"|\" + intToStr(s + s2) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    let _ = runOkStdout("b2", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b2, p2], None, InheritEnv);
+    let _ = runOkStdout("b2ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p2, "-o", ll2], None, InheritEnv);
+    assertEqExact("w3_joinrec_fbip", "0|2041200:0", stripAllTrailingLf(stripCr(runOkStdout("r2", b2, [], None, InheritEnv))));
+    let revBlk = findFnContaining(readFileOrFail(ll2), "revLoop");
+    assertContains("w3_rev_joinrec", revBlk, "joinrec.");
+    assertContains("w3_rev_phi", revBlk, "phi ptr");
+    assertContains("w3_rev_reuse", revBlk, "__sdr_rc_reuse_take");
+    assertContains("w3_rev_reset", revBlk, "__sdr_rc_reset_");
+
+    // 3. Multi-branch drop factoring + mutual tail-call TCO + immortal/container reads
+    let p3 = pathJoin(tmp, "factor_immortal_reads.sdr");
+    let b3 = exePath(tmp, "factor_imm");
+    let ll3 = pathJoin(tmp, "factor_imm.ll");
+    writeFileOrFail(
+      p3,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "data Tag8 { T0(String), T1(String), T2(String), T3(String), T4(String), T5(String), T6(String), T7(String), T8(Tag8) }\n" +
+      "data Holder { Hold(Cell String, String) }\n" +
+      "def gFlag: Cell Bool = cell true\n" +
+      "def mutEven(n: Int, s: String): Int = if (n <= 0) strLen(s) else mutOdd(n - 1, s)\n" +
+      "def mutOdd(n: Int, s: String): Int = if (n <= 0) strLen(s) + 1 else mutEven(n - 1, s)\n" +
+      "def matchTag8(k: Int, extra: String): Int = {\n" +
+      "  let ks = intToStr(k);\n" +
+      "  let t = if (k == 0) T0(\"a-\" + ks) else if (k == 1) T1(\"b-\" + ks) else if (k == 2) T2(\"c-\" + ks) else if (k == 3) T3(\"d-\" + ks) else if (k == 4) T4(\"e-\" + ks) else if (k == 5) T5(\"f-\" + ks) else if (k == 6) T6(\"g-\" + ks) else T7(\"h-\" + ks);\n" +
+      "  let ownedLocal = \"own-\" + ks + extra;\n" +
+      "  match t {\n" +
+      "    T0(x) -> strLen(x) + strLen(ownedLocal), T1(x) -> strLen(x) + strLen(ownedLocal) + 1,\n" +
+      "    T2(x) -> strLen(x) + strLen(ownedLocal) + 2, T3(x) -> strLen(x) + strLen(ownedLocal) + 3,\n" +
+      "    T4(x) -> strLen(x) + strLen(ownedLocal) + 4, T5(x) -> strLen(x) + strLen(ownedLocal) + 5,\n" +
+      "    T6(x) -> strLen(x) + strLen(ownedLocal) + 6, T7(x) -> strLen(x) + strLen(ownedLocal) + 7,\n" +
+      "    T8(_) -> strLen(ownedLocal) + 8,\n  }\n}\n" +
+      "def testDerivedAliasCellWrite(n: Int): Int = {\n" +
+      "  let c: Cell Holder = cell Hold(cell (\"init-\" + intToStr(n)), \"payload-\" + intToStr(n));\n" +
+      "  let h = @c; let sub = match h { Hold(_, p) -> p }; c <- Hold(cell \"replaced\", \"other\"); strLen(sub)\n}\n" +
+      "def testImmArrayBorrow(n: Int): Int = {\n" +
+      "  let ma = arrayNew(8, \"\");\n" +
+      "  for (j = 0) { if (j < 8) { arraySet(ma, j, \"item-\" + intToStr(n + j)); continue(j + 1) } };\n" +
+      "  let arr: ImmArray String = arrayFreeze(ma);\n" +
+      "  let a = immArrayGet(arr, 3); let b = immArrayGet(arr, 7);\n" +
+      "  let zeroCap = (x: Int) -> x + 1; let flagBonus = if (@gFlag) 1 else 0;\n" +
+      "  strLen(a) + strLen(b) + zeroCap(n) + flagBonus\n}\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let total = for (total = 0, i = 0) { if (i < 200) { let k = i; continue(total + matchTag8(k % 8, \"x\") + testDerivedAliasCellWrite(k) + testImmArrayBorrow(k), k + 1) } else total };\n" +
+      "  let tcoRes = mutEven(80000, \"deep-tco\");\n" +
+      "  trim(); let b1 = liveBytes(); printLn(intToStr(total + tcoRes) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    let _ = runOkStdout("b3", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b3, p3], None, InheritEnv);
+    let _ = runOkStdout("b3ir", sidra, ["--no-project", "--no-cache", "-e", p3, "-o", ll3], None, InheritEnv);
+    endsWithZeroRetained("w3_factor_immortal", runOkStdout("r3", b3, [], None, InheritEnv));
+    let ir3 = readFileOrFail(ll3);
+    let drops3 = collectDropHelpers(ir3);
+    let mt8Blk = findFnContaining(ir3, "matchTag8");
+    let dropCnt = countDropCallsInBlock(mt8Blk, drops3);
+    assertTrue("w3_matchTag8_factored", dropCnt <= 3, f"expected <=3 factored drops in matchTag8, got {dropCnt}");
+
+    // 4. ABI boundary soundness: mixed 1-Owned + 1-Borrowed C ABI extern & CLI --export
+    let p4 = pathJoin(tmp, "abi_exports.sdr");
+    let c4 = pathJoin(tmp, "abi_host.c");
+    let ll4 = pathJoin(tmp, "abi_exports.ll");
+    let o4 = pathJoin(tmp, "abi_exports.o");
+    let b4 = exePath(tmp, "abi_host");
+    writeFileOrFail(
+      p4,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "def gSavedStr: Cell String = cell \"\"\n" +
+      "extern \"sdr_cexp_work\" def cexpWork(n: Int): Int = strLen(\"cexp-\" + intToStr(n))\n" +
+      "extern \"sdr_cexp_mixed\" def cexpMixed(ownedS: String, borrowedS: String): Int = { let n1 = strLen(ownedS); gSavedStr <- ownedS; n1 + strLen(borrowedS) }\n" +
+      "extern \"sdr_cexp_clear\" def cexpClear(): Void = { gSavedStr <- \"\" }\n" +
+      "pub def cliExpLen(s: String): Int = strLen(s)\n" +
+      "extern \"sdr_live_bytes\" def getLiveBytes(): Int = { trim(); liveBytes() }\n"
+    );
+    writeFileOrFail(
+      c4,
+      "#include <stdint.h>\n#include <stdio.h>\n" +
+      "extern int64_t sdr_cexp_work(int64_t n);\n" +
+      "extern int64_t sdr_cexp_mixed(const char *ownedS, const char *borrowedS);\n" +
+      "extern void sdr_cexp_clear(void);\n" +
+      "extern int64_t cliExpLen(const char *s, void *fvs);\n" +
+      "extern int64_t sdr_live_bytes(void);\n" +
+      "int main(void) {\n" +
+      "  int64_t base = sdr_live_bytes(); int64_t total = 0;\n" +
+      "  for (int i = 0; i < 500; i++) { total += sdr_cexp_work(i); total += sdr_cexp_mixed(\"owned-from-c\", \"borrowed-from-c\"); total += cliExpLen(\"hello-cli-export\", NULL); }\n" +
+      "  sdr_cexp_clear(); int64_t after = sdr_live_bytes();\n" +
+      "  printf(\"%lld:%lld\\n\", (long long)total, (long long)(after - base));\n" +
+      "  return (after - base == 0 && total > 20000) ? 0 : 1;\n}\n"
+    );
+    let _ = runOkStdout("b4ir", sidra, ["--no-project", "--no-cache", "--no-main", "--export", "cliExpLen", "-O2", "-e", p4, "-o", ll4], None, InheritEnv);
+    let tramp = findFnOneOfExact(readFileOrFail(ll4), ["sdr_cexp_mixed"]);
+    let trampDrops = cell 0;
+    for ln in strSplitChar(stripCr(tramp), '\n') {
+      match extractVoidCallTargetAndArgs(ln) {
+        Some((sym, _)) -> if (strStartsWith(sym, "__sdr_rc_drop") || sym == "rc_drop") trampDrops <- @trampDrops + 1,
+        None -> (),
+      }
+    };
+    assertEqInt("w3_tramp_mixed_drops", 1, @trampDrops);
+    let _ = runOkStdout("b4obj", sidra, ["build", "--no-project", "--no-cache", "--no-main", "--export", "cliExpLen", "--compile-only", "--runtime", rt, "-O2", "-o", o4, p4], None, InheritEnv);
+    let _ = runOkStdout("b4cc", cc, ["-O2", c4, o4, rt, "-o", b4], None, InheritEnv);
+    endsWithZeroRetained("w3_abi_exports", runOkStdout("r4", b4, [], None, InheritEnv));
+
+    // 5. Multi-CGU Borrow->Owned invalidation (J=1, 4)
+    let proj = pathJoin(tmp, "w3_borrow_cgu_cache");
+    mkdirOrFail(pathJoin(proj, "src"));
+    writeFileOrFail(pathJoin(proj, "sidra.toml"), "name = \"w3cache\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(
+      pathJoin(proj, "src/driver.sdr"),
+      "use helper.processStr\nuse std.str.intToStr\n" +
+      "pub def go(i: Int, acc: Int): Int = if (i <= 0) acc else { let s = \"q-\" + intToStr(i); let c = cell \"\"; let z = processStr(i % 3, c, s); go(i - 1, acc + z + strLen(s) + strLen(@c)) }\n"
+    );
+    writeFileOrFail(
+      pathJoin(proj, "src/main.sdr"),
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\nuse driver.go\n" +
+      "def main(): Void = { trim(); let b0 = liveBytes(); let n = go(500, 0); trim(); let b1 = liveBytes(); printLn(intToStr(n) + \":\" + intToStr(b1 - b0)) }\n"
+    );
+    for j in ["1", "4"] {
+      let cdir = pathJoin(proj, ".sidra-cache-" + j);
+      let envStats = OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cdir), ("SIDRA_JOBS", j)]);
+      let envJ = OverrideEnv([("SIDRA_JOBS", j)]);
+      let outV1Bin = exePath(proj, "out_v1_" + j);
+      let outV2Hot = exePath(proj, "out_v2_hot_" + j);
+      let outV2Cold = exePath(proj, "out_v2_cold_" + j);
+      let llV1 = pathJoin(proj, f"v1_j{j}.ll");
+      let llV2 = pathJoin(proj, f"v2_j{j}.ll");
+      writeFileOrFail(pathJoin(proj, "src/helper.sdr"), "pub def processStr(n: Int, c: Cell String, s: String): Int = if (n <= 0) { c <- \"const\"; strLen(s) } else processStr(n - 1, c, \"fresh\")\n");
+      let r1c = runCmd(sidra, ["build", "--report-effects", "--runtime", rt, "-O2", "-o", outV1Bin], Some(proj), envStats);
+      assertEqInt("w3_cgu_v1c_rc_" + j, 0, r1c.rc);
+      let r1h = runCmd(sidra, ["build", "--report-effects", "--runtime", rt, "-O2", "-o", outV1Bin], Some(proj), envStats);
+      assertEqInt("w3_cgu_v1h_rc_" + j, 0, r1h.rc);
+      let outV1 = stripAllTrailingLf(stripCr(runOkStdout("r5v1_" + j, outV1Bin, [], None, InheritEnv)));
+      endsWithZeroRetained("w3_cgu_v1_" + j, outV1);
+      let _ = runOkStdout("b5ir1_" + j, sidra, ["build", "--no-cache", "-e", "-o", llV1], Some(proj), envJ);
+
+      writeFileOrFail(pathJoin(proj, "src/helper.sdr"), "pub def processStr(n: Int, c: Cell String, s: String): Int = if (n <= 0) { let sz = strLen(s); c <- s; sz } else processStr(n - 1, c, \"fresh\")\n");
+      let r2f = runCmd(sidra, ["build", "--report-effects", "--runtime", rt, "-O2", "-o", outV2Hot], Some(proj), envStats);
+      assertEqInt("w3_cgu_v2f_rc_" + j, 0, r2f.rc);
+      let r2h = runCmd(sidra, ["build", "--report-effects", "--runtime", rt, "-O2", "-o", outV2Hot], Some(proj), envStats);
+      assertEqInt("w3_cgu_v2h_rc_" + j, 0, r2h.rc);
+      let _ = runOkStdout("b5v2c_" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", outV2Cold], Some(proj), envJ);
+      let _ = runOkStdout("b5ir2_" + j, sidra, ["build", "--no-cache", "-e", "-o", llV2], Some(proj), envJ);
+      let outH = stripAllTrailingLf(stripCr(runOkStdout("r5h_" + j, outV2Hot, [], None, InheritEnv)));
+      let outC = stripAllTrailingLf(stripCr(runOkStdout("r5c_" + j, outV2Cold, [], None, InheritEnv)));
+      assertEqExact("w3_cgu_v2_match_" + j, outH, outC);
+      assertTrue("w3_cgu_v2_distinct_" + j, outV1 != outH, f"expected distinct v1 vs v2 outputs, got {outV1}");
+      endsWithZeroRetained("w3_cgu_v2_" + j, outH);
+      assertTrue("w3_cgu_tot_" + j, parseCguStatsLast("v1c_" + j, r1c.stdout + r1c.stderr, "cgu_total") >= 3, "expected >=3 CGUs");
+      assertTrue("w3_cgu_v1h_" + j, parseCguStatsLast("v1h_" + j, r1h.stdout + r1h.stderr, "cgu_pre_hit") >= 1, "expected v1 pre_hit");
+      assertTrue("w3_cgu_v2f_" + j, parseCguStatsLast("v2f_" + j, r2f.stdout + r2f.stderr, "cgu_miss") >= 2, "expected >=2 misses on Borrow->Owned");
+      assertTrue("w3_cgu_v2h_" + j, parseCguStatsLast("v2h_" + j, r2h.stdout + r2h.stderr, "cgu_pre_hit") >= 1, "expected v2 pre_hit");
+      let d1 = countDupCallsInBlock(findFnContaining(readFileOrFail(llV1), "driver.go"));
+      let d2 = countDupCallsInBlock(findFnContaining(readFileOrFail(llV2), "driver.go"));
+      assertTrue("w3_cgu_dup_inc_" + j, d2 > d1, f"expected driver.go caller dup count to increase: v1={d1} v2={d2}")
+    }
+  })
+
+def test_rc_borrow_fbip_part2(): Void =
+  withTempDir("sidra_rc_w3_b", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+
+    // 6. Deep diamond DAG + shadowing
+    let p6 = pathJoin(tmp, "dag_nonreg_shadow.sdr");
+    let b6 = exePath(tmp, "dag_nonreg");
+    writeFileOrFail(
+      p6,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "data DagNode { DLeaf(String), DPair(DagNode, DagNode) }\n" +
+      "def dagLeftDepth(d: DagNode): Int = match d { DLeaf(s) -> strLen(s), DPair(l, _) -> 1 + dagLeftDepth(l) }\n" +
+      "def shadowCheck(x: String): Int = { let y = x; let x = \"shadow-\" + y; match x { x -> strLen(x) + strLen(y) } }\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let d0 = DLeaf(\"root-\" + intToStr(42));\n" +
+      "  let d1 = DPair(d0, d0); let d2 = DPair(d1, d1); let d3 = DPair(d2, d2); let d4 = DPair(d3, d3);\n" +
+      "  let d5 = DPair(d4, d4); let d6 = DPair(d5, d5); let d7 = DPair(d6, d6); let d8 = DPair(d7, d7);\n" +
+      "  let d9 = DPair(d8, d8); let d10 = DPair(d9, d9); let d11 = DPair(d10, d10); let d12 = DPair(d11, d11);\n" +
+      "  let ans = dagLeftDepth(d12) + shadowCheck(\"hello-\" + intToStr(99));\n" +
+      "  trim(); let b1 = liveBytes(); printLn(intToStr(ans) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    let _ = runOkStdout("b6", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b6, p6], None, InheritEnv);
+    endsWithZeroRetained("w3_dag_nonreg", runOkStdout("r6", b6, [], None, InheritEnv));
+
+    // 7. P1-1 shadowed pattern binder alpha-equivalence
+    let p7a = pathJoin(tmp, "p1_1_factor.sdr");
+    let p7b = pathJoin(tmp, "p1_1_alpha.sdr");
+    let ll7a = pathJoin(tmp, "p1_1_factor.ll");
+    let ll7b = pathJoin(tmp, "p1_1_alpha.ll");
+    let b7 = exePath(tmp, "p1_1_factor");
+    let p7Base = "use std.str.intToStr\nuse sys.rc.{trim, liveBytes}\ndata Chain { End, Step(Int, Chain) }\n" +
+      "def mk(n: Int, acc: Chain): Chain = if (n <= 0) acc else mk(n - 1, Step(n, acc))\n" +
+      "def sum(xs: Chain, acc: Int): Int = match xs { End -> acc, Step(h, t) -> sum(t, acc + h) }\n" +
+      "def main(): Void = { trim(); let b0 = liveBytes(); let xs = mk(4, End); let out = match xs { End -> End, Step(h, ";
+    writeFileOrFail(p7a, p7Base + "xs) -> Step(h + 1, xs) }; let res = sum(out, 0); trim(); let b1 = liveBytes(); printLn(intToStr(res) + \":\" + intToStr(b1 - b0)) }\n");
+    writeFileOrFail(p7b, p7Base + "rest) -> Step(h + 1, rest) }; let res = sum(out, 0); trim(); let b1 = liveBytes(); printLn(intToStr(res) + \":\" + intToStr(b1 - b0)) }\n");
+    let _ = runOkStdout("b7a_ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p7a, "-o", ll7a], None, InheritEnv);
+    let _ = runOkStdout("b7b_ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p7b, "-o", ll7b], None, InheritEnv);
+    assertEqExact("w3_p1_1_alpha_eq", readFileOrFail(ll7a), readFileOrFail(ll7b));
+    let _ = runOkStdout("b7", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b7, p7a], None, InheritEnv);
+    assertEqExact("w3_p1_1_factor", "11:0", stripAllTrailingLf(stripCr(runOkStdout("r7", b7, [], None, InheritEnv))));
+
+    // 8. P1-2 self/mutual tail calls depth 20000
+    let p8s = pathJoin(tmp, "p1_2_solo.sdr");
+    let p8t = pathJoin(tmp, "p1_2_tail2.sdr");
+    let ll8s = pathJoin(tmp, "p1_2_solo.ll");
+    let ll8t = pathJoin(tmp, "p1_2_tail2.ll");
+    let b8s = exePath(tmp, "p1_2_solo");
+    let b8t = exePath(tmp, "p1_2_tail2");
+    writeFileOrFail(p8s, "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndef left(n: Int, s: String): String = if (n <= 0) { trim(); printLn(intToStr(liveBytes())); s } else left(n - 1, intToStr(n + strLen(s)))\ndef main(): Void = printLn(left(20000, \"x\"))\n");
+    writeFileOrFail(p8t, "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndef left(n: Int, s: String): String = if (n <= 0) { trim(); printLn(intToStr(liveBytes())); s } else right(n - 1, intToStr(n + strLen(s)))\ndef right(n: Int, s: String): String = if (n <= 0) { trim(); printLn(intToStr(liveBytes())); s } else left(n - 1, intToStr(n + strLen(s) + 1))\ndef main(): Void = printLn(left(20000, \"x\"))\n");
+    let _ = runOkStdout("b8s_ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p8s, "-o", ll8s], None, InheritEnv);
+    let _ = runOkStdout("b8t_ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p8t, "-o", ll8t], None, InheritEnv);
+    let _ = runOkStdout("b8s", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b8s, p8s], None, InheritEnv);
+    let _ = runOkStdout("b8t", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b8t, p8t], None, InheritEnv);
+    let outS = strSplitChar(stripAllTrailingLf(stripCr(runOkStdout("r8s", b8s, [], None, InheritEnv))), '\n');
+    let outT = strSplitChar(stripAllTrailingLf(stripCr(runOkStdout("r8t", b8t, [], None, InheritEnv))), '\n');
+    match outS {
+      Cons(b, Cons(v, Nil)) -> match parseInt(strTrim(b)) {
+        Ok(bv) -> assertTrue("w3_p1_2_solo", bv <= 64 && v == "2", f"solo regression: {b} / {v}"),
+        Err(_) -> failTest(f"bad liveBytes: {b}"),
+      },
+      _ -> failTest("unexpected solo output lines"),
+    };
+    match outT {
+      Cons(b, Cons(v, Nil)) -> match parseInt(strTrim(b)) {
+        Ok(bv) -> assertTrue("w3_p1_2_tail2", bv <= 64 && v == "3", f"tail2 regression: {b} / {v}"),
+        Err(_) -> failTest(f"bad liveBytes: {b}"),
+      },
+      _ -> failTest("unexpected tail2 output lines"),
+    };
+    for (lbl, path, fnNm) in [("solo", ll8s, "left"), ("tail2", ll8t, "left"), ("tail2", ll8t, "right")] {
+      let blk = findFnOneOfExact(readFileOrFail(path), ["__sdr_fn_" + fnNm, "__sdr_fn_$root." + fnNm]);
+      assertContains(f"w3_p1_2_tco_{lbl}_{fnNm}", blk, "tail call fastcc ptr @__sdr_fn_")
+    };
+
+    // 9. P2-4 wide 65-param function + nested joinrec
+    let params = cell "";
+    let bodySum = cell "";
+    let args = cell "";
+    let expSum = cell 0;
+    for (i = 0) {
+      if (i < 65) {
+        let sep = if (i == 0) "" else ", ";
+        let psep = if (i == 0) "" else " + ";
+        let si = intToStr(i);
+        params <- @params + sep + "p" + si + ": String";
+        bodySum <- @bodySum + psep + "strLen(p" + si + ")";
+        args <- @args + sep + "\"s\" + intToStr(" + si + ")";
+        expSum <- @expSum + strLen("s" + si);
+        continue(i + 1)
+      }
+    };
+    let expTotal = @expSum + strLen("s0") + strLen("s61") + strLen("s62") + strLen("s64") + 72;
+    let p9 = pathJoin(tmp, "p2_4_wide_nested.sdr");
+    let b9 = exePath(tmp, "p2_4_wide");
+    writeFileOrFail(
+      p9,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\n" +
+      "data Keep4 { Keep4(String, String, String, String) }\n" +
+      f"def wide65({@params}): (Int, Keep4) = ({@bodySum}, Keep4(p0, p61, p62, p64))\n" +
+      "def keep4Len(k: Keep4): Int = match k { Keep4(a, b, c, d) -> strLen(a) + strLen(b) + strLen(c) + strLen(d) }\n" +
+      "def innerLoop(k: Int, s: String, acc: Int): Int = for (left = k, total = acc) { if (left <= 0) total else continue(left - 1, total + strLen(s)) }\n" +
+      "def midLoop(j: Int, k: Int, s: String, acc: Int): Int = for (left = j, total = acc) { if (left <= 0) total else continue(left - 1, innerLoop(k, s, total)) }\n" +
+      "def outerLoop(i: Int, j: Int, k: Int, s: String, acc: Int): Int = for (left = i, total = acc) { if (left <= 0) total else continue(left - 1, midLoop(j, k, s, total)) }\n" +
+      f"def main(): Void = {{ trim(); let b0 = liveBytes(); let (r1, kept) = wide65({@args}); let r2 = keep4Len(kept); let r3 = outerLoop(4, 3, 2, \"abc\", 0); trim(); let b1 = liveBytes(); printLn(intToStr(r1 + r2 + r3) + \":\" + intToStr(b1 - b0)) }}\n"
+    );
+    let _ = runOkStdout("b9", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b9, p9], None, InheritEnv);
+    assertEqExact("w3_p2_4_wide_nested", f"{expTotal}:0", stripAllTrailingLf(stripCr(runOkStdout("r9", b9, [], None, InheritEnv))))
+  })
+
+def test_rc_borrow_fbip_part3(): Void =
+  withTempDir("sidra_rc_w3_c", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+
+    // 10. R2 P1-A cross-slot joinrec
+    let p10 = pathJoin(tmp, "r2_p1a_cross.sdr");
+    let ll10 = pathJoin(tmp, "r2_p1a_cross.ll");
+    let b10 = exePath(tmp, "r2_p1a_cross");
+    writeFileOrFail(
+      p10,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Chain { End, Step(String, Chain) }\n" +
+      "def mk(n: Int, acc: Chain): Chain = if (n <= 0) acc else mk(n - 1, Step(intToStr(n), acc))\n" +
+      "def step(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) { match xs { End -> acc, Step(h, t) -> continue(t, h, Step(intToStr(strLen(prev) + 1), acc)) } }\n" +
+      "def stepShadow(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) { match xs { End -> acc, Step(h, xs) -> continue(xs, h, Step(intToStr(strLen(prev) + 1), acc)) } }\n" +
+      "def stepShadowPrev(xs: Chain, prev: String, acc: Chain): Chain = for (xs = xs, prev = prev, acc = acc) { match xs { End -> acc, Step(prev, t) -> continue(t, prev, Step(intToStr(strLen(prev) + 1), acc)) } }\n" +
+      "def sum(xs: Chain, n: Int): Int = match xs { End -> n, Step(h, t) -> sum(t, n + strLen(h)) }\n" +
+      "def main(): Void = {\n" +
+      "  trim(); let b0 = liveBytes();\n" +
+      "  let r1 = sum(step(mk(20, End), \"start\", End), 0);\n" +
+      "  let sh = mk(20, End); let r2 = sum(step(sh, \"start\", End), 0); let r3 = sum(sh, 0);\n" +
+      "  let r4 = sum(stepShadow(mk(20, End), \"start\", End), 0);\n" +
+      "  let r5 = sum(stepShadowPrev(mk(20, End), \"start\", End), 0);\n" +
+      "  trim(); let b1 = liveBytes();\n" +
+      "  printLn(intToStr(r1) + \",\" + intToStr(r2) + \",\" + intToStr(r3) + \",\" + intToStr(r4) + \",\" + intToStr(r5) + \":\" + intToStr(b1 - b0))\n}\n"
+    );
+    let _ = runOkStdout("b10ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p10, "-o", ll10], None, InheritEnv);
+    let _ = runOkStdout("b10", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b10, p10], None, InheritEnv);
+    assertEqExact("w3_r2_p1a_cross", "20,20,31,20,20:0", stripAllTrailingLf(stripCr(runOkStdout("r10", b10, [], None, InheritEnv))));
+    let ir10 = readFileOrFail(ll10);
+    for (fnNm, expectReuse) in [("step", true), ("stepShadow", false), ("stepShadowPrev", true)] {
+      let body = findFnOneOfExact(ir10, ["__sdr_fn_" + fnNm, "__sdr_fn_$root." + fnNm]);
+      if (expectReuse) {
+        assertContains("r2p1a_reset_" + fnNm, body, "__sdr_rc_reset_");
+        assertContains("r2p1a_reuse_" + fnNm, body, "__sdr_rc_reuse_take")
+      };
+      match extractPrevPhiNext(body) {
+        Some(nextPrev) -> {
+          let compactBody = strReplaceAll(body, " ", "");
+          assertNotContains("r2p1a_st_drop_" + fnNm, compactBody, f"rc_drop_st(ptr{nextPrev})");
+          assertNotContains("r2p1a_mt_drop_" + fnNm, compactBody, f"rc_drop_mt(ptr{nextPrev})")
+        },
+        None -> failTest(f"missing prev phi in {fnNm}"),
+      }
+    };
+
+    // 11. R2 P1-B pat2, patshort, outer_proj
+    let p11a = pathJoin(tmp, "r2_p1b_pat2.sdr");
+    let p11b = pathJoin(tmp, "r2_p1b_patshort.sdr");
+    let p11c = pathJoin(tmp, "r2_p1b_outer_proj.sdr");
+    let ll11a = pathJoin(tmp, "r2_p1b_pat2.ll");
+    let ll11c = pathJoin(tmp, "r2_p1b_outer_proj.ll");
+    let b11a = exePath(tmp, "r2_p1b_pat2");
+    let b11b = exePath(tmp, "r2_p1b_patshort");
+    let b11c = exePath(tmp, "r2_p1b_outer_proj");
+    let patBody = (n: String) ->
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Box { Empty, Full(String, Box) }\n" +
+      "def make(n: Int): Box = if (n < 0) make(0) else Full(intToStr(n), Empty)\n" +
+      "def step(n: Int, s: String): String = if (n <= 0) { trim(); printLn(intToStr(liveBytes())); s } else match make(n + strLen(s)) { Empty -> \"\", Full(t, _) -> step(n - 1, t) }\n" +
+      f"def main(): Void = printLn(step({n}, \"x\"))\n";
+    writeFileOrFail(p11a, patBody("20000"));
+    writeFileOrFail(p11b, patBody("2000"));
+    writeFileOrFail(p11c, "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Box { Empty, Full(String, Box) }\ndef mk(n: Int, acc: Box): Box = if (n <= 0) acc else mk(n - 1, Full(intToStr(n), acc))\ndef walkBox(n: Int, b: Box, s: String): Int = if (n <= 0) strLen(s) else match b { Empty -> strLen(s), Full(t, rest) -> walkBox(n - 1, rest, t) }\ndef main(): Void = { trim(); let b0 = liveBytes(); let b = mk(100, Empty); let r = walkBox(100, b, \"init\"); trim(); let b1 = liveBytes(); printLn(intToStr(r) + \":\" + intToStr(b1 - b0)) }\n");
+    let _ = runOkStdout("b11air", sidra, ["--no-project", "--no-cache", "-O2", "-e", p11a, "-o", ll11a], None, InheritEnv);
+    let _ = runOkStdout("b11cir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p11c, "-o", ll11c], None, InheritEnv);
+    let _ = runOkStdout("b11a", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b11a, p11a], None, InheritEnv);
+    let _ = runOkStdout("b11b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b11b, p11b], None, InheritEnv);
+    let _ = runOkStdout("b11c", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b11c, p11c], None, InheritEnv);
+    for (lbl, bin) in [("pat2", b11a), ("patshort", b11b)] {
+      match strSplitChar(stripAllTrailingLf(stripCr(runOkStdout("r11_" + lbl, bin, [], None, InheritEnv))), '\n') {
+        Cons(lb, Cons(v, Nil)) -> match parseInt(strTrim(lb)) {
+          Ok(bv) -> assertTrue("r2p1b_" + lbl, bv <= 64 && v == "2", f"{lbl} liveBytes regression: {lb} / {v}"),
+          Err(_) -> failTest(f"bad liveBytes: {lb}"),
+        },
+        _ -> failTest(f"unexpected {lbl} output"),
+      }
+    };
+    assertEqExact("r2p1b_outer", "3:0", stripAllTrailingLf(stripCr(runOkStdout("r11c", b11c, [], None, InheritEnv))));
+    assertContains("r2p1b_pat2_tco", findFnOneOfExact(readFileOrFail(ll11a), ["__sdr_fn_step", "__sdr_fn_$root.step"]), "tail call fastcc ptr @__sdr_fn_");
+    let wb = findFnOneOfExact(readFileOrFail(ll11c), ["__sdr_fn_walkBox", "__sdr_fn_$root.walkBox"]);
+    assertContains("r2p1b_wb_tco", wb, "tail call fastcc i64 @__sdr_fn_");
+    assertNotContains("r2p1b_wb_no_dup", wb, "rc_dup");
+    assertNotContains("r2p1b_wb_no_drop", wb, "rc_drop");
+
+    // 12. R3 P1 materialized outer-origin cyclic tail args
+    let p12 = pathJoin(tmp, "r3_p1_tco_mat.sdr");
+    let ll12 = pathJoin(tmp, "r3_p1_tco_mat.ll");
+    let b12 = exePath(tmp, "r3_p1_tco_mat");
+    writeFileOrFail(
+      p12,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Box { Empty, Full(String, Box) }\n" +
+      "def step(n: Int, a: ImmArray String, s: String): String = if (n <= 0) s else step(n - 1, a, immArrayGet(a, (n + strLen(s)) % 2))\n" +
+      "def stepBit(n: Int, a: ImmArray String, s: String): String = if (n <= 0) s else stepBit(n - 1, a, immArrayGet(a, (n + strLen(s)) & 1))\n" +
+      "def stepIf(n: Int, a: Box, s: String): String = if (n <= 0) s else match a { Empty -> \"\", Full(t, _) -> stepIf(n - 1, a, if (strLen(s) > 2) t else s) }\n" +
+      "def stepLet(n: Int, a: Box, s: String): String = if (n <= 0) s else { let p = match a { Empty -> \"\", Full(t, _) -> t }; stepLet(n - strLen(s), a, p) }\n" +
+      "def stepPureIdx(n: Int, a: ImmArray String, s: String): Int = if (n <= 0) strLen(s) else stepPureIdx(n - 1, a, immArrayGet(a, n & 1))\n" +
+      "def main(): Void = { trim(); let b0 = liveBytes(); let v = intToStr(b0 + 100); let a = arrayFreeze(arrayNew(2, v)); let box = Full(v, Empty); let ok = (if (step(20000, a, \"abc\") == \"100\") 1 else 0) + (if (stepBit(20000, a, \"abc\") == \"100\") 1 else 0) + (if (stepIf(20000, box, \"abc\") == \"100\") 1 else 0) + (if (stepLet(20000, box, \"abc\") == \"100\") 1 else 0); let r5 = stepPureIdx(20000, a, \"abc\"); trim(); let b1 = liveBytes(); printLn(intToStr(ok) + \",\" + intToStr(r5) + \":\" + intToStr(b1 - b0)) }\n"
+    );
+    let _ = runOkStdout("b12ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p12, "-o", ll12], None, InheritEnv);
+    let _ = runOkStdout("b12", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b12, p12], None, InheritEnv);
+    assertEqExact("w3_r3_p1_tco_mat", "4,3:0", stripAllTrailingLf(stripCr(runOkStdout("r12", b12, [], None, InheritEnv))));
+    let ir12 = readFileOrFail(ll12);
+    for fnNm in ["step", "stepBit", "stepIf", "stepLet", "stepPureIdx"] {
+      let (blkNm, blk) = findFnOneOfExactPair(ir12, ["__sdr_fn_" + fnNm, "__sdr_fn_$root." + fnNm]);
+      let lines = strSplitChar(stripCr(blk), '\n');
+      let sym = "@" + blkNm + "(";
+      let calls = cell 0;
+      let idx = cell 0;
+      for ln in lines {
+        if (strContains(ln, "call ") && strContains(ln, sym)) {
+          calls <- @calls + 1;
+          assertContains(f"r3p1_tail_{fnNm}", ln, "tail call ");
+          checkNoPostCallDrop(f"r3p1_nodrop_{fnNm}", lines, @idx, "")
+        };
+        idx <- @idx + 1
+      };
+      assertTrue(f"r3p1_calls_{fnNm}", @calls >= 1, f"no recursive call in {fnNm}");
+      if (fnNm == "stepPureIdx") {
+        assertNotContains("r3p1_pure_no_dup", blk, "rc_dup");
+        assertNotContains("r3p1_pure_no_drop", blk, "rc_drop")
+      }
+    };
+
+    // 13. R4 P1 non-recursive TmJoin before cyclic tail call
+    let p13 = pathJoin(tmp, "r4_p1_join_tco.sdr");
+    let ll13 = pathJoin(tmp, "r4_p1_join_tco.ll");
+    let b13 = exePath(tmp, "r4_p1_join_tco");
+    writeFileOrFail(
+      p13,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Box { x: String, y: Int }\n" +
+      "def step(n: Int, a: ImmArray String, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) immArrayGet(a, 0) else if (strLen(s) == 0) { exit done \"empty\" } else immArrayGet(a, 1); step(n - 1, a, p) }\n" +
+      "def stepField(n: Int, a: Box, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) a.x else if (strLen(s) == 0) { exit done \"empty\" } else \"one\"; stepField(n - 1, a, p) }\n" +
+      "def stepDirect(n: Int, a: String, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) a else if (strLen(s) == 0) { exit done \"empty\" } else \"one\"; stepDirect(n - 1, a, p) }\n" +
+      "def stepImpureJoin(n: Int, a: ImmArray String, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) immArrayGet(a, (n + strLen(s)) % 2) else if (strLen(s) == 0) { exit done \"empty\" } else \"one\"; stepImpureJoin(n - 1, a, p) }\n" +
+      "def stepUsedOwnedJoin(n: Int, a: String, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) a else if (strLen(s) == 0) { exit done \"empty\" } else \"one\"; if (n == 1) p else stepUsedOwnedJoin(n - 1, a, p) }\n" +
+      "def main(): Void = { trim(); let b0 = liveBytes(); let v = intToStr(b0 + 100); let a = arrayFreeze(arrayNew(2, v)); let box = Box { x: v, y: 2 }; let ok = (if (step(20000, a, \"abc\") == \"100\") 1 else 0) + (if (stepField(20000, box, \"abc\") == \"one\") 1 else 0) + (if (stepDirect(20000, v, \"abc\") == \"one\") 1 else 0) + (if (stepImpureJoin(20000, a, \"abc\") == \"one\") 1 else 0) + (if (stepUsedOwnedJoin(20000, v, \"abc\") == \"one\") 1 else 0); trim(); let b1 = liveBytes(); printLn(intToStr(ok) + \":\" + intToStr(b1 - b0)) }\n"
+    );
+    let _ = runOkStdout("b13ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p13, "-o", ll13], None, InheritEnv);
+    let _ = runOkStdout("b13", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b13, p13], None, InheritEnv);
+    assertEqExact("w3_r4_p1_join_tco", "5:0", stripAllTrailingLf(stripCr(runOkStdout("r13", b13, [], None, InheritEnv))));
+    let ir13 = readFileOrFail(ll13);
+    for fnNm in ["step", "stepField", "stepDirect", "stepImpureJoin", "stepUsedOwnedJoin"] {
+      let (blkNm, blk) = findFnOneOfExactPair(ir13, ["__sdr_fn_" + fnNm, "__sdr_fn_$root." + fnNm]);
+      let lines = strSplitChar(stripCr(blk), '\n');
+      let sym = "@" + blkNm + "(";
+      let calls = cell 0;
+      let callIdx = cell -1;
+      let callLine = cell "";
+      let idx = cell 0;
+      for ln in lines {
+        if (strContains(ln, "call ") && strContains(ln, sym)) { calls <- @calls + 1; callIdx <- @idx; callLine <- ln };
+        idx <- @idx + 1
+      };
+      assertEqInt(f"r4p1_call_count_{fnNm}", 1, @calls);
+      match extractLastPtrArg(@callLine) {
+        Some(arg) -> {
+          assertContains(f"r4p1_phi_{fnNm}", strReplaceAll(blk, " ", ""), arg + "=phiptr");
+          checkNoPostCallDrop(f"r4p1_nodrop_{fnNm}", lines, @callIdx, arg + ")")
+        },
+        None -> failTest(f"missing last ptr arg in {fnNm}: {@callLine}"),
+      }
+    };
+
+    // 14. R5 P1 SCC caller fixed-point + P2 shadow parity + Core fixed-point replay
+    let p14a = pathJoin(tmp, "r5_p1_small.sdr");
+    let p14b = pathJoin(tmp, "r5_p1_swap.sdr");
+    let p14c = pathJoin(tmp, "r5_p2_shadow.sdr");
+    let ll14a = pathJoin(tmp, "r5_p1_small.ll");
+    let ll14b = pathJoin(tmp, "r5_p1_swap.ll");
+    let ll14c = pathJoin(tmp, "r5_p2_shadow.ll");
+    let b14a = exePath(tmp, "r5_p1_small");
+    let b14b = exePath(tmp, "r5_p1_swap");
+    let b14c = exePath(tmp, "r5_p2_shadow");
+    let fnStep = "def step(n: Int, s: String): String = if (n <= 0) s else boundary done { let p = if ((n & 1) == 0) \"abc\" else if (strLen(s) == 0) { exit done \"empty\" } else \"one\"; if (n <= strLen(s)) finish(n, p) else step(n - 1, p) }\n";
+    let fnFin = "def finish(n: Int, x: String): String = if (n < 0) step(10, \"next\") else if (n > 1) finish(n - 1, \"done\") else x\n";
+    writeFileOrFail(p14a, fnStep + fnFin + "def main(): Void = printLn(step(20000, \"abc\"))\n");
+    writeFileOrFail(p14b, fnFin + fnStep + "def main(): Void = printLn(step(20000, \"abc\"))\n");
+    writeFileOrFail(
+      p14c,
+      "use std.str.intToStr\nuse sys.rc.{liveBytes, trim}\ndata Box { x: String, y: Int }\n" +
+      "def stepA(n: Int, a: ImmArray String, b: ImmArray String, s: String): Int = if (n <= 0) strLen(s) else { let a = immArrayGet(a, n & 1); stepA(n - 1, b, b, a) }\n" +
+      "def stepB(n: Int, a: ImmArray String, b: ImmArray String, s: String): Int = if (n <= 0) strLen(s) else { let t = immArrayGet(a, n & 1); stepB(n - 1, b, b, t) }\n" +
+      "def stepC(n: Int, a: Box, b: Box, s: String): Int = if (n <= 0) strLen(s) else { let a = a.x; stepC(n - 1, b, b, a) }\n" +
+      "def stepD(n: Int, a: Box, b: Box, s: String): Int = if (n <= 0) strLen(s) else { let t = a.x; stepD(n - 1, b, b, t) }\n" +
+      "def stepE(n: Int, a: String, s: String): Int = if (n <= 0) strLen(s) else { let a = a; stepE(n - 1, a, a) }\n" +
+      "def main(): Void = { trim(); let b0 = liveBytes(); let v = intToStr(b0 + 100); let a = arrayFreeze(arrayNew(2, v)); let b = Box { x: v, y: 3 }; let r = stepA(20000, a, a, \"\") + stepB(20000, a, a, \"\") + stepC(20000, b, b, \"\") + stepD(20000, b, b, \"\") + stepE(20000, v, \"\"); trim(); let b1 = liveBytes(); printLn(intToStr(r) + \":\" + intToStr(b1 - b0)) }\n"
+    );
+    let _ = runOkStdout("b14air", sidra, ["--no-project", "--no-cache", "-O2", "-e", p14a, "-o", ll14a], None, InheritEnv);
+    let _ = runOkStdout("b14bir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p14b, "-o", ll14b], None, InheritEnv);
+    let _ = runOkStdout("b14cir", sidra, ["--no-project", "--no-cache", "-O2", "-e", p14c, "-o", ll14c], None, InheritEnv);
+    let _ = runOkStdout("b14a", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b14a, p14a], None, InheritEnv);
+    let _ = runOkStdout("b14b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b14b, p14b], None, InheritEnv);
+    let _ = runOkStdout("b14c", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b14c, p14c], None, InheritEnv);
+    assertEqExact("w3_r5_small", "done", stripAllTrailingLf(stripCr(runOkStdout("r14a", b14a, [], None, InheritEnv))));
+    assertEqExact("w3_r5_swap", "done", stripAllTrailingLf(stripCr(runOkStdout("r14b", b14b, [], None, InheritEnv))));
+    assertEqExact("w3_r5_shadow", "15:0", stripAllTrailingLf(stripCr(runOkStdout("r14c", b14c, [], None, InheritEnv))));
+    for (lbl, llP) in [("small", ll14a), ("swap", ll14b)] {
+      let (blkNm, blk) = findFnOneOfExactPair(readFileOrFail(llP), ["__sdr_fn_step", "__sdr_fn_$root.step"]);
+      let lines = strSplitChar(stripCr(blk), '\n');
+      let sym = "@" + blkNm + "(";
+      let calls = cell 0;
+      let callIdx = cell -1;
+      let callLine = cell "";
+      let idx = cell 0;
+      for ln in lines {
+        if (strContains(ln, "call ") && strContains(ln, sym)) { calls <- @calls + 1; callIdx <- @idx; callLine <- ln };
+        idx <- @idx + 1
+      };
+      assertEqInt("r5p1_calls_" + lbl, 1, @calls);
+      match extractLastPtrArg(@callLine) {
+        Some(arg) -> checkNoPostCallDrop("r5p1_nodrop_" + lbl, lines, @callIdx, arg + ")"),
+        None -> failTest(f"missing ptr arg in {lbl}"),
+      }
+    };
+    let ir14c = readFileOrFail(ll14c);
+    for fnNm in ["stepA", "stepB", "stepC", "stepD", "stepE"] {
+      let blk = findFnOneOfExact(ir14c, ["__sdr_fn_" + fnNm, "__sdr_fn_$root." + fnNm]);
+      assertContains("r5p2_tail_" + fnNm, blk, "tail call ");
+      assertNotContains("r5p2_no_dup_" + fnNm, blk, "rc_dup");
+      assertNotContains("r5p2_no_drop_" + fnNm, blk, "rc_drop")
+    };
+
+    // Direct Core fixed-point replay of `inferRcBorrows`
+    let pFp = pathJoin(tmp, "r5_fixpoint_replay.sdr");
+    let bFp = exePath(tmp, "r5_fixpoint_replay");
+    writeFileOrFail(
+      pFp,
+      "use std.option.{None}\nuse std.map.{Map, mapNew, mapInsert, mapGet, mapContains}\n" +
+      "use ast.{OpLe, OpEq, OpSub, OpBitAnd, OpLt, OpGt, Type, TyCon, TyArr, TyVoid, ScmMono, LitInt, LitStr, VarDecl, emptySpan}\n" +
+      "use core.ir.{TmBin, CoreProgram, FunDef, EscapeInfo, JoinSpec, TaggedTerm, Term, TmLit, TmVar, TmApplyDir, TmIf, TmJoin, TmJump}\n" +
+      "use core.rc.classify.{buildRcClassifyCtx, rcTypeMode}\n" +
+      "use core.rc.borrow.{runOriginAnalysis, inferRcBorrows, lookupCalleeParamModes}\n" +
+      "use core.rc.kernel.{ValueOrigin, VoImmortal, BmBorrowed, BmNone, BmOwned, rcCyclicEdgeStepMode, rcParamSlotOrigin}\n" +
+      "def tt(ty: Type, node: Term): TaggedTerm = TaggedTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: node }\n" +
+      "def vd(nm: String, ty: Type): VarDecl = VarDecl { vname: nm, vscm: ScmMono(ty) }\n" +
+      "def mkProg(fns: Map String FunDef, names: List String): CoreProgram = CoreProgram {\n" +
+      "  coreFns: fns, coreFnNames: names, coreGlobals: Nil, coreExterns: mapNew(), coreExternNames: Nil, coreCExports: Nil, coreCtors: Nil,\n" +
+      "  coreAdtReg: mapNew(), coreAdtNames: Nil, coreAdtInvs: mapNew(), coreTrustedSendAdts: mapNew(), corePubFns: mapNew(), coreFnModOwner: mapNew(), coreFnModifies: mapNew(),\n" +
+      "  coreEscape: EscapeInfo { escRecAdts: mapNew(), escInlineCycleAdts: mapNew(), escFnStackVars: mapNew(), escFnHasStack: mapNew(), escFnScopedAllocs: mapNew(), escContainerPlans: mapNew(), escRegionScopes: mapNew(), escRegionCallees: mapNew() },\n" +
+      "  coreVerifiedFns: mapNew(), coreOrigFnNames: mapNew(), coreLiftedFns: mapNew(), coreMonoClsOwner: mapNew(), coreUnseededPolyFns: Nil, coreAliasTys: Nil, coreCtfeFolded: 0, corePrunedGlobDeps: Nil }\n" +
+      "def checkOrder(reverse: Bool): Void = {\n" +
+      "  let st = TyCon(\"String\"); let bt = TyCon(\"Bool\"); let it = TyCon(\"Int\"); let ft = TyArr(TyVoid, TyVoid, [it, st], st);\n" +
+      "  let v = (nm: String) -> tt(st, TmVar(nm)); let n = tt(it, TmVar(\"n\")); let lit = (s: String) -> tt(st, TmLit(LitStr(s))); let num = (k: Int) -> tt(it, TmLit(LitInt(k)));\n" +
+      "  let dec = tt(it, TmBin(OpSub, n, num(1))); let call = (f: String, i: TaggedTerm, s: TaggedTerm) -> tt(st, TmApplyDir(vd(f, ft), [i, s]));\n" +
+      "  let len = tt(it, TmApplyDir(vd(\"strLen\", TyArr(TyVoid, TyVoid, [st], it)), [v(\"s\")])); let jmp = (s: String) -> tt(st, TmJump(\"j\", [lit(s)]));\n" +
+      "  let k = tt(st, TmIf(tt(bt, TmBin(OpLe, n, len)), call(\"finish\", n, v(\"p\")), call(\"step\", dec, v(\"p\"))));\n" +
+      "  let e = tt(st, TmIf(tt(bt, TmBin(OpEq, tt(it, TmBin(OpBitAnd, n, num(1))), num(0))), jmp(\"abc\"), tt(st, TmIf(tt(bt, TmBin(OpEq, len, num(0))), tt(st, TmJump(\"done\", [lit(\"empty\")])), jmp(\"one\")))));\n" +
+      "  let j = tt(st, TmJoin(JoinSpec { jsName: \"j\", jsParams: [vd(\"p\", st)], jsIsRec: false, jsContract: None, jsBody: k }, e));\n" +
+      "  let outer = tt(st, TmJoin(JoinSpec { jsName: \"done\", jsParams: [vd(\"r\", st)], jsIsRec: false, jsContract: None, jsBody: v(\"r\") }, j));\n" +
+      "  let stepBody = tt(st, TmIf(tt(bt, TmBin(OpLe, n, num(0))), v(\"s\"), outer));\n" +
+      "  let finBody = tt(st, TmIf(tt(bt, TmBin(OpLt, n, num(0))), call(\"step\", num(10), lit(\"next\")), tt(st, TmIf(tt(bt, TmBin(OpGt, n, num(1))), call(\"finish\", dec, lit(\"done\")), v(\"s\")))));\n" +
+      "  let mkFn = (nm: String, body: TaggedTerm) -> FunDef { fnName: nm, fnParams: [vd(\"n\", it), vd(\"s\", st)], fnSpan: emptySpan(), fnScm: ScmMono(ft), fnBody: body, fnFvs: Nil };\n" +
+      "  let fns: Map String FunDef = mapNew(); mapInsert(fns, \"step\", mkFn(\"step\", stepBody)); mapInsert(fns, \"finish\", mkFn(\"finish\", finBody));\n" +
+      "  let ctx = buildRcClassifyCtx(mkProg(fns, if (reverse) [\"finish\", \"step\"] else [\"step\", \"finish\"]), false); let b = inferRcBorrows(ctx);\n" +
+      "  let modes = (nm: String, ar: Int) -> lookupCalleeParamModes(ctx, b, nm, ar);\n" +
+      "  let second = (nm: String) -> match modes(nm, 2) { Cons(_, Cons(m, Nil)) -> m, _ -> BmNone }; let mode = second(\"step\");\n" +
+      "  let pinned = mapContains(b.rbtClosureEntries, \"step\") || match (mapGet(b.rbtFnPinnedBorrowed, \"step\") ?? Nil) { Cons(_, Cons(pin, Nil)) -> pin, _ -> true };\n" +
+      "  let env: Map String (ValueOrigin, Bool) = mapNew(); mapInsert(env, \"s\", (rcParamSlotOrigin(mode), mode == BmOwned)); mapInsert(env, \"n\", (VoImmortal, false));\n" +
+      "  let stable = cell true;\n" +
+      "  let _ = runOriginAnalysis(ctx, \"step\", modes, mapNew(), env, stepBody, (name, facts) -> if (name == \"step\") match facts { Cons(_, Cons((o, r), Nil)) -> { let next = rcCyclicEdgeStepMode(rcTypeMode(ctx, st), mode, pinned, o, r); if (next != mode || mode != BmOwned || second(\"finish\") != BmOwned) stable <- false }, _ -> stable <- false }, (_, _) -> ());\n" +
+      "  if (@stable) printLn(\"FIXEDPOINT_OK\") else printLn(\"FIXEDPOINT_FAIL\")\n}\n" +
+      "def main(): Void = { checkOrder(false); checkOrder(true) }\n"
+    );
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC_PKG_SRC");
+    let _ = runOkStdout("bfp", sidra, ["build", "--dev", "--no-project", "--no-cache", "--src-root", "src", "--pkg", "parsec=" + parsecSrc, "--runtime", rt, "-o", bFp, pFp], None, InheritEnv);
+    let outFp = strReplaceAll(stripCr(runOkStdout("rfp", bFp, [], None, InheritEnv)), "\n", ",");
+    assertEqExact("w3_r5_fixpoint_replay", "FIXEDPOINT_OK,FIXEDPOINT_OK,", outFp)
+  })

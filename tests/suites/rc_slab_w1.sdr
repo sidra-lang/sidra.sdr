@@ -1,0 +1,286 @@
+// Migrated from tests/rc_slab_w1.sh (Wave 5G).
+// Wave R1 Pure Perceus RC Runtime Unit & Multi-Threaded Stress Suite:
+//   1. Release (-O2) + --dyn-first
+//   2. ASan + UBSan + --dyn-first (POSIX)
+//   3. TSan + --dyn-first (POSIX)
+//   4. Sidra FFI smoke test + single-CGU host-dyn ctor (both link orders)
+//   5. Actor RPC visit-bound & concurrent-trim (POSIX)
+//   6. Same-class Step 3 end-of-walk sync-point regression (POSIX)
+//   7. Single-worker netpoll Fiber idle-trim & timer wakeup regression (POSIX)
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, isWinHost}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim}
+use sys.fs.{fileExists}
+use sys.proc.{OverrideEnv, InheritEnv}
+use host_path.{absPath}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, runOkStdout, strReplaceAll, findSubstr,
+  assertEqExact, assertTrue, assertContains, stripCr, stripAllTrailingLf,
+}
+
+def injectSanitizerAttr(ir: String, attr: String): String = {
+  let lines = strSplitChar(stripCr(ir), '\n');
+  let out = cell Nil;
+  for ln in lines {
+    if (strStartsWith(ln, "define ") && strContains(ln, " nounwind") && strContains(ln, "{")) {
+      let pos = findSubstr(ln, " nounwind");
+      let nl = strSlice(ln, 0, pos + 9) + " " + attr + strSlice(ln, pos + 9, strLen(ln));
+      out <- Cons(nl, @out)
+    } else {
+      out <- Cons(ln, @out)
+    }
+  };
+  let buf = cell "";
+  let first = cell true;
+  for ln in listRev(@out) {
+    if (@first) { buf <- ln; first <- false } else buf <- @buf + "\n" + ln
+  };
+  @buf + "\n"
+}
+
+def joinLines(xs: List String): String = {
+  let buf = cell "";
+  let first = cell true;
+  for ln in xs {
+    if (@first) { buf <- ln; first <- false } else buf <- @buf + "\n" + ln
+  };
+  @buf + "\n"
+}
+
+def isAcquireLoadLine(ln: String): Bool =
+  strContains(ln, "load atomic i64, ptr ") && strContains(ln, " acquire, align 8")
+
+def instrumentFnVisit(ir: String, fnSig: String, hookCall: String, allMatches: Bool): String / TestFail = {
+  let lines = strSplitChar(stripCr(ir), '\n');
+  let inFn = cell false;
+  let foundFn = cell false;
+  let fnLines = cell Nil;
+  let before = cell Nil;
+  let after = cell Nil;
+  let doneFn = cell false;
+  for ln in lines {
+    if (!@foundFn && strContains(ln, fnSig)) {
+      foundFn <- true;
+      inFn <- true;
+      fnLines <- Cons(ln, @fnLines)
+    } else if (@inFn) {
+      fnLines <- Cons(ln, @fnLines);
+      if (strStartsWith(ln, "}")) { inFn <- false; doneFn <- true }
+    } else if (@doneFn) {
+      after <- Cons(ln, @after)
+    } else {
+      before <- Cons(ln, @before)
+    }
+  };
+  if (!@foundFn) failTest(f"instrumentFnVisit: function not found: {fnSig}");
+  let fwdFn = listRev(@fnLines);
+  let lastIdx = cell -1;
+  let idx = cell 0;
+  for ln in fwdFn {
+    if (isAcquireLoadLine(ln)) lastIdx <- @idx;
+    idx <- @idx + 1
+  };
+  if (@lastIdx < 0) failTest(f"instrumentFnVisit: no acquire loads found in {fnSig}");
+  let patched = cell Nil;
+  let idx2 = cell 0;
+  for ln in fwdFn {
+    if (isAcquireLoadLine(ln) && (allMatches || @idx2 == @lastIdx)) {
+      patched <- Cons(ln, Cons(hookCall, @patched))
+    } else {
+      patched <- Cons(ln, @patched)
+    };
+    idx2 <- @idx2 + 1
+  };
+  let full = listAppend(listRev(@before), listAppend(listRev(@patched), listRev(@after)));
+  joinLines(full)
+}
+
+def instrumentSameClassSync(ir: String): String / TestFail = {
+  let fnSig = "define internal fastcc ptr @__sdr_fn_rc_alloc.rcAllocSmallSlow(";
+  let lines = strSplitChar(stripCr(ir), '\n');
+  let inFn = cell false;
+  let foundFn = cell false;
+  let doneFn = cell false;
+  let before = cell Nil;
+  let fnLines = cell Nil;
+  let after = cell Nil;
+  for ln in lines {
+    if (!@foundFn && strContains(ln, fnSig)) {
+      foundFn <- true;
+      inFn <- true;
+      fnLines <- Cons(ln, @fnLines)
+    } else if (@inFn) {
+      fnLines <- Cons(ln, @fnLines);
+      if (strStartsWith(ln, "}")) { inFn <- false; doneFn <- true }
+    } else if (@doneFn) {
+      after <- Cons(ln, @after)
+    } else {
+      before <- Cons(ln, @before)
+    }
+  };
+  if (!@foundFn) failTest("instrumentSameClassSync: rcAllocSmallSlow not found");
+  let fwd = listRev(@fnLines);
+  let swIdx = cell -1;
+  let idx = cell 0;
+  for ln in fwd {
+    if (@swIdx < 0 && strContains(ln, "call fastcc void @__sdr_fn_rc_alloc.rcSweepOtherClassesRemote(")) swIdx <- @idx;
+    idx <- @idx + 1
+  };
+  if (@swIdx < 0) failTest("instrumentSameClassSync: rcSweepOtherClassesRemote call not found");
+  let lastStoreIdx = cell -1;
+  let idx2 = cell 0;
+  for ln in fwd {
+    let compact = strReplaceAll(ln, " ", "");
+    if (@idx2 < @swIdx && strContains(compact, "storei64%") && strContains(compact, ",ptr%")) lastStoreIdx <- @idx2;
+    idx2 <- @idx2 + 1
+  };
+  if (@lastStoreIdx < 0) failTest("instrumentSameClassSync: confirm store not found before sweep");
+  let lastCmpIdx = cell -1;
+  let idx3 = cell 0;
+  for ln in fwd {
+    if (@idx3 < @lastStoreIdx && strContains(ln, "icmp sge i64 ")) lastCmpIdx <- @idx3;
+    idx3 <- @idx3 + 1
+  };
+  if (@lastCmpIdx < 0) failTest("instrumentSameClassSync: icmp sge not found before confirm store");
+  let patched = cell Nil;
+  let idx4 = cell 0;
+  for ln in fwd {
+    if (@idx4 == @lastCmpIdx) {
+      patched <- Cons(ln, Cons("call void @on_same_class_confirm_sync()", @patched))
+    } else {
+      patched <- Cons(ln, @patched)
+    };
+    idx4 <- @idx4 + 1
+  };
+  joinLines(listAppend(listRev(@before), listAppend(listRev(@patched), listRev(@after)))) +
+    "\ndeclare void @on_same_class_confirm_sync()\n"
+}
+
+def test_rc_slab_w1(): Void =
+  withTempDir("sidra_rc_w1", tmp -> {
+    let sidra = resolveSidraBin();
+    let rtLib = resolveSidraRuntime();
+    let cc = resolveCc();
+    let repoRoot = absPath(".");
+    let fixDir = pathJoin(repoRoot, "tests/fixtures/rc_slab_w1");
+    let targetFlags = hostCcTargetFlags();
+    let pthreadFlags = hostCcPthreadFlags();
+    let libsFlags = hostCcLibsFlags();
+    let palInc = "-I" + pathJoin(repoRoot, "runtime/include");
+    let palC = pathJoin(repoRoot, "runtime/sdr_pal.c");
+    let stressC = pathJoin(fixDir, "rc_w1_stress.c");
+    let rcLl = pathJoin(tmp, "rc_w1.ll");
+
+    // 1. Emit freestanding LLVM IR for Pure Perceus RC runtime
+    let _ = runOkStdout("emit_rc_w1", sidra, ["--freestanding", "--no-project", "--src-root", pathJoin(repoRoot, "runtime/src"), "-e", pathJoin(repoRoot, "runtime/src/runtime.sdr"), "-o", rcLl], None, InheritEnv);
+
+    // 2. Release (-O2)
+    let relRcO = pathJoin(tmp, "rel_rc_w1.o");
+    let relPalO = pathJoin(tmp, "rel_pal.o");
+    let relStrO = pathJoin(tmp, "rel_stress.o");
+    let relExe = exePath(tmp, "rc_w1_rel");
+    let _ = runOkStdout("rel_rc_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", rcLl, "-o", relRcO]), None, InheritEnv);
+    let _ = runOkStdout("rel_pal_o", cc, listAppend(targetFlags, ["-O2", "-Wall", "-Wextra", palInc, "-c", palC, "-o", relPalO]), None, InheritEnv);
+    let _ = runOkStdout("rel_str_o", cc, listAppend(targetFlags, ["-O2", "-Wall", "-Wextra", "-c", stressC, "-o", relStrO]), None, InheritEnv);
+    let _ = runOkStdout("rel_link", cc, listAppend(targetFlags, listAppend(["-O2"], listAppend(pthreadFlags, listAppend([relStrO, relRcO, relPalO], listAppend(libsFlags, ["-o", relExe]))))), None, InheritEnv);
+    assertContains("rel_run", runOkStdout("rel_run", relExe, [], None, InheritEnv), "RC_W1_ALL_TESTS_OK");
+    assertContains("rel_dyn_first", runOkStdout("rel_dyn_first", relExe, ["--dyn-first"], None, InheritEnv), "RC_W1_DYN_FIRST_OK");
+
+    // 3 & 4. ASan+UBSan and TSan (POSIX)
+    if (!isWinHost()) {
+      let rcIrTxt = readFileOrFail(rcLl);
+      let asanFlags = ["-fsanitize=address,undefined", "-fsanitize-address-use-after-return=never", "-fno-sanitize-recover=all"];
+      let asanLl = pathJoin(tmp, "rc_w1_asan.ll");
+      writeFileOrFail(asanLl, injectSanitizerAttr(rcIrTxt, "sanitize_address"));
+      let asanRcO = pathJoin(tmp, "asan_rc_w1.o");
+      let asanPalO = pathJoin(tmp, "asan_pal.o");
+      let asanStrO = pathJoin(tmp, "asan_stress.o");
+      let asanExe = pathJoin(tmp, "rc_w1_asan");
+      let _ = runOkStdout("asan_rc_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer"], listAppend(asanFlags, ["-Wno-override-module", "-x", "ir", "-c", asanLl, "-o", asanRcO]))), None, InheritEnv);
+      let _ = runOkStdout("asan_pal_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer", "-Wall", "-Wextra", palInc], listAppend(asanFlags, ["-c", palC, "-o", asanPalO]))), None, InheritEnv);
+      let _ = runOkStdout("asan_str_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer", "-Wall", "-Wextra"], listAppend(asanFlags, ["-c", stressC, "-o", asanStrO]))), None, InheritEnv);
+      let _ = runOkStdout("asan_link", cc, listAppend(targetFlags, listAppend(["-O1", "-g"], listAppend(asanFlags, listAppend(pthreadFlags, listAppend([asanStrO, asanRcO, asanPalO], listAppend(libsFlags, ["-o", asanExe])))))), None, InheritEnv);
+      assertContains("asan_run", runOkStdout("asan_run", asanExe, [], None, InheritEnv), "RC_W1_ALL_TESTS_OK");
+      assertContains("asan_dyn_first", runOkStdout("asan_dyn_first", asanExe, ["--dyn-first"], None, InheritEnv), "RC_W1_DYN_FIRST_OK");
+
+      let tsanFlags = ["-fsanitize=thread", "-fno-sanitize-recover=all"];
+      let tsanLl = pathJoin(tmp, "rc_w1_tsan.ll");
+      writeFileOrFail(tsanLl, injectSanitizerAttr(rcIrTxt, "sanitize_thread"));
+      let tsanRcO = pathJoin(tmp, "tsan_rc_w1.o");
+      let tsanPalO = pathJoin(tmp, "tsan_pal.o");
+      let tsanStrO = pathJoin(tmp, "tsan_stress.o");
+      let tsanExe = pathJoin(tmp, "rc_w1_tsan");
+      let _ = runOkStdout("tsan_rc_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer"], listAppend(tsanFlags, ["-Wno-override-module", "-x", "ir", "-c", tsanLl, "-o", tsanRcO]))), None, InheritEnv);
+      let _ = runOkStdout("tsan_pal_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer", "-Wall", "-Wextra", palInc], listAppend(tsanFlags, ["-c", palC, "-o", tsanPalO]))), None, InheritEnv);
+      let _ = runOkStdout("tsan_str_o", cc, listAppend(targetFlags, listAppend(["-O1", "-g", "-fno-omit-frame-pointer", "-Wall", "-Wextra"], listAppend(tsanFlags, ["-c", stressC, "-o", tsanStrO]))), None, InheritEnv);
+      let _ = runOkStdout("tsan_link", cc, listAppend(targetFlags, listAppend(["-O1", "-g"], listAppend(tsanFlags, listAppend(pthreadFlags, listAppend([tsanStrO, tsanRcO, tsanPalO], listAppend(libsFlags, ["-o", tsanExe])))))), None, InheritEnv);
+      assertContains("tsan_run", runOkStdout("tsan_run", tsanExe, [], None, InheritEnv), "RC_W1_ALL_TESTS_OK");
+      assertContains("tsan_dyn_first", runOkStdout("tsan_dyn_first", tsanExe, ["--dyn-first"], None, InheritEnv), "RC_W1_DYN_FIRST_OK")
+    } else {
+      printLn("[3/5] & [4/5] Skipping Clang ASan/TSan on Windows MSVC runner")
+    };
+
+    // 5. Sidra FFI smoke test + single-CGU host-dyn ctor + actor/sync/fiber checks
+    let smokeLl = pathJoin(tmp, "sidra_rc_smoke.ll");
+    let smokeO = pathJoin(tmp, "sidra_rc_smoke.o");
+    let smokeExe = exePath(tmp, "sidra_rc_smoke");
+    let _ = runOkStdout("smoke_ir", sidra, ["--no-project", "-O2", "-e", pathJoin(fixDir, "sidra_rc_smoke.sdr"), "-o", smokeLl], None, InheritEnv);
+    let _ = runOkStdout("smoke_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", smokeLl, "-o", smokeO]), None, InheritEnv);
+    let _ = runOkStdout("smoke_link", cc, listAppend(targetFlags, listAppend(["-O2"], listAppend(pthreadFlags, listAppend([smokeO, rtLib], listAppend(libsFlags, ["-o", smokeExe]))))), None, InheritEnv);
+    assertEqExact("sidra_rc_smoke", "SIDRA_RC_W1_SMOKE_OK", stripAllTrailingLf(stripCr(runOkStdout("smoke_run", smokeExe, [], None, InheritEnv))));
+
+    let w2Src = pathJoin(repoRoot, "tests/rc_w2_flat_drop_zero_test.sdr");
+    if (fileExists(w2Src)) {
+      let w2Ll = pathJoin(tmp, "w2_single_cgu.ll");
+      let w2O = pathJoin(tmp, "w2_single_cgu.o");
+      let hdO = pathJoin(tmp, "host_dyn_ctor.o");
+      let hdfO = pathJoin(tmp, "host_dyn_ctor_first.o");
+      let sfExe = exePath(tmp, "w2_static_first");
+      let hfExe = exePath(tmp, "w2_host_first");
+      let _ = runOkStdout("w2_ir", sidra, ["--no-project", "-O2", "-e", w2Src, "-o", w2Ll], None, InheritEnv);
+      let _ = runOkStdout("w2_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", w2Ll, "-o", w2O]), None, InheritEnv);
+      let _ = runOkStdout("hd_o", cc, listAppend(targetFlags, ["-O2", "-Wall", "-Wextra", "-Wno-unknown-warning-option", "-Wno-prio-ctor-dtor", "-c", pathJoin(fixDir, "host_dyn_ctor.c"), "-o", hdO]), None, InheritEnv);
+      let _ = runOkStdout("hdf_o", cc, listAppend(targetFlags, ["-O2", "-Wall", "-Wextra", "-Wno-unknown-warning-option", "-Wno-prio-ctor-dtor", "-c", pathJoin(fixDir, "host_dyn_ctor_first.c"), "-o", hdfO]), None, InheritEnv);
+      let _ = runOkStdout("sf_link", cc, listAppend(targetFlags, listAppend(["-O2"], listAppend(pthreadFlags, listAppend([w2O, hdO, rtLib], listAppend(libsFlags, ["-o", sfExe]))))), None, InheritEnv);
+      let _ = runOkStdout("hf_link", cc, listAppend(targetFlags, listAppend(["-O2"], listAppend(pthreadFlags, listAppend([hdfO, w2O, rtLib], listAppend(libsFlags, ["-o", hfExe]))))), None, InheritEnv);
+      assertEqExact("single_cgu_static_first", "W2_FLAT_DROP_ZERO_OK", stripAllTrailingLf(stripCr(runOkStdout("sf_run", sfExe, [], None, OverrideEnv([("SIDRA_THREADS", "4")])))));
+      assertEqExact("single_cgu_host_first", "W2_FLAT_DROP_ZERO_OK", stripAllTrailingLf(stripCr(runOkStdout("hf_run", hfExe, [], None, OverrideEnv([("SIDRA_THREADS", "4")])))))
+    };
+
+    if (!isWinHost()) {
+      let rcIrTxt = readFileOrFail(rcLl);
+      let v1 = instrumentFnVisit(rcIrTxt, "define internal fastcc void @__sdr_fn_rc_alloc.rcTrimOwnedList(", "call void @on_trim_visit(i64 %arg1)", true);
+      let v2 = instrumentFnVisit(v1, "define internal fastcc void @__sdr_fn_rc_alloc.rcSweepOtherClassesRemote(", "call void @on_sweep_visit(i64 0)", false);
+      let visitLl = pathJoin(tmp, "rc_runtime_visit.ll");
+      writeFileOrFail(visitLl, v2 + "\ndeclare void @on_trim_visit(i64)\ndeclare void @on_sweep_visit(i64)\n");
+      let concLl = pathJoin(tmp, "rc_conc.ll");
+      let _ = runOkStdout("conc_ir", sidra, ["--freestanding", "--no-project", "--src-root", pathJoin(repoRoot, "runtime/src"), "-e", pathJoin(repoRoot, "runtime/src/conc.sdr"), "-o", concLl], None, InheritEnv);
+      let visitO = pathJoin(tmp, "rc_runtime_visit.o");
+      let concO = pathJoin(tmp, "rc_conc.o");
+      let palHookO = pathJoin(tmp, "pal_hook.o");
+      let atExe = pathJoin(tmp, "actor_trim_concurrent_remote");
+      let _ = runOkStdout("visit_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", visitLl, "-o", visitO]), None, InheritEnv);
+      let _ = runOkStdout("conc_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", concLl, "-o", concO]), None, InheritEnv);
+      let _ = runOkStdout("pal_hook_o", cc, listAppend(targetFlags, ["-O2", palInc, "-Dsdr_os_vm_advise_release=pal_real_advise", "-Dsdr_os_cond_timedwait_ms=pal_real_timedwait", "-c", palC, "-o", palHookO]), None, InheritEnv);
+      let _ = runOkStdout("at_link", cc, listAppend(targetFlags, listAppend(["-O2", "-Wall", "-Wextra"], listAppend(pthreadFlags, listAppend([pathJoin(fixDir, "actor_trim_concurrent_remote.c"), visitO, concO, palHookO], listAppend(libsFlags, ["-o", atExe]))))), None, InheritEnv);
+      assertEqExact("actor_concurrent_trim", "ACTOR_CONCURRENT_TRIM_OK", stripAllTrailingLf(stripCr(runOkStdout("at_run", atExe, [], None, InheritEnv))));
+
+      let syncLl = pathJoin(tmp, "rc_runtime_sync.ll");
+      writeFileOrFail(syncLl, instrumentSameClassSync(rcIrTxt));
+      let syncO = pathJoin(tmp, "rc_runtime_sync.o");
+      let scExe = pathJoin(tmp, "same_class_sync");
+      let _ = runOkStdout("sync_o", cc, listAppend(targetFlags, ["-O2", "-Wno-override-module", "-x", "ir", "-c", syncLl, "-o", syncO]), None, InheritEnv);
+      let _ = runOkStdout("sc_link", cc, listAppend(targetFlags, listAppend(["-O2", "-Wall", "-Wextra"], listAppend(pthreadFlags, listAppend([pathJoin(fixDir, "same_class_sync.c"), syncO, relPalO], listAppend(libsFlags, ["-o", scExe]))))), None, InheritEnv);
+      assertEqExact("same_class_sync", "SAME_CLASS_SYNC_OK", stripAllTrailingLf(stripCr(runOkStdout("sc_run", scExe, [], None, InheritEnv))));
+
+      let fnExe = pathJoin(tmp, "fiber_netpoll_trim");
+      let _ = runOkStdout("fn_link", cc, listAppend(targetFlags, listAppend(["-O2", "-Wall", "-Wextra"], listAppend(pthreadFlags, listAppend([pathJoin(fixDir, "fiber_netpoll_trim.c"), rtLib], listAppend(libsFlags, ["-o", fnExe]))))), None, InheritEnv);
+      assertEqExact("fiber_netpoll_trim", "FIBER_NETPOLL_TRIM_OK", stripAllTrailingLf(stripCr(runOkStdout("fn_run", fnExe, [], None, OverrideEnv([("SIDRA_FIBER_THREADS", "1")])))))
+    };
+    printLn("PASS [rc_slab_w1]: Release + ASan/UBSan + TSan + Sidra interop all passed with 0 leak / 0 data race")
+  })

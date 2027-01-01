@@ -1,0 +1,297 @@
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{
+    spawn, await,
+    fiberSpawn, fiberAwait, fiberYield,
+    CancelSource, CancelToken, WaitResult, Completed, Cancelled,
+    cancelSourceNew, cancelToken, cancel,
+    MVar, mvarEmpty, mvarPut, mvarTake,
+    Chan, chanNew, chanSend, chanRecv, chanTryRecv, chanIsClosed, chanSendCancel, chanRecvCancel, chanClose
+}
+use sys.time.{sleepMs}
+use sys.rc.{
+    liveBytes, collectCycles, trim,
+    setDropStepBudget, drainDrops, pendingDropCount
+}
+
+def assertTrue(c: Bool, msg: String): Void =
+    if (!c) panic("R2_FAIL: " + msg) else ()
+
+data TaskCycle {
+    TcNone,
+    TcNode(MVar TaskCycle, Task String),
+}
+
+def makeBigString(seed: Int): String = {
+    let s = for (s = ("seed-" + intToStr(seed) + "-"), i = 0) {
+        if (i < 8) {
+            let s = s + s;
+            continue(s, i + 1)
+        } else s
+    };
+    s
+}
+
+def testMtCycleTaskDestructor(): Void = {
+    // Warm up runtime/pool before measuring baseline
+    let w = spawn(() -> makeBigString(0));
+    let _ = await(w);
+    let _ = collectCycles();
+    trim();
+    let base = liveBytes();
+    for (i = 0) {
+        if (i < 60) {
+            let k = i;
+            let t = spawn(() -> makeBigString(k));
+            // Wait for task completion so `res_box` is populated, then drop external refs in a cycle
+            let _ = await(t);
+            let mv: MVar TaskCycle = mvarEmpty();
+            mvarPut(mv, TcNode(mv, t));
+            continue(k + 1)
+        }
+    };
+    // Wait for worker threads to finish post-signal `rc_drop(t)` before asserting 60/60 collected
+    let collected = for (collected = 0, tries = 0) {
+        if (collected < 60 && tries < 20) {
+            let collected = collected + collectCycles();
+            let _ = drainDrops(100000);
+            if (collected < 60) sleepMs(5);
+            continue(collected, tries + 1)
+        } else collected
+    };
+    trim();
+    let after = liveBytes();
+    assertTrue(collected >= 60, "expected >= 60 TaskCycle cycles collected, got " + intToStr(collected));
+    assertTrue(after - base < 131072, "TaskCycle res_box leaked: delta=" + intToStr(after - base))
+}
+
+def testMtLeafBudget(): Void = {
+    let mv: MVar (List String) = mvarEmpty();
+    let xs: Cell (List String) = cell Nil;
+    for (i = 0) {
+        if (i < 64) {
+            xs <- Cons("mt-leaf-" + intToStr(i) + "-payload", @xs);
+            continue(i + 1)
+        }
+    };
+    // `mvarPut` upgrades all 64 Cons + String leaves to MT (`rc = -1`).
+    mvarPut(mv, @xs);
+    xs <- Nil;
+    setDropStepBudget(1);
+    let taken = mvarTake(mv);
+    // Drop the MT list under step budget = 1: must defer remaining MT nodes/leaves!
+    let _ = match taken { Nil -> 0, Cons(_, _) -> 1 };
+    let pend = pendingDropCount();
+    assertTrue(pend > 0, "MT unique drop ignored step budget 1 (pending=0)");
+    let _ = drainDrops(100000);
+    assertTrue(pendingDropCount() == 0, "MT deferred drops failed to drain");
+    setDropStepBudget(64)
+}
+
+// P1 #3: `Chan -> completed Task -> Send closure capturing Chan -> Chan`
+// closed cycle MUST be collected, while an identical cycle with an external reference
+// MUST stay alive and callable until the external reference is released.
+data TaskChanPayload {
+    TcpFn(Int -> Int, String),
+}
+
+def makeTaskChanCycle(seed: Int, keepExternal: Bool): Option (Chan (Task TaskChanPayload)) = {
+    let ch: Chan (Task TaskChanPayload) = chanNew(2);
+    let t = spawn(() -> {
+        let big = makeBigString(seed);
+        let chCap = ch;
+        let f = (x: Int) -> {
+            let _ = if (chanIsClosed(chCap)) 1 else 0;
+            x + strLen(big)
+        };
+        TcpFn(f, big)
+    });
+    // Wait until `t` finishes so `t.done == 1` and `t.res_box` holds `TcpFn(f, big)`.
+    let _ = await(t);
+    let _ = chanSend(ch, t);
+    if (keepExternal) Some(ch) else None
+}
+
+def testTaskResBoxChanCycle(): Void = {
+    let _ = collectCycles();
+    let _ = drainDrops(100000);
+    trim();
+    let base = liveBytes();
+
+    // 1. Closed cycles: no external refs remain -> MUST collect & reclaim memory!
+    // Brief retry loop lets worker threads finish post-signal `rc_drop(t)` on loaded runners.
+    for (i = 0) {
+        if (i < 60) {
+            let _ = makeTaskChanCycle(i, false);
+            continue(i + 1)
+        }
+    };
+    let c1 = for (c1 = 0, tries = 0) {
+        if (c1 < 60 && tries < 20) {
+            let c1 = c1 + collectCycles();
+            let _ = drainDrops(100000);
+            if (c1 < 60) sleepMs(5);
+            continue(c1, tries + 1)
+        } else c1
+    };
+    trim();
+    let after = liveBytes();
+    assertTrue(c1 >= 60, "P1 #3: expected >= 60 Chan->Task->Closure->Chan cycles collected, got " + intToStr(c1));
+    assertTrue(after - base < 131072, "P1 #3: Chan->Task->Closure->Chan leaked: delta=" + intToStr(after - base));
+
+    // 2. External-hold control: keep `ch` live across `collectCycles()` -> MUST NOT break!
+    let hold: Cell (Option (Chan (Task TaskChanPayload))) = cell (makeTaskChanCycle(999, true));
+    let cHeld = collectCycles();
+    let _ = drainDrops(100000);
+    trim();
+    assertTrue(cHeld == 0, "P1 #3: externally-held Chan->Task cycle must not collect, got " + intToStr(cHeld));
+    let liveOk = match @hold {
+        Some(ch) -> match chanTryRecv(ch) {
+            Some(t) -> {
+                // Re-insert `t` so the cycle stays intact for the post-release check below
+                let _ = chanSend(ch, t);
+                match await(t) {
+                    TcpFn(fnVal, bigStr) -> strLen(bigStr) > 100 && fnVal(0) == strLen(bigStr),
+                }
+            },
+            None -> false,
+        },
+        None -> false,
+    };
+    assertTrue(liveOk, "P1 #3: externally-held Chan->Task cycle was corrupted by collectCycles()");
+
+    // Release external reference -> now cycle becomes closed and MUST collect cleanly.
+    // Brief retry loop matches `c1` so worker threads finish post-signal `rc_drop(t)` on loaded runners.
+    hold <- None;
+    let c2 = for (c2 = 0, tries2 = 0) {
+        if (c2 < 1 && tries2 < 20) {
+            let c2 = c2 + collectCycles();
+            let _ = drainDrops(100000);
+            if (c2 < 1) sleepMs(5);
+            continue(c2, tries2 + 1)
+        } else c2
+    };
+    trim();
+    assertTrue(c2 >= 1, "P1 #3: released Chan->Task cycle was not collected")
+}
+
+def testSingleLockChanCancelAndCollect(): Void = {
+    let ch: Chan String = chanNew(2);
+    let collector = spawn(() -> {
+        let k = for (k = 0) {
+            if (k < 40) {
+                let _ = collectCycles();
+                continue(k + 1)
+            } else k
+        };
+        k
+    });
+    // Fill bounded channel (cap=2), then launch a cancelled sender + a real sender
+    let _ = chanSend(ch, "a-" + intToStr(1));
+    let _ = chanSend(ch, "b-" + intToStr(2));
+    let srcCancel = cancelSourceNew();
+    let srcKeep = cancelSourceNew();
+    let tokCancel = cancelToken(srcCancel);
+    let tokKeep = cancelToken(srcKeep);
+    let readySendCancel: MVar Int = mvarEmpty();
+    let readySendKeep: MVar Int = mvarEmpty();
+    let tCancel = spawn(() -> {
+        mvarPut(readySendCancel, 1);
+        chanSendCancel(ch, "cancelled-" + intToStr(3), tokCancel)
+    });
+    let _ = mvarTake(readySendCancel);
+    let tKeep = spawn(() -> {
+        mvarPut(readySendKeep, 1);
+        chanSendCancel(ch, "kept-" + intToStr(4), tokKeep)
+    });
+    let _ = mvarTake(readySendKeep);
+    // Allow both senders to enter `chanSendCancel` and park on full bounded `ch` before cancelling!
+    sleepMs(15);
+    cancel(srcCancel);
+    let r1 = chanRecv(ch);
+    let r2 = chanRecv(ch);
+    let r3 = chanRecv(ch);
+    let _ = await(tCancel);
+    let keepRes = await(tKeep);
+    assertTrue(match keepRes { Completed(true) -> true, _ -> false }, "non-cancelled sender must succeed after cancelled sender relay");
+    assertTrue(match r1 { Some(_) -> true, None -> false }, "r1 must be Some");
+    assertTrue(match r2 { Some(_) -> true, None -> false }, "r2 must be Some");
+    assertTrue(match r3 { Some(_) -> true, None -> false }, "r3 must be Some");
+    // Now test cancelled receiver + real receiver wakeup relay on empty channel
+    let rSrcCancel = cancelSourceNew();
+    let rSrcKeep = cancelSourceNew();
+    let rTokCancel = cancelToken(rSrcCancel);
+    let rTokKeep = cancelToken(rSrcKeep);
+    let readyRecvCancel: MVar Int = mvarEmpty();
+    let readyRecvKeep: MVar Int = mvarEmpty();
+    let trCancel = spawn(() -> {
+        mvarPut(readyRecvCancel, 1);
+        chanRecvCancel(ch, rTokCancel)
+    });
+    let _ = mvarTake(readyRecvCancel);
+    let trKeep = spawn(() -> {
+        mvarPut(readyRecvKeep, 1);
+        chanRecvCancel(ch, rTokKeep)
+    });
+    let _ = mvarTake(readyRecvKeep);
+    sleepMs(15);
+    cancel(rSrcCancel);
+    let _ = chanSend(ch, "relay-msg-" + intToStr(5));
+    let _ = await(trCancel);
+    let keptRecv = await(trKeep);
+    assertTrue(match keptRecv { Completed(Some(s)) -> s == "relay-msg-5", _ -> false }, "non-cancelled receiver must receive relay-msg-5");
+    chanClose(ch);
+    let _ = await(collector)
+}
+
+def testFiberMigrationDrainsDeferredDrops(): Void = {
+    setDropStepBudget(1);
+    let ch: Chan Int = chanNew(4);
+    let f1 = fiberSpawn(() -> {
+        let acc = for (acc = 0, i = 0) {
+            if (i < 30) {
+                let xs: Cell (List String) = cell Nil;
+                for (j = 0) {
+                    if (j < 20) {
+                        xs <- Cons("fib1-" + intToStr(i) + "-" + intToStr(j), @xs);
+                        continue(j + 1)
+                    }
+                };
+                xs <- Nil;
+                fiberYield();
+                let _ = chanSend(ch, i);
+                let acc = acc + 1;
+                continue(acc, i + 1)
+            } else acc
+        };
+        acc
+    });
+    let f2 = fiberSpawn(() -> {
+        let sum = cell 0;
+        for (i = 0) {
+            if (i < 30) {
+                match chanRecv(ch) {
+                    Some(v) -> sum <- @sum + v,
+                    None -> (),
+                };
+                fiberYield();
+                continue(i + 1)
+            }
+        };
+        @sum
+    });
+    let c1 = fiberAwait(f1);
+    let c2 = fiberAwait(f2);
+    let _ = drainDrops(100000);
+    setDropStepBudget(64);
+    assertTrue(c1 == 30 && c2 == 435, "fiber migration mismatch: " + intToStr(c1) + ":" + intToStr(c2))
+}
+
+def main(): Void = {
+    testMtCycleTaskDestructor();
+    testTaskResBoxChanCycle();
+    testMtLeafBudget();
+    testSingleLockChanCancelAndCollect();
+    testFiberMigrationDrainsDeferredDrops();
+    printLn("P1_R2_RESET_SUITE_OK")
+}

@@ -1,0 +1,559 @@
+// Migrated from tests/rc_st_mt_spec_w1.sh (Wave 5G).
+// Wave P1 Perceus RC ST/MT Specialization, Mutable Slot Sync & Single-Pass Join Dep Regressions.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use sys.fs.{mkdirAll}
+use sys.proc.{OverrideEnv, InheritEnv}
+use compiletest.ir_blocks.{extractLlvmFnBlocks}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runOkStdout, assertEqInt, assertEqExact,
+  assertTrue, assertContains, assertNotContains, stripCr, stripAllTrailingLf,
+  fnBodyAfterHeader, requireLlvmFnExact, countIrCallsExact,
+  parseStatsLastWinsAfterTag, statsLookupLast,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"mkdirAll failed for {p}: {e}"),
+  }
+
+def endsWithZeroRetained(label: String, out: String): Void / TestFail = {
+  let norm = stripAllTrailingLf(stripCr(out));
+  assertTrue(label, strEndsWith(norm, ":0"), f"expected 0 retained bytes (*:0), got '{norm}'")
+}
+
+def countCallPrefix(text: String, needle: String): Int = {
+  let lines = strSplitChar(stripCr(text), '\n');
+  let c = cell 0;
+  for ln in lines {
+    if (strContains(ln, "call ") && strContains(ln, needle)) c <- @c + 1
+  };
+  @c
+}
+
+def checkZeroRetainedPair(label: String, out: String, wantSum: String): Void / TestFail = {
+  let norm = stripAllTrailingLf(stripCr(out));
+  let parts = strSplitChar(norm, ':');
+  match parts {
+    Cons(s, Cons(d, Nil)) -> match parseInt(strTrim(d)) {
+      Ok(dv) -> assertTrue(label, s == wantSum && (if (dv < 0) -dv else dv) <= 64, f"expected {wantSum}:~0, got {norm}"),
+      Err(_) -> failTest(f"FAIL [{label}]: bad delta in '{norm}'"),
+    },
+    _ -> failTest(f"FAIL [{label}]: expected sum:delta, got '{norm}'"),
+  }
+}
+
+def test_rc_st_mt_part1(): Void =
+  withTempDir("sidra_rc_w1_a", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+
+    // 1 & 2. Concurrent program without gcPin -> ST-only localOnlyWork + 0 rc_mt_cycle_lock
+    let p1 = pathJoin(tmp, "conc_no_gcpin.sdr");
+    let ll1 = pathJoin(tmp, "conc_no_gcpin.ll");
+    let b1 = exePath(tmp, "conc_no_gcpin");
+    writeFileOrFail(
+      p1,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse std.conc.{spawn, await, Chan, chanNew, chanSend, chanRecv, chanClose}\n" +
+      "data LocalOnlyAdt { LoLeaf(Int), LoPair(Int, LocalOnlyAdt) }\n" +
+      "data PublishedAdt { PubLeaf(Int, String), PubNode(PublishedAdt, PublishedAdt) }\n" +
+      "data CapturedAdt { CapVal(Int, String) }\n" +
+      "data InlineCellHost { IchBox(Cell (Option LocalOnlyAdt), Int) }\n" +
+      "pub def localOnlyWork(n: Int): Int = {\n" +
+      "  let curInitial = LoLeaf(1); let arr: MutArray (Option LocalOnlyAdt) = arrayNew(8, None); let host = IchBox(cell None, 0);\n" +
+      "  for (cur = curInitial, i = 0) { if (i < n) { let k = i; let node = LoPair(k, cur); arraySet(arr, k & 7, Some(node)); match host { IchBox(hc, _) -> hc <- Some(node) }; continue(node, k + 1) } };\n" +
+      "  match arrayGet(arr, (n - 1) & 7) { Some(LoPair(v, _)) -> v, _ -> 0 }\n}\n" +
+      "def sumPub(p: PublishedAdt): Int = match p { PubLeaf(v, s) -> v + strLen(s), PubNode(l, r) -> sumPub(l) + sumPub(r) }\n" +
+      "def main(): Void = {\n" +
+      "  let ch: Chan PublishedAdt = chanNew(4); let shared = PubNode(PubLeaf(10, \"a-\" + intToStr(1)), PubLeaf(20, \"b-\" + intToStr(2)));\n" +
+      "  let cap = CapVal(7, \"cap-\" + intToStr(3)); let _ = chanSend(ch, shared);\n" +
+      "  let t1 = spawn(() -> { let optArr: MutArray (Option PublishedAdt) = arrayNew(4, None); match chanRecv(ch) { Some(p) -> { arraySet(optArr, 0, Some(p)); let cVal = match cap { CapVal(k, s) -> k + strLen(s) }; match arrayGet(optArr, 0) { Some(p2) -> sumPub(p2) + cVal, None -> 0 } }, None -> 0 } });\n" +
+      "  let t2 = spawn(() -> match cap { CapVal(k, s) -> k + strLen(s) + sumPub(shared) });\n" +
+      "  let locRes = localOnlyWork(32); let r1 = await(t1); let r2 = await(t2); chanClose(ch);\n" +
+      "  printLn(intToStr(locRes) + \":\" + intToStr(r1) + \":\" + intToStr(r2))\n}\n"
+    );
+    let _ = runOkStdout("b1ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll1, p1], None, InheritEnv);
+    let _ = runOkStdout("b1", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b1, p1], None, InheritEnv);
+    assertEqExact("conc_no_gcpin", "31:48:48", stripAllTrailingLf(stripCr(runOkStdout("r1", b1, [], None, InheritEnv))));
+    let ir1 = readFileOrFail(ll1);
+    assertNotContains("no_gcpin_lock", ir1, "call void @rc_mt_cycle_lock(");
+    assertNotContains("no_gcpin_unlock", ir1, "call void @rc_mt_cycle_unlock_mut(");
+    let locBody = fnBodyAfterHeader(requireLlvmFnExact(ir1, "__sdr_fn_localOnlyWork"));
+    assertNotContains("loc_no_dup_mt", locBody, "@__sdr_rc_dup_mt(");
+    assertNotContains("loc_no_drop_mt", locBody, "@__sdr_rc_drop_mt(");
+    assertNotContains("loc_no_mark_mt", locBody, "@rc_mark_mt_managed(");
+    for helper in ["__sdr_rc_dup_st", "__sdr_rc_drop_st"] {
+      let hBody = fnBodyAfterHeader(requireLlvmFnExact(ir1, helper));
+      assertNotContains(helper + "_no_load_atomic", hBody, "load atomic");
+      assertNotContains(helper + "_no_store_atomic", hBody, "store atomic")
+    };
+
+    // 2b. With gcPin -> retains rc_mt_cycle_lock
+    let p2 = pathJoin(tmp, "conc_with_gcpin.sdr");
+    let ll2 = pathJoin(tmp, "conc_with_gcpin.ll");
+    let b2 = exePath(tmp, "conc_with_gcpin");
+    writeFileOrFail(p2, "use std.str.intToStr\nuse sys.rc.{pin, deref, unpin}\ndef main(): Void = { let c: Cell String = cell (\"init-\" + intToStr(1)); let h = pin(c); c <- \"updated-\" + intToStr(2); let c2 = deref(h); let res = @c2; unpin(h); printLn(res) }\n");
+    let _ = runOkStdout("b2ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll2, p2], None, InheritEnv);
+    let _ = runOkStdout("b2", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b2, p2], None, InheritEnv);
+    assertEqExact("conc_with_gcpin", "updated-2", stripAllTrailingLf(stripCr(runOkStdout("r2", b2, [], None, InheritEnv))));
+    assertContains("with_gcpin_lock", readFileOrFail(ll2), "call void @rc_mt_cycle_lock()");
+
+    // 3. Declaration & field order independence
+    let p3a = pathJoin(tmp, "order_a.sdr");
+    let p3b = pathJoin(tmp, "order_b.sdr");
+    let ll3a = pathJoin(tmp, "order_a.ll");
+    let ll3b = pathJoin(tmp, "order_b.ll");
+    let b3a = exePath(tmp, "order_a");
+    let b3b = exePath(tmp, "order_b");
+    writeFileOrFail(p3a, "use std.str.intToStr\nuse std.conc.{spawn, await}\ndata LocalTree { LtEmpty, LtBranch(LocalTree, Int, LocalTree) }\ndata SharedMsg { SmPing(Int, String), SmPong(String, Int) }\ndef workLocal(d: Int): Int = if (d <= 0) 1 else { let sub = LtBranch(LtEmpty, d, LtEmpty); match sub { LtBranch(_, v, _) -> v + workLocal(d - 1), LtEmpty -> 0 } }\ndef main(): Void = { let m = SmPing(5, \"hi-\" + intToStr(1)); let t = spawn(() -> match m { SmPing(k, s) -> k + strLen(s), SmPong(s, k) -> k + strLen(s) }); printLn(intToStr(workLocal(6)) + \":\" + intToStr(await(t))) }\n");
+    writeFileOrFail(p3b, "use std.str.intToStr\nuse std.conc.{spawn, await}\ndata SharedMsg { SmPong(Int, String), SmPing(String, Int) }\ndata LocalTree { LtBranch(Int, LocalTree, LocalTree), LtEmpty }\ndef main(): Void = { let m = SmPing(\"hi-\" + intToStr(1), 5); let t = spawn(() -> match m { SmPing(s, k) -> k + strLen(s), SmPong(k, s) -> k + strLen(s) }); printLn(intToStr(workLocal(6)) + \":\" + intToStr(await(t))) }\ndef workLocal(d: Int): Int = if (d <= 0) 1 else { let sub = LtBranch(d, LtEmpty, LtEmpty); match sub { LtBranch(v, _, _) -> v + workLocal(d - 1), LtEmpty -> 0 } }\n");
+    let _ = runOkStdout("b3air", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll3a, p3a], None, InheritEnv);
+    let _ = runOkStdout("b3bir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll3b, p3b], None, InheritEnv);
+    let _ = runOkStdout("b3a", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b3a, p3a], None, InheritEnv);
+    let _ = runOkStdout("b3b", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b3b, p3b], None, InheritEnv);
+    assertEqExact("order_a", "22:9", stripAllTrailingLf(stripCr(runOkStdout("r3a", b3a, [], None, InheritEnv))));
+    assertEqExact("order_b", "22:9", stripAllTrailingLf(stripCr(runOkStdout("r3b", b3b, [], None, InheritEnv))));
+    for (lbl, llP) in [("a", ll3a), ("b", ll3b)] {
+      let wb = fnBodyAfterHeader(requireLlvmFnExact(readFileOrFail(llP), "__sdr_fn_workLocal"));
+      assertNotContains("order_no_dup_mt_" + lbl, wb, "@__sdr_rc_dup_mt(");
+      assertNotContains("order_no_drop_mt_" + lbl, wb, "@__sdr_rc_drop_mt(")
+    };
+
+    // 4. Deep diamond DAG + non-regular polymorphic recursion
+    let p4 = pathJoin(tmp, "dag_nonreg.sdr");
+    let b4 = exePath(tmp, "dag_nonreg");
+    writeFileOrFail(
+      p4,
+      "use std.str.intToStr\nuse std.conc.{spawn, await}\nuse sys.rc.{pin, deref, unpin}\n" +
+      "data D0 { D0V(Int, String) }\ndata D1 { D1V(D0, D0) }\ndata D2 { D2V(D1, D1) }\ndata D3 { D3V(D2, D2) }\ndata D4 { D4V(D3, D3) }\ndata D5 { D5V(D4, D4) }\ndata D6 { D6V(D5, D5) }\ndata D7 { D7V(D6, D6) }\ndata D8 { D8V(D7, D7) }\ndata D9 { D9V(D8, D8) }\ndata D10 { D10V(D9, D9) }\n" +
+      "data Nest a { NLeaf(a), NStep(Nest (a, a)) }\n" +
+      "def makeDag(tag: String): D10 = { let x0 = D0V(3, tag); let x1 = D1V(x0, x0); let x2 = D2V(x1, x1); let x3 = D3V(x2, x2); let x4 = D4V(x3, x3); let x5 = D5V(x4, x4); let x6 = D6V(x5, x5); let x7 = D7V(x6, x6); let x8 = D8V(x7, x7); let x9 = D9V(x8, x8); D10V(x9, x9) }\n" +
+      "def gDag: D10 = makeDag(\"dag\")\n" +
+      "def main(): Void = { let x10 = gDag; let n: Nest Int = NStep(NLeaf((4, 5))); let hn = pin(n); let t = spawn(() -> match x10 { D10V(D9V(D8V(D7V(D6V(D5V(D4V(D3V(D2V(D1V(D0V(v, s), _), _), _), _), _), _), _), _), _), _) -> v + strLen(s) }); let nv = match deref(hn) { NStep(NLeaf((a, b))) -> a + b, _ -> 0 }; unpin(hn); printLn(intToStr(await(t)) + \":\" + intToStr(nv)) }\n"
+    );
+    let _ = runOkStdout("b4", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b4, p4], None, InheritEnv);
+    assertEqExact("dag_nonreg", "6:9", stripAllTrailingLf(stripCr(runOkStdout("r4", b4, [], None, InheritEnv))));
+
+    // 5. SIDRA_JOBS=1 vs 4 & --dev parity
+    let bj1 = exePath(tmp, "j1");
+    let bj4 = exePath(tmp, "j4");
+    let bdev = exePath(tmp, "dev_bin");
+    let _ = runOkStdout("b5j1", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bj1, p1], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+    let _ = runOkStdout("b5j4", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bj4, p1], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+    let _ = runOkStdout("b5dev", sidra, ["build", "--no-project", "--no-cache", "--dev", "--runtime", rt, "-o", bdev, p1], None, InheritEnv);
+    for (lbl, bin) in [("j1", bj1), ("j4", bj4), ("dev", bdev)] {
+      assertEqExact("parity_" + lbl, "31:48:48", stripAllTrailingLf(stripCr(runOkStdout("r5_" + lbl, bin, [], None, InheritEnv))))
+    };
+
+    // 6. Nested recursive joins
+    let p6 = pathJoin(tmp, "nested_rec_join.sdr");
+    let b6 = exePath(tmp, "nested_rec_join");
+    writeFileOrFail(
+      p6,
+      "use std.str.intToStr\ndef nestedLoopClosure(n: Int): Int = {\n" +
+      "  let total = cell 0;\n" +
+      "  for (i = 0) { if (i < n) { let baseStr = \"row-\" + intToStr(i); let f = (k: Int) -> strLen(baseStr) + k;\n" +
+      "    for (j = 0) { if (j < 4) { let innerStr = baseStr + \":\" + intToStr(j); let g = (m: Int) -> f(m) + strLen(innerStr);\n" +
+      "      for (k = 0) { if (k < 3) { total <- @total + g(k); continue(k + 1) } }; continue(j + 1) } }; continue(i + 1) } };\n" +
+      "  @total\n}\ndef main(): Void = printLn(intToStr(nestedLoopClosure(5)))\n"
+    );
+    let _ = runOkStdout("b6", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b6, p6], None, InheritEnv);
+    assertEqExact("nested_rec_join", "780", stripAllTrailingLf(stripCr(runOkStdout("r6", b6, [], None, InheritEnv))));
+
+    // 7. Closure signature memo isolation
+    let p7 = pathJoin(tmp, "closure_sig_mt.sdr");
+    let ll7 = pathJoin(tmp, "closure_sig_mt.ll");
+    let b7 = exePath(tmp, "closure_sig_mt");
+    writeFileOrFail(
+      p7,
+      "use std.str.intToStr\nuse std.conc.{spawn, await, Chan, chanNew, chanSend, chanRecv, chanClose}\n" +
+      "data Snap { SnapVal(Int, String) }\n" +
+      "def localUnpublishedCls(x: Int): Int = { let tag = \"loc-\" + intToStr(x); let f = (k: Int) -> strLen(tag) + k; f(x) + f(x + 1) }\n" +
+      "def runPool(initWorker: Int -> Cell Int, outCh: Chan Int): Void = { let t1 = spawn(() -> { let st = initWorker(1); let _ = chanSend(outCh, @st); () }); let t2 = spawn(() -> { let st = initWorker(2); let _ = chanSend(outCh, @st); () }); await(t1); await(t2) }\n" +
+      "def main(): Void = { let a = localUnpublishedCls(10); let snap = SnapVal(100, \"snap-\" + intToStr(5)); let ch: Chan Int = chanNew(4); let initW = (wid: Int) -> match snap { SnapVal(base, s) -> cell (base + strLen(s) + wid) }; runPool(initW, ch); let v1 = match chanRecv(ch) { Some(v) -> v, None -> 0 }; let v2 = match chanRecv(ch) { Some(v) -> v, None -> 0 }; chanClose(ch); printLn(intToStr(a) + \":\" + intToStr(v1 + v2)) }\n"
+    );
+    let _ = runOkStdout("b7ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll7, p7], None, InheritEnv);
+    let _ = runOkStdout("b7", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b7, p7], None, InheritEnv);
+    assertEqExact("closure_sig_mt", "33:215", stripAllTrailingLf(stripCr(runOkStdout("r7", b7, [], None, InheritEnv))));
+    let rpBody = fnBodyAfterHeader(requireLlvmFnExact(readFileOrFail(ll7), "__sdr_fn_runPool"));
+    assertNotContains("runPool_no_dup_cyc_st", rpBody, "@__sdr_rc_dup_cyc_st(");
+    assertNotContains("runPool_no_drop_cyc_st", rpBody, "@__sdr_rc_drop_cyc_st(")
+  })
+
+def test_rc_st_mt_part2(): Void =
+  withTempDir("sidra_rc_w1_b", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+
+    // 8-9. pairmem, wrapmem, optionmem
+    for (tag, src) in [
+      ("p1_1_pairmem", "use sys.rc.{liveBytes, trim}\nuse std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\npub def testPair(x: Int): Int = { let s = \"foo\" + intToStr(x); let k = \"bar\" + intToStr(x); let f = (i: Int) -> i + strLen(s); let g = (i: Bool) -> if (i) strLen(k) else 2; let (fa, _) = mvarTake(mvarNew((f, x))); let (gb, _) = mvarTake(mvarNew((g, x))); fa(x) + gb(true) }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + testPair(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n"),
+      ("p1_2_wrapmem", "use sys.rc.{liveBytes, trim}\nuse std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\ndata W a { Wrap(a) }\npub def testWrap(x: Int): Int = { let s = \"foo\" + intToStr(x); let k = \"bar\" + intToStr(x); let f = (i: Int) -> i + strLen(s); let g = (i: Bool) -> if (i) strLen(k) else 2; let Wrap(fa) = mvarTake(mvarNew(Wrap(f))); let Wrap(gb) = mvarTake(mvarNew(Wrap(g))); fa(x) + gb(true) }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + testWrap(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n"),
+      ("p1_2_optionmem", "use sys.rc.{liveBytes, trim}\nuse std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\nuse std.option.{Some, None}\npub def testOpt(x: Int): Int = { let s = \"foo\" + intToStr(x); let k = \"bar\" + intToStr(x); let f = (i: Int) -> i + strLen(s); let g = (i: Bool) -> if (i) strLen(k) else 2; match (mvarTake(mvarNew(Some(f))), mvarTake(mvarNew(Some(g)))) { (Some(fa), Some(gb)) -> fa(x) + gb(true), _ -> 0 } }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + testOpt(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n"),
+    ] {
+      let sp = pathJoin(tmp, tag + ".sdr");
+      let bp = exePath(tmp, tag);
+      writeFileOrFail(sp, src);
+      let _ = runOkStdout("b_" + tag, sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bp, sp], None, InheritEnv);
+      endsWithZeroRetained(tag, runOkStdout("r_" + tag, bp, [], None, InheritEnv))
+    };
+
+    // 10. P1-3 descmt
+    let p10 = pathJoin(tmp, "p1_3_descmt.sdr");
+    let ll10 = pathJoin(tmp, "p1_3_descmt.ll");
+    let b10 = exePath(tmp, "p1_3_descmt");
+    writeFileOrFail(p10, "use std.conc.{mvarNew, mvarRead, spawn, await}\nuse std.str.intToStr\npub def testDesc(x: Int): Int = { let s = \"foo\" + intToStr(x); let k = \"bar\" + intToStr(x); let f = (i: Int) -> i + strLen(s); let g = (i: Bool) -> if (i) strLen(k) else 2; let a = arrayNew(3, (f, x)); let p = mvarNew(g); let t = spawn(() -> { let z = mvarRead(p); z(false) }); let b = arrayNew(3, (mvarRead(p), x)); let (fa, _) = arrayGet(a, x); let (gb, _) = arrayGet(b, x); fa(x) + gb(true) + await(t) }\ndef main(): Void = printLn(intToStr(testDesc(2)))\n");
+    let _ = runOkStdout("b10ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll10, p10], None, InheritEnv);
+    let _ = runOkStdout("b10", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b10, p10], None, InheritEnv);
+    assertEqExact("p1_3_descmt", "12", stripAllTrailingLf(stripCr(runOkStdout("r10", b10, [], None, InheritEnv))));
+    let descCnt = cell 0;
+    let hasSt = cell false;
+    let hasMt = cell false;
+    for (nm, blk) in extractLlvmFnBlocks(readFileOrFail(ll10)) {
+      if (strStartsWith(nm, "__sdr_rc_drop_desc_") && strContains(blk, "extractvalue { ptr, i64 }")) {
+        descCnt <- @descCnt + 1;
+        if (strContains(blk, "@__sdr_rc_drop_child_fast_st(")) hasSt <- true;
+        if (strContains(blk, "@__sdr_rc_drop_child_fast(")) hasMt <- true
+      }
+    };
+    assertTrue("p1_3_descmt_cnt", @descCnt >= 2 && @hasSt && @hasMt, f"descCnt={@descCnt} st={@hasSt} mt={@hasMt}");
+
+    // 11. P1-4 actorcls
+    let p11 = pathJoin(tmp, "p1_4_actorcls.sdr");
+    let ll11 = pathJoin(tmp, "p1_4_actorcls.ll");
+    let b11 = exePath(tmp, "p1_4_actorcls");
+    writeFileOrFail(p11, "use std.str.intToStr\nuse std.conc.{actorSpawn, actorAsk, actorStop}\ndef main(): Void = { let a = actorSpawn(() -> (cell ((i: Int) -> i + 1), 2)); let res = actorAsk(a, st -> { let (c, i) = st; c <- ((n: Int) -> n + i); (@c)(1) }); let b = actorSpawn(() -> cell ((i: Int) -> i + 10)); let res2 = actorAsk(b, c -> { c <- ((n: Int) -> n + 20); (@c)(5) }); printLn(intToStr(res) + \":\" + intToStr(res2)); actorStop(a); actorStop(b) }\n");
+    let _ = runOkStdout("b11ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll11, p11], None, InheritEnv);
+    let _ = runOkStdout("b11", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b11, p11], None, InheritEnv);
+    assertEqExact("p1_4_actorcls", "3:25", stripAllTrailingLf(stripCr(runOkStdout("r11", b11, [], None, InheritEnv))));
+    let runners = cell 0;
+    for (nm, blk) in extractLlvmFnBlocks(readFileOrFail(ll11)) {
+      if (strStartsWith(nm, "__sdr_actor_init_runner__")) {
+        runners <- @runners + 1;
+        assertNotContains("p1_4_no_mt_mark", blk, "@rc_mark_mt_managed(")
+      }
+    };
+    assertTrue("p1_4_runner_count", @runners >= 1, "expected __sdr_actor_init_runner__");
+
+    // 12. P1-5 stackmem
+    let p12 = pathJoin(tmp, "p1_5_stackmem.sdr");
+    let ll12 = pathJoin(tmp, "p1_5_stackmem.ll");
+    let b12 = exePath(tmp, "p1_5_stackmem");
+    writeFileOrFail(p12, "use sys.rc.{liveBytes, trim}\nuse std.str.intToStr\nuse std.conc.{mvarNew, mvarTake}\ndata Big { s: String, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int }\ndef readBox(x: local Big): Int = x.a + x.i\npub def testStack(s: String): Int = { let b = local Big { s: s, a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0, i: 1 }; readBox(b) }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + testStack(mvarTake(mvarNew(\"s\" + intToStr(i))))) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+    let _ = runOkStdout("b12ir", sidra, ["build", "--no-project", "--no-cache", "-e", "-o", ll12, p12], None, InheritEnv);
+    let _ = runOkStdout("b12", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b12, p12], None, InheritEnv);
+    assertEqExact("p1_5_stackmem", "2000:0", stripAllTrailingLf(stripCr(runOkStdout("r12", b12, [], None, InheritEnv))));
+    let tsBody = fnBodyAfterHeader(requireLlvmFnExact(readFileOrFail(ll12), "__sdr_fn_testStack"));
+    assertContains("p1_5_mt_drop", tsBody, "@__sdr_rc_drop_mt(");
+    assertNotContains("p1_5_no_st_drop", tsBody, "@__sdr_rc_drop_st(");
+
+    // 13. P1-6 u16
+    let p13 = pathJoin(tmp, "p1_6_u16.sdr");
+    let b13 = exePath(tmp, "p1_6_u16");
+    writeFileOrFail(p13, "use sys.rc.{liveBytes, trim}\nuse std.str.intToStr\ndata UInt16 { item: String }\npub def testZero(x: Int): Int = { let w = UInt16 { item: \"value-\" + intToStr(x) }; let a = arrayNew(0, w); arrayLen(a) + strLen(w.item) }\npub def testArr(x: Int): Int = { let w = UInt16 { item: \"value-\" + intToStr(x) }; let a = arrayNew(4, w); let q = arrayGet(a, x & 3); strLen(q.item) + strLen(w.item) }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + testZero(i) + testArr(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+    let _ = runOkStdout("b13", sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b13, p13], None, InheritEnv);
+    endsWithZeroRetained("p1_6_u16", runOkStdout("r13", b13, [], None, InheritEnv));
+
+    // 14. P1-7 cachecase (J=1, 4)
+    let p14 = pathJoin(tmp, "p1_7_cachecase");
+    mkdirOrFail(pathJoin(p14, "src"));
+    writeFileOrFail(pathJoin(p14, "sidra.toml"), "name = \"cachecase\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(p14, "src/editor.sdr"), "use std.str.intToStr\npub def replace(c: Cell String, n: Int): Void = { if (n > 0) { c <- \"foo-\" + intToStr(n); replace(c, n - 1) } }\n");
+    for j in ["1", "4"] {
+      let cdir = pathJoin(p14, "cache_" + j);
+      let envJ = OverrideEnv([("SIDRA_JOBS", j), ("SIDRA_CACHE_DIR", cdir)]);
+      let outA = exePath(p14, "out_a_" + j);
+      let outBH = exePath(p14, "out_bh_" + j);
+      let outBC = exePath(p14, "out_bc_" + j);
+      writeFileOrFail(pathJoin(p14, "src/main.sdr"), "use std.str.intToStr\nuse std.conc.{mvarNew, mvarTake}\nuse sys.rc.{liveBytes, trim}\nuse editor.replace\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) { let n = mvarTake(mvarNew(i)); let v = cell (\"s\" + intToStr(n)); replace(v, 3); continue(i + 1, sum + strLen(@v)) } else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+      let _ = runOkStdout("b14a_" + j, sidra, ["build", "--runtime", rt, "-O2", "-o", outA], Some(p14), envJ);
+      writeFileOrFail(pathJoin(p14, "src/main.sdr"), "use std.str.intToStr\nuse std.conc.{mvarNew, mvarTake}\nuse sys.rc.{liveBytes, trim}\nuse editor.replace\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) { let n = mvarTake(mvarNew(i)); let v = cell mvarTake(mvarNew(\"s\" + intToStr(n))); replace(v, 3); continue(i + 1, sum + strLen(@v)) } else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+      let _ = runOkStdout("b14bh_" + j, sidra, ["build", "--runtime", rt, "-O2", "-o", outBH], Some(p14), envJ);
+      let _ = runOkStdout("b14bc_" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", outBC], Some(p14), envJ);
+      assertEqExact("p1_7_a_" + j, "10000:0", stripAllTrailingLf(stripCr(runOkStdout("r14a_" + j, outA, [], None, InheritEnv))));
+      assertEqExact("p1_7_bh_" + j, "10000:0", stripAllTrailingLf(stripCr(runOkStdout("r14bh_" + j, outBH, [], None, InheritEnv))));
+      assertEqExact("p1_7_bc_" + j, "10000:0", stripAllTrailingLf(stripCr(runOkStdout("r14bc_" + j, outBC, [], None, InheritEnv))))
+    };
+
+    // 15. P1-8 symcoll
+    let p15 = pathJoin(tmp, "p1_8_symcoll");
+    mkdirOrFail(pathJoin(p15, "src"));
+    writeFileOrFail(pathJoin(p15, "sidra.toml"), "name = \"symcoll\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(p15, "src/left.sdr"), "pub def left(x: Int): Int = x * 5 + 3\n");
+    writeFileOrFail(pathJoin(p15, "src/right.sdr"), "pub def right(x: Int): Int = x * 7 + 3\n");
+    let keeps = cell "";
+    for (k = 0) {
+      if (k < 16) { let sk = intToStr(k); keeps <- @keeps + f"pub extern \"sym_keep{sk}\" def keep{sk}(x: Int): Int = x + {sk}\n"; continue(k + 1) }
+    };
+    writeFileOrFail(pathJoin(p15, "src/main.sdr"), "use left.left\nuse right.right\nuse std.str.intToStr\npub extern \"__sdr_rc_drop_mt_nq\" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))\ndef main(): Void = printLn(intToStr(exported(4)))\n" + @keeps);
+    let b15 = exePath(p15, "symcoll");
+    let _ = runOkStdout("b15", sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", b15], Some(p15), InheritEnv);
+    assertEqExact("p1_8_symcoll", "56", stripAllTrailingLf(stripCr(runOkStdout("r15", b15, [], None, InheritEnv))))
+  })
+
+def test_rc_st_mt_part3(): Void =
+  withTempDir("sidra_rc_w1_c", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+
+    // 16. P2-1 parameterized recursive joinrec
+    let p16 = pathJoin(tmp, "p2_1_param_joinrec.sdr");
+    let c16 = pathJoin(tmp, "p2_1_param_joinrec.core");
+    let b16 = exePath(tmp, "p2_1_param_joinrec");
+    writeFileOrFail(
+      p16,
+      "use sys.rc.{liveBytes, trim}\nuse std.str.intToStr\n" +
+      "pub def rotateJoin(k: Int, a: String, b: String, c: String, acc: Int): Int = if (k <= 0) acc + strLen(a) + strLen(b) + strLen(c) else {\n" +
+      "  let fnSlot = cell ((m: Int) -> strLen(a) + m);\n" +
+      "  let localC = for (total = k, j = 0) { if (j < 2) { if (j == 1) fnSlot <- ((m: Int) -> strLen(a) + m + 1); let f = @fnSlot; continue(total + f(j) + f(j + 1), j + 1) } else total };\n" +
+      "  let nextAcc = acc + localC;\n" +
+      "  if ((k & 1) == 0) rotateJoin(k - 1, b, c, a, nextAcc) else rotateJoin(k - 1, c, a, b, nextAcc + strLen(b))\n}\n" +
+      "def main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 500) continue(i + 1, sum + rotateJoin(6, \"aa\" + intToStr(i), \"bbb\" + intToStr(i), \"cccc\" + intToStr(i), 0)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n"
+    );
+    let _ = runOkStdout("b16", sidra, ["build", "--no-project", "--no-cache", "--dump-core", c16, "--runtime", rt, "-O2", "-o", b16, p16], None, InheritEnv);
+    assertEqExact("p2_1_param_joinrec", "110700:0", stripAllTrailingLf(stripCr(runOkStdout("r16", b16, [], None, InheritEnv))));
+    let coreTxt = readFileOrFail(c16);
+    assertContains("p2_1_fn_stack", coreTxt, "(fn-stack \"rotateJoin\" \"fnSlot\")");
+    assertContains("p2_1_tr_loop", coreTxt, "(joinrec \".tr_loop_");
+    assertContains("p2_1_jp_state", coreTxt, "(\"total\" \"j\")");
+    assertTrue("p2_1_cls", strContains(coreTxt, "(make_cls ") || strContains(coreTxt, "(lam "), "expected closure inside rotateJoin");
+
+    // 17. P1-A global closure capturing !Send Cell (Bool -> Int)
+    let p17 = pathJoin(tmp, "p1_a_globalmem.sdr");
+    let p17e = pathJoin(tmp, "p1_a_globalmem_exp.sdr");
+    writeFileOrFail(p17, "use std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\nuse sys.rc.{trim, liveBytes}\ndef make(n: Int): Int -> Int = { let c = cell ((yes: Bool) -> if (yes) n else 0); (x: Int) -> { c <- ((yes: Bool) -> if (yes) x else 0); (@c)(true) } }\ndef g: Int -> Int = make(8)\ndef main(): Void = { let n = mvarTake(mvarNew(5)); trim(); let b = liveBytes(); let r = g(n); trim(); printLn(intToStr(r) + \":\" + intToStr(liveBytes() - b)) }\n");
+    writeFileOrFail(p17e, "use std.str.intToStr\nuse sys.rc.{trim, liveBytes}\npub extern \"p1_a_keep_export\" def keepExport(x: Int): Int = x + 1\ndef make(n: Int): Int -> Int = { let c = cell ((yes: Bool) -> if (yes) n else 0); (x: Int) -> { c <- ((yes: Bool) -> if (yes) x else 0); (@c)(true) } }\ndef g: Int -> Int = make(8)\ndef main(): Void = { let n = keepExport(4); trim(); let b = liveBytes(); let r = g(n); trim(); printLn(intToStr(r) + \":\" + intToStr(liveBytes() - b)) }\n");
+    for (lbl, src, sc) in [("def", p17, false), ("sc", p17, true), ("exp", p17e, false)] {
+      let outB = exePath(tmp, "p1a_" + lbl);
+      let args = if (sc) ["build", "--no-project", "--no-cache", "--single-cgu", "--runtime", rt, "-O2", "-o", outB, src] else ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", outB, src];
+      let _ = runOkStdout("b17_" + lbl, sidra, args, None, InheritEnv);
+      assertEqExact("p1a_" + lbl, "5:0", stripAllTrailingLf(stripCr(runOkStdout("r17_" + lbl, outB, [], None, InheritEnv))))
+    };
+
+    // 18. P1-B reserve
+    let p18 = pathJoin(tmp, "p1_b_reserve");
+    mkdirOrFail(pathJoin(p18, "src"));
+    writeFileOrFail(pathJoin(p18, "sidra.toml"), "name = \"trees\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n[target.native]\nc_sources = [\"src/meter.c\"]\n");
+    writeFileOrFail(pathJoin(p18, "src/left.sdr"), "data Node { End, Link(Int, Node) }\ndef total(t: Node): Int = match t { End -> 0, Link(x, rest) -> x + total(rest) }\npub def left(n: Int): Int = { let t = Link(n, Link(n + 1, Link(n + 2, End))); total(t) + match t { End -> 0, Link(_, rest) -> total(rest) } }\n");
+    writeFileOrFail(pathJoin(p18, "src/right.sdr"), "data Node { End, Link(Node, Int, String) }\ndef total(t: Node): Int = match t { End -> 0, Link(rest, x, s) -> x + strLen(s) + total(rest) }\npub def right(n: Int): Int = { let t = Link(Link(Link(End, n, \"ab\"), n + 1, \"c\"), n + 2, \"de\"); total(t) + match t { End -> 0, Link(_, x, s) -> x + strLen(s) } }\n");
+    let tKeeps = cell "";
+    for (k = 0) { if (k < 17) { let sk = intToStr(k); tKeeps <- @tKeeps + f"pub extern \"tree_keep{sk}\" def keep{sk}(x: Int): Int = x + {sk}\n"; continue(k + 1) } };
+    for j in ["1", "4"] {
+      let cdir = pathJoin(p18, "cache_" + j);
+      let envJ = OverrideEnv([("SIDRA_JOBS", j), ("SIDRA_CACHE_DIR", cdir)]);
+      let outA = exePath(p18, "out_a_" + j);
+      let outBH = exePath(p18, "out_bh_" + j);
+      let outBC = exePath(p18, "out_bc_" + j);
+      writeFileOrFail(pathJoin(p18, "src/meter.c"), "#include <stdint.h>\nstatic int64_t count;\nvoid meter_note(const char *v) { (void)v; count++; }\nint64_t meter_get(void) { return count; }\n");
+      writeFileOrFail(pathJoin(p18, "src/main.sdr"), "use left.left\nuse right.right\nuse std.str.intToStr\npub extern \"exported\" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))\nextern \"meter_note\" def note(s: String): Void\nextern \"meter_get\" def count(): Int\ndef main(): Void = { note(\"test\"); printLn(intToStr(exported(4)) + \":\" + intToStr(count())) }\n" + @tKeeps);
+      let _ = runOkStdout("b18a_" + j, sidra, ["build", "--runtime", rt, "-O2", "-o", outA], Some(p18), envJ);
+      writeFileOrFail(pathJoin(p18, "src/meter.c"), "#include <stdint.h>\nstatic int64_t count;\nvoid __sdr_rc_drop_mt_nq(const char *v) { (void)v; count++; }\nint64_t meter_get(void) { return count; }\n");
+      writeFileOrFail(pathJoin(p18, "src/main.sdr"), "use left.left\nuse right.right\nuse std.str.intToStr\npub extern \"exported\" def exported(n: Int): Int = left(n) + right(n) + strLen(intToStr(n) + intToStr(n + 1))\nextern \"__sdr_rc_drop_mt_nq\" def note(s: String): Void\nextern \"meter_get\" def count(): Int\ndef main(): Void = { note(\"test\"); printLn(intToStr(exported(4)) + \":\" + intToStr(count())) }\n" + @tKeeps);
+      let _ = runOkStdout("b18bh_" + j, sidra, ["build", "--runtime", rt, "-O2", "-o", outBH], Some(p18), envJ);
+      let _ = runOkStdout("b18bc_" + j, sidra, ["build", "--no-cache", "--runtime", rt, "-O2", "-o", outBC], Some(p18), envJ);
+      assertEqExact("p1b_a_" + j, "56:1", stripAllTrailingLf(stripCr(runOkStdout("r18a_" + j, outA, [], None, InheritEnv))));
+      assertEqExact("p1b_bh_" + j, "56:1", stripAllTrailingLf(stripCr(runOkStdout("r18bh_" + j, outBH, [], None, InheritEnv))));
+      assertEqExact("p1b_bc_" + j, "56:1", stripAllTrailingLf(stripCr(runOkStdout("r18bc_" + j, outBC, [], None, InheritEnv))))
+    };
+
+    // 19. P1-C actor runner symbol collision
+    let p19 = pathJoin(tmp, "p1_c_runner.sdr");
+    writeFileOrFail(p19, "use std.str.intToStr\nuse std.conc.{actorSpawn, actorAsk, actorStop}\npub extern \"__sdr_actor_init_runner__Int\" def probe(x: Int): Int = x + 1\ndef main(): Void = { let a = actorSpawn(() -> 8); let n = actorAsk(a, x -> x + 2); actorStop(a); printLn(intToStr(probe(n))) }\n");
+    for (lbl, sc) in [("sc", true), ("def", false)] {
+      let b = exePath(tmp, "p1c_" + lbl);
+      let args = if (sc) ["build", "--no-project", "--no-cache", "--single-cgu", "--runtime", rt, "-O2", "-o", b, p19] else ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b, p19];
+      let _ = runOkStdout("b19_" + lbl, sidra, args, None, InheritEnv);
+      assertEqExact("p1c_" + lbl, "11", stripAllTrailingLf(stripCr(runOkStdout("r19_" + lbl, b, [], None, InheritEnv))))
+    };
+
+    // 20. R3 P1-1 deep immutability order independence
+    let hdr = cell "use sys.rc.{trim, liveBytes}\nuse std.str.intToStr\nuse std.conc.{mvarNew, mvarTake}\ndata L0 { s: String, k: Int }\n";
+    let defs = cell "def build0(x: Int): L0 = L0 { s: \"s\" + intToStr(x), k: x }\n";
+    let chain = cell "";
+    for (i = 1) {
+      if (i <= 33) {
+        let si = intToStr(i);
+        let sp = intToStr(i - 1);
+        hdr <- @hdr + f"data L{si} {{ node: L{sp}, k: Int }}\n";
+        defs <- @defs + f"def build{si}(x: Int): L{si} = L{si} {{ node: build{sp}(x), k: x }}\n";
+        chain <- @chain + ".node";
+        continue(i + 1)
+      }
+    };
+    let tail = "pub def useString(s: String, n: Int): Int = if (n <= 0) strLen(s) else useString(s, n - 1) + strLen(s)\n" +
+      f"def main(): Void = {{ let n = mvarTake(mvarNew(1)); trim(); let b = liveBytes(); let a = arrayNew(n, deep{@chain}.s); let v = arrayLen(a) + warm.k; trim(); printLn(intToStr(v) + \":\" + intToStr(liveBytes() - b)) }}\n";
+    for (ord, gs) in [("primed", "def warm: L10 = build10(42)\ndef deep: L33 = build33(3)\n"), ("reversed", "def deep: L33 = build33(3)\ndef warm: L10 = build10(42)\n")] {
+      let sp = pathJoin(tmp, "r3_1_" + ord + ".sdr");
+      writeFileOrFail(sp, @hdr + @defs + gs + tail);
+      for (m, sc) in [("def", false), ("sc", true)] {
+        let b = exePath(tmp, f"r3_1_{ord}_{m}");
+        let args = if (sc) ["build", "--no-project", "--no-cache", "--single-cgu", "--runtime", rt, "-O2", "-o", b, sp] else ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b, sp];
+        let _ = runOkStdout(f"b20_{ord}_{m}", sidra, args, None, InheritEnv);
+        assertEqExact(f"r3_1_{ord}_{m}", "43:0", stripAllTrailingLf(stripCr(runOkStdout(f"r20_{ord}_{m}", b, [], None, InheritEnv))))
+      }
+    };
+
+    // 21. R3 P1-2 phantom !Send type arg
+    let p21a = pathJoin(tmp, "p1_r3_2_phantom3.sdr");
+    let p21b = pathJoin(tmp, "p1_r3_2_phantom_slot.sdr");
+    writeFileOrFail(p21a, "use std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\nuse sys.rc.{trim, liveBytes}\ndata Token a { tag: Int, s: String }\ndef run(x: Token (Cell Int), n: Int): Int = { let f = (k: Int) -> k + x.tag + strLen(x.s); let u = mvarTake(mvarNew(f)); u(n) + (if (n < 0) run(x, n + 1) else 0) }\npub def test(n: Int): Int = { let s = \"hello-\" + intToStr(n); let x: Token (Cell Int) = Token { tag: n, s: s }; run(x, n) + strLen(s) }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + test(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+    writeFileOrFail(p21b, "use std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\nuse sys.rc.{trim, liveBytes}\ndata Token a { tag: Int, s: String, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int }\npub extern \"probe_nr\" def probeNr(n: Int): Int = n + 1\npub def test(n: Int): Int = { let x: Token (Cell Int) = Token { tag: n, s: \"hello-\" + intToStr(n), a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 }; let c = cell mvarTake(mvarNew(x)); let k = (@c).tag; c <- Token { tag: n + 1, s: \"new\", a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 }; k + (@c).tag }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + test(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+    for (lbl, src, exp) in [("ph3", p21a, "4035780:0"), ("phs", p21b, "4000000:0")] {
+      for (m, sc) in [("def", false), ("sc", true)] {
+        let b = exePath(tmp, f"{lbl}_{m}");
+        let args = if (sc) ["build", "--no-project", "--no-cache", "--single-cgu", "--runtime", rt, "-O2", "-o", b, src] else ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", b, src];
+        let _ = runOkStdout(f"b21_{lbl}_{m}", sidra, args, None, InheritEnv);
+        assertEqExact(f"r21_{lbl}_{m}", exp, stripAllTrailingLf(stripCr(runOkStdout(f"r21_{lbl}_{m}", b, [], None, InheritEnv))))
+      }
+    };
+
+    // 22. R3 P1-3 CGU pre-cache env fingerprint includes isIncrementalDev
+    let p22 = pathJoin(tmp, "p1_r3_3_shift");
+    mkdirOrFail(pathJoin(p22, "src"));
+    writeFileOrFail(pathJoin(p22, "sidra.toml"), "name = \"shift\"\nversion = \"0.1.0\"\nentry = \"src/main.sdr\"\n");
+    writeFileOrFail(pathJoin(p22, "src/editor.sdr"), "use std.conc.atomicNew\npub data Token a { tag: Int, s: String, a1: Int, a2: Int, a3: Int, a4: Int, a5: Int, a6: Int, a7: Int }\npub def replace(c: Cell (Token (Cell Int), AtomicInt), n: Int): Void = { c <- (Token { tag: n + 1, s: \"new\", a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 }, atomicNew(n)) }\n");
+    writeFileOrFail(pathJoin(p22, "src/main.sdr"), "use std.conc.{mvarNew, mvarTake, atomicNew}\nuse std.str.intToStr\nuse sys.rc.{trim, liveBytes}\nuse editor.{Token, replace}\npub extern \"probe_nr\" def probeNr(n: Int): Int = n + 1\npub def test(n: Int): Int = { let x: Token (Cell Int) = Token { tag: n, s: \"hello-\" + intToStr(n), a1: 1, a2: 2, a3: 3, a4: 4, a5: 5, a6: 6, a7: 7 }; let c = cell (mvarTake(mvarNew(x)), atomicNew(n)); let k = n; replace(c, n); k + n + 1 }\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + test(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n");
+    for j in ["1", "4"] {
+      let cfwd = pathJoin(p22, "c_fwd_" + j);
+      let ccold = pathJoin(p22, "c_cold_" + j);
+      let crev = pathJoin(p22, "c_rev_" + j);
+      let bRep = exePath(p22, "fwd_rep_" + j);
+      let bWarm = exePath(p22, "fwd_warm_" + j);
+      let bCold = exePath(p22, "fwd_cold_" + j);
+      let bRevD = exePath(p22, "rev_dev_" + j);
+      let bRevW = exePath(p22, "rev_warm_" + j);
+      let _ = runOkStdout("b22_fr_" + j, sidra, ["build", "--dev", "--report-effects", "--runtime", rt, "-o", bRep], Some(p22), OverrideEnv([("SIDRA_CACHE_DIR", cfwd), ("SIDRA_JOBS", j)]));
+      let rFwd = runCmd(sidra, ["build", "--dev", "--runtime", rt, "-o", bWarm], Some(p22), OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", cfwd), ("SIDRA_JOBS", j)]));
+      assertEqInt("b22_fw_rc_" + j, 0, rFwd.rc);
+      let _ = runOkStdout("b22_fc_" + j, sidra, ["build", "--dev", "--runtime", rt, "-o", bCold], Some(p22), OverrideEnv([("SIDRA_CACHE_DIR", ccold), ("SIDRA_JOBS", j)]));
+      let _ = runOkStdout("b22_rd_" + j, sidra, ["build", "--dev", "--runtime", rt, "-o", bRevD], Some(p22), OverrideEnv([("SIDRA_CACHE_DIR", crev), ("SIDRA_JOBS", j)]));
+      let rRev = runCmd(sidra, ["build", "--dev", "--report-effects", "--runtime", rt, "-o", bRevW], Some(p22), OverrideEnv([("SIDRA_CACHE_STATS", "1"), ("SIDRA_CACHE_DIR", crev), ("SIDRA_JOBS", j)]));
+      assertEqInt("b22_rw_rc_" + j, 0, rRev.rc);
+      for (lbl, bin) in [("rep", bRep), ("warm", bWarm), ("cold", bCold), ("rev_warm", bRevW)] {
+        checkZeroRetainedPair(f"r22_{lbl}_{j}", runOkStdout(f"r22_{lbl}_{j}", bin, [], None, InheritEnv), "4000000")
+      };
+      for (lbl, txt) in [("fwd", rFwd.stdout + rFwd.stderr), ("rev", rRev.stdout + rRev.stderr)] {
+        let got = cell -1;
+        for ln in strSplitChar(stripCr(txt), '\n') {
+          if (strContains(ln, "[sidra-cache]")) {
+            for t in strSplitChar(strTrim(ln), ' ') {
+              if (strStartsWith(t, "cgu_pre_hit=")) {
+                match parseInt(strSlice(t, 12, strLen(t))) {
+                  Ok(v) -> got <- v,
+                  Err(_) -> (),
+                }
+              }
+            }
+          }
+        };
+        if (@got != 0) failTest(f"expected cgu_pre_hit=0 ({lbl}, j={j}), got {@got} in:\n{txt}")
+      }
+    };
+
+    // 23. R4 P1-1 CLI --export
+    let p23 = pathJoin(tmp, "p1_r4_1_cli.sdr");
+    let p23l = pathJoin(tmp, "p1_r4_1_largecli.sdr");
+    let base23 = "use std.str.intToStr\nuse sys.rc.{trim, liveBytes}\ndef make(n: Int): Int -> Int = { let c = cell ((yes: Bool) -> if (yes) n else 0); (x: Int) -> { let old = @c; c <- ((yes: Bool) -> if (yes) x else 0); old(true) } }\ndef g: Int -> Int = make(8)\npub def tick(n: Int): Int = g(n)\ndef main(): Void = { trim(); let b = liveBytes(); let sum = for (i = 0, sum = 0) { if (i < 2000) continue(i + 1, sum + tick(i)) else sum }; trim(); printLn(intToStr(sum) + \":\" + intToStr(liveBytes() - b)) }\n";
+    writeFileOrFail(p23, base23);
+    let extras = cell "";
+    for (k = 0) { if (k < 18) { let sk = intToStr(k); extras <- @extras + f"pub def extra{sk}(n: Int): Int = n + {sk}\n"; continue(k + 1) } };
+    writeFileOrFail(p23l, base23 + @extras);
+    let b23 = exePath(tmp, "p1_r4_1_cli");
+    let _ = runOkStdout("b23", sidra, ["build", "--no-project", "--no-cache", "--export", "tick", "--runtime", rt, "-O2", "-o", b23, p23], None, InheritEnv);
+    assertEqExact("p1_r4_1_cli", "1997009:0", stripAllTrailingLf(stripCr(runOkStdout("r23", b23, [], None, InheritEnv))));
+    let b23l = exePath(tmp, "p1_r4_1_largecli");
+    let _ = runOkStdout(
+      "b23l",
+      sidra,
+      [
+        "build", "--no-project", "--no-cache", "--export", "tick",
+        "--export", "extra0", "--export", "extra1", "--export", "extra2", "--export", "extra3", "--export", "extra4", "--export", "extra5",
+        "--export", "extra6", "--export", "extra7", "--export", "extra8", "--export", "extra9", "--export", "extra10", "--export", "extra11",
+        "--export", "extra12", "--export", "extra13", "--export", "extra14", "--export", "extra15", "--export", "extra16", "--export", "extra17",
+        "--runtime", rt, "-O2", "-o", b23l, p23l,
+      ],
+      None,
+      InheritEnv
+    );
+    assertEqExact("p1_r4_1_largecli", "1997009:0", stripAllTrailingLf(stripCr(runOkStdout("r23l", b23l, [], None, InheritEnv))));
+
+    // 24. R4 P1-2 budget 7/8/9/10
+    for nargs in [7, 8, 9, 10] {
+      let ty = cell "";
+      let ps = cell "";
+      let bd = cell "n";
+      for (i = 0) {
+        if (i < nargs) {
+          let si = intToStr(i);
+          let sep = if (i == 0) "" else ",";
+          ty <- @ty + sep + "Int";
+          ps <- @ps + sep + f"x{si}:Int";
+          bd <- @bd + f"+x{si}";
+          continue(i + 1)
+        }
+      };
+      let sn = intToStr(nargs);
+      let sp = pathJoin(tmp, f"p1_r4_2_budget_{sn}.sdr");
+      let bp = exePath(tmp, f"p1_r4_2_budget_{sn}");
+      writeFileOrFail(
+        sp,
+        "use std.str.intToStr\nuse sys.rc.{trim, liveBytes}\nuse std.conc.{mvarNew, mvarTake}\n" +
+        "data Box a { c: Cell (a,a,a,a,a,a,a,a,a,a), n: Int }\n" +
+        f"type F = ({@ty}) -> Int\n" +
+        f"def make(n: Int): Box F = {{ let f = ({@ps}) -> {@bd}; Box {{ c: cell (f,f,f,f,f,f,f,f,f,f), n: n }} }}\n" +
+        "def g: Box F = make(8)\npub def keep(x: Box (Int -> Int)): Int -> Int = (i: Int) -> x.n + i\n" +
+        "def main(): Void = { let n = mvarTake(mvarNew(5)); let f = (i: Int) -> i + n; let q = keep(Box { c: cell (f,f,f,f,f,f,f,f,f,f), n: n }); let c = g.c; trim(); let b = liveBytes(); let z = make(n); c <- @(z.c); trim(); let e = liveBytes(); printLn(intToStr(q(1)) + \":\" + intToStr(e - b)) }\n"
+      );
+      let _ = runOkStdout("b24_" + sn, sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bp, sp], None, InheritEnv);
+      assertEqExact("p1_r4_2_budget_" + sn, "6:0", stripAllTrailingLf(stripCr(runOkStdout("r24_" + sn, bp, [], None, InheritEnv))))
+    };
+
+    // 25. Wave 2 P1-1 RC structural type-size budget (6, 7 ST-only; 8 fail-closed MT)
+    for ncb in [6, 7, 8] {
+      let hty = cell "";
+      let hval = cell "";
+      for (i = 0) {
+        if (i < ncb) {
+          let sep = if (i == 0) "" else ",";
+          hty <- @hty + sep + "F";
+          hval <- @hval + sep + "f";
+          continue(i + 1)
+        }
+      };
+      let sn = intToStr(ncb);
+      let sp = pathJoin(tmp, f"p1_w2_cb_budget_{sn}.sdr");
+      writeFileOrFail(
+        sp,
+        "use std.conc.{mvarNew, mvarTake}\nuse std.str.intToStr\n" +
+        "type Point = (Int, Int)\ntype Rect = (Point, Point)\ntype F = (Rect, Point, Int) -> Bool\n" +
+        f"type Hooks = ({@hty})\n" +
+        "data State a { current: Cell String, hooks: a, count: Int }\n" +
+        f"def make(n: Int): State Hooks = {{ let f = (r: Rect, p: Point, z: Int) -> {{ let (x, y) = p; x + y + z == n }}; State {{ current: cell (\"initial-\" + intToStr(n)), hooks: ({@hval}), count: n }} }}\n" +
+        "def g: State Hooks = make(8)\n" +
+        "def update(c: Cell String, a: String, b: String, n: Int): Void = { for (i = 0) { if (i < n) { c <- if ((i & 1) == 0) a else b; continue(i + 1) } } }\n" +
+        "def main(): Void = { let n = mvarTake(mvarNew(5)); let c = g.current; update(c, \"a-\" + intToStr(n), \"b-\" + intToStr(n), 200); printLn(@c) }\n"
+      );
+      for (tag, flag) in [("o2", "-O2"), ("dev", "--dev")] {
+        let ll = pathJoin(tmp, f"p1_w2_cb_{sn}_{tag}.ll");
+        let _ = runOkStdout(f"b25ir_{sn}_{tag}", sidra, ["build", "--no-project", "--no-cache", flag, "-e", "-o", ll, sp], None, InheritEnv);
+        let txt = readFileOrFail(ll);
+        let markCnt = countCallPrefix(txt, "@rc_mark_mt_managed(");
+        let lockCnt = countCallPrefix(txt, "@rc_mt_cycle_lock(");
+        if (ncb <= 7) {
+          assertEqInt(f"w2_cb_mark_{sn}_{tag}", 0, markCnt);
+          assertEqInt(f"w2_cb_lock_{sn}_{tag}", 0, lockCnt)
+        } else {
+          assertTrue(f"w2_cb_mark_mt_{sn}_{tag}", markCnt > 0, "expected fail-closed MT mark");
+          assertTrue(f"w2_cb_lock_mt_{sn}_{tag}", lockCnt > 0, "expected fail-closed MT lock")
+        }
+      };
+      let bp = exePath(tmp, f"p1_w2_cb_{sn}");
+      let _ = runOkStdout("b25_" + sn, sidra, ["build", "--no-project", "--no-cache", "--runtime", rt, "-O2", "-o", bp, sp], None, InheritEnv);
+      assertEqExact("w2_cb_run_" + sn, "b-5", stripAllTrailingLf(stripCr(runOkStdout("r25_" + sn, bp, [], None, InheritEnv))))
+    }
+  })

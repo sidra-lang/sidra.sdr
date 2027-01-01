@@ -1,0 +1,306 @@
+use std.option.{Option, Some, None}
+use std.map.{Map, mapNew, mapInsert, mapGet, mapContains, mapLen}
+use std.vec.{vecNew, vecPush}
+use std.control.len
+use std.str.{intToStr}
+use ast.{
+    Type, TyCon, TyArr, TyVoid, ScmMono, LitInt, LitBool, LitStr,
+    VarDecl, emptySpan
+}
+use infer.unify.{AdtInfo, VariantInfo}
+use core.ir.{
+    CoreProgram, FunDef, EscapeInfo, ClosureSpec, JoinSpec, TaggedTerm, Term,
+    TmLit, TmVar, TmBlock, TmMakeCls, TmApplyDir, TmLet, TmIf, TmJoin, TmJump, TmMakeData,
+    TmRcDup, TmRcDrop, TmRcReset
+}
+use core.rc.classify.{buildRcClassifyCtx}
+use core.rc.scope_demote.{demoteScopeEscapingStackClosuresInProg}
+use core.rc.{
+    DevIncRcSummary, runCoreRcPassWithOpts, extractDevIncRcSummary, runCoreRcPassOnDirtyFns
+}
+
+def tt(ty: Type, node: Term): TaggedTerm =
+    TaggedTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: node }
+
+def vd(nm: String, ty: Type): VarDecl =
+    VarDecl { vname: nm, vscm: ScmMono(ty) }
+
+def fnClsTy(): Type = TyArr(TyVoid, TyVoid, Nil, TyCon("Int"))
+
+def hasLocalClsInList(xs: List TaggedTerm, targetName: String): Option Bool = match xs {
+    Nil -> None,
+    Cons(h, t) -> match hasLocalClsInTerm(h, targetName) { Some(r) -> Some(r), None -> hasLocalClsInList(t, targetName) },
+}
+
+def hasLocalClsInTerm(tm: TaggedTerm, targetName: String): Option Bool = match tm.tnode {
+    TmMakeCls(v, cls, cont) ->
+        if (v.vname == targetName) Some(cls.clsLocalAlloc)
+        else hasLocalClsInTerm(cont, targetName),
+    TmBlock(es) -> hasLocalClsInList(es, targetName),
+    TmLet(_, v, b) -> match hasLocalClsInTerm(v, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(b, targetName) },
+    TmIf(c, t, e) -> match hasLocalClsInTerm(c, targetName) {
+        Some(r) -> Some(r),
+        None -> match hasLocalClsInTerm(t, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(e, targetName) },
+    },
+    TmJoin(js, eb) -> match hasLocalClsInTerm(eb, targetName) {
+        Some(r) -> Some(r),
+        None -> hasLocalClsInTerm(js.jsBody, targetName),
+    },
+    TmRcDup(e, _) -> hasLocalClsInTerm(e, targetName),
+    TmRcDrop(e, _) -> hasLocalClsInTerm(e, targetName),
+    TmRcReset(_, s, _, _, _, b) -> match hasLocalClsInTerm(s, targetName) { Some(r) -> Some(r), None -> hasLocalClsInTerm(b, targetName) },
+    _ -> None,
+}
+
+def makeTestProg(rotate: Bool): CoreProgram = {
+    let sp = emptySpan();
+    let strTy = TyCon("String");
+    let intTy = TyCon("Int");
+    let boolTy = TyCon("Bool");
+    let boxTy = TyCon("BigBox");
+    let clsTy = fnClsTy();
+
+    // Register a boxed 2-ctor ADT `BigBox` so `rcTypeMode` treats it as RC-managed heap/stack ADT
+    let adtReg: Map String AdtInfo = mapNew();
+    mapInsert(adtReg, "BigBox", AdtInfo {
+        adtName: "BigBox",
+        typeParams: Nil,
+        variants: [
+            VariantInfo {
+                vname: "BigBox", tag: 0, fieldNames: None, fieldTypes: [strTy, intTy],
+                ctorScm: ScmMono(TyArr(TyVoid, TyVoid, [strTy, intTy], boxTy)),
+            },
+            VariantInfo {
+                vname: "BigEmpty", tag: 1, fieldNames: None, fieldTypes: Nil,
+                ctorScm: ScmMono(boxTy),
+            },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    let ctors = [("BigBox", 0), ("BigEmpty", 1)];
+
+    // Closure entry stub: `inner_entry` capturing `bx: BigBox`
+    let entryFd = FunDef {
+        fnName: "inner_entry",
+        fnSpan: sp,
+        fnScm: ScmMono(clsTy),
+        fnParams: Nil,
+        fnFvs: [vd("bx", boxTy)],
+        fnBody: tt(intTy, TmLit(LitInt(7))),
+    };
+
+    // Build a true 4-parameter recursive `TmJoin(jsIsRec: true, jsParams: [p0, p1, p2, p3])`
+    // inside `join_fn(cond: Bool, base: () -> Int): () -> Int`:
+    //   - `eb`: `let s0 = "init"; let bx = BigBox(s0, 1); let rotCls = MakeCls(inner_entry, [bx], local=true); jump j(base, base, base, rotCls)`
+    //   - `jsBody`: `if (cond) p0 else jump j(rotate ? [p1, p2, p3, p0] : [p0, p1, p2, p3])`
+    // Rotating requires 4 fixpoint iterations to carry `rotCls` from `p3 -> p2 -> p1 -> p0 -> return`.
+    // Identity control keeps `rotCls` in `p3`, never returned from `p0` (Wait: `eb` itself runs at
+    // `curDepth + 1 > joinTarget`, so for the identity control we bind `bx` & `rotCls` at outer
+    // depth 0 before `TmJoin` and pass `rotCls` into `p3` without returning it!).
+    let jParams = [vd("p0", clsTy), vd("p1", clsTy), vd("p2", clsTy), vd("p3", clsTy)];
+    let backArgs =
+        if (rotate) [tt(clsTy, TmVar("p1")), tt(clsTy, TmVar("p2")), tt(clsTy, TmVar("p3")), tt(clsTy, TmVar("p0"))]
+        else [tt(clsTy, TmVar("p0")), tt(clsTy, TmVar("p1")), tt(clsTy, TmVar("p2")), tt(clsTy, TmVar("p3"))];
+    let jsBody = tt(clsTy, TmIf(
+        tt(boolTy, TmVar("cond")),
+        tt(clsTy, TmVar("p0")),
+        tt(clsTy, TmJump("j_rot", backArgs))
+    ));
+    let mkBoxAndCls = (cont: TaggedTerm) ->
+        tt(clsTy, TmLet(
+            vd("s0", strTy),
+            tt(strTy, TmLit(LitStr("join-local"))),
+            tt(clsTy, TmLet(
+                vd("bx", boxTy),
+                tt(boxTy, TmMakeData("BigBox", 0, [tt(strTy, TmVar("s0")), tt(intTy, TmLit(LitInt(1)))], [strTy, intTy], Nil)),
+                tt(clsTy, TmMakeCls(
+                    vd("rotCls", clsTy),
+                    ClosureSpec { clsEntry: "inner_entry", clsFvs: ["bx"], clsLocalAlloc: true },
+                    cont
+                ))
+            ))
+        ));
+    let jumpInit = tt(clsTy, TmJump("j_rot", [
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("base")),
+        tt(clsTy, TmVar("rotCls")),
+    ]));
+    // For `rotate == true`: `bx` + `rotCls` are bound inside `jsBody`'s inner `if` branch (`depth 2 > ret 0`)
+    // and fed into `p3` on the back-edge, rotating `p3 -> p2 -> p1 -> p0 -> return` across 4 iterations!
+    let joinFnBody =
+        if (rotate) {
+            let rotBackBody = tt(clsTy, TmIf(
+                tt(boolTy, TmVar("cond")),
+                tt(clsTy, TmVar("p0")),
+                mkBoxAndCls(tt(clsTy, TmJump("j_rot", [
+                    tt(clsTy, TmVar("p1")),
+                    tt(clsTy, TmVar("p2")),
+                    tt(clsTy, TmVar("p3")),
+                    tt(clsTy, TmVar("rotCls")),
+                ])))
+            ));
+            let ebInit = tt(clsTy, TmJump("j_rot", [
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+                tt(clsTy, TmVar("base")),
+            ]));
+            tt(clsTy, TmJoin(
+                JoinSpec { jsName: "j_rot", jsParams: jParams, jsBody: rotBackBody, jsIsRec: true, jsContract: None },
+                ebInit
+            ))
+        } else {
+            // Identity control: `bx` & `rotCls` bound at outer depth 0 (`== retDepth 0`),
+            // never outliving their capture scope even across `TmJoin`.
+            mkBoxAndCls(tt(clsTy, TmJoin(
+                JoinSpec { jsName: "j_rot", jsParams: jParams, jsBody: jsBody, jsIsRec: true, jsContract: None },
+                jumpInit
+            )))
+        };
+
+    let joinFd = FunDef {
+        fnName: "join_fn",
+        fnSpan: sp,
+        fnScm: ScmMono(TyArr(TyVoid, TyVoid, [boolTy, clsTy], clsTy)),
+        fnParams: [vd("cond", boolTy), vd("base", clsTy)],
+        fnFvs: Nil,
+        fnBody: joinFnBody,
+    };
+
+    // Clean sibling function for `runCoreRcPassOnDirtyFns` verification
+    let cleanFd = FunDef {
+        fnName: "clean_fn",
+        fnSpan: sp,
+        fnScm: ScmMono(TyArr(TyVoid, TyVoid, [intTy], intTy)),
+        fnParams: [vd("x", intTy)],
+        fnFvs: Nil,
+        fnBody: tt(intTy, TmVar("x")),
+    };
+
+    let fns: Map String FunDef = mapNew();
+    mapInsert(fns, "inner_entry", entryFd);
+    mapInsert(fns, "join_fn", joinFd);
+    mapInsert(fns, "clean_fn", cleanFd);
+
+    let stVars: Map String Bool = mapNew();
+    mapInsert(stVars, "rotCls", true);
+    mapInsert(stVars, "bx", true);
+    let escFnStackVars: Map String (Map String Bool) = mapNew();
+    mapInsert(escFnStackVars, "join_fn", stVars);
+    let escFnHasStack: Map String Bool = mapNew();
+    mapInsert(escFnHasStack, "join_fn", true);
+
+    CoreProgram {
+        coreFns: fns,
+        coreFnNames: ["inner_entry", "join_fn", "clean_fn"],
+        coreGlobals: Nil,
+        coreExterns: mapNew(),
+        coreExternNames: Nil,
+        coreCExports: Nil,
+        coreCtors: ctors,
+        coreAdtReg: adtReg,
+        coreAdtNames: ["BigBox"],
+        coreAdtInvs: mapNew(),
+        coreTrustedSendAdts: mapNew(),
+        corePubFns: mapNew(),
+        coreFnModOwner: mapNew(),
+        coreFnModifies: mapNew(),
+        coreEscape: EscapeInfo {
+            escRecAdts: mapNew(),
+            escInlineCycleAdts: mapNew(),
+            escFnStackVars: escFnStackVars,
+            escFnHasStack: escFnHasStack,
+            escFnScopedAllocs: mapNew(),
+            escContainerPlans: mapNew(),
+            escRegionScopes: mapNew(),
+            escRegionCallees: mapNew(),
+        },
+        coreVerifiedFns: mapNew(),
+        coreOrigFnNames: mapNew(),
+        coreLiftedFns: mapNew(),
+        coreMonoClsOwner: mapNew(),
+        coreUnseededPolyFns: Nil,
+        coreAliasTys: Nil,
+        coreCtfeFolded: 0,
+        corePrunedGlobDeps: Nil,
+    }
+}
+
+def main(): Void = {
+    // (1) Rotating 4-param `joinrec`: MUST demote BOTH `rotCls` AND `bx`, and clear `escFnHasStack`!
+    let rotProg0 = makeTestProg(true);
+    let rotPreStackOk = match mapGet(rotProg0.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> mapContains(m, "rotCls") && mapContains(m, "bx") && mapContains(rotProg0.coreEscape.escFnHasStack, "join_fn"),
+        None -> false,
+    };
+    let rotClsCtx0 = buildRcClassifyCtx(rotProg0, false);
+    let (rotProg1, _) = demoteScopeEscapingStackClosuresInProg(rotClsCtx0, rotProg0);
+    let rotClsDemoted = match mapGet(rotProg1.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+        None -> false,
+    };
+    let rotStackCleared = match mapGet(rotProg1.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> !mapContains(m, "rotCls") && !mapContains(m, "bx") && mapLen(m) == 0,
+        None -> true,
+    };
+    let rotHasStackCleared = !mapContains(rotProg1.coreEscape.escFnHasStack, "join_fn");
+    // Original program must remain untouched (immutability)
+    let rotOrigUntouched = match mapGet(rotProg0.coreEscape.escFnStackVars, "join_fn") {
+        Some(m) -> mapContains(m, "rotCls") && mapContains(m, "bx") && mapContains(rotProg0.coreEscape.escFnHasStack, "join_fn"),
+        None -> false,
+    };
+
+    // (2) Identity control group (outer-depth 0 `bx` & `rotCls`): MUST preserve stack allocation!
+    let idProg0 = makeTestProg(false);
+    let idClsCtx0 = buildRcClassifyCtx(idProg0, false);
+    let (idProg1, _) = demoteScopeEscapingStackClosuresInProg(idClsCtx0, idProg0);
+    let idClsKeptStack = match mapGet(idProg1.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> fl, None -> false },
+        None -> false,
+    };
+    let idHasStackKept = mapContains(idProg1.coreEscape.escFnHasStack, "join_fn");
+
+    // (3) Full RC pass + `extractDevIncRcSummary` + `runCoreRcPassOnDirtyFns` incremental dirty-fn parity!
+    let (fullProg, _, _) = runCoreRcPassWithOpts(rotProg0, false, true);
+    let fullDemoted = match mapGet(fullProg.coreFns, "join_fn") {
+        Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+        None -> false,
+    };
+    let summary = extractDevIncRcSummary(rotProg0);
+    let dirtyOk = match runCoreRcPassOnDirtyFns(rotProg0, ["join_fn"], Some(summary), ["inner_entry", "join_fn", "clean_fn"]) {
+        Some((dProg, _, dSum)) -> {
+            let dClsDem = match mapGet(dProg.coreFns, "join_fn") {
+                Some(fd) -> match hasLocalClsInTerm(fd.fnBody, "rotCls") { Some(fl) -> !fl, None -> false },
+                None -> false,
+            };
+            let dStackClear = match mapGet(dProg.coreEscape.escFnStackVars, "join_fn") {
+                Some(m) -> mapLen(m) == 0,
+                None -> true,
+            };
+            let dHasClear = !mapContains(dProg.coreEscape.escFnHasStack, "join_fn");
+            let pinParity = len(dSum.dirFnPinnedParams) == len(summary.dirFnPinnedParams)
+                && dSum.dirHasConc == summary.dirHasConc
+                && dSum.dirHasGcPin == summary.dirHasGcPin;
+            dClsDem && dStackClear && dHasClear && pinParity
+        },
+        None -> false,
+    };
+
+    if (rotPreStackOk && rotClsDemoted && rotStackCleared && rotHasStackCleared && rotOrigUntouched
+        && idClsKeptStack && idHasStackKept && fullDemoted && dirtyOk) {
+        printLn("P17C_CORE_JOINREC_DIRTY_OK")
+    } else {
+        printLn("P17C_CORE_JOINREC_DIRTY_BAD:"
+            + (if (rotPreStackOk) "1" else "0")
+            + (if (rotClsDemoted) "1" else "0")
+            + (if (rotStackCleared) "1" else "0")
+            + (if (rotHasStackCleared) "1" else "0")
+            + (if (rotOrigUntouched) "1" else "0")
+            + (if (idClsKeptStack) "1" else "0")
+            + (if (idHasStackKept) "1" else "0")
+            + (if (fullDemoted) "1" else "0")
+            + (if (dirtyOk) "1" else "0"))
+    }
+}

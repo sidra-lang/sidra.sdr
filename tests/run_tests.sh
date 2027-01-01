@@ -32398,7 +32398,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY
 PASS=$((PASS + 1))
 
 # 1331. Formatter 2-space + same-line `{`, `sidra init` Starter Kit, & LSP `textDocument/formatting`
-SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" sh tests/fmt_init_lsp.sh
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" PYTHON="$PYTHON" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/fmt_init_lsp.sdr
 PASS=$((PASS + 1))
 
 # 134. Algebraic Effects PR 1b (Layer 1 Evidence Passing across 4 targets, mangleType, 5 invariants)
@@ -32422,7 +32422,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY
 PASS=$((PASS + 1))
 
 # 137b. `sidra test` v2 (per-file isolated compile/run, shared cache pre-warming, direct files, --list, -j, --timeout, intra-file test_*, self-exec)
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/test_runner_v2.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" "$SIDRA_BIN" test -j 2 --runtime "$SIDRA_RUNTIME" tests/suites/test_runner_v2.sdr
 PASS=$((PASS + 1))
 
 # 138. Core monomorphization SSOT concrete constraint & negative auto-concept soundness
@@ -32434,7 +32434,7 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 PASS=$((PASS + 1))
 
 # 139b. Multi-agent global CAS, Single-Flight deduplication, verify CAS, and machine-global Jobserver stress & SIGKILL recovery
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/multi_agent_cas_jobserver.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/multi_agent_cas_jobserver.sdr
 PASS=$((PASS + 1))
 
 # 139c. Cross-worktree frontend CAS (multi-tip rings, per-worktree tips, closure-scoped cmod/bmod, cold SF, governance)
@@ -32508,23 +32508,23 @@ PASS=$((PASS + 1))
 # 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps (migrated to tests/cases/migrated/map_swar_nobounds/)
 
 # 161. Pure Perceus RC Slab Allocation Suite
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/rc_slab_w1.sdr
 PASS=$((PASS + 1))
 
 # 1611. Pure Perceus Wave R5 Cycle Collection & Bounded Deferred Drop Suite (migrated to tests/cases/migrated/rc_cycle_deferred_drop/)
 
 # 1612. Pure Perceus RC PR #421 R1 Regressions
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_pr421_r1_regressions.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" "$SIDRA_BIN" test -j 4 --runtime "$SIDRA_RUNTIME" tests/suites/rc_pr421_r1_regressions.sdr
 PASS=$((PASS + 1))
 
 # 1613. Pure Perceus RC ST/MT Specialization Wave 1
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rc_st_mt_spec_w1.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" "$SIDRA_BIN" test -j 3 --runtime "$SIDRA_RUNTIME" tests/suites/rc_st_mt_spec_w1.sdr
 PASS=$((PASS + 1))
 
 # 1614. Pure Perceus Static RC Elimination Track A (migrated to tests/suites/static_elim_track_a.sdr + tests/cases/migrated/static_elim_track_a/)
 
 # 1615. Pure Perceus Borrow Inference & FBIP Reuse Wave 3
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/rc_borrow_fbip_w3.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" "$SIDRA_BIN" test -j 3 --runtime "$SIDRA_RUNTIME" tests/suites/rc_borrow_fbip_w3.sdr
 PASS=$((PASS + 1))
 
 # 1616. Pure Perceus Implicit Local RC Elimination (migrated to tests/suites/rc_implicit_local_elim.sdr + tests/cases/migrated/rc_implicit_local_elim/)
@@ -32588,7 +32588,7 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY
 PASS=$((PASS + 1))
 
 # 178. Runtime Makefile switching matrix, symbol uniqueness, CFLAGS_COLD ASan propagation & gcPrintStats buffer check
-CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/runtime_build_smoke.sh
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/runtime_build_smoke.sdr
 PASS=$((PASS + 1))
 
 # 179. Wave 2a: Unified 2-axis erased Mode lattice (`Send x local`), contextual `local`, deterministic LLVM stack `alloca`, L3/multi-shot & `verify`
