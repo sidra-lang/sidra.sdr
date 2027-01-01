@@ -7424,6 +7424,18 @@ console.log(res + "|" + bigLen + "|" + (pages >= 2 ? "grew" : "nogrow"));
 ' "$WGC_BATCH_PROJ/build/wgc_batch.mjs")"
 assert_eq "wasmgc_batch_mem_interop" "ok:20000:手冲咖啡|70003|grew" "$WGC_BATCH_RES"
 
+cat > "$TMP_DIR/t44_math_all.sdr" << 'EOF'
+use std.math.{acos, atan2, acosF32, atan2F32}
+use std.str.intToStr
+def main(): Void = {
+    let v = floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0);
+    printLn(intToStr(v))
+}
+EOF
+"$SIDRA_BIN" "$TMP_DIR/t44_math_all.sdr" -o "$TMP_DIR/t44_math_native"
+assert_eq "math_acos_atan2_native" "471" "$("$TMP_DIR/t44_math_native")"
+"$SIDRA_BIN" --target js "$TMP_DIR/t44_math_all.sdr" -o "$TMP_DIR/t44_math.mjs"
+assert_eq "math_acos_atan2_js" "471" "$(node "$TMP_DIR/t44_math.mjs")"
 assert_eq "math_acos_atan2_interp" "471" "$("$SIDRA_BIN" eval 'use std.math.{acos, atan2, acosF32, atan2F32}; floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0)')"
 
 # 44b3. Astra PR #125 regressions: user extern "write"/"strtod"/"toString" (no runtime hijack & hasOwnProperty),
@@ -8500,7 +8512,287 @@ fi
 
 # ---------------------------------------------------------------------------
 # 48. Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, JS & WasmGC
+# ---------------------------------------------------------------------------
+cat > "$TMP_DIR/t48_bad_simd.sdr" << 'EOF'
+def bad(x: Simd Int Int): Int = 0
+def main(): Void = printLn("unreachable")
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t48_bad_simd.sdr" >"$TMP_DIR/t48_bad.out" 2>&1; then
+    echo "FAIL [simd_invalid_type_rejected]: expected Simd Int Int to fail typecheck" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t48_std_simd.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.bits.{trailingZeros64, leadingZeros, leadingZeros64, prefixXor, prefixXor64}
+use std.str.{intToStr, i64ToStr, floatToStr}
+use sys.ffi.setByte
+use std.simd.{
+    L4, L8, L16, L32, I8, U8, I16, U16, U32, U64,
+    I8x16, U8x16, I16x8, U16x8, I32x4, U32x4, I64x2, U64x2, F32x4, F64x2,
+    U8x32, I32x8, I64x4, U64x4, F32x8, F64x4,
+    Mask, Mask8x16, Mask8x32,
+    lanes, byteWidth, splat, zero, iota, extract, replace,
+    bitmask, any, all, none, countTrue, firstTrue, lastTrue, select,
+    (==~), (!=~), (<~), (<=~), (>~), (>=~),
+    (+|), (-|), simdMin, simdMax, simdClamp, simdAbs,
+    reduceAdd, reduceMin, reduceMax, reduceBitOr, reduceBitAnd, reduceAddWide,
+    rotl, rotr, simdFma, simdSqrt, simdFloor, simdCeil, simdRound, simdDot,
+    reverseLanes, zipLo, zipHi, unzipEven, unzipOdd,
+    swizzleZero, swizzle32, prev1Byte16, prev1Byte32, shiftBytesRightZero16,
+    splitHalves, concatHalves, widenLo, widenHi, narrow, narrowSat, castSimd, bitcastSimd,
+    simdLoadPtr, simdStorePtr, simdLoadStr, simdLoadStrTail,
+    SimdByteSet, byteSetEmpty, byteSetAdd, byteSetAddRange, byteSetFromStr, byteSetUnion, byteSetInvert, byteSetContains,
+    matchByteSet16, matchByteSet32
+}
+
+def scanQuoteOrSlash16(s: String, n: Int): Int = {
+    let i = cellNew(0);
+    let found = cellNew(-1);
+    for () {
+        if (cellGet(found) < 0 && cellGet(i) + 16 <= n) {
+            let off = cellGet(i);
+            let v: U8x16 = simdLoadStr(s, off);
+            let m = (v ==~ '"') | (v ==~ '\\') | (v <~ ' ');
+            if (any(m)) {
+                cellSet(found, off + firstTrue(m))
+            } else {
+                cellSet(i, off + 16)
+            };
+            continue()
+        }
+    };
+    if (cellGet(found) >= 0) cellGet(found)
+    else {
+        let off = cellGet(i);
+        let rem = n - off;
+        if (rem <= 0) n
+        else {
+            let tail: U8x16 = simdLoadStrTail(s, off, rem);
+            let m = (tail ==~ '"') | (tail ==~ '\\') | (tail <~ ' ');
+            let hit = firstTrue(m);
+            if (hit < rem) off + hit else n
+        }
+    }
+}
+
+def main(): Void = {
+    // 1. Explicit splat arithmetic, masks, select, saturating add/sub, widen/reduceAddWide
+    let seq: U8x16 = iota();
+    let v1 = splat(2) * seq + splat(10);
+    let m1 = (v1 >=~ 20) & (v1 <~ 30);
+    let blended = select(m1, v1 +| splat(240), v1 -| splat(15));
+    let sumWide: Int = reduceAdd(widenLo(blended) + widenHi(blended));
+    let rw16: Int = reduceAddWide(seq);
+
+    // 2. Float32x8 & Float64x4 arithmetic, explicit splat, FMA, dot, round
+    let f8: F32x8 = iota();
+    let fScaled = splat(0.5f32) * f8 + splat(1.0f32);
+    let fFma = simdFma(fScaled, splat(floatToF32(2.0)), splat(floatToF32(-1.0)));
+    let dot8 = simdDot(fFma, splat(floatToF32(1.0)));
+    let d4: F64x4 = replace(replace(iota(), 0, -2.5), 3, 3.5);
+    let dSum = reduceAdd(simdFloor(d4) + simdCeil(simdAbs(d4)) + simdRound(splat(1.5)));
+
+    // 3. Permutations, halves, narrowSat, castSimd, bitcastSimd, rotl/rotr
+    let rev4: I32x4 = reverseLanes(iota() + splat(1));
+    let casted: F32x4 = castSimd(rev4);
+    let back4: I32x4 = castSimd(casted * splat(2.0f32));
+    let (lo16, hi16) = splitHalves(concatHalves(seq, seq + splat(100)));
+    let wideLo: I16x8 = splat(-200);
+    let wideHi: I16x8 = splat(300);
+    let satNarrow: I8x16 = narrowSat(wideLo, wideHi);
+    let uWideLo: U16x8 = splat(10);
+    let uWideHi: U16x8 = splat(500);
+    let uSatNarrow: U8x16 = narrowSat(uWideLo, uWideHi);
+    let bigPos64 = intToI64(1000000) * intToI64(1000000);
+    let bigNeg64 = intToI64(-1000000) * intToI64(1000000);
+    let i64Lo: I64x2 = replace(replace(zero(), 0, bigPos64), 1, bigNeg64);
+    let i64Hi: I64x2 = replace(replace(zero(), 0, intToI64(42)), 1, intToI64(-42));
+    let sat64: I32x4 = narrowSat(i64Lo, i64Hi);
+    let u64Lo: U64x2 = replace(replace(zero(), 0, bigPos64), 1, intToI64(123));
+    let u64Hi: U64x2 = replace(replace(zero(), 0, intToI64(-1)), 1, intToI64(0));
+    let uSat64: U32x4 = narrowSat(u64Lo, u64Hi);
+    let sat64x8: I32x8 = narrowSat(concatHalves(i64Lo, i64Hi), concatHalves(i64Hi, i64Lo));
+    let rotTest: U32x4 = rotr(rotl(splat(0x12345678), 8), 8);
+
+    // 4. Universal 256-byte SimdByteSet (test high-rank >8 ASCII + non-ASCII bytes 0..255!)
+    let bsAscii = byteSetFromStr("09azAZ!@#\n\t_~[]{}:,\"\\");
+    let bsFull = byteSetAdd(byteSetAdd(bsAscii, 0xC3), 0xFF);
+    let bsInv = byteSetInvert(bsFull);
+    let buf256 = foreignPtrAlloc(intToI64(256));
+    withForeignPtr(buf256, (p) -> {
+        let b = cellNew(0);
+        for () {
+            if (cellGet(b) < 256) {
+                let k = cellGet(b);
+                setByte(p, k, k);
+                cellSet(b, k + 1);
+                continue()
+            }
+        }
+    });
+    let lutMismatch = withForeignPtr(buf256, (p) -> {
+        let bad = cellNew(0);
+        let blk = cellNew(0);
+        for () {
+            if (cellGet(blk) < 256) {
+                let off = cellGet(blk);
+                let chunk32: U8x32 = simdLoadPtr(p, intToI64(off));
+                let mFull = bitmask(matchByteSet32(bsFull, chunk32));
+                let mInv = bitmask(matchByteSet32(bsInv, chunk32));
+                if ((mFull ^ mInv) != 0xFFFFFFFF) cellSet(bad, cellGet(bad) + 1) else ();
+                let j = cellNew(0);
+                for () {
+                    if (cellGet(j) < 32) {
+                        let lane = cellGet(j);
+                        let got = ((mFull >>> lane) & 1) != 0;
+                        let exp = byteSetContains(bsFull, off + lane);
+                        if (got != exp) cellSet(bad, cellGet(bad) + 1) else ();
+                        cellSet(j, lane + 1);
+                        continue()
+                    }
+                };
+                cellSet(blk, off + 32);
+                continue()
+            }
+        };
+        cellGet(bad)
+    });
+
+    // 5. String SIMD scanning + tail loads across short & unaligned lengths
+    let s1 = "hello_world_0123456789_abcdef\"tail";
+    let s2 = "short\\esc";
+    let s3 = "plain_ascii_17chr";
+    let p1 = scanQuoteOrSlash16(s1, strLen(s1));
+    let p2 = scanQuoteOrSlash16(s2, strLen(s2));
+    let p3 = scanQuoteOrSlash16(s3, strLen(s3));
+
+    // 6. Heap / Tuple / Boxed Option / Closure / parTabulate integration
+    let optVec: Option (U8x32, String) = Some((concatHalves(seq, seq + splat(16)), "ok"));
+    let heapCheck = match optVec {
+        Some((uv, tag)) -> extract(uv, 31) + strLen(tag),
+        None -> 0,
+    };
+    let captured: U8x16 = splat(7);
+    let parArr = parTabulate(8, (idx) -> {
+        let v: U8x16 = captured + splat(idx);
+        (v, idx)
+    });
+    let (pv7, pi7) = immArrayGet(parArr, 7);
+
+    // 7. New std.bits operations (64-bit clz/ctz + prefixXor/prefixXor64)
+    let px = prefixXor((1 << 2) | (1 << 5));
+    let px64 = prefixXor64((intToI64(1) << 3) | (intToI64(1) << 40));
+    let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
+
+    // 8. Route B2 numerical parity regressions (32/64-bit sat, f32 FMA, NaN min/max, f32 reduceAdd)
+    let sat32Add: I32x4 = splat(65535) +| splat(1);
+    let sat32Max: I32x4 = splat(2147483647) +| splat(1);
+    let usat32Add: U32x4 = splat(-1) +| splat(1);
+    let sat64Sub: I64x4 = splat(intToI64(65536)) -| splat(intToI64(1));
+    let usat64A: U64x4 = splat(intToI64(1));
+    let usat64B: U64x4 = splat(intToI64(5));
+    let usat64Sub: U64x4 = usat64A -| usat64B;
+    let fma32: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(-16785408.0)));
+    let fma32Odd: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32x8Odd: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32Sub: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
+    let fma32x8Sub: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
+    let fma64: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64x4: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64Tie: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let fma64x4Tie: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let dblMax = 1.7976931348623157e308;
+    let fma64Max: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let fma64x4Max: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let dblMinSub = 5.0e-324;
+    let dblMaxSub = 2.225073858507201e-308;
+    let posInf = 1.0 / 0.0;
+    let negInf = -1.0 / 0.0;
+    let fma64Sub: F64x2 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64x4Sub: F64x4 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64SubSq: F64x2 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64x4SubSq: F64x4 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64NegSubSq: F64x2 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64x4NegSubSq: F64x4 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64InfNeg: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64x4InfNeg: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64InfPos: F64x2 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
+    let fma64x4InfPos: F64x4 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
+    let nan64 = 0.0 / 0.0;
+    let vNum64: F64x2 = splat(3.5);
+    let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
+    let maxNan64 = simdMax(replace(vNum64, 0, nan64), vNum64);
+    let nan32 = floatToF32(0.0 / 0.0);
+    let vNum32: F32x4 = splat(floatToF32(3.5));
+    let minNan32 = simdMin(replace(vNum32, 0, nan32), vNum32);
+    let rAddVec: F32x4 = replace(replace(replace(replace(zero(), 0, floatToF32(33554432.0)), 1, floatToF32(1.0)), 2, floatToF32(-33554432.0)), 3, floatToF32(1.0));
+
+    printLn(
+        intToStr(countTrue(m1)) + "|" +
+        intToStr(firstTrue(m1)) + "|" +
+        intToStr(lastTrue(m1)) + "|" +
+        intToStr(sumWide) + "|" +
+        intToStr(rw16) + "|" +
+        floatToStr(f32ToFloat(dot8)) + "|" +
+        floatToStr(dSum) + "|" +
+        intToStr(extract(back4, 0)) + "|" +
+        intToStr(extract(hi16, 5)) + "|" +
+        intToStr(extract(satNarrow, 0) + extract(satNarrow, 15) + extract(uSatNarrow, 15)) + "|" +
+        intToStr(extract(rotTest, 2)) + "|" +
+        intToStr(lutMismatch) + "|" +
+        intToStr(p1) + "," + intToStr(p2) + "," + intToStr(p3) + "|" +
+        intToStr(heapCheck) + "|" +
+        intToStr(extract(pv7, 0) + pi7) + "|" +
+        intToStr(px) + "|" +
+        i64ToStr(px64 >> 39) + "|" +
+        intToStr(bz) + "|" +
+        intToStr(extract(sat64, 0)) + "," + intToStr(extract(sat64, 1)) + "," + intToStr(extract(sat64, 2)) + "," + intToStr(extract(sat64, 3)) + "|" +
+        intToStr(extract(uSat64, 0)) + "," + intToStr(extract(uSat64, 1)) + "," + intToStr(extract(uSat64, 2)) + "," + intToStr(extract(uSat64, 3)) + "|" +
+        intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7)) + "|" +
+        intToStr(extract(sat32Add, 0)) + "," + intToStr(extract(sat32Max, 0)) + "," + intToStr(extract(usat32Add, 0)) + "|" +
+        i64ToStr(extract(sat64Sub, 0)) + "," + i64ToStr(extract(usat64Sub, 0)) + "|" +
+        floatToStr(f32ToFloat(extract(fma32, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Odd, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Odd, 7))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Sub, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Sub, 7))) + "," +
+        floatToStr(extract(fma64, 0)) + "," +
+        floatToStr(extract(fma64x4, 3)) + "," +
+        floatToStr(extract(fma64Tie, 0)) + "," +
+        floatToStr(extract(fma64x4Tie, 3)) + "," +
+        (if (extract(fma64Max, 0) == dblMax && extract(fma64x4Max, 3) == dblMax) "1" else "0") + "," +
+        (if (extract(fma64Sub, 0) == 2.0 * dblMinSub && extract(fma64x4Sub, 3) == 2.0 * dblMinSub) "1" else "0") + "," +
+        (if (extract(fma64SubSq, 0) == dblMaxSub && extract(fma64x4SubSq, 3) == dblMaxSub &&
+             extract(fma64NegSubSq, 0) == 0.0 - dblMaxSub && extract(fma64x4NegSubSq, 3) == 0.0 - dblMaxSub &&
+             extract(fma64InfNeg, 0) == negInf && extract(fma64x4InfNeg, 3) == negInf &&
+             extract(fma64InfPos, 0) == posInf && extract(fma64x4InfPos, 3) == posInf) "1" else "0") + "|" +
+        floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
+        floatToStr(f32ToFloat(reduceAdd(rAddVec)))
+    )
+}
+EOF
+
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|88|2147483647,-2147483648,42,-42|4294967295,123,4294967295,0|2147483647,-2147483648|65536,2147483647,4294967295|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
+
+"$SIDRA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.sdr"
+T48_SCAN_FN="$(sed -n '/^define .*@__sdr_fn_scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
+if [ -z "$T48_SCAN_FN" ] || printf "%s\n" "$T48_SCAN_FN" | grep -q '@__sdr_fn_std\.simd\.any'; then
+    echo "FAIL [simd_inline_scan_fn]: expected std.simd.any/firstTrue/==~ to inline in scanQuoteOrSlash16" >&2
+    exit 1
+fi
+
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t48_std_simd$EXE_EXT" "$TMP_DIR/t48_std_simd.sdr"
+assert_eq "std_simd_native" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd$EXE_EXT")"
+
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t48_std_simd_dbg$EXE_EXT" "$TMP_DIR/t48_std_simd.sdr"
+assert_eq "std_simd_debug" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd_dbg$EXE_EXT")"
+
 if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.sdr"
+    assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
+
     cat > "$TMP_DIR/t48_js_simd_isolation.sdr" << 'EOF'
 use std.simd.{U8x16, U8x32, splat, splitHalves, concatHalves, extract}
 
@@ -8578,8 +8870,51 @@ console.log(a + '|' + c + '|' + d + '|' + b + '|' + mutRes + '|' + rem + '|' + h
 EOF
     JS_ISO_OUT="$(node "$TMP_DIR/t48_js_simd_isolation_driver.mjs")"
     assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0|24,16|32|1,1" "$JS_ISO_OUT"
+
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.sdr"
+    assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_simd_str_contracts.sdr" << 'EOF'
+use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadPtr}
+use std.bits.{trailingZeros64, leadingZeros, leadingZeros64}
+use std.str.intToStr
+
+def simdCheckedSum(v: I32x4): Int
+    requires extract(v, 0) >= 0
+    ensures r -> r >= 0
+= {
+    assert(extract(v, 3) >= 0);
+    reduceAdd(v)
+}
+
+def main(): Void = {
+    let s = "0123456789ABCDEF";
+    let v: U8x16 = std.simd.simdLoadStr(s, 0);
+    let sumBytes = reduceAdd(v);
+    let iv: I32x4 = iota();
+    let cs = simdCheckedSum(iv);
+    let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
+    printLn(intToStr(sumBytes) + "|" + intToStr(cs) + "|" + intToStr(bz))
+}
+EOF
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.sdr"
+    assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|88" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_unsupported.sdr" << 'EOF'
+use sys.time.sleepMs
+def main(): Void = sleepMs(1)
+EOF
+    WGC_UNSUP_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.sdr" 2>&1 || true)"
+    if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.sdr" >/dev/null 2>&1; then
+        echo "FAIL [wasmgc_unsupported_intrinsic]: expected __concSleepMs to fail codegen on wasm-gc" >&2
+        exit 1
+    fi
+    if ! printf "%s\n" "$WGC_UNSUP_ERR" | grep -q "does not support builtin/intrinsic '__concSleepMs'"; then
+        echo "FAIL [wasmgc_unsupported_intrinsic_msg]: unexpected error: $WGC_UNSUP_ERR" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
 fi
-PASS=$((PASS + 1))
 
 # 49. Transparent Value-Type Unboxing for `Option a` & Small Non-Recursive Sum Types (`Result`, `Either`, SIMD, GC, Concurrency)
 cat > "$TMP_DIR/t49_unboxed_option_result.sdr" << 'EOF'
@@ -10243,6 +10578,246 @@ PASS=$((PASS + 1))
 
 
 
+
+# 513. B3: StrSpan & O(1) bounds-checked SIMD string scanning + qualified type annotations
+cat > "$TMP_DIR/b3_simd_span.sdr" << 'EOF'
+use std.simd.{
+    U8x16, U8x32,
+    StrSpan, strSpan, strSpanLen, strSpanStr, strSpanByteAt,
+    simdLoadSpan, simdLoadSpanTail, simdLoadStrBounded,
+    spanFindByte, spanFindByteSet16,
+    byteSetFromStr, extract, any, firstTrue, (==~)
+}
+
+def main(): Void = {
+    let emptySp = strSpan("");
+    assert(strSpanLen(emptySp) == 0);
+    assert(strSpanStr(emptySp) == "");
+    assert(spanFindByte(emptySp, 0, charToInt('a')) == -1);
+    let emptyTail: U8x16 = simdLoadSpanTail(emptySp, 0);
+    assert(extract(emptyTail, 0) == 0 && extract(emptyTail, 15) == 0);
+
+    let shortSp = strSpan("hello");
+    assert(strSpanLen(shortSp) == 5);
+    assert(strSpanByteAt(shortSp, 0) == charToInt('h') && strSpanByteAt(shortSp, 4) == charToInt('o'));
+    let shortTail: U8x16 = simdLoadSpanTail(shortSp, 0);
+    assert(extract(shortTail, 0) == charToInt('h') && extract(shortTail, 4) == charToInt('o') && extract(shortTail, 5) == 0);
+    let pastTail: U8x16 = simdLoadSpanTail(shortSp, 10);
+    assert(extract(pastTail, 0) == 0 && extract(pastTail, 15) == 0);
+    assert(spanFindByte(shortSp, 0, charToInt('l')) == 2);
+    assert(spanFindByte(shortSp, 3, charToInt('l')) == 3);
+    assert(spanFindByte(shortSp, -5, charToInt('h')) == 0);
+    assert(spanFindByte(shortSp, 5, charToInt('o')) == -1);
+    assert(spanFindByte(shortSp, 0, 256) == -1);
+    assert(spanFindByte(shortSp, 0, -1) == -1);
+    assert(spanFindByte(shortSp, 0, 0) == -1);
+
+    let exact16 = "0123456789abcdef";
+    let sp16 = strSpan(exact16);
+    assert(strSpanLen(sp16) == 16);
+    let v16: U8x16 = simdLoadSpan(sp16, 0);
+    assert(extract(v16, 0) == charToInt('0') && extract(v16, 15) == charToInt('f'));
+    let b16: U8x16 = simdLoadStrBounded(exact16, 16, 0);
+    assert(extract(b16, 0) == charToInt('0') && extract(b16, 15) == charToInt('f'));
+    let t16: U8x16 = simdLoadSpanTail(sp16, 0);
+    assert(extract(t16, 0) == charToInt('0') && extract(t16, 15) == charToInt('f'));
+    let t16End: U8x16 = simdLoadSpanTail(sp16, 16);
+    assert(extract(t16End, 0) == 0 && extract(t16End, 15) == 0);
+
+    let longS = "0123456789abcdefGHIJKLMNOPQRSTUVwxyz!@#";
+    let spLong = strSpan(longS);
+    assert(strSpanLen(spLong) == 39);
+    let v32: U8x32 = simdLoadSpan(spLong, 0);
+    assert(extract(v32, 0) == charToInt('0') && extract(v32, 31) == charToInt('V'));
+    let b32: U8x32 = simdLoadStrBounded(longS, 39, 7);
+    assert(extract(b32, 0) == charToInt('7') && extract(b32, 31) == charToInt('#'));
+    let t32: U8x32 = simdLoadSpanTail(spLong, 32);
+    assert(extract(t32, 0) == charToInt('w') && extract(t32, 6) == charToInt('#') && extract(t32, 7) == 0 && extract(t32, 31) == 0);
+
+    assert(spanFindByte(spLong, 0, charToInt('!')) == 36);
+    assert(spanFindByte(spLong, 10, charToInt('G')) == 16);
+    assert(spanFindByte(spLong, 37, charToInt('!')) == -1);
+
+    let bs = byteSetFromStr("w!#");
+    assert(spanFindByteSet16(spLong, 0, bs) == 32);
+    assert(spanFindByteSet16(spLong, 33, bs) == 36);
+    assert(spanFindByteSet16(spLong, 37, bs) == 38);
+    assert(spanFindByteSet16(spLong, 39, bs) == -1);
+
+    let bsZero = byteSetFromStr("z");
+    assert(spanFindByteSet16(shortSp, 0, bsZero) == -1);
+
+    printLn("B3_SIMD_SPAN_OK")
+}
+EOF
+B3_OUT="$("$SIDRA_BIN" run --contracts=check "$TMP_DIR/b3_simd_span.sdr")"
+if [ "$B3_OUT" != "B3_SIMD_SPAN_OK" ]; then
+    echo "FAIL [b3_simd_span]: unexpected output: $B3_OUT" >&2
+    exit 1
+fi
+echo "PASS [b3_simd_span]: StrSpan & bounded SIMD string scanning"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_forge_reject.sdr" << 'EOF'
+use std.simd.StrSpan
+def main(): Void = {
+    let _ = StrSpan { spanStr: "hi", spanLen: 9999 };
+    ()
+}
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/b3_forge_reject.sdr" >/dev/null 2>&1; then
+    echo "FAIL [b3_forge_reject]: StrSpan should not be constructible outside std.simd" >&2
+    exit 1
+fi
+echo "PASS [b3_forge_reject]: rejected forging StrSpan outside std.simd"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_span_neg.sdr" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
+def main(): Void = {
+    let sp = strSpan("0123456789abcdef");
+    let v: U8x16 = simdLoadSpan(sp, -1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_span_neg$EXE_EXT" "$TMP_DIR/b3_oob_span_neg.sdr"
+if "$TMP_DIR/b3_oob_span_neg$EXE_EXT" > "$TMP_DIR/b3_oob_span_neg.out" 2>&1; then
+    echo "FAIL [b3_oob_span_neg]: expected OOB trap for simdLoadSpan(sp, -1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_span_neg.out"; then
+    cat "$TMP_DIR/b3_oob_span_neg.out" >&2
+    echo "FAIL [b3_oob_span_neg]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_span_neg]: simdLoadSpan(sp, -1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_span_hi.sdr" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
+def main(): Void = {
+    let sp = strSpan("0123456789abcdef");
+    let v: U8x16 = simdLoadSpan(sp, 1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_span_hi$EXE_EXT" "$TMP_DIR/b3_oob_span_hi.sdr"
+if "$TMP_DIR/b3_oob_span_hi$EXE_EXT" > "$TMP_DIR/b3_oob_span_hi.out" 2>&1; then
+    echo "FAIL [b3_oob_span_hi]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_span_hi.out"; then
+    cat "$TMP_DIR/b3_oob_span_hi.out" >&2
+    echo "FAIL [b3_oob_span_hi]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_span_hi]: simdLoadSpan(sp, 1) on 16B string trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_tail_neg.sdr" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpanTail, extract}
+def main(): Void = {
+    let sp = strSpan("hello");
+    let v: U8x16 = simdLoadSpanTail(sp, -1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" "$TMP_DIR/b3_oob_tail_neg.sdr"
+if "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" > "$TMP_DIR/b3_oob_tail_neg.out" 2>&1; then
+    echo "FAIL [b3_oob_tail_neg]: expected OOB trap for simdLoadSpanTail(sp, -1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_tail_neg.out"; then
+    cat "$TMP_DIR/b3_oob_tail_neg.out" >&2
+    echo "FAIL [b3_oob_tail_neg]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_tail_neg]: simdLoadSpanTail(sp, -1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_bounded_hi.sdr" << 'EOF'
+use std.simd.{U8x16, simdLoadStrBounded, extract}
+def main(): Void = {
+    let s = "0123456789abcdef";
+    let v: U8x16 = simdLoadStrBounded(s, 16, 1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" "$TMP_DIR/b3_oob_bounded_hi.sdr"
+if "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" > "$TMP_DIR/b3_oob_bounded_hi.out" 2>&1; then
+    echo "FAIL [b3_oob_bounded_hi]: expected OOB trap for simdLoadStrBounded(s, 16, 1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_bounded_hi.out"; then
+    cat "$TMP_DIR/b3_oob_bounded_hi.out" >&2
+    echo "FAIL [b3_oob_bounded_hi]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_bounded_hi]: simdLoadStrBounded(s, 16, 1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_byte_at.sdr" << 'EOF'
+use std.simd.{strSpan, strSpanByteAt}
+def main(): Void = {
+    let sp = strSpan("hello");
+    let b = strSpanByteAt(sp, 5);
+    printLn(if (b == 0) "ok" else "no")
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_byte_at$EXE_EXT" "$TMP_DIR/b3_oob_byte_at.sdr"
+if "$TMP_DIR/b3_oob_byte_at$EXE_EXT" > "$TMP_DIR/b3_oob_byte_at.out" 2>&1; then
+    echo "FAIL [b3_oob_byte_at]: expected OOB trap for strSpanByteAt(sp, 5)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_byte_at.out"; then
+    cat "$TMP_DIR/b3_oob_byte_at.out" >&2
+    echo "FAIL [b3_oob_byte_at]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_byte_at]: strSpanByteAt(sp, 5) trapped cleanly"
+PASS=$((PASS + 1))
+
+# Qualified type annotations (`Mod.Type` and `alias.Type`) through `pub use` re-exports
+mkdir -p "$TMP_DIR/pub_use_qual_type/reexp"
+cat > "$TMP_DIR/pub_use_qual_type/reexp/inner.sdr" << 'EOF'
+pub data VariantInfo { MkVariantInfo { vname: String } }
+pub data AdtInfo { MkAdtInfo { aname: String } }
+pub data ConceptInfo { MkConceptInfo { cname: String } }
+pub data InstanceInfo { MkInstanceInfo { iname: String } }
+pub data InferOutput { MkInferOutput { ok: Bool } }
+pub data UnboxedAdtSpec { MkUnboxedAdtSpec { size: Int } }
+EOF
+cat > "$TMP_DIR/pub_use_qual_type/reexp.sdr" << 'EOF'
+pub use reexp.inner.{
+    VariantInfo, MkVariantInfo,
+    AdtInfo, MkAdtInfo,
+    ConceptInfo, MkConceptInfo,
+    InstanceInfo, MkInstanceInfo,
+    InferOutput, MkInferOutput,
+    UnboxedAdtSpec, MkUnboxedAdtSpec
+}
+EOF
+cat > "$TMP_DIR/pub_use_qual_type/main.sdr" << 'EOF'
+use reexp
+use reexp.{VariantInfo, AdtInfo, MkAdtInfo, ConceptInfo, InstanceInfo, InferOutput, UnboxedAdtSpec, MkUnboxedAdtSpec}
+use reexp as r
+
+def convVariant(x: VariantInfo): reexp.VariantInfo = x
+def convAdt(x: AdtInfo): reexp.AdtInfo = x
+def convConcept(x: ConceptInfo): reexp.ConceptInfo = x
+def convInstance(x: InstanceInfo): reexp.InstanceInfo = x
+def convOutput(x: InferOutput): reexp.InferOutput = x
+def convUnboxed(x: UnboxedAdtSpec): r.UnboxedAdtSpec = x
+
+def main(): Void = {
+    let a = convAdt(MkAdtInfo { aname: "ok" });
+    let u = convUnboxed(MkUnboxedAdtSpec { size: 42 });
+    if (u.size == 42) printLn(a.aname) else printLn("fail")
+}
+EOF
+"$SIDRA_BIN" check --src-root "$TMP_DIR/pub_use_qual_type" "$TMP_DIR/pub_use_qual_type/main.sdr" >/dev/null
+"$SIDRA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.sdr"
+assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
 
 # 514. Core drift fixes, erased mode, instance unknown method, prelude Option/Result, TCO & sys.fs/sys.time
 cat > "$TMP_DIR/t_pr2_stack_tco.sdr" << 'EOF'
@@ -12016,6 +12591,74 @@ if command -v z3 >/dev/null 2>&1; then
     PASS=$((PASS + 1))
 fi
 
+
+# 63. 64-bit `Int` Semantics Across All Backends (Native, JS, WasmGC, Core Interp, SMT Verify)
+cat > "$TMP_DIR/t_int64_default.sdr" << 'EOF'
+use std.str.{intToStr, parseInt}
+use std.buf.{bufNew, bufPushInt, bufToString}
+use std.bits.{popCount, trailingZeros, leadingZeros}
+use std.result.{Result, Ok, Err}
+
+verified def add64NoWrap32(x: Int): Int
+    requires x == 2147483647
+    ensures r -> r == 2147483648
+= x + 1
+
+verified def shift64Mask(x: Int): Int
+    requires x == 64
+    ensures r -> r == 1
+= 1 << x
+
+def main(): Void = {
+    let big = 5_000_000_000;
+    let maxI = 9223372036854775807;
+    let minI = -9223372036854775808;
+    let wrap = maxI + 1;
+    let minDiv = minI / -1;
+    let minRem = minI % -1;
+    let sh = 1 << 40;
+    let b = bufNew();
+    bufPushInt(b, minI);
+    let parsedOk = match parseInt("9223372036854775807") {
+        Ok(v) -> v == maxI,
+        Err(_) -> false,
+    };
+    let parsedMin = match parseInt("-9223372036854775808") {
+        Ok(v) -> v == minI,
+        Err(_) -> false,
+    };
+    let parsedOob = match parseInt("9223372036854775808") {
+        Ok(_) -> false,
+        Err(_) -> true,
+    };
+    let bitsStr = intToStr(popCount(sh)) + "," + intToStr(trailingZeros(sh)) + "," + intToStr(leadingZeros(sh));
+    printLn(
+        intToStr(big)
+        + "|" + intToStr(add64NoWrap32(2147483647))
+        + "|" + intToStr(wrap)
+        + "|" + intToStr(minDiv)
+        + "|" + intToStr(minRem)
+        + "|" + intToStr(sh)
+        + "|" + intToStr(shift64Mask(64))
+        + "|" + bufToString(b)
+        + "|" + bitsStr
+        + "|" + (if (parsedOk && parsedMin && parsedOob) "ok" else "bad")
+    )
+}
+EOF
+EXP_I64_DEF="5000000000|2147483648|-9223372036854775808|-9223372036854775808|0|1099511627776|1|-9223372036854775808|1,40,23|ok"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_int64_default$EXE_EXT" "$TMP_DIR/t_int64_default.sdr"
+assert_eq "int64_default_native" "$EXP_I64_DEF" "$("$TMP_DIR/t_int64_default$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_int64_default.mjs" "$TMP_DIR/t_int64_default.sdr"
+    assert_eq "int64_default_js" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_int64_default_wgc.wasm" "$TMP_DIR/t_int64_default.sdr"
+    assert_eq "int64_default_wasmgc" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default_wgc.mjs")"
+fi
+if command -v z3 >/dev/null 2>&1; then
+    "$SIDRA_BIN" verify "$TMP_DIR/t_int64_default.sdr" >/dev/null
+    PASS=$((PASS + 1))
+fi
 
 # 65. Stage 1B: Prelude Slimming, Stdlib-Only Intrinsics, and std.generic Unification
 # (a) Stdlib-only internal intrinsics are rejected in user code, but local shadowing works
@@ -14753,6 +15396,196 @@ PY
     "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t73_dbg_rose_alt_${order}$EXE_EXT" "$TMP_DIR/t73_dbg_rose_alt_${order}.sdr"
     "$TMP_DIR/t73_dbg_rose_alt_${order}$EXE_EXT"
 done
+PASS=$((PASS + 1))
+
+# 76. Nested polymorphic local `let` / `?` join-point free-variable forwarding & deep self-tail recursion under `--dev` (`--opt=0`)
+cat > "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr" << 'EOF'
+use std.control.forEach
+use std.list.listRev
+use std.str.{intToStr}
+
+def mapResLocal(xs: List a, f: a -> Result b e): Result (List b) e = {
+    let outRev: Cell (List b) = cell Nil;
+    for x in xs {
+        let v = f(x)?;
+        outRev <- Cons(v, @outRev)
+    };
+    Ok(listRev(@outRev))
+}
+
+data PairBox { PairBoxVal(Int, String) }
+
+def checkPairWithNestedTry(items: List Int, tag: String): Result Int String = {
+    let acc = cell 0;
+    forEach(items, x -> {
+        acc <- @acc + x
+    });
+    let total = @acc;
+    let out =
+        if (total > 0) {
+            let box = PairBoxVal(total, tag);
+            let res: Result (List String) String = mapResLocal(items, n -> {
+                let itemLabel = match box {
+                    PairBoxVal(t, s) -> s + ":" + intToStr(t + n),
+                };
+                if (n < 0) {
+                    if (n == -99) {
+                        Err("neg99")?
+                    } else {
+                        Err("neg")?
+                    }
+                } else {
+                    ()
+                };
+                if (n == 0) {
+                    let _ = if (false) Err("zero")? else ();
+                    ()
+                };
+                Ok(itemLabel)
+            });
+            match res? {
+                Cons(h, _) -> h,
+                Nil -> tag,
+            }
+        } else {
+            tag
+        };
+    Ok(strLen(out) + total)
+}
+
+def nestedPolyLocalCapture(xs: List Int, label: String): Result (List String) String = {
+    let fmt = (n: Int) -> Ok(label + ":" + intToStr(n));
+    let wrap = (n: Int) -> {
+        let s = fmt(n)?;
+        Ok(s + "!")
+    };
+    let useFirstClass = (n: Int) -> {
+        let b = wrap(n + 1)?;
+        Ok(b)
+    };
+    let _ignore = xs;
+    let a = match mapResLocal([41], fmt)? {
+        Cons(h, _) -> h,
+        Nil -> "",
+    };
+    let b = useFirstClass(41)?;
+    let xs2 = [a, b];
+    // Also exercise non-recursive `let` RHS shadowing calling outer poly-lifted `fmt`
+    let shadowFmt = {
+        let fmt = fmt(9)?;
+        fmt
+    };
+    Ok(Cons(shadowFmt, xs2))
+}
+
+def applyIntFn(g: Int -> Int, n: Int): Int = g(n)
+
+def checkPolyShadowParam(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f(true);
+    g(23, false)
+}
+
+def checkPolyShadowLocal(x: Int): Int = {
+    let f = unused -> x;
+    let g = unused -> { let x = 23; f(false) };
+    g(true)
+}
+
+def checkPolyShadowPass(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> applyIntFn(f, 0);
+    g(23, true)
+}
+
+def checkPolyShadowReturn(x: Int): Int -> Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f;
+    g(23, false)
+}
+
+def checkPolyShadowGuard(x: Int): Int = {
+    let f = unused -> x;
+    let g = (n: Int, unused) -> match Some(n) {
+        Some(x) if (f(false) == 11) -> x,
+        _ -> 0,
+    };
+    g(23, true)
+}
+
+def checkPolyRhsSelfRef(x: Int): Int = {
+    let f = unused -> { let x = x + 1; x };
+    f(false)
+}
+
+def checkPolyNestedCompose(x: Int): Int = {
+    let outer = unused -> {
+        let inner = unused2 -> x;
+        let x = 99;
+        inner(false) + x
+    };
+    let x = 200;
+    outer(false) + x
+}
+
+def deepTailSum(n: Int, acc: Int): Int =
+    if (n <= 0) acc else deepTailSum(n - 1, acc + 1)
+
+def main(): Void = {
+    match checkPairWithNestedTry([1, 2, 3], "ok") {
+        Ok(v) -> if (v != 10) panic("bad nested try sum: " + intToStr(v)),
+        Err(e) -> panic("unexpected err: " + e),
+    };
+    match checkPairWithNestedTry([100, 0, -99], "ok") {
+        Ok(_) -> panic("expected Err"),
+        Err(e) -> if (e != "neg99") panic("wrong err: " + e),
+    };
+    match nestedPolyLocalCapture([1], "k") {
+        Ok(Cons(a, Cons(b, Cons(c, Nil)))) ->
+            if (a != "k:9" || b != "k:41" || c != "k:42!") panic("bad poly capture"),
+        Ok(_) -> panic("unexpected list shape"),
+        Err(e) -> panic("unexpected poly err: " + e),
+    };
+    let s1 = checkPolyShadowParam(11);
+    let s2 = checkPolyShadowLocal(11);
+    let s3 = checkPolyShadowPass(11);
+    let retFn = checkPolyShadowReturn(11);
+    let s4 = retFn(0);
+    let s5 = checkPolyShadowGuard(11);
+    let s6 = checkPolyRhsSelfRef(11);
+    let s7 = checkPolyNestedCompose(11);
+    if (s1 != 11 || s2 != 11 || s3 != 11 || s4 != 11 || s5 != 23 || s6 != 12 || s7 != 310) {
+        panic("bad poly lexical shadow: " + intToStr(s1) + "," + intToStr(s2) + "," + intToStr(s3) + "," + intToStr(s4) + "," + intToStr(s5) + "," + intToStr(s6) + "," + intToStr(s7))
+    };
+    let s = deepTailSum(500000, 0);
+    if (s != 500000) panic("bad deepTailSum: " + intToStr(s));
+    printLn("dev_poly_fv_and_tco_ok")
+}
+EOF
+if ! T76_CHECK="$("$SIDRA_BIN" check "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr" 2>&1)"; then
+    echo "FAIL [dev_poly_fv_and_tco_check]: sidra check failed: $T76_CHECK" >&2
+    exit 1
+fi
+if echo "$T76_CHECK" | grep -q "warning\["; then
+    echo "FAIL [dev_poly_fv_and_tco_check]: unexpected warning: $T76_CHECK" >&2
+    exit 1
+fi
+T76_DEV_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_DEV_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_dev]: expected dev_poly_fv_and_tco_ok, got: $T76_DEV_OUT" >&2
+    exit 1
+fi
+T76_O2_OUT="$("$SIDRA_BIN" run -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_O2_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_o2]: expected dev_poly_fv_and_tco_ok, got: $T76_O2_OUT" >&2
+    exit 1
+fi
+T76_DBG_OUT="$("$SIDRA_BIN" run -g --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_DBG_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_dbg]: expected dev_poly_fv_and_tco_ok, got: $T76_DBG_OUT" >&2
+    exit 1
+fi
+echo "PASS [dev_poly_fv_and_tco]: nested polymorphic '?' join/local capture forwarding, lexical shadowing, and deep self-tail-recursion verified under --dev, -O2, and -g"
 PASS=$((PASS + 1))
 
 # 77. POSIX TCP sockets must set FD_CLOEXEC so spawned child processes cannot pin listening ports across restarts
@@ -19910,14 +20743,80 @@ assert_eq "t89_freestanding_e2e" "1161" "$("$T89_DIR/t89_app$EXE_EXT")"
 # 89c. Negative: `Cell S` `.field` projection rejected outside `--freestanding`
 
 # 89d. Negative: implicit GC allocation rejected inside `--freestanding`
+cat > "$T89_DIR/neg_gc_alloc.sdr" << 'EOF'
+pub extern "t89_bad_alloc" def t89_bad_alloc(x: Int): Cell Int = cell x
+EOF
+set +e
+T89_NEG3="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_gc_alloc.sdr" -o "$T89_DIR/neg_gc_alloc.ll" 2>&1)"
+T89_NEG3_RC=$?
+set -e
+if [ "$T89_NEG3_RC" -eq 0 ] || ! printf '%s' "$T89_NEG3" | grep -q "freestanding compilation failed"; then
+    echo "FAIL [t89_neg_gc_alloc]: expected freestanding no-GC error, got rc=$T89_NEG3_RC: $T89_NEG3" >&2
+    exit 1
+fi
 
 # 89e. Negative: `__rtAllocaArray` with non-literal or non-positive count rejected cleanly
+cat > "$T89_DIR/neg_alloca_dyn.sdr" << 'EOF'
+pub extern "t89_bad_alloca" def t89_bad_alloca(n: Int): Ptr = {
+    let a: Cell Int = __rtAllocaArray(n);
+    __rtCellToPtr(a)
+}
+EOF
+set +e
+T89_NEG4="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_alloca_dyn.sdr" -o "$T89_DIR/neg_alloca_dyn.ll" 2>&1)"
+T89_NEG4_RC=$?
+set -e
+if [ "$T89_NEG4_RC" -eq 0 ] || ! printf '%s' "$T89_NEG4" | grep -q "positive integer literal count"; then
+    echo "FAIL [t89_neg_alloca_dyn]: expected literal count error, got rc=$T89_NEG4_RC: $T89_NEG4" >&2
+    exit 1
+fi
 
 # 89f. Negative: conflicting `__rtGlobal` types / `__rtGlobal` vs `__rtTls` on same symbol rejected
+cat > "$T89_DIR/neg_global_conflict.sdr" << 'EOF'
+pub extern "t89_bad_glob" def t89_bad_glob(): Int = {
+    let g1: Cell Int32 = __rtGlobal("__t89_conflict_sym");
+    let g2: Cell Int = __rtGlobal("__t89_conflict_sym");
+    i32ToInt(@g1) + @g2
+}
+EOF
+set +e
+T89_NEG5="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_global_conflict.sdr" -o "$T89_DIR/neg_global_conflict.ll" 2>&1)"
+T89_NEG5_RC=$?
+set -e
+if [ "$T89_NEG5_RC" -eq 0 ] || ! printf '%s' "$T89_NEG5" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [t89_neg_global_conflict]: expected conflicting runtime symbol error, got rc=$T89_NEG5_RC: $T89_NEG5" >&2
+    exit 1
+fi
 
 # 89g. Negative: invalid atomic ordering (`release` on load) rejected before Clang
+cat > "$T89_DIR/neg_atomic_ord.sdr" << 'EOF'
+pub extern "t89_bad_ord" def t89_bad_ord(): Int = {
+    let g: Cell Int = __rtGlobal("__t89_ord_sym");
+    __rtAtomicLoad(g, 2)
+}
+EOF
+set +e
+T89_NEG6="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_atomic_ord.sdr" -o "$T89_DIR/neg_atomic_ord.ll" 2>&1)"
+T89_NEG6_RC=$?
+set -e
+if [ "$T89_NEG6_RC" -eq 0 ] || ! printf '%s' "$T89_NEG6" | grep -q "invalid '__rtAtomicLoad'"; then
+    echo "FAIL [t89_neg_atomic_ord]: expected invalid atomic ordering error, got rc=$T89_NEG6_RC: $T89_NEG6" >&2
+    exit 1
+fi
 
 # 89h. Negative: runtime-initialized top-level global rejected in `--freestanding`
+cat > "$T89_DIR/neg_top_global.sdr" << 'EOF'
+def gInit: Int = 42
+pub extern "t89_bad_top" def t89_bad_top(): Int = gInit
+EOF
+set +e
+T89_NEG7="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_top_global.sdr" -o "$T89_DIR/neg_top_global.ll" 2>&1)"
+T89_NEG7_RC=$?
+set -e
+if [ "$T89_NEG7_RC" -eq 0 ] || ! printf '%s' "$T89_NEG7" | grep -q "forbids runtime-initialized top-level global"; then
+    echo "FAIL [t89_neg_top_global]: expected top-level global error, got rc=$T89_NEG7_RC: $T89_NEG7" >&2
+    exit 1
+fi
 
 # 89i. Cache isolation: `check --freestanding` must NOT poison subsequent normal `check`
 mkdir -p "$T89_DIR/cache_proj/src"
@@ -20062,6 +20961,20 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/strlit_ok.ll" -o "$T89_DIR/strlit_ok.o"
 
 # 89p. `__rtGlobal` colliding with exported function symbol name rejected cleanly before Clang
+cat > "$T89_DIR/neg_sym_collide.sdr" << 'EOF'
+pub extern "t89_value" def t89_value(): Int = {
+    let g: Cell Int = __rtGlobal("t89_value");
+    @g
+}
+EOF
+set +e
+T89_NEG10="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_sym_collide.sdr" -o "$T89_DIR/neg_sym_collide.ll" 2>&1)"
+T89_NEG10_RC=$?
+set -e
+if [ "$T89_NEG10_RC" -eq 0 ] || ! printf '%s' "$T89_NEG10" | grep -q "conflicting declaration for runtime symbol"; then
+    echo "FAIL [t89_neg_sym_collide]: expected symbol conflict error, got rc=$T89_NEG10_RC: $T89_NEG10" >&2
+    exit 1
+fi
 
 # 89q. Non-`extern data` (e.g. 9-field boxed `data Big`) rejected for `Cell` field projection at `check` time
 
@@ -20105,6 +21018,17 @@ if [ "$T89_NEG13_RC" -eq 0 ] || ! printf '%s' "$T89_NEG13" | grep -q "reserved c
 fi
 
 # 89t. C export colliding with internal helper `__sdr_str_eq_len` rejected cleanly before Clang
+cat > "$T89_DIR/neg_export_helper.sdr" << 'EOF'
+pub extern "__sdr_str_eq_len" def custom_eq(): Int = 7
+EOF
+set +e
+T89_NEG14="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_export_helper.sdr" -o "$T89_DIR/neg_export_helper.ll" 2>&1)"
+T89_NEG14_RC=$?
+set -e
+if [ "$T89_NEG14_RC" -eq 0 ] || ! printf '%s' "$T89_NEG14" | grep -q "reserved compiler helper symbol '__sdr_str_eq_len'"; then
+    echo "FAIL [t89_neg_export_helper]: expected reserved helper error, got rc=$T89_NEG14_RC: $T89_NEG14" >&2
+    exit 1
+fi
 
 # 89u. Phase 2 freestanding intrinsics: `__rtFnPtr` + `extern ptr` + `__rtKeepAlive` (zero deprecation warnings, zero GC hooks)
 cat > "$T89_DIR/fnptr_keep.sdr" << 'EOF'
@@ -20126,6 +21050,17 @@ fi
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/fnptr_keep.ll" -o "$T89_DIR/fnptr_keep.o"
 
 # 89v. Negative: `__rtKeepAlive` rejects non-pointer types cleanly before Clang
+cat > "$T89_DIR/neg_keepalive_int.sdr" << 'EOF'
+pub extern "t89_bad_keep" def t89_bad_keep(x: Int): Void = __rtKeepAlive(x)
+EOF
+set +e
+T89_NEG15="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_keepalive_int.sdr" -o "$T89_DIR/neg_keepalive_int.ll" 2>&1)"
+T89_NEG15_RC=$?
+set -e
+if [ "$T89_NEG15_RC" -eq 0 ] || ! printf '%s' "$T89_NEG15" | grep -q "requires a pointer-typed value"; then
+    echo "FAIL [t89_neg_keepalive_int]: expected pointer-typed error, got rc=$T89_NEG15_RC: $T89_NEG15" >&2
+    exit 1
+fi
 
 # 89w. Explicit `extern "rc_alloc"` allowed in freestanding, while implicit heap `cell` still rejected
 cat > "$T89_DIR/explicit_gc_ok.sdr" << 'EOF'
@@ -20157,8 +21092,36 @@ t89_expect_forbidden() {
     fi
 }
 
+cat > "$T89_DIR/explicit_gc_plus_implicit.sdr" << 'EOF'
+extern "rc_alloc" def c_rc_alloc(sz: Int, hdr: Int): Ptr
+pub extern "t89_bad_mix" def t89_bad_mix(): Cell Int = {
+    let _ = c_rc_alloc(8, 1);
+    let c = cell 1;
+    c
+}
+EOF
+set +e
+T89_NEG16="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/explicit_gc_plus_implicit.sdr" -o "$T89_DIR/explicit_gc_plus_implicit.ll" 2>&1)"
+T89_NEG16_RC=$?
+set -e
+if [ "$T89_NEG16_RC" -eq 0 ] || ! printf '%s' "$T89_NEG16" | grep -q "forbids heap-allocated 'cell'"; then
+    echo "FAIL [t89_neg_mix_implicit]: implicit heap cell must still be rejected even with explicit extern, got rc=$T89_NEG16_RC: $T89_NEG16" >&2
+    exit 1
+fi
 
 # 89x. Unused `extern "rc_alloc"` must NOT exempt implicit `arrayFreeze` RC allocation
+cat > "$T89_DIR/neg_freeze_with_extern.sdr" << 'EOF'
+extern "rc_alloc" def c_rc_alloc(sz: Int, hdr: Int): Ptr
+pub extern "t89_bad_freeze" def t89_bad_freeze(a: MutArray Int): ImmArray Int = arrayFreeze(a)
+EOF
+set +e
+T89_NEG17="$("$SIDRA_BIN" --freestanding -e "$T89_DIR/neg_freeze_with_extern.sdr" -o "$T89_DIR/neg_freeze_with_extern.ll" 2>&1)"
+T89_NEG17_RC=$?
+set -e
+if [ "$T89_NEG17_RC" -eq 0 ] || ! printf '%s' "$T89_NEG17" | grep -q "freestanding mode forbids implicit RC"; then
+    echo "FAIL [t89_neg_freeze_with_extern]: implicit arrayFreeze must still be rejected even when rc_alloc extern is declared, got rc=$T89_NEG17_RC: $T89_NEG17" >&2
+    exit 1
+fi
 
 # A real extern call and an implicit allocation can name the very same symbol.
 cat > "$T89_DIR/mixed_freeze.sdr" << 'EOF'
@@ -20373,6 +21336,11 @@ done
 # 89ai. Thin PAL & on-demand archive isolation: `sys_fs.sdr` builds standalone in -O0/-g, minimal binary omits fs/net/proc, and pure Sidra sys_fs/stdin/stat APIs work
 "$SIDRA_BIN" --freestanding --no-project --src-root runtime/src -g -e runtime/src/sys_fs.sdr -o "$T89_DIR/sys_fs_dbg.ll"
 "$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir -c "$T89_DIR/sys_fs_dbg.ll" -o "$T89_DIR/sys_fs_dbg.o"
+cat > "$T89_DIR/pal_only.sdr" << 'EOF'
+def main(): Void = printLn("PAL_ISOLATED_OK")
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$T89_DIR/t89_pal_only$EXE_EXT" "$T89_DIR/pal_only.sdr"
+assert_eq "t89_pal_only_run" "PAL_ISOLATED_OK" "$("$T89_DIR/t89_pal_only$EXE_EXT")"
 if [ "$IS_WIN" = "0" ]; then
     T89_PAL_SYMS="$(nm "$T89_DIR/t89_pal_only$EXE_EXT")"
     if printf '%s\n' "$T89_PAL_SYMS" | awk '{s=$NF; sub(/^_/, "", s); print s}' | grep -E '^(sdr_os_stat|sdr_net_tcp_listen|sdr_poll_create|sdr_proc_spawn|sdr_task_spawn|sdr_fiber_spawn|sdr_mvar_new|sdr_chan_new64|gc_verify_register_hooks|rt_gc_verify_wb_impl|gc_verify_wb_impl)$' >/dev/null 2>&1; then
@@ -28771,12 +29739,24 @@ PASS=$((PASS + 1))
 SIDRA_BIN="$SIDRA_BIN" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_7_pass6_parallel.sh
 PASS=$((PASS + 1))
 
+# 108. P8.1 Core IR Stream Fusion & Deforestation
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_1_stream_fusion.sh
+PASS=$((PASS + 1))
+
 # 109. P8.3 Core IR Pure-Call LICM & Dominator-Based Cross-Safepoint CSE
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_3_pure_licm.sh
 PASS=$((PASS + 1))
 
 # 110. P7.8 Record Inline Cell Flattening
 SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p7_8_inline_cell.sh
+PASS=$((PASS + 1))
+
+# 111. P8.5 CPR Unboxing & Associative Tail-Accumulator Transform
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_5_cpr_accum.sh
+PASS=$((PASS + 1))
+
+# 112. P8.2 String Concat & intToStr Direct-Buffer Fusion
+SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/p8_2_str_fusion.sh
 PASS=$((PASS + 1))
 
 # 113. P7.9 Zero-Z3 Lightweight BCE & Small Closure Devirtualization
@@ -31317,6 +32297,14 @@ PASS=$((PASS + 1))
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/aggregate_anf_phi.sh
 PASS=$((PASS + 1))
 
+# 146. Core reverse/append fusion, evaluation order and cross-module caching
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/rev_append.sh
+PASS=$((PASS + 1))
+
+# 147. Bounded list length comparisons, callback effects and cross-mode parity
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/list_len_cmp.sh
+PASS=$((PASS + 1))
+
 # 148. Wave C: ML/Haskell prelude polymorphic verbs, Iterable/Cursor `for` protocol & `std.convert.From`
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/stdlib_ml_verbs_for_protocol.sh
 PASS=$((PASS + 1))
@@ -31327,6 +32315,10 @@ PASS=$((PASS + 1))
 
 # 150. S0-2 / W0-C: First-class typed `ExTry` inference, Tier-A boundary `?` lowering & `ExHandle` barrier diagnostics
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/core_try_lower.sh
+PASS=$((PASS + 1))
+
+# 151. Unified `builtins.primEffectsOf` purity SSOT & `resume`/`resumeWith` split
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/core_try_purity_resume.sh
 PASS=$((PASS + 1))
 
 # 152. Single-source-of-truth `core.layout` engine & freestanding layout validation invariants
@@ -31354,6 +32346,10 @@ CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT
 PASS=$((PASS + 1))
 
 # 159. Wave 0-B: std.map 1-byte SWAR 8-way probing & zero inner-loop bounds traps (migrated to tests/cases/migrated/map_swar_nobounds/)
+
+# 160. Wave 0-A: 64-bit word @__sdr_str_hash_len (wyhash_final4 + memory(argmem: read)), CSE, cross-backend parity & distribution
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PYTHON="$PYTHON" sh tests/str_hash_perf.sh
+PASS=$((PASS + 1))
 
 # 161. Pure Perceus RC Slab Allocation Suite
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/rc_slab_w1.sh
@@ -31409,6 +32405,10 @@ PASS=$((PASS + 1))
 
 # 168. Inline large-array card-table write barrier, fresh/const WB elision, parTabulate slot WB & TRMC fcLoopDepth
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" sh tests/large_array_wb_trmc.sh
+PASS=$((PASS + 1))
+
+# 169. Wave J2: boundary/lower/defer/verify join-point migration, L3 multi-shot isolation & zero control cells
+CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" EXE_EXT="$EXE_EXT" PARSEC_PKG_SRC="$PARSEC_PKG_SRC" sh tests/join_point_wave_j2.sh
 PASS=$((PASS + 1))
 
 # 170. Overlapping-payload tagged union sums, transparent newtype/ZST/1B enum & tagless single-ctor boxed ADTs
@@ -32099,7 +33099,7 @@ fi
 
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, static_elim_track_a, rc_implicit_local_elim, wave_j3_bce_licm, stdout_file)
 if [ "${SIDRA_TEST_SUBSET:-}" = "platform" ]; then
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm run_tests_s3 run_tests_s5 run_tests_s9 run_tests_s14 run_tests_s19 run_tests_s28 run_tests_s33 run_tests_s34 run_tests_s421 run_tests_s48 run_tests_s512 run_tests_s513 run_tests_s514 run_tests_s60 run_tests_s61 run_tests_s69 run_tests_s70 run_tests_s89 run_tests_s126 run_tests_s26 run_tests_s37 run_tests_s44 run_tests_s100 run_tests_s125 run_tests_s64; do
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm run_tests_s3 run_tests_s5 run_tests_s9 run_tests_s14 run_tests_s19 run_tests_s28 run_tests_s33 run_tests_s34 run_tests_s421 run_tests_s512 run_tests_s514 run_tests_s60 run_tests_s61 run_tests_s69 run_tests_s70 run_tests_s89 run_tests_s126 run_tests_s26 run_tests_s37 run_tests_s100 run_tests_s125 run_tests_s64; do
         CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     done
     CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
@@ -32139,7 +33139,7 @@ CC="$CC" PYTHON="$PYTHON" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" 
 PASS=$((PASS + 1))
 
 # 195. Grouped pure-Sidra runtime suites (`sidra test`, Wave 1 migration + Wave N0 + Roast + std.eff + Wave 3C-1 BCE/noalias + Wave 3C-2 std.bigint/std.regex + Taste Linter)
-"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr tests/suites/wave5b_ir_parity.sdr
+"$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" -j 4 tests/suites/modes_wave2b.sdr tests/suites/rc_implicit_local_elim.sdr tests/suites/static_elim_track_a.sdr tests/suites/native_wave_n0.sdr tests/suites/roast_unit.sdr tests/suites/std_effect.sdr tests/suites/wave3c1_bce_noalias.sdr tests/suites/std_bigint.sdr tests/suites/std_regex.sdr tests/suites/taste_lint.sdr tests/suites/builtins_registry_parity.sdr tests/suites/spec_first_wave2a_join.sdr tests/suites/migrated_ir_parity.sdr
 PASS=$((PASS + 1))
 
 # 196. Proof-Carrying Optimization (PCO) Layer 3-4 (verified Total-Pure willreturn/memory(none), LICM/CSE/DCE, Core IR partial evaluation, --equiv, CGU cache, Z3 mutants)
