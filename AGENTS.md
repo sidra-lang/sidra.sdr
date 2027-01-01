@@ -22,11 +22,20 @@ Separate day-to-day compiler iteration from heavy release/review gates so multi-
    - **Build**: `make dev` (1-stage `-O1` incremental build to `build/sidra` using `HOST_SIDRA` + global CGU/frontend CAS). Right after a syntax/IR PR merges to `main`, run `git -C ~/code/sidra.sdr pull --ff-only && make -C ~/code/sidra.sdr install-fast` so all sibling worktrees immediately reuse the updated `HOST_SIDRA` instead of falling back to `stage0`.
    - **Check**: `./build/sidra check` (reuses cross-worktree `.sdri` CAS rings).
    - **Verify (fast CAS-backed loop)**: `./build/sidra verify --fn <kernel> ...` for single-kernel iteration, or `./build/sidra verify --check-wired .` for whole-project verification + 0-CFA wiring checks. Because each function resets its SMT symbol counter at emission time and hashes the raw pruned SMT-LIB2 bytes directly (`sidra-verify-v2`), unchanged functions across *any* `sidra` binary hash, worktree, unrelated edit, or `--timeout` reuse cached `unsat` proofs from the global verify CAS (`$XDG_CACHE_HOME/sidra/verify` or `$SIDRA_CACHE_DIR/verify`) with zero Z3 `check-sat` solves on hit (probing `--version` once per unique solver path per `SolverSession`; obligations that previously fell back from `unknown` `QF_BV` to `QF_NIA` still re-attempt `QF_BV` before hitting the cached `QF_NIA` proof).
-   - **Targeted probes**: focused test scripts (`sh tests/<relevant>.sh`) and `python3 tests/test_verify.py` helpers.
+   - **Targeted probes**: prefer `sidra test [--filter ...]`, `sidra compiletest [--filter ...]`, and `sidra verify --batch` / `python3 tests/test_verify.py` over ad-hoc shell wrappers (see **Testing Policy** below).
 2. **Heavy Verification & Independent Review** (pre-PR / CI / release gates):
    - **Cold & mutant checks**: Run targeted `sidra verify --no-cache` and negative mutant tests on every added/modified `verified def` kernel and `--protocol --induction` suite to verify real Z3 refutation without cache reuse.
    - **Docs & bundles**: `make stdlib-bundle && make check-docs`.
    - **Full 3-stage fixed-point bootstrap & suite**: `make runtime bootstrap && make test` (and full CI matrix on PR before merge).
+
+## Testing Policy (Pure Sidra First — No Ad-Hoc `.sh` Scripts)
+
+All new tests and regressions MUST use the built-in pure-Sidra test infrastructure by default:
+
+1. **Unit, semantic, runtime, and stdlib regressions** → write `.sdr` tests and run `sidra test [--filter ...]` (reuses pre-warmed shared `.sdrbuild`/CGU `.o` caches, runs isolated child processes in parallel, and auto-discovers `def test_*(): Void` functions).
+2. **Compiler diagnostics, IR, compile-fail, and end-to-end cases** → add declarative `tests/cases/**/*.sdr` fixtures and run `sidra compiletest [--filter ...]` (in-process multi-threaded execution for `check`/`check-fail`, automatic fallback for `run`/`build-fail`/`ir`/`verify-*`).
+3. **Contract verification and cold Z3 negative mutants** → use `sidra verify --batch` and register kernels/mutants in `tests/test_verify.py`.
+4. **No ad-hoc `tests/*.sh` wrappers (hard rule)**: New PRs **must not** add `tests/*.sh` scripts for ordinary semantic, IR, diagnostic, or negative-mutant regressions. A `.sh` test script is permitted **only** when the test genuinely requires multi-process orchestration, environment-variable matrices, OS signals, sanitizers, or cross-toolchain glue that `sidra test`, `sidra compiletest`, and `tests/test_verify.py` cannot express — and the script must document that reason in a header comment.
 
 ## PR Review Anti-Patching Discipline & Pre-Review Invariant Checklist
 
