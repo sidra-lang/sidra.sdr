@@ -289,6 +289,14 @@ EOF
         exit 1
     fi
 done
+if "$SIDRA_BIN" -L "$TMP_DIR" check tests/cases/migrated/run_tests_s12/t12_retire_cli.sdr >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_short]: expected -L to be rejected" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" --lib-path "$TMP_DIR" check tests/cases/migrated/run_tests_s12/t12_retire_cli.sdr >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_long]: expected --lib-path to be rejected" >&2
+    exit 1
+fi
 echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --slim-runtime, [target.wasm32] & slim_runtime rejected cleanly"
 PASS=$((PASS + 1))
 
@@ -9190,16 +9198,16 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b))
 }
 EOF
-"$SIDRA_BIN" --dev -e -o "$TMP_DIR/null_erase_dev.ll" "$TMP_DIR/null_erase_parity.sdr"
+"$SIDRA_BIN" --dev --contracts=erase -e -o "$TMP_DIR/null_erase_dev.ll" "$TMP_DIR/null_erase_parity.sdr"
 "$CC" $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/null_erase_dev.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_dev$EXE_EXT"
-"$SIDRA_BIN" -O2 -e -o "$TMP_DIR/null_erase_opt.ll" "$TMP_DIR/null_erase_parity.sdr"
+"$SIDRA_BIN" -O2 --contracts=erase -e -o "$TMP_DIR/null_erase_opt.ll" "$TMP_DIR/null_erase_parity.sdr"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_erase_opt.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_opt$EXE_EXT"
 ERASE_DEV="$("$TMP_DIR/null_erase_dev$EXE_EXT")"
 ERASE_OPT="$("$TMP_DIR/null_erase_opt$EXE_EXT")"
 assert_eq "null_erase_parity_dev" "0|0" "$ERASE_DEV"
 assert_eq "null_erase_parity_opt" "$ERASE_DEV" "$ERASE_OPT"
 if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --target js -o "$TMP_DIR/null_erase_parity.mjs" "$TMP_DIR/null_erase_parity.sdr"
+    "$SIDRA_BIN" --contracts=erase --target js -o "$TMP_DIR/null_erase_parity.mjs" "$TMP_DIR/null_erase_parity.sdr"
     ERASE_JS="$(node --input-type=module -e 'import { pathToFileURL } from "url"; globalThis.sdr_test_forged_null = () => null; await import(pathToFileURL(process.argv[1]).href);' "$TMP_DIR/null_erase_parity.mjs")"
     assert_eq "null_erase_parity_js" "0|0" "$ERASE_JS"
 fi
@@ -9284,7 +9292,7 @@ fi
 echo "PASS [null_copy_and_order]: ptrCopyBytes forged C null trap & source-order arg evaluation verified"
 PASS=$((PASS + 1))
 
-# Astra PR #80 regression 5: local identifier named ptrNull works normally now that ptrNull is no longer a builtin
+# JS ptrToInt evaluates its argument once and rejects non-null buffer pointers
 cat > "$TMP_DIR/js_ptr_to_int.sdr" << 'EOF'
 def allocWithTick(c: Cell Int): Ptr = {
     cellSet(c, cellGet(c) + 1);
@@ -9311,8 +9319,10 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # 522. Cell expression sugar: fmt/doc/stdin/js-extern checks (runtime migrated to tests/cases/migrated/run_tests_s522/)
-"$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s522/t_cell_sugar_and_prefix_cs.sdr | grep -q 'acc <- @acc + @i'
-"$SIDRA_BIN" doc tests/cases/migrated/run_tests_s522/t_cell_sugar_and_prefix_cs.sdr | grep -q 'pub def (Eq a) => same(x: a, y: a): Bool'
+T522_FMT="$("$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s522/t_cell_sugar_and_prefix_cs.sdr)"
+printf '%s' "$T522_FMT" | grep -q 'acc <- @acc + @i'
+T522_DOC="$("$SIDRA_BIN" doc tests/cases/migrated/run_tests_s522/t_cell_sugar_and_prefix_cs.sdr)"
+printf '%s' "$T522_DOC" | grep -q 'pub def (Eq a) => same(x: a, y: a): Bool'
 PASS=$((PASS + 1))
 # Astra review regressions for #82 and #83
 
@@ -9465,14 +9475,16 @@ done
 PASS=$((PASS + 1))
 
 # 523. Concept default methods: doc/fmt checks (runtime + overlap migrated to tests/cases/migrated/run_tests_s523/)
-"$SIDRA_BIN" doc tests/cases/migrated/run_tests_s523/t_concept_defaults.sdr | grep -q 'def greetLoud(.*(default)'
+T523_DOC="$("$SIDRA_BIN" doc tests/cases/migrated/run_tests_s523/t_concept_defaults.sdr)"
+printf '%s' "$T523_DOC" | grep -q 'def greetLoud(.*(default)'
 FMT_DEF1="$("$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s523/t_concept_defaults.sdr)"
 printf '%s\n' "$FMT_DEF1" > "$TMP_DIR/t_concept_defaults_fmt.sdr"
 FMT_DEF2="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults_fmt.sdr")"
 assert_eq "concept_defaults_fmt_idempotent" "$FMT_DEF1" "$FMT_DEF2"
 
 # 55. Optional else / typed literals / opaque types: fmt & doc checks (cases migrated to tests/cases/migrated/run_tests_s55/)
-"$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s55/t_opt_else.sdr | grep -q 'if (true) acc <- @acc + 10;'
+T55_FMT="$("$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s55/t_opt_else.sdr)"
+printf '%s' "$T55_FMT" | grep -q 'if (true) acc <- @acc + 10;'
 FMT_TL="$("$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s55/t_typed_lits.sdr)"
 if ! printf '%s' "$FMT_TL" | grep -q '10_000_000_000' || ! printf '%s' "$FMT_TL" | grep -q '0xFFFF_FFFF_FFFF' || ! printf '%s' "$FMT_TL" | grep -q '1.5f32'; then
     echo "FAIL [s55_fmt_typed_lits]: missing expected formatted literal in: $FMT_TL" >&2
@@ -9649,12 +9661,16 @@ console.log([
 fi
 
 # 56. Wave 2A: `sidra doc` checks (runtime cases migrated to tests/cases/migrated/run_tests_s56/)
-"$SIDRA_BIN" doc std.show | grep -q 'pub concept Show a'
-"$SIDRA_BIN" doc std.show | grep -q 'instance (Show a) => Show (Vec a)'
-"$SIDRA_BIN" doc std.control | grep -q 'pub concept Len c'
-"$SIDRA_BIN" doc std.control | grep -q 'def isEmpty(.*(default)'
-"$SIDRA_BIN" doc std.str | grep -q 'Deprecated: use `toStr` instead'
-"$SIDRA_BIN" doc std.fmt | grep -q 'pub concept ToStr a'
+T56_SHOW="$("$SIDRA_BIN" doc std.show)"
+printf '%s' "$T56_SHOW" | grep -q 'pub concept Show a'
+printf '%s' "$T56_SHOW" | grep -q 'instance (Show a) => Show (Vec a)'
+T56_CTRL="$("$SIDRA_BIN" doc std.control)"
+printf '%s' "$T56_CTRL" | grep -q 'pub concept Len c'
+printf '%s' "$T56_CTRL" | grep -q 'def isEmpty(.*(default)'
+T56_STR="$("$SIDRA_BIN" doc std.str)"
+printf '%s' "$T56_STR" | grep -q 'Deprecated: use `toStr` instead'
+T56_FMT="$("$SIDRA_BIN" doc std.fmt)"
+printf '%s' "$T56_FMT" | grep -q 'pub concept ToStr a'
 PASS=$((PASS + 1))
 
 # 58. Wave 1B Astra review regressions (runtime cases migrated to tests/cases/migrated/run_tests_s58/)
@@ -9953,6 +9969,16 @@ if command -v node >/dev/null 2>&1; then
         fi
     done
 fi
+for _t67_qf in t67_neg_forall_dot.sdr t67_neg_exists_dot.sdr; do
+    set +e
+    T67_Q_ERR="$("$SIDRA_BIN" check "tests/cases/migrated/run_tests_s67/${_t67_qf}" 2>&1)"
+    T67_Q_RC=$?
+    set -e
+    if [ "$T67_Q_RC" -eq 0 ] || ! printf '%s' "$T67_Q_ERR" | grep -q "${_t67_qf}:4:.*error\[syntax\]"; then
+        echo "FAIL [stage4_neg_${_t67_qf}]: expected ${_t67_qf}:4: error[syntax] header, got rc=$T67_Q_RC: $T67_Q_ERR" >&2
+        exit 1
+    fi
+done
 T67_FDOC="$("$SIDRA_BIN" doc --all tests/cases/migrated/run_tests_s67/t67_forall_dotted_contract.sdr)"
 printf '%s' "$T67_FDOC" | grep -q "def keepFlag(x: forall, flag: Flag): forall"
 PASS=$((PASS + 1))
@@ -10494,6 +10520,11 @@ PY
 
 # Regression: removeFile must reject empty directories on all platforms (returning Err and preserving directory)
 mkdir -p "$TMP_DIR/t74_empty_dir_keep"
+T74_GLOB_CHK="$("$SIDRA_BIN" check tests/cases/migrated/run_tests_s74/t74_glob_warn.sdr 2>&1)"
+if ! printf '%s' "$T74_GLOB_CHK" | grep -q "t74_glob_warn\.sdr:3:.*warning\[deprecated\]: module 'std\.char' is deprecated"; then
+    echo "FAIL [stage7_glob_warn_span]: expected file:3:col span on use std.char.* warning:\n$T74_GLOB_CHK" >&2
+    exit 1
+fi
 cat > "$TMP_DIR/t74_rmfile_dir.sdr" << 'EOF'
 use sys.fs.{removeFile, isDir}
 use sys.env.argAt
@@ -10612,6 +10643,25 @@ fi
 
 # 78. Blocking-aware elastic pool: POSIX pipe starvation t78e, CLI-arg t78i & host-CPU t78j (14 cases migrated to tests/cases/migrated/run_tests_s78/)
 
+for _t78_spec in \
+    "t78c4_p1_wmax1_await_cancel_hard_depth|1|1|nested task self-help depth limit" \
+    "t78c5_p1_wmax1_helper_fail_abort|1|1|unable to dispatch helper thread" \
+    "t78c6_p2_wmax2_helper_hard_depth|2|2|nested task self-help depth limit"; do
+    _t78_nm="${_t78_spec%%|*}"; _t78_r="${_t78_spec#*|}"
+    _t78_t="${_t78_r%%|*}"; _t78_r="${_t78_r#*|}"
+    _t78_m="${_t78_r%%|*}"; _t78_msg="${_t78_r#*|}"
+    "$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" "tests/cases/migrated/run_tests_s78/${_t78_nm}.sdr" -o "$TMP_DIR/${_t78_nm}$EXE_EXT"
+    "$PYTHON" - "$TMP_DIR/${_t78_nm}$EXE_EXT" "$_t78_t" "$_t78_m" "$_t78_msg" "$_t78_nm" << 'PY'
+import os, subprocess, sys
+bin_p, t, m, msg, name = sys.argv[1:6]
+env = dict(os.environ, SIDRA_THREADS=t, SIDRA_MAX_THREADS=m)
+p = subprocess.run([bin_p], env=env, capture_output=True, text=True, timeout=15)
+combined = (p.stdout or "") + (p.stderr or "")
+if p.returncode == 0 or msg not in combined:
+    sys.stderr.write(f"FAIL [{name}_15s]: rc={p.returncode} out={combined}\n")
+    sys.exit(1)
+PY
+done
 # 78e. POSIX real subprocess pipe starvation scenario (blocked pipeRead + stdin writer task under P=2)
 if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
 cat > "$TMP_DIR/t78e_proc_pipe_starvation.sdr" << 'EOF'
@@ -15063,6 +15113,11 @@ for _fs_nm in fnptr_keep panic_fs strlit_ok str_cmp_fs; do
     "$SIDRA_BIN" --freestanding -e "tests/cases/migrated/run_tests_s89/${_fs_nm}.sdr" -o "$T89_DIR/${_fs_nm}.ll"
     "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/${_fs_nm}.ll" -o "$T89_DIR/${_fs_nm}.o"
 done
+if "$SIDRA_BIN" --freestanding --no-project -e tests/cases/migrated/run_tests_s89/t89_escaping_cell_neg.sdr -o "$T89_DIR/t89_escaping_cell_neg.ll" 2>"$T89_DIR/t89_neg.err"; then
+    echo "FAIL [t89_escaping_cell_neg]: freestanding unexpectedly accepted escaping cell" >&2
+    exit 1
+fi
+assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids heap-allocated 'cell'" "$T89_DIR/t89_neg.err")"
 # 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays, real runtime struct layout parity (non-null base), SysV x86_64 CAbiPair spill, & non-freestanding isolation
 cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
 use rc_types.*
@@ -16803,7 +16858,7 @@ T93_DIR="$TMP_DIR/p52_fn_dedup"
 mkdir -p "$T93_DIR"
 # 93a/93b structural IR checks (single source of truth in tests/cases/migrated/run_tests_s93/)
 "$SIDRA_BIN" -c -e tests/cases/migrated/run_tests_s93/dedup.sdr -o "$T93_DIR/dedup.ll"
-"$SIDRA_BIN" -g -c -e tests/cases/migrated/run_tests_s93/dedup.sdr -o "$T93_DIR/dedup_dbg.ll"
+"$SIDRA_BIN" -g -e tests/cases/migrated/run_tests_s93/dedup.sdr -o "$T93_DIR/dedup_dbg.ll"
 python3 - "$T93_DIR/dedup.ll" "$T93_DIR/dedup_dbg.ll" << 'PYEOF'
 import re, sys
 ir = open(sys.argv[1]).read()
@@ -16913,8 +16968,8 @@ PASS=$((PASS + 1))
 T94_DIR="$TMP_DIR/p53_safepoint_dag"
 mkdir -p "$T94_DIR"
 "$SIDRA_BIN" -c -e tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag.ll"
-"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag_o2$EXE_EXT"
-"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag_dev$EXE_EXT"
+"$SIDRA_BIN" --single-cgu -O2 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --no-cache --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag_dev$EXE_EXT"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s94/safepoint_dag.sdr -o "$T94_DIR/safepoint_dag_dbg$EXE_EXT"
 T94A_OUT_O2="$("$T94_DIR/safepoint_dag_o2$EXE_EXT" p53_arg)"
 assert_eq "t94a_dev_parity" "$T94A_OUT_O2" "$("$T94_DIR/safepoint_dag_dev$EXE_EXT" p53_arg)"
@@ -19011,6 +19066,7 @@ mkdir -p "$T100_DIR"
 cp tests/cases/migrated/run_tests_s101/t100_fmt_in.sdr "$T100_DIR/t100_fmt_in.sdr"
 "$SIDRA_BIN" fmt --write "$T100_DIR/t100_fmt_in.sdr"
 "$SIDRA_BIN" fmt --check "$T100_DIR/t100_fmt_in.sdr"
+"$SIDRA_BIN" check "$T100_DIR/t100_fmt_in.sdr" >/dev/null
 if ! grep -q 'for x in (\[1, 2, 3\])' "$T100_DIR/t100_fmt_in.sdr" || ! grep -q 'in(x)' "$T100_DIR/t100_fmt_in.sdr"; then
     echo "FAIL [t100_fmt_in]: expected formatted 'for x in ([1, 2, 3])' and 'in(x)'" >&2
     exit 1
@@ -20710,6 +20766,21 @@ EOF
     assert_eq "t124e_wgc_str_arr_run" 'M:["ok","手冲"]|M:[]|I:["ok","手冲"]' "$(cd "$T124_DIR" && node wgc_str_arr_test.mjs)"
 fi
 
+T124_SHADOW_SRC="tests/cases/migrated/run_tests_s125/shadow_pure.sdr"
+T124_EXP_SHADOW="$(printf 'INIT_MAP\nINIT_USER\nMAIN')"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" --no-cache "$T124_SHADOW_SRC" -o "$T124_DIR/shadow_pure$EXE_EXT"
+"$SIDRA_BIN" -O2 -e --no-cache "$T124_SHADOW_SRC" -o "$T124_DIR/shadow_pure.ll"
+"$SIDRA_BIN" --target js --no-cache "$T124_SHADOW_SRC" -o "$T124_DIR/shadow_pure_js.mjs"
+"$SIDRA_BIN" --target wasm-gc --no-cache "$T124_SHADOW_SRC" -o "$T124_DIR/shadow_pure_wgc.wasm"
+assert_eq "t124d_shadow_native" "$T124_EXP_SHADOW" "$("$T124_DIR/shadow_pure$EXE_EXT")"
+if grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure.ll" || grep -q "deadPureGlobalExpr" "$T124_DIR/shadow_pure_js.mjs"; then
+    echo "FAIL [t124d_pure_dead_global]: expected truly pure deadPureGlobalExpr to be pruned" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    assert_eq "t124d_shadow_js" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_js.mjs")"
+    assert_eq "t124d_shadow_wgc" "$T124_EXP_SHADOW" "$(node "$T124_DIR/shadow_pure_wgc.mjs")"
+fi
 # 124f. Round 1 P1 #3: owns_main + boot_symbol + __sidra_init preserved under -O2 (multi-CGU & single-CGU) and dynamically lookup-able
 T124_HOST="$T124_DIR/owns_main_host"
 mkdir -p "$T124_HOST/src"
@@ -22060,6 +22131,29 @@ if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
             exit 1
         fi
     done
+fi
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    "$PYTHON" - "$SIDRA_BIN" tests/cases/migrated/run_tests_s186/s186b_neg_mutants.sdr << 'PY'
+import json, re, subprocess, sys
+sidra_bin, path = sys.argv[1], sys.argv[2]
+expected_fns = re.findall(r'^// @expect-verify-fail:\s*fn=(\S+)', open(path, encoding="utf-8").read(), re.M)
+assert len(expected_fns) == 15, f"expected 15 neg mutant fns, got {expected_fns}"
+proc = subprocess.run([sidra_bin, "verify", "--no-project", "--timeout", "15000", "--json", path], capture_output=True, text=True)
+if proc.returncode == 0:
+    raise SystemExit("FAIL [s186b_neg_mutants]: expected non-zero exit from sidra verify")
+data = json.loads(proc.stdout)
+if data.get("ok") is not False or data.get("failed", 0) < len(expected_fns) or data.get("unknown", 0) != 0:
+    raise SystemExit(f"FAIL [s186b_neg_mutants]: expected ok=false, failed>={len(expected_fns)}, unknown=0, got:\n{proc.stdout}")
+for fn_name in expected_fns:
+    fns = [r for r in data.get("fn_summaries", []) if r.get("fn") == fn_name]
+    if not fns:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: missing fn_summaries entry in:\n{proc.stdout}")
+    entry = fns[0]
+    obs = [o for o in data.get("obligations", []) if o.get("fn") == fn_name]
+    refuted = [o for o in obs if o.get("status") == "failed" and o.get("verdict") == "refuted" and o.get("reason") == "counterexample_found" and o.get("counterexample")]
+    if entry.get("status") != "failed" or entry.get("verdict") != "refuted" or not refuted:
+        raise SystemExit(f"FAIL [neg_mutant:{fn_name}]: expected failed/refuted with counterexample_found, got summary={entry}, obs={obs}")
+PY
 fi
 echo "PASS [stdlib_zerocopy_simd_sha256_and_mmap_mt]"
 PASS=$((PASS + 1))
