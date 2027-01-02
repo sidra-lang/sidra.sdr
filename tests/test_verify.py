@@ -11060,6 +11060,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n4_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n4_kernels", weight=16)
     sched.submit(test_verify_native_wave_n5_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n5_kernels", weight=16)
     sched.submit(test_verify_native_wave_n6_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n6_kernels", weight=16)
+    sched.submit(test_verify_native_backend_p3_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_backend_p3_kernels", weight=16)
     sched.submit(test_verify_native_wave_n7_tv_and_ir, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_native_wave_n7_tv_and_ir", weight=20)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
@@ -22597,6 +22598,199 @@ pub verified def thmFastFreeMatchesRuntimeStep(
         f"verify/roast_wave_n6_theorems.sdr proved set mismatch: expected {sorted(expected_theorems)}, got {sorted(proved_fns)}"
     )
     print(f"PASS [verify_roast_wave_n6_theorems]: {len(expected_theorems)} universal Wave N6-Base soundness theorems proved over production kernels")
+
+
+def test_verify_native_backend_p3_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests migrated from tests/native_backend_p3{a,b}.sh (Wave 5H)."""
+    def slice_between(rel: str, start: str, end: str | None = None, extra_prefix: str = "") -> str:
+        src = (repo_root / rel).read_text(encoding="utf-8")
+        i = src.index(start)
+        j = src.index(end, i) if end else len(src)
+        return extra_prefix + src[i:j]
+
+    target_pure = slice_between(
+        "src/backend/target.sdr", "pub data TargetArch", "/// Format an object-level",
+        extra_prefix="use std.option.{Option, Some, None}\n",
+    )
+    elf_prefix = (
+        slice_between("src/backend/target.sdr", "pub data TargetArch", "pub data TargetSpec")
+        + "\n"
+        + slice_between("src/backend/target.sdr", "pub data ObjSect", "pub data ObjSymDef")
+        + "\n"
+    )
+    elf_pure = slice_between("src/backend/elf.sdr", "/// Round `off`", "// 2. Little-Endian", extra_prefix=elf_prefix)
+    coff_pure = slice_between("src/backend/coff.sdr", "/// Round `off`", "// 2. Little-Endian", extra_prefix=elf_prefix)
+    x64_pure = slice_between("src/backend/x86_64_enc.sdr", "/// Round `n` up", "// 3. Low-Level")
+    abi_sysv = slice_between("src/backend/roast/abi.sdr", "/// SysV AMD64", "/// Unified `Cell T`")
+    abi_win64 = slice_between("src/backend/roast/abi.sdr", "/// Win64 (`windows-x86_64`)", "/// Unified `Cell T`")
+    ra_sysv = slice_between(
+        "src/backend/regalloc.sdr",
+        "/// Unified SysV AMD64",
+        "/// Place a `CallArgKind` through the verified `sysvX64PlaceArg`",
+    )
+    simd_p3a = slice_between(
+        "src/backend/roast/simd.sdr",
+        "/// Verified load-width selector for scalar SIMD unary",
+        "/// Mutually exclusive destination-initialization",
+    )
+    emit_slot = slice_between("src/backend/roast/emit.sdr", "pub data StackSlotAlloc", "pub def allocStackSlotAligned")
+    ra_win64_prefix = (
+        slice_between("src/backend/x86_64_enc.sdr", "/// Verified Win64 GP argument", "/// Verified volatile XMM")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "/// Round `rawBytes` up", "/// Exact check whether")
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "/// Verified pair count", "/// Result of one Darwin")
+        + "\n"
+    )
+    ra_win64 = (
+        ra_win64_prefix
+        + slice_between(
+            "src/backend/regalloc.sdr",
+            "/// Unified Win64 (`windows-x86_64`)",
+            "/// Place a `CallArgKind` through the verified `win64PlaceArg`",
+        )
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "pub verified def raPlanFrameLayout(", "// 2. Allocation Result Types")
+    )
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        # Phase 3A (33 mutants)
+        ("target_p3a", target_pure, [
+            ("linux_underscore", "targetSpecOf", "tsSymUnderscorePrefix: false,\n      tsGpArgCount: 8,", "tsSymUnderscorePrefix: true,\n      tsGpArgCount: 8,"),
+            ("x64_gp_count", "targetSpecOf", "tsGpArgCount: 6,", "tsGpArgCount: 8,"),
+            ("elf_global_direct", "objSymAddrUsesDirect", "OfElf64 -> isDefinedInObj && !isGlobal,", "OfElf64 -> isDefinedInObj,"),
+            ("classify_linux_x64", "classifyNativeTarget", "else if (osCode == 1 && archCode == 1) Some(NtLinuxX86_64)", "else if (osCode == 1 && archCode == 1) Some(NtLinuxArm64)"),
+        ]),
+        ("elf_p3a", elf_pure, [
+            ("machine_x64", "elfMachineId", "TaX86_64 -> 62,", "TaX86_64 -> 183,"),
+            ("sym_info_bind", "elfSymInfoByte", "<< 4) | (symType & 15)", "<< 3) | (symType & 15)"),
+            ("rela_info_shift", "elfPackRelaInfo", "(symIdx << 32) | (rType & 4294967295)", "(symIdx << 16) | (rType & 4294967295)"),
+            ("reloc_plt32", "elfRelocTypeCode", "(TaX86_64, OrkX64Plt32) -> 4,", "(TaX86_64, OrkX64Plt32) -> 2,"),
+            ("reloc_call26", "elfRelocTypeCode", "(TaArm64, OrkArm64Branch26) -> 283,", "(TaArm64, OrkArm64Branch26) -> 282,"),
+            ("reloc_mismatch_nonzero", "elfRelocTypeCode", "_ -> 0,", "_ -> 42,"),
+            ("layout_shnum", "elfPlanLayout", "let shnum = 9\n      + (if (initFuncCount > 0) 2 else 0)", "let shnum = 9\n      + (if (initFuncCount > 0) 1 else 0)"),
+        ]),
+        ("x64_enc_p3a", x64_pure, [
+            ("rex_prefix_hi", "x64RexByte", "= 64\n  | (if (w) 8 else 0)", "= 48\n  | (if (w) 8 else 0)"),
+            ("modrm_shift", "x64ModRmByte", "(modBits << 6) | ((reg & 7) << 3)", "(modBits << 6) | ((reg & 7) << 2)"),
+            ("byte_reg_sil", "x64NeedsRex", "= w || reg >= 8 || rm >= 8 || (isByteReg && (reg >= 4 || rm >= 4))", "= w || reg >= 8 || rm >= 8 || (isByteReg && (reg >= 8 || rm >= 8))"),
+            ("rbp_disp0_trap", "x64PlanMemMod", "let needsSib = baseLow3 == 4;\n    if (disp == 0 && baseLow3 != 5)", "let needsSib = baseLow3 == 4;\n    if (disp == 0)"),
+            ("rsp_sib_missing", "x64PlanMemMod", "let needsSib = baseLow3 == 4;", "let needsSib = false;"),
+            ("sysv_arg0_rdi", "x64SysVGpArgReg", "if (idx == 0) 7", "if (idx == 0) 6"),
+            ("sysv_ret_rdx", "sysvX64StructSlotRegs", "else (if (eb0IsFp) 0 else 2)", "else (if (eb0IsFp) 0 else 1)"),
+            ("sysv_arg_eb1_collision", "sysvX64StructSlotRegs", "x64SysVGpArgReg(if (eb0IsFp) gpBase else gpBase + 1)", "x64SysVGpArgReg(gpBase)"),
+            ("frame_align16", "x64FramePreservesAlign16", "((8 + 8 + frameBytes) & 15) == 0", "((8 + frameBytes) & 15) == 0"),
+        ]),
+        ("abi_sysv_p3a", abi_sysv, [
+            ("eb_int_dom", "mergeSysVAmd64EightbyteClass", "else if (acc == 1 || leaf == 1) 1", "else if (acc == 2 || leaf == 2) 2"),
+            ("struct_gt16_mem", "classifySysVAmd64Struct", "if (byteSz > 16) SacMemory(byteSz, align)", "if (byteSz > 32) SacMemory(byteSz, align)"),
+        ]),
+        ("ra_sysv_p3a", ra_sysv, [
+            ("sysv_struct_partial_consume", "sysvX64PlaceArg", "sxpNextGp: curGp, sxpNextFp: curFp, sxpNextStackOff: curStackOff + sSz,", "sxpNextGp: 6, sxpNextFp: curFp, sxpNextStackOff: curStackOff + sSz,"),
+            ("sysv_gp_bound", "sysvX64PlaceArg", "if (curGp < 6) {", "if (curGp < 8) {"),
+            ("sysv_sret_cursor_zero", "sysvX64PlanCallInit", "scipStartGpIdx: 1,", "scipStartGpIdx: 0,"),
+            ("sysv_sret_reg_wrong", "sysvX64PlanCallInit", "scipSretPhysReg: 7,", "scipSretPhysReg: 0,"),
+        ]),
+        ("simd_p3a", simd_p3a, [
+            ("simd_abs_raw_load", "planSimdScalarUnaryLoad", "if (elemBytes == 1) SsulSigned8", "if (elemBytes == 1) SsulRaw8"),
+            ("simd_round_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: -9223372036854775807 - 1,", "fsbmSignMask: 0,"),
+            ("simd_round_f32_sign_zero", "fpRoundEvenSignMask", "fsbmSignMask: 2147483648,", "fsbmSignMask: 0,"),
+            ("simd_splat_int_to_f32_identity", "planSimdScalarToLaneCast", "else if (srcKind == 0) SslcI64ToF32", "else if (srcKind == 0) SslcIdentity"),
+            ("simd_splat_int_to_f64_identity", "planSimdScalarToLaneCast", "else if (srcKind == 0) SslcI64ToF64", "else if (srcKind == 0) SslcIdentity"),
+            ("simd_splat_f64_to_f32_identity", "planSimdScalarToLaneCast", "else if (srcKind == 4) SslcFpTrunc", "else if (srcKind == 4) SslcIdentity"),
+            ("simd_splat_i32_to_u64_sext", "planSimdScalarToLaneCast", "(if (dstUnsigned) SslcZext32 else SslcSext32)", "SslcSext32"),
+        ]),
+        # Phase 3B (34 mutants)
+        ("target_win64_p3b", target_pure, [
+            ("win_supported", "targetSpecOf", "tsUseBssForZeroData: true,\n      tsSupported: true,\n    },\n  }", "tsUseBssForZeroData: true,\n      tsSupported: false,\n    },\n  }"),
+            ("win_bss", "targetSpecOf", "tsUseBssForZeroData: true,\n      tsSupported: true,\n    },\n  }", "tsUseBssForZeroData: false,\n      tsSupported: true,\n    },\n  }"),
+            ("win_shadow", "targetSpecOf", "tsHasShadowSpace: true,", "tsHasShadowSpace: false,"),
+            ("coff_direct_sym", "objSymAddrUsesDirect", "OfCoff64 -> true,", "OfCoff64 -> isDefinedInObj,"),
+            ("classify_win64", "classifyNativeTarget", "else if (osCode == 2 && archCode == 1) Some(NtWindowsX86_64)", "else if (osCode == 2 && archCode == 1) None"),
+        ]),
+        ("coff_p3b", coff_pure, [
+            ("align_bug", "coffAlignUp", "(off + a - 1) & (0 - a)", "off"),
+            ("mach_amd64", "coffMachineId", "TaX86_64 -> 34404,", "TaX86_64 -> 332,"),
+            ("reloc_rel32", "coffRelocTypeCode", "OrkX64Pc32 -> 4,", "OrkX64Pc32 -> 2,"),
+            ("reloc_addr32nb", "coffRelocTypeCode", "OrkCoffAddr32Nb -> 3,", "OrkCoffAddr32Nb -> 2,"),
+            ("sect_xcu_num", "coffSectNumber", "OsInitArray -> if (hasInitSect) 5 else 0,", "OsInitArray -> 4,"),
+            ("sect_bss_flags", "coffSectCharacteristics", "OsBss -> 3225419904,", "OsBss -> 3225419840,"),
+            ("sect_ovfl_flag", "coffSectCharacteristics", "if (hasExtendedRelocs) base | 16777216 else base", "base"),
+            ("reloc_ovfl_65535", "coffPlanRelocHeader", "if (rawCount >= 65535) {", "if (rawCount > 65535) {"),
+            ("sym_undef_static", "coffPlanSymbolMeta", "csmStorageClass: if (!isDefined || isGlobal) 2 else 3,", "csmStorageClass: if (isGlobal) 2 else 3,"),
+            ("sym_strtab_len", "coffPlanSymbolMeta", "csmUseStrTab: nameLen > 8,", "csmUseStrTab: nameLen >= 8,"),
+            ("layout_sym_stride", "coffPlanLayout", "let symtabBytes = symCount * 18;", "let symtabBytes = symCount * 24;"),
+            ("layout_strtab_hdr", "coffPlanLayout", "let strtabTotal = 4 + strtabPayloadLen;", "let strtabTotal = strtabPayloadLen;"),
+        ]),
+        ("x64_win64_enc_p3b", x64_pure, [
+            ("win64_gp_arg0", "x64Win64GpArgReg", "= if (idx == 0) 1", "= if (idx == 0) 7"),
+            ("win64_fp_scratch", "x64FpScratchReg", "= if (isWin64) (if (idx == 0) 4 else 5)", "= if (isWin64) (if (idx == 0) 14 else 15)"),
+            ("win64_chkstk_4096", "x64NeedsStackProbe", "= isWin64 && frameBytes >= 4096", "= isWin64 && frameBytes > 4096"),
+        ]),
+        ("abi_win64_p3b", abi_win64, [
+            ("win64_struct_16b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 16) WacGpReg(byteSz)"),
+            ("win64_struct_3b_reg", "classifyWin64Struct", "= if (byteSz == 1 || byteSz == 2 || byteSz == 4 || byteSz == 8) WacGpReg(byteSz)", "= if (byteSz <= 8) WacGpReg(byteSz)"),
+            ("win64_cbuf_align_8", "cBufRequiredAlign", "WacIndirect(_, _) -> 16,", "WacIndirect(_, _) -> 8,"),
+            ("win64_cbuf_nat16_align_8", "cBufRequiredAlign", "= if (naturalAlign >= 16) 16", "= if (naturalAlign >= 16) 8"),
+        ]),
+        ("emit_stack_slot_p3b", emit_slot, [
+            ("slot_unaligned_start", "planLocalStackSlot", "let off = (curLocalBytes + alignBytes - 1) & (0 - alignBytes);", "let off = curLocalBytes;"),
+            ("slot_under_cap", "planLocalStackSlot", "let sz = (reqBytes + 7) & (0 - 8);", "let sz = 0;"),
+        ]),
+        ("regalloc_win64_p3b", ra_win64, [
+            ("win64_fp_dualpass", "win64PlaceArg", "w64DualPassGp: isCAbi,", "w64DualPassGp: false,"),
+            ("win64_stack_advance", "win64PlaceArg", "w64NextStackOff: curStackOff + 8,", "w64NextStackOff: curStackOff,"),
+            ("win64_sret_reg", "win64PlanCallInit", "wcipSretPhysReg: 1,", "wcipSretPhysReg: 7,"),
+            ("win64_sret_cursor", "win64PlanCallInit", "wcipStartSlotIdx: 1,", "wcipStartSlotIdx: 0,"),
+            ("win64_shadow_32", "win64PlanCallInit", "wcipShadowSpaceBytes: 32,\n      wcipRetSretInRax: false,", "wcipShadowSpaceBytes: 0,\n      wcipRetSretInRax: false,"),
+            ("ra_locals_align_8", "raPlanFrameLayout", "let localsOff = arm64Align16(maxOutStackBytes);", "let localsOff = (maxOutStackBytes + 7) & (0 - 8);"),
+            ("ra_xmm16_stride", "raPlanFrameLayout", "let fpBytes = if (fpSaveBytesEach == 16) savedFpCount * 16 else raPairCount(savedFpCount) * 16;", "let fpBytes = raPairCount(savedFpCount) * 16;"),
+            ("ra_slot_sp_misalign", "raLocalSlotSpOffset", "((alignBytes == 16) ==> ((spOff & 15) == 0))\n  = localsOff + slotOff", "((alignBytes == 16) ==> ((spOff & 15) == 0))\n  = localsOff + slotOff + 8"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_p3_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = _anchor_count(base_src, old_s)
+                assert cnt == 1, f"Phase 3 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Phase 3 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "requires", "precondition", "assert", "decreases") and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Phase 3 mutant {jid} did not refute contract on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_backend_p3_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
 
 
 def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:
