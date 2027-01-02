@@ -31,14 +31,14 @@ CLI commands:
 sidra add github.com/sidra-lang/crema --version 0.1.0
 sidra add ../local_lib --as my_local
 sidra remove my_local
-sidra fetch     # Materialize dependencies into ~/.sidra/cache
+sidra fetch     # Materialize dependencies into $SIDRA_HOME/cache/p/
 sidra update    # Re-resolve remote tags/revs and update sidra.lock
 ```
 
 ### Minimal Version Selection (MVS) & `sidra.lock`
 
 - Sidra uses **MVS** over treeless bare clones (`git clone --filter=blob:none`).
-- Resolved packages are stored content-addressed in `~/.sidra/cache/p/<name>-<ver>-<sha256_12>/`.
+- Resolved packages are stored content-addressed in `$SIDRA_HOME/cache/p/<name>-<ver>-<sha256_12>/` (default `~/.sidra/cache/p/`; disposable build, script, and verification caches use XDG `~/.cache/sidra/`).
 - `sidra.lock` pins every `[[pkg]]` with `name`, `url`, `subdir`, `version`, `rev`, and `sha256`. Commit `sidra.lock` for reproducible builds.
 
 ### Local Overrides (`sidra.local.toml`)
@@ -58,7 +58,7 @@ codesign = "Apple Development"
 
 ## 2. Native Target, Backends & C/ObjC/CUDA Interop (`[target.native]`)
 
-Native builds default to `--backend=llvm` (LLVM 20 with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`). On macOS arm64, `--backend=native` selects the pure Sidra ARM64 Mach-O backend (Phases 1–2, bypassing LLVM IR emission and `clang -c` compilation) for `sidra build` and project `sidra run`:
+Native builds default to `--backend=llvm` (LLVM 20 with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`). For fast cold builds without invoking LLVM or `clang -c`, `--backend=native` selects the self-hosted pure-Sidra **Roast** native backend, emitting Mach-O (`arm64` macOS/iOS/Simulator + `.app`/`.appex` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) objects, static archives, and executables directly:
 
 ```sh
 sidra build --backend=native -o build/app src/main.sdr
