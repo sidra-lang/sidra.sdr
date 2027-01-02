@@ -77,7 +77,7 @@ For a library package:
 sidra init --lib my_lib
 ```
 
-You can also use the self-hosted pure-Sidra **Roast** native backend (`--backend=native`), which skips LLVM IR emission and `clang -c` for Sidra object generation across Mach-O (`arm64` macOS/iOS/Simulator + `.app` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows); archiving, native host `c_sources` compilation, and linking still invoke external platform tools:
+For faster cold builds without LLVM, pass `--backend=native` to use the self-hosted **Roast** backend. Roast emits Mach-O (`arm64` macOS/iOS/Simulator + `.app` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) object files directly without LLVM IR or `clang -c` (archiving, host `c_sources`, and linking still use platform tools):
 
 ```sh
 sidra build --backend=native -o build/my_app
@@ -139,10 +139,10 @@ Missing a variant in `match` is a compile-time error.
 ### Concepts, Deriving, `ToStr` & `Show`
 
 ```sidra
-pub data User : Eq, Ord {
+pub data User {
   name: String,
   age: Int,
-}
+} : Eq, Ord
 ```
 
 - Prelude `ToStr` (`toStr(x)` / `f"{x}"`) covers natural text formatting for the 7 scalar types (`String`, `Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`).
@@ -222,7 +222,7 @@ The compiler prevents `p: local Ptr` or a `->[local]` closure capturing it from 
 
 ## 5. Exploring the Standard Library
 
-Query the compiler directly for exact signatures across all 40 built-in modules (`std.*` and `sys.*`):
+Query the compiler directly for exact signatures across all 43 built-in modules (`std.*` and `sys.*`):
 
 ```sh
 sidra doc              # List all std.*, sys.*, and project modules

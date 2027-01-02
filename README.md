@@ -18,7 +18,7 @@
 
 ---
 
-**Sidra** (`.sdr`) gives you ML-level expressiveness and **compile-time Z3 contract proofs** (`sidra verify`) without garbage-collection pauses, Rust-style lifetime annotations, or `async`/`await` function coloring. Powered by **Perceus reference counting** (zero STW pauses), a **22-module zero-`sorry` Lean 4 core**, and dual **LLVM 20** + **pure-Sidra Roast native** backends (`--backend=native`), Sidra compiles one clean codebase to native macOS/Linux/Windows binaries, iOS & macOS `.app` bundles (no Xcode project or IDE required; Apple SDK / command-line tools are still used), WebAssembly GC, and zero-dependency ES Module JavaScript.
+**Sidra** (`.sdr`) brings ML-level expressiveness and **compile-time Z3 contract proofs** (`sidra verify`) to systems and application code — without garbage-collection pauses, manual lifetime annotations, or `async`/`await` function coloring. Powered by **Perceus reference counting** (zero STW pauses), a **22-module zero-`sorry` Lean 4 core**, and dual **LLVM 20** + **self-hosted Roast native** backends (`--backend=native`), Sidra compiles one codebase to native macOS, Linux, and Windows binaries, macOS & iOS `.app` bundles, WebAssembly GC, and zero-dependency ES Module JavaScript.
 
 <sub>Named after the Bourbon Sidra coffee varietal — prized for transparency and a clean finish, with nothing muddy between origin and cup.</sub>
 
@@ -26,16 +26,16 @@
 
 ## Install & Try
 
-Download a prebuilt **`v0.12.0`** archive (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) from [Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest), unpack `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to `PATH`.
+**Option A — Prebuilt Binary (Recommended)**: Download a **`v0.12.0`** archive (`darwin-arm64`, `darwin-x86_64`, `linux-x86_64`, `linux-arm64`, `windows-x86_64`) from [Releases](https://github.com/sidra-lang/sidra.sdr/releases/latest), extract `bin/` and `lib/` into `~/.sidra`, and add `~/.sidra/bin` to `PATH`.
 
-Or build from source (requires `clang`, `llvm`, and `python3`; auto-fetches the SHA-256-verified Stage-0 binary locked in `bootstrap/stage0.json`, or pass `STAGE0=/path/to/sidra` with a sibling `../lib/libsidra_runtime.a` or explicit `STAGE0_RUNTIME=/path/to/libsidra_runtime.a` for offline builds):
+**Option B — Build from Source** (requires `clang`, `llvm`, and `python3`; auto-fetches the SHA-256-verified Stage-0 binary locked in `bootstrap/stage0.json`, or pass `STAGE0=/path/to/sidra` with sibling `../lib/libsidra_runtime.a` or `STAGE0_RUNTIME=...` for offline builds):
 
 ```sh
 git clone https://github.com/sidra-lang/sidra.sdr.git && cd sidra.sdr
 make runtime bootstrap && make install
 ```
 
-Verify your toolchain and run a script with no `sidra.toml`:
+Verify your install and scaffold a project:
 
 ```sh
 sidra --version
@@ -82,11 +82,11 @@ total 50g
 
 ## Why Sidra?
 
-- **Pure Native Backend & LLVM 20**: `--backend=native` emits Mach-O (macOS/iOS/iOS-Simulator arm64 + `macos-app`/`ios-app`/`ios-sim-app` bundles), ELF64 (Linux arm64/x86_64), and PE/COFF (Windows x86_64) objects, `.a` archives, and executables directly without LLVM, with hardware ARM64 NEON & x86_64 SSE2/SSSE3/SSE4.1 128-bit SIMD and full self-hosting. `--backend=llvm` remains default with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`.
+- **Pure Native Backend & LLVM 20**: `--backend=native` emits Mach-O (macOS/iOS/iOS-Simulator arm64 + `macos-app`/`ios-app`/`ios-sim-app` bundles), ELF64 (Linux arm64/x86_64), and PE/COFF (Windows x86_64) object code directly without LLVM IR or `clang -c`, featuring ARM64 NEON & x86_64 SSE2/SSSE3/SSE4.1 128-bit SIMD and full self-hosting. `--backend=llvm` remains default with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`.
 - **Perceus RC, Zero STW Pauses**: Pure-Sidra 4 MiB TLS slab allocator (`RcPage`), borrow inference, FBIP in-place reuse, static no-evacuation `RcRegionV2` 16 KiB bump slabs with O(1) reset, bounded remote slab sweep, and two-phase multi-threaded cycle collection.
 - **Direct-Style Algebraic Effects**: Declare `effect` interfaces and handle them inline with `match ... { effect Op(...) -> ... }` or `reify { ... }` — no `async`/`await` coloring. L1 tail-resumptive handlers compile to direct calls with zero handler allocation; L2 aborts unwind with LIFO `defer`; L3 lowers to M:N Fibers and Selective CPS.
 - **Clean ML + Systems Ergonomics**: Hindley-Milner inference, ADTs with exhaustive matching, open Concepts & zero-keyword deriving (`: Eq, Ord`), dot-syntax UFCS (`xs.map(f).filter(p).len()`, `42.toStr()`), `for (i = 0, acc = 0)` state loops, `f"..."` interpolation, orthogonal `ToStr` / Debug `Show`, and polymorphic `ByteScan` SIMD (`String`, `Bytes`, `ImmBytes`, `Mmap`).
-- **Compile-Time Safety & Proofs**: Coinductive `Send` checks across `Task`/`Actor`/`FiberScope`, erased `local` zero-copy regions (`ForeignPtr`, `withStack`), `sidra verify --check-wired .` (**1,065 verified compiler functions; 1,829 repo-wide `verified def`s across compiler, stdlib, runtime & `verify/`**), and **22 zero-sorry Lean 4** `CoreSidra` modules (`formal/`).
+- **Compile-Time Safety & Proofs**: Coinductive `Send` checks across `Task`/`Actor`/`FiberScope`, erased `local` zero-copy regions (`ForeignPtr`, `withStack`), `sidra verify --check-wired .` (**1,065+ verified compiler kernels / 1,800+ repo-wide Z3-proved functions, 0 orphans**), and **22 zero-sorry Lean 4** `CoreSidra` modules (`formal/`).
 - **Batteries-Included, Agent-Native Tooling**: Built-in `sidra fmt` (canonical 2-space K&R `{`), `sidra lsp`, `sidra doc` (text/JSON/HTML), `sidra check --json`, `sidra test --doc`, `sidra bench`, `sidra guide`, and decentralized Git/MVS package management (`sidra.toml` + `sidra.lock`).
 
 ---
@@ -96,8 +96,8 @@ total 50g
 | Target | Flag / Backend | Output |
 | --- | --- | --- |
 | Native (default) | `--backend=llvm` | Linux, macOS, Windows `x86_64-pc-windows-msvc` binaries & libraries |
-| Native (pure Sidra) | `--backend=native` | Direct Mach-O (macOS/iOS arm64), ELF64 (Linux arm64/x86_64), PE/COFF (Windows x86_64) `.o`/`.a`/bundles/executables |
-| Apple Bundles | `--target ios\|ios-sim\|macos-app\|ios-app\|ios-sim-app` | Static archives & signed `.app` / `.appex` bundles |
+| Native (pure Sidra) | `--backend=native` | Direct Mach-O (macOS/iOS arm64), ELF64 (Linux arm64/x86_64), and PE/COFF (Windows x86_64) object emission (skips LLVM IR & `clang -c`) |
+| Apple Bundles | `--target ios\|ios-sim\|macos-app\|ios-app\|ios-sim-app` | Static archives & signed `.app` / `.appex` bundles (no `.xcodeproj` required; uses Apple SDK command-line tools) |
 | WebAssembly GC | `--target wasm-gc` | Native `.wasm` + companion `.mjs` glue + `.d.ts` |
 | JavaScript | `--target js` | Zero-dependency ES Module `.mjs` + TypeScript `.d.ts` |
 
@@ -105,7 +105,7 @@ total 50g
 
 ## Documentation & Links
 
-Browse everything online — including the live client-side Playground, API reference (40 built-in modules), and continuous CI performance tracker — at [**sidra-lang.github.io**](https://sidra-lang.github.io/).
+Browse everything online — including the live client-side Playground, API reference (43 built-in modules), and continuous CI performance tracker — at [**sidra-lang.github.io**](https://sidra-lang.github.io/).
 
 | Document | Description |
 | --- | --- |
@@ -113,6 +113,7 @@ Browse everything online — including the live client-side Playground, API refe
 | [**Language Specification**](docs/SPEC.md) | Normative reference for syntax, types, effects, Perceus RC, `Send`, and FFI |
 | [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Git/MVS packages, `sidra.local.toml`, `--backend=native`, `wasm-gc`, `js`, and Apple bundles |
 | [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`sidra_lldb.py`), GDB, and VS Code |
+| [**Compiler Cache & Verify Internals**](docs/ARCHITECTURE.md) | XDG CAS governance, Single-Flight deduplication, proof cache, and global jobserver |
 | [**Agent Quick Reference**](AGENT_GUIDE.md) | Compact syntax, pitfalls, and `std.*`/`sys.*` index (built into `sidra guide`) |
 | [**Agent Skill (`skills/sidra`)**](skills/sidra/SKILL.md) | Distributable Agent Skills workflow (PDD, pure-Sidra tests, multi-target builds; packaged at `share/skills/sidra/SKILL.md` in release archives) |
 | [**Formal Semantics (`formal/`)**](formal/SPEC.md) | Machine-checked Lean 4 proofs & Core translation validation |
