@@ -8170,10 +8170,30 @@ fi
 PASS=$((PASS + 1))
 
 # Cross-pass binder allocator hygiene (two leaf-inline passes + HOF combinator pass) & mutual cycle + WasmGC contracts=check
-cat > "$TMP_DIR/t50_wgc_contract_bad.sdr" << 'EOF'
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t50_wgc_contract_bad.sdr" << 'EOF'
 def checkIt(n: Int): Void = { assert(n > 0); printLn("ok") }
 def main(): Void = checkIt(cellGet(cellNew(0)))
 EOF
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_rel.wasm" "$TMP_DIR/t50_wgc_contract_bad.sdr"
+    if node "$TMP_DIR/t50_wgc_cbad_rel.mjs" >"$TMP_DIR/t50_wgc_cbad_rel.out" 2>"$TMP_DIR/t50_wgc_cbad_rel.err"; then
+        echo "FAIL [wgc_contracts_check_rel]: expected non-zero exit on failed assert" >&2
+        exit 1
+    fi
+    if grep -q "ok" "$TMP_DIR/t50_wgc_cbad_rel.out" || ! grep -q "Contract error: assert violated" "$TMP_DIR/t50_wgc_cbad_rel.err"; then
+        echo "FAIL [wgc_contracts_check_rel_msg]: unexpected output/stderr on failed assert" >&2
+        exit 1
+    fi
+    "$SIDRA_BIN" --dev --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_dev.wasm" "$TMP_DIR/t50_wgc_contract_bad.sdr"
+    if node "$TMP_DIR/t50_wgc_cbad_dev.mjs" >"$TMP_DIR/t50_wgc_cbad_dev.out" 2>"$TMP_DIR/t50_wgc_cbad_dev.err"; then
+        echo "FAIL [wgc_contracts_check_dev]: expected non-zero exit on failed assert in --dev" >&2
+        exit 1
+    fi
+    if grep -q "ok" "$TMP_DIR/t50_wgc_cbad_dev.out" || ! grep -q "Contract error: assert violated" "$TMP_DIR/t50_wgc_cbad_dev.err"; then
+        echo "FAIL [wgc_contracts_check_dev_msg]: unexpected output/stderr on failed assert in --dev" >&2
+        exit 1
+    fi
+fi
     cat > "$TMP_DIR/t50_ext_a.sdr" << 'EOF'
 extern "abs" def c_exit(x: Int): Int
 def wrapExt(x: Int): Int = c_exit(x)
@@ -9454,7 +9474,10 @@ assert_eq "concept_defaults_fmt_idempotent" "$FMT_DEF1" "$FMT_DEF2"
 # 55. Optional else / typed literals / opaque types: fmt & doc checks (cases migrated to tests/cases/migrated/run_tests_s55/)
 "$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s55/t_opt_else.sdr | grep -q 'if (true) acc <- @acc + 10;'
 FMT_TL="$("$SIDRA_BIN" fmt --stdout tests/cases/migrated/run_tests_s55/t_typed_lits.sdr)"
-printf '%s' "$FMT_TL" | grep -q '10_000_000_000' && printf '%s' "$FMT_TL" | grep -q '0xFFFF_FFFF_FFFF' && printf '%s' "$FMT_TL" | grep -q '1.5f32'
+if ! printf '%s' "$FMT_TL" | grep -q '10_000_000_000' || ! printf '%s' "$FMT_TL" | grep -q '0xFFFF_FFFF_FFFF' || ! printf '%s' "$FMT_TL" | grep -q '1.5f32'; then
+    echo "FAIL [s55_fmt_typed_lits]: missing expected formatted literal in: $FMT_TL" >&2
+    exit 1
+fi
 cat > "$TMP_DIR/t55_secret.sdr" << 'EOF'
 pub opaque data Secret {
     value: Int,
@@ -9483,8 +9506,14 @@ pub def readTok(t: Token Int): Int = match t {
 }
 EOF
 DOC_OPQ="$("$SIDRA_BIN" doc "$TMP_DIR/t55_secret.sdr")"
-printf '%s' "$DOC_OPQ" | grep -q 'pub opaque data Secret' && printf '%s' "$DOC_OPQ" | grep -q 'pub opaque data Token a'
-! printf '%s' "$DOC_OPQ" | grep -q 'TokVal\|value: Int'
+if ! printf '%s' "$DOC_OPQ" | grep -q 'pub opaque data Secret' || ! printf '%s' "$DOC_OPQ" | grep -q 'pub opaque data Token a'; then
+    echo "FAIL [s55_doc_opaque]: missing opaque header in: $DOC_OPQ" >&2
+    exit 1
+fi
+if printf '%s' "$DOC_OPQ" | grep -q 'TokVal\|value: Int'; then
+    echo "FAIL [s55_doc_opaque_leak]: leaked private field/ctor in: $DOC_OPQ" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # 551. Wave 2C/2B: backend capability & stdin contracts (cell/try migrated to tests/cases/migrated/run_tests_s551/)
@@ -9667,13 +9696,22 @@ printf '%s' "$D1_DOC" | grep -q 'pub def getUser(Path(uid): Path Int, Json(Creat
 printf '%s' "$D1_DOC" | grep -q 'pub def normSq(Point { x, y }: Point): Int'
 printf '%s' "$D1_DOC" | grep -q 'pub def swap((a, b): (Int, String)): (String, Int)'
 printf '%s' "$D1_DOC" | grep -q 'pub def ignoreMarker(Ready(): Marker): Int'
-! printf '%s' "$D1_DOC" | grep -q '\$pat\$'
+if printf '%s' "$D1_DOC" | grep -q '\$pat\$'; then
+    echo "FAIL [s59_d1_doc_pat_leak]: leaked \$pat\$ in: $D1_DOC" >&2
+    exit 1
+fi
 if command -v node >/dev/null 2>&1; then
     for nm in d1_ensures_shadow_pat d1_ensures_shadow_plain; do
         "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/${nm}_js.mjs" "tests/cases/migrated/run_tests_s59/${nm}.sdr"
-        ! node "$TMP_DIR/${nm}_js.mjs" >/dev/null 2>&1
+        if node "$TMP_DIR/${nm}_js.mjs" >/dev/null 2>&1; then
+            echo "FAIL [s59_${nm}_js]: expected contract trap on JS" >&2
+            exit 1
+        fi
         "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/${nm}_gc.wasm" "tests/cases/migrated/run_tests_s59/${nm}.sdr"
-        ! node "$TMP_DIR/${nm}_gc.mjs" >/dev/null 2>&1
+        if node "$TMP_DIR/${nm}_gc.mjs" >/dev/null 2>&1; then
+            echo "FAIL [s59_${nm}_wasmgc]: expected contract trap on WasmGC" >&2
+            exit 1
+        fi
     done
 fi
 PASS=$((PASS + 1))
@@ -9884,23 +9922,35 @@ PASS=$((PASS + 1))
 
 
 # 67. Stage 4: `sidra doc` forall dotted contract & `t67_user_arena_adt` core/dts checks (cases migrated to tests/cases/migrated/run_tests_s67/)
-cat > "$TMP_DIR/t67_user_arena_adt.sdr" << 'EOF'
-pub data Arena { Label(String), Empty }
-pub def makeArenas(n: Int): MutArray Arena = arrayNew(n, Label("ok"))
-def main(): Void = ()
-EOF
-"$SIDRA_BIN" -e --dump-core "$TMP_DIR/t67_user_arena_adt.sdrcore" -o "$TMP_DIR/t67_user_arena_adt.ll" "$TMP_DIR/t67_user_arena_adt.sdr"
-! grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.sdrcore"
+T67_ARENA_SRC="tests/cases/migrated/run_tests_s67/t67_user_arena_adt.sdr"
+"$SIDRA_BIN" -e --dump-core "$TMP_DIR/t67_user_arena_adt.sdrcore" -o "$TMP_DIR/t67_user_arena_adt.ll" "$T67_ARENA_SRC"
+if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.sdrcore"; then
+    echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
+    exit 1
+fi
+if ! awk '/define .*@__sdr_fn_makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@rc_alloc(_small)?\("; then
+    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @rc_alloc/@rc_alloc_small" >&2
+    exit 1
+fi
 if command -v node >/dev/null 2>&1; then
-    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_user_arena_adt.mjs" "$TMP_DIR/t67_user_arena_adt.sdr"
-    [ -f "$TMP_DIR/t67_user_arena_adt.d.ts" ] && ! grep -q "Record<string, unknown>" "$TMP_DIR/t67_user_arena_adt.d.ts"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_user_arena_adt.mjs" "$T67_ARENA_SRC"
+    if [ ! -f "$TMP_DIR/t67_user_arena_adt.d.ts" ] || grep -q "Record<string, unknown>" "$TMP_DIR/t67_user_arena_adt.d.ts"; then
+        echo "FAIL [stage4_user_arena_dts]: missing .d.ts or unexpected Record<string, unknown>" >&2
+        exit 1
+    fi
     for oob_case in "short|2|2" "full|0|16"; do
         oob_tag="${oob_case%%|*}"; oob_rest="${oob_case#*|}"; oob_off="${oob_rest%%|*}"; oob_rem="${oob_rest#*|}"
         printf 'use std.simd.{U8x16, simdLoadStrTail, reduceAdd}\nuse std.str.intToStr\ndef main(): Void = { let v: U8x16 = simdLoadStrTail("abc", %s, %s); printLn(intToStr(reduceAdd(v))) }\n' "$oob_off" "$oob_rem" > "$TMP_DIR/t67_oob_${oob_tag}.sdr"
         "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_oob_${oob_tag}.mjs" "$TMP_DIR/t67_oob_${oob_tag}.sdr"
-        ! node "$TMP_DIR/t67_oob_${oob_tag}.mjs" >/dev/null 2>&1
+        if node "$TMP_DIR/t67_oob_${oob_tag}.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage4_simd_oob_${oob_tag}_js]: expected JS trap" >&2
+            exit 1
+        fi
         "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t67_oob_${oob_tag}_wgc.wasm" "$TMP_DIR/t67_oob_${oob_tag}.sdr"
-        ! node "$TMP_DIR/t67_oob_${oob_tag}_wgc.mjs" >/dev/null 2>&1
+        if node "$TMP_DIR/t67_oob_${oob_tag}_wgc.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage4_simd_oob_${oob_tag}_wgc]: expected WasmGC trap" >&2
+            exit 1
+        fi
     done
 fi
 T67_FDOC="$("$SIDRA_BIN" doc --all tests/cases/migrated/run_tests_s67/t67_forall_dotted_contract.sdr)"
@@ -11963,6 +12013,27 @@ rm -rf "$T84_ROOT"
 mkdir -p "$T84_ROOT/proj/src" "$T84_ROOT/errproj/src" "$T84_ROOT/memcmp_proj/src"
 ABS_SIDRA_84="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_84="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+# Restore release --no-cache multi/single-CGU link check for memcmp C export (unpacked from migrated fixture)
+"$PYTHON" - tests/cases/migrated/run_tests_s84/t84_memcmp_exp.sdr "$T84_ROOT/memcmp_exp" << 'PYEOF'
+import os, sys
+src, out_dir = sys.argv[1], sys.argv[2]
+cur, buf = None, []
+for line in open(src, encoding="utf-8"):
+    if line.startswith("// @file: "):
+        if cur is not None:
+            p = os.path.join(out_dir, cur)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as f: f.writelines(buf)
+        cur, buf = line[len("// @file: "):].strip(), []
+    elif cur is not None:
+        buf.append(line)
+if cur is not None:
+    p = os.path.join(out_dir, cur)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f: f.writelines(buf)
+PYEOF
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_multi")
+(cd "$T84_ROOT/memcmp_exp" && "$ABS_SIDRA_84" build --release --single-cgu --no-cache --runtime "$ABS_RT_84" -o "$T84_ROOT/p31_mcexp_single")
 
 # 84a. Multi-module wave determinism: SIDRA_JOBS=1 vs SIDRA_JOBS=4 must emit byte-for-byte identical LLVM IR & check output
 cat > "$T84_ROOT/proj/sidra.toml" << 'EOF'
@@ -14988,6 +15059,10 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 "$T89_DIR/t89_bool_cell_main.c" "$T89_DIR/t89_bool_cell.o" "$T89_DIR/t89_bool_cell_asm.o" -o "$T89_DIR/t89_bool_cell$EXE_EXT"
 assert_eq "t89_freestanding_a2_a4_run" "FREESTANDING_A2_A4_OK" "$("$T89_DIR/t89_bool_cell$EXE_EXT")"
 
+for _fs_nm in fnptr_keep panic_fs strlit_ok str_cmp_fs; do
+    "$SIDRA_BIN" --freestanding -e "tests/cases/migrated/run_tests_s89/${_fs_nm}.sdr" -o "$T89_DIR/${_fs_nm}.ll"
+    "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -x ir -c "$T89_DIR/${_fs_nm}.ll" -o "$T89_DIR/${_fs_nm}.o"
+done
 # 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays, real runtime struct layout parity (non-null base), SysV x86_64 CAbiPair spill, & non-freestanding isolation
 cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
 use rc_types.*
@@ -16726,6 +16801,55 @@ PASS=$((PASS + 1))
 # 93. P5.2 closure CAS & builtin-shadow C probes (dedup/cexport migrated to tests/cases/migrated/run_tests_s93/)
 T93_DIR="$TMP_DIR/p52_fn_dedup"
 mkdir -p "$T93_DIR"
+# 93a/93b structural IR checks (single source of truth in tests/cases/migrated/run_tests_s93/)
+"$SIDRA_BIN" -c -e tests/cases/migrated/run_tests_s93/dedup.sdr -o "$T93_DIR/dedup.ll"
+"$SIDRA_BIN" -g -c -e tests/cases/migrated/run_tests_s93/dedup.sdr -o "$T93_DIR/dedup_dbg.ll"
+python3 - "$T93_DIR/dedup.ll" "$T93_DIR/dedup_dbg.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+ir_dbg = open(sys.argv[2]).read()
+# (a) Under Perceus RC, List BoxA/BoxB/BoxC stamp type-specific RcTypeDesc IDs on Cons allocation
+#     (so each distinct drop descriptor retains its typed revLoop), while -g preserves all defs.
+rev_loops = re.findall(r'^define internal [^\n]*std\.list\.revLoop[^\n]*$', ir, re.M)
+list_revs = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir, re.M)
+assert 3 <= len(rev_loops) <= 6, f"expected 3..6 surviving revLoop defs under Perceus RC, got {len(rev_loops)}: {rev_loops}"
+assert 3 <= len(list_revs) <= 6, f"expected 3..6 surviving listRev defs under Perceus RC, got {len(list_revs)}: {list_revs}"
+
+# (b) Debug `-g` mode preserves all distinct BoxA/BoxB/BoxC listRev definitions for stack traces/DWARF
+for box_nm in ["BoxA", "BoxB", "BoxC"]:
+    assert re.search(r'^define internal [^\n]*std\.list\.listRev[^\n]*' + box_nm, ir_dbg, re.M), f"expected {box_nm} listRev preserved in -g mode"
+list_revs_dbg = re.findall(r'^define internal [^\n]*std\.list\.listRev[^\n]*$', ir_dbg, re.M)
+assert len(list_revs_dbg) >= 5, f"expected >=5 listRev defs in -g mode, got {len(list_revs_dbg)}"
+
+# (c) Identical lifted closures merge into 1 function body, while their static @.cls.N globals
+#     stay distinct non-unnamed_addr constants (preserving closure object identity) and hand-written
+#     user functions useCls1 & useCls2 keep their own symbols!
+cls_defs = re.findall(r'^define internal fastcc [^\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_defs) == 1, f"expected useCls1/useCls2 lifted closures to merge into 1 def, got {len(cls_defs)}: {cls_defs}"
+cls_thunks = re.findall(r'^define internal [^\n]*useCls[12]\.inner\.closure\.[^\n]*\$cls"[^\n]*$', ir, re.M)
+assert len(cls_thunks) == 1, f"expected useCls1/useCls2 $cls thunks to merge into 1 thunk, got {len(cls_thunks)}: {cls_thunks}"
+user_defs = re.findall(r'^define internal [^\n]*@__sdr_fn_useCls[12]\(', ir, re.M)
+assert len(user_defs) == 2, f"expected hand-written useCls1/useCls2 to remain distinct symbols, got {len(user_defs)}: {user_defs}"
+cls_consts = re.findall(r'^@\.cls\.\d+(?:\.raw)? = private constant \{ (?:i64, )?ptr, \{\} \} \{ (?:i64 \d+, )?ptr @"?[^"\n]*useCls[12]\.inner\.closure\.[^\n]*$', ir, re.M)
+assert len(cls_consts) == 2, f"expected 2 distinct non-unnamed_addr @.cls.N constants sharing the merged entry, got {len(cls_consts)}: {cls_consts}"
+
+# (d) Real `__SELF__` function must NOT cause recCount and callSelfNamed to merge
+rec_and_self = re.findall(r'^define internal [^\n]*(?:recCount|callSelfNamed)[^\n]*$', ir, re.M)
+rec_and_self_roots = [d for d in rec_and_self if "$acc$" not in d]
+assert len(rec_and_self_roots) == 2, f"recCount and callSelfNamed must NOT merge (sentinel collision!): {rec_and_self}"
+
+print("OK: LLVM function & closure dedup invariants verified")
+PYEOF
+
+"$SIDRA_BIN" -c -e tests/cases/migrated/run_tests_s93/cexport_dedup.sdr -o "$T93_DIR/cexport_dedup.ll"
+python3 - "$T93_DIR/cexport_dedup.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert re.search(r'^define\b[^\n]*@p52_exp_a\(', ir, re.M), "missing C-export @p52_exp_a"
+assert re.search(r'^define\b[^\n]*@p52_exp_b\(', ir, re.M), "missing C-export @p52_exp_b"
+gen_defs = re.findall(r'^define internal [^\n]*genWork[^\n]*$', ir, re.M)
+assert len(gen_defs) == 1, f"expected genWork_TagA/TagB to deduplicate into 1 def, got {len(gen_defs)}: {gen_defs}"
+PYEOF
 # 93c. Closure object identity (`__rtAtomicCas` & hosted `gcPin`) and handwritten `$root.*` builtin-shadowing
 #      symbols (plus explicit `extern` link targets) must keep distinct observable addresses at both -O0 and -O2.
 cat > "$T93_DIR/call_probe.c" << 'EOF'
@@ -17038,6 +17162,24 @@ PASS=$((PASS + 1))
 # 96. P6.1 GC !invariant.group -O2 & freestanding LitStr (96a/b/c migrated to tests/cases/migrated/run_tests_s96/)
 T96_DIR="$TMP_DIR/t96_p61"
 mkdir -p "$T96_DIR"
+"$SIDRA_BIN" -e tests/cases/migrated/run_tests_s96/t95_inv_group.sdr -o "$T96_DIR/t95_inv_group.ll"
+"$PYTHON" - "$T96_DIR/t95_inv_group.ll" << 'PYEOF'
+import re, sys
+ir = open(sys.argv[1]).read()
+assert '!0 = !{}' in ir, "missing !0 = !{} metadata node"
+assert re.search(r'!invariant\.group\s*!0\b', ir), "missing !invariant.group !0 on immutable loads/stores"
+inv_loads = sum(1 for ln in ir.splitlines() if re.search(r'!invariant\.group\s*!0\b', ln) and 'load ' in ln)
+assert inv_loads >= 5, f"expected >= 5 invariant.group loads, got {inv_loads}"
+print(f"OK: !invariant.group metadata verified ({inv_loads} annotated loads)")
+PYEOF
+"$SIDRA_BIN" -O0 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s96/t95_inv_group.sdr -o "$T96_DIR/t95_inv_group_o0$EXE_EXT"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s96/t95_inv_group.sdr -o "$T96_DIR/t95_inv_group_o2$EXE_EXT"
+"$SIDRA_BIN" -g -O2 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s96/t95_inv_group.sdr -o "$T96_DIR/t95_inv_group_dbg$EXE_EXT"
+OUT_INV_O0="$("$T96_DIR/t95_inv_group_o0$EXE_EXT")"
+OUT_INV_O2="$("$T96_DIR/t95_inv_group_o2$EXE_EXT")"
+OUT_INV_DBG="$("$T96_DIR/t95_inv_group_dbg$EXE_EXT")"
+assert_eq "p61_inv_group_o0_vs_o2" "$OUT_INV_O0" "$OUT_INV_O2"
+assert_eq "p61_inv_group_o0_vs_dbg" "$OUT_INV_O0" "$OUT_INV_DBG"
 # 96d. Moving-GC soundness: GC-pointer fields in boxed ADTs & closures MUST NOT carry !invariant.group,
 #      while noscan scalar fields & tags DO carry !invariant.group !0; verify under forced evacuating major GC.
 cat > "$T96_DIR/t95_gc_evac_inv.sdr" << 'EOF'
@@ -17495,12 +17637,18 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 # TRMC mutual/indirect/scoped/mixed cases migrated to tests/cases/migrated/run_tests_s100/
-for _tm in trmc_mutual_tail trmc_indirect_tail trmc_scoped_mutual_tail; do
-    _ef=""; [ "$_tm" = "trmc_scoped_mutual_tail" ] && _ef="--single-cgu"
+for _tm_spec in "trmc_mutual_tail|TRMC_MUTUAL_TAIL_OK|" "trmc_indirect_tail|TRMC_INDIRECT_TAIL_OK|" "trmc_scoped_mutual_tail|TRMC_SCOPED_MUTUAL_OK|--single-cgu"; do
+    _tm="${_tm_spec%%|*}"; _rest="${_tm_spec#*|}"; _exp="${_rest%%|*}"; _ef="${_rest#*|}"
     "$SIDRA_BIN" $_ef -e "tests/cases/migrated/run_tests_s100/${_tm}.sdr" -o "$T100_DIR/${_tm}.ll"
     "$SIDRA_BIN" $_ef -O2 --runtime "$SIDRA_RUNTIME" "tests/cases/migrated/run_tests_s100/${_tm}.sdr" -o "$T100_DIR/${_tm}_o2$EXE_EXT"
-    run_512k_stack "$T100_DIR/${_tm}_o2$EXE_EXT" >/dev/null
+    assert_eq "p65_${_tm}_o2_512k" "$_exp" "$(run_512k_stack "$T100_DIR/${_tm}_o2$EXE_EXT")"
 done
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s100/trmc_mixed_selftail.sdr -o "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s100/trmc_mixed_selftail.sdr -o "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" tests/cases/migrated/run_tests_s100/trmc_mixed_selftail.sdr -o "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT"
+assert_eq "p65_trmc_mixed_selftail_o2_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_o2$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dev_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dev$EXE_EXT")"
+assert_eq "p65_trmc_mixed_selftail_dbg_512k" "TRMC_MIXED_SELFTAIL_OK" "$(run_512k_stack "$T100_DIR/trmc_mixed_selftail_dbg$EXE_EXT")"
 # Note: LLVM < 20 (including Ubuntu 24.04 clang 18.1 and Xcode 16.4 Apple clang 17.0 / LLVM 19.1.4) bails out of
 # InstCombine FoldOpIntoSelect when neither select arm is a Constant (e.g. extractvalue(select(insertvalue, insertvalue), 0)
 # in walkWrapChoose/walkRecField), preventing TailCallElim from turning the self-call into an O(1)-stack loop.
@@ -18863,7 +19011,63 @@ mkdir -p "$T100_DIR"
 cp tests/cases/migrated/run_tests_s101/t100_fmt_in.sdr "$T100_DIR/t100_fmt_in.sdr"
 "$SIDRA_BIN" fmt --write "$T100_DIR/t100_fmt_in.sdr"
 "$SIDRA_BIN" fmt --check "$T100_DIR/t100_fmt_in.sdr"
-grep -q 'for x in (\[1, 2, 3\])' "$T100_DIR/t100_fmt_in.sdr" && grep -q 'in(x)' "$T100_DIR/t100_fmt_in.sdr"
+if ! grep -q 'for x in (\[1, 2, 3\])' "$T100_DIR/t100_fmt_in.sdr" || ! grep -q 'in(x)' "$T100_DIR/t100_fmt_in.sdr"; then
+    echo "FAIL [t100_fmt_in]: expected formatted 'for x in ([1, 2, 3])' and 'in(x)'" >&2
+    exit 1
+fi
+# Unpack pos_pkg @file: fixture for multi-file eval, fmt --write/--check & post-fmt check (single source of truth)
+"$PYTHON" - tests/cases/migrated/run_tests_s101/pos_pkg.sdr "$T100_DIR/pos_pkg/src" << 'PYEOF'
+import os, sys
+src, out_dir = sys.argv[1], sys.argv[2]
+os.makedirs(out_dir, exist_ok=True)
+cur, buf = None, []
+for line in open(src, encoding="utf-8"):
+    if line.startswith("// @file: "):
+        if cur is not None:
+            with open(os.path.join(out_dir, cur), "w", encoding="utf-8") as f:
+                f.writelines(buf)
+        cur, buf = line[len("// @file: "):].strip(), []
+    elif cur is not None:
+        buf.append(line)
+if cur is not None:
+    with open(os.path.join(out_dir, cur), "w", encoding="utf-8") as f:
+        f.writelines(buf)
+PYEOF
+T100_EXPECTED="bye|3,9|10,20,B12|1:B1|9|4|whiff|42|7|3|40|44|30|315|88"
+assert_eq "t100_ergonomics_eval" "$T100_EXPECTED" "$("$SIDRA_BIN" eval --src-root "$T100_DIR/pos_pkg/src" - < "$T100_DIR/pos_pkg/src/main.sdr")"
+"$SIDRA_BIN" fmt --write "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/pos_pkg/src/main.sdr"
+"$SIDRA_BIN" check --src-root "$T100_DIR/pos_pkg/src" "$T100_DIR/pos_pkg/src/main.sdr" >/dev/null
+
+cat > "$T100_DIR/r1_genericplain.sdr" << 'EOF'
+data A { A0 }
+def (From a b) => relay(r: Result Int a): Result Int b = Ok(r?)
+def main(): Void = {
+    let y: Result Int A = relay(Err(A0));
+    match y { Err(A0) -> printLn("a"), _ -> () }
+}
+EOF
+"$SIDRA_BIN" --dev --no-project -e "$T100_DIR/r1_genericplain.sdr" -o "$T100_DIR/r1_gp.ll"
+if grep -q "call .*from" "$T100_DIR/r1_gp.ll"; then
+    echo "FAIL [t100_r1_identity_from_elided]: unexpected call to std.result.from in relay_A_A LLVM IR" >&2
+    exit 1
+fi
+
+cat > "$T100_DIR/r1_fmtin.sdr" << 'EOF'
+def in(x: Int): List Int = [x]
+def main(): Void = {
+    for x in in(1) { () };
+    for in in in(2) { () }
+}
+EOF
+"$SIDRA_BIN" fmt --write "$T100_DIR/r1_fmtin.sdr"
+"$SIDRA_BIN" fmt --check "$T100_DIR/r1_fmtin.sdr"
+python3 - "$T100_DIR/r1_fmtin.sdr" << 'PYEOF'
+import sys
+txt = open(sys.argv[1]).read()
+assert "for x in in(1)" in txt, f"expected `for x in in(1)`, got: {txt!r}"
+assert "for in in in(2)" in txt, f"expected `for in in in(2)`, got: {txt!r}"
+PYEOF
 T100_HOME="$T100_DIR/home"
 mkdir -p "$T100_HOME"
 T100_REPL_OUT="$(printf 'data Pt { x: Int, y: Int }\nlet p = Pt { x: 1, y: 2 }\nPt { ..p, x: 9 }\nlet s = cell 0\nfor k in [1, 2, 3, 4] { if (k == 2) continue; if (k == 4) break; s <- @s + k }\n@s\n:q\n' | HOME="$T100_HOME" "$SIDRA_BIN" repl --no-project 2>&1)"
@@ -20435,6 +20639,47 @@ fi
 # Verify --no-main (iOS/appex/owns_main) runs pruneNativeExecutable (drops dead private helper & dead pure global, retains extern & pub def)
 
 # 124c. WasmGC duplicate function deduplication + companion .mjs glue pruning + JS reachability DCE & prelude tree-shaking
+"$SIDRA_BIN" --target wasm-gc -o "$T124_DIR/wgc_dedup.wasm" "tests/cases/migrated/run_tests_s125/wgc_dedup.sdr"
+"$SIDRA_BIN" --target js -o "$T124_DIR/wgc_dedup_js.mjs" "tests/cases/migrated/run_tests_s125/wgc_dedup.sdr"
+# WasmGC glue should omit unused fmt_f64 import
+if grep -q "fmt_f64" "$T124_DIR/wgc_dedup.mjs"; then
+    echo "FAIL [t124_wgc_glue_prune]: expected minimal wasm-gc glue to omit unused fmt_f64" >&2
+    exit 1
+fi
+# JS backend should prune deadJsFn, deadJsGlobal, and unused SIMD/FMA prelude helpers
+if grep -q "deadJsFn\|deadJsGlobal\|_sdr_simd\|_sdr_fma\|_sdr_ptr_alloc" "$T124_DIR/wgc_dedup_js.mjs"; then
+    echo "FAIL [t124_js_dce]: expected JS output to prune deadJsFn, deadJsGlobal, and unused prelude helpers" >&2
+    exit 1
+fi
+# Verify WasmGC binary actually merged the 4 identical recursive dup* and 4 identical wrap* functions
+"$PYTHON" - "$T124_DIR/wgc_dedup.wasm" << 'PYEOF'
+import sys
+data = open(sys.argv[1], "rb").read()
+assert data[:8] == b"\x00asm\x01\x00\x00\x00", "bad wasm header"
+i = 8
+def uleb():
+    global i
+    val = shift = 0
+    while True:
+        b = data[i]; i += 1
+        val |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return val
+        shift += 7
+fn_bodies = []
+while i < len(data):
+    sec_id = data[i]; i += 1
+    sec_len = uleb()
+    end = i + sec_len
+    if sec_id == 10:
+        cnt = uleb()
+        for _ in range(cnt):
+            bsz = uleb()
+            fn_bodies.append(data[i:i+bsz])
+            i += bsz
+    i = end
+assert len(fn_bodies) == len(set(fn_bodies)), f"expected zero exact duplicate wasm-gc function bodies, found {len(fn_bodies)} total vs {len(set(fn_bodies))} unique"
+PYEOF
 cat > "$T124_DIR/wgc_str_arr.sdr" << 'EOF'
 extern "consume_mut" def consumeMut(xs: MutArray String): Void
 extern "consume_imm" def consumeImm(xs: ImmArray String): Void
@@ -20998,6 +21243,8 @@ assert "tlab_alloc" not in body and "rc_alloc" not in body and "switch " not in 
 assert "gc_safepoint_slow" not in body and "@.poll(" not in body, f"unexpected safepoint poll in leaf loop sumPanel:\n{body}"
 assert "load double" in body, f"expected inline load double in sumPanel:\n{body}"
 PYEOF
+assert_eq "t124_interp_fill" "171171" "$("$SIDRA_BIN" eval 'use sys.ffi.{allocBytes, fillBytes, zeroBytes, byteAt}; let p = allocBytes(8); fillBytes(p, 0, 0xAB, 8); zeroBytes(p, 2, 3); byteAt(p, 1) * 1000 + byteAt(p, 2) * 100 + byteAt(p, 5)')"
+assert_eq "t124_p1_2_interp" "true" "$("$SIDRA_BIN" eval 'use sys.ffi.{allocBytes, fillBytes, byteAt, setByte}; let chk = (v: Int) -> { let exp = v & 255; let p = allocBytes(5); setByte(p, 0, 0xAA); setByte(p, 4, 0xBB); fillBytes(p, 1, v, 3); byteAt(p, 0) == 0xAA && byteAt(p, 1) == exp && byteAt(p, 2) == exp && byteAt(p, 3) == exp && byteAt(p, 4) == 0xBB }; chk(0) && chk(255) && chk(511) && chk(-1) && chk(9007199254740991) && chk(9007199254740993) && chk(-9007199254740993) && chk(9223372036854775807) && chk(-9223372036854775807 - 1)')"
 # 124d. p1_1 IR check, extern collision, and p1_4 (p1_1/p1_2 runtime migrated to tests/cases/migrated/run_tests_s126/)
 "$SIDRA_BIN" --no-project -O2 --no-cache -c -e tests/cases/migrated/run_tests_s126/p1_1_internal_names.sdr -o "$T124_DIR/p1_1_o2.ll"
 "$PYTHON" - "$T124_DIR/p1_1_o2.ll" << 'PYEOF'
@@ -21235,6 +21482,42 @@ PASS=$((PASS + 1))
 # 131. Compiler perf & soundness: SROA & user fiber guard (131a/b/d/e/f/g migrated to tests/cases/migrated/run_tests_s131/)
 T131_DIR="$TMP_DIR/t131_perf_sound"
 mkdir -p "$T131_DIR"
+for _tf_kind in cap cond; do
+    _tf_src="tests/cases/migrated/run_tests_s131/try_from_${_tf_kind}_neg.sdr"
+    _tf_fwd="tests/cases/migrated/run_tests_s131/try_from_${_tf_kind}_fwd_neg.sdr"
+    cp "$_tf_src" "$T131_DIR/try_from_${_tf_kind}_par_neg.sdr"
+    "$PYTHON" - "$T131_DIR/try_from_${_tf_kind}_par_neg.sdr" << 'PYEOF'
+import sys
+with open(sys.argv[1], "a", encoding="utf-8") as f:
+    for i in range(1, 81):
+        f.write(f"def id{i}(x: Int): Int = x\n")
+PYEOF
+    for _tf_case in "serial:1:$_tf_src" "par:4:$T131_DIR/try_from_${_tf_kind}_par_neg.sdr" "fwd:1:$_tf_fwd"; do
+        _tf_tag="${_tf_case%%:*}"; _tf_rest="${_tf_case#*:}"
+        _tf_jobs="${_tf_rest%%:*}"; _tf_file="${_tf_rest#*:}"
+        set +e
+        T131G_OUT="$(SIDRA_JOBS="$_tf_jobs" "$SIDRA_BIN" check --no-project --no-cache "$_tf_file" 2>&1)"
+        T131G_RC=$?
+        set -e
+        if [ "$T131G_RC" -eq 0 ] || ! printf '%s\n' "$T131G_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_OUT" | grep -q "Cell Int"; then
+            echo "FAIL [t131_try_from_${_tf_kind}_${_tf_tag}]: expected Send/Cell Int rejection, rc=$T131G_RC out=$T131G_OUT" >&2
+            exit 1
+        fi
+    done
+    sed 's/@counter/7/' "$_tf_src" | grep -v '^// @' > "$T131_DIR/try_from_${_tf_kind}_pure_ok.sdr"
+    if ! SIDRA_JOBS=1 "$SIDRA_BIN" check --no-project --no-cache "$T131_DIR/try_from_${_tf_kind}_pure_ok.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t131_try_from_${_tf_kind}_pure_ok]: pure two-level ? From conversion should pass" >&2
+        exit 1
+    fi
+done
+set +e
+T131G_EMIT_OUT="$(SIDRA_JOBS=1 "$SIDRA_BIN" --no-project --no-cache -O2 -e tests/cases/migrated/run_tests_s131/try_from_cond_neg.sdr -o "$T131_DIR/try_from_cond_neg.ll" 2>&1)"
+T131G_EMIT_RC=$?
+set -e
+if [ "$T131G_EMIT_RC" -eq 0 ] || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Send" || ! printf '%s\n' "$T131G_EMIT_OUT" | grep -q "Cell Int"; then
+    echo "FAIL [t131_try_from_cond_emit]: expected -O2 -e Send/Cell Int rejection, rc=$T131G_EMIT_RC out=$T131G_EMIT_OUT" >&2
+    exit 1
+fi
 # 131c. Context-sensitive Option/Result SROA inlining (cost in 29..56 inlines in direct match scrutinee,
 #       NOT in pass-through calls or arguments to indirect closure calls inside a match scrutinee)
 cat > "$T131_DIR/sroa_gate.sdr" << 'EOF'
@@ -21598,20 +21881,29 @@ use sys.env.{argAt, argCount}
 def main(): Void = printLn(if (argCount() > 1) argAt(1) else "empty")
 EOF
 check_s186_bad() {
-    set +e; OUT="$("$SIDRA_BIN" "$@" 2>&1)"; RC=$?; set -e
-    if [ "$RC" -eq 0 ] || [ "$OUT" = "--verified-opt" ]; then
-        echo "FAIL [s186_bad_flag]: $* rc=$RC out=$OUT" >&2; exit 1
+    _needle="$1"; shift
+    set +e
+    "$SIDRA_BIN" "$@" >"$TMP_DIR/s186_bad.out" 2>"$TMP_DIR/s186_bad.err"
+    RC=$?
+    set -e
+    OUT="$(cat "$TMP_DIR/s186_bad.out")"
+    COMBINED="$(cat "$TMP_DIR/s186_bad.out" "$TMP_DIR/s186_bad.err")"
+    if [ "$RC" -eq 0 ] || [ "$OUT" = "--verified-opt" ] || ! printf '%s' "$COMBINED" | grep -Fq -- "$_needle"; then
+        echo "FAIL [s186_bad_flag]: needle='$_needle' args='$*' rc=$RC stdout='$OUT' combined='$COMBINED'" >&2
+        exit 1
     fi
 }
-check_s186_bad verify --no-project --emit-lean "$TMP_DIR/lean" tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
-check_s186_bad verify --no-project --check-lean-lock tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
-check_s186_bad build --no-project --verified-opt tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
-check_s186_bad run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --verified-opt "$TMP_DIR/s186_argv.sdr"
-check_s186_bad run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --emit-lean "$TMP_DIR/lean" "$TMP_DIR/s186_argv.sdr"
-check_s186_bad run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --check-lean-lock "$TMP_DIR/s186_argv.sdr"
-check_s186_bad run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --unknown-xyz "$TMP_DIR/s186_argv.sdr"
-assert_eq "s186_passthrough_1" "--verified-opt" "$("$SIDRA_BIN" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/s186_argv.sdr" --verified-opt)"
-assert_eq "s186_passthrough_2" "--verified-opt" "$("$SIDRA_BIN" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/s186_argv.sdr" -- --verified-opt)"
+check_s186_bad "--emit-lean" verify --no-project --emit-lean "$TMP_DIR/lean" tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
+check_s186_bad "--check-lean-lock" verify --no-project --check-lean-lock tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
+check_s186_bad "--verified-opt" build --no-project --verified-opt tests/cases/migrated/run_tests_s186/l3_opaque_inv_ok.sdr
+check_s186_bad "removed" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --verified-opt "$TMP_DIR/s186_argv.sdr"
+check_s186_bad "removed" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --emit-lean "$TMP_DIR/lean" "$TMP_DIR/s186_argv.sdr"
+check_s186_bad "removed" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --check-lean-lock "$TMP_DIR/s186_argv.sdr"
+check_s186_bad "Unknown option" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" --unknown-xyz "$TMP_DIR/s186_argv.sdr"
+T186_P1="$("$SIDRA_BIN" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/s186_argv.sdr" --verified-opt)" || { echo "FAIL [s186_passthrough_1_rc]" >&2; exit 1; }
+assert_eq "s186_passthrough_1" "--verified-opt" "$T186_P1"
+T186_P2="$("$SIDRA_BIN" run --no-project --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/s186_argv.sdr" -- --verified-opt)" || { echo "FAIL [s186_passthrough_2_rc]" >&2; exit 1; }
+assert_eq "s186_passthrough_2" "--verified-opt" "$T186_P2"
 PASS=$((PASS + 1))
 
 # 186b. Zero-copy ImmBytes, 64B SIMD scanners, Mmap zero-copy/MT, hardware SHA-256 & negative verify mutants
@@ -21785,7 +22077,7 @@ fi
 
 # 188. Platform compiletest subset (ffi/abi: effects_cfnptr, effects_pr3, stdlib_hof_effect_poly, ffi_auto_pin_out_param, modes_send_local_2a, rc_cycle_deferred_drop, effects_pr4b_core, wave2b_stdlib_perf, static_elim_track_a, rc_implicit_local_elim, wave_j3_bce_licm, stdout_file)
 if [ "${SIDRA_TEST_SUBSET:-}" = "platform" ]; then
-    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm run_tests_s3 run_tests_s5 run_tests_s9 run_tests_s14 run_tests_s19 run_tests_s25 run_tests_s28 run_tests_s33 run_tests_s34 run_tests_s44 run_tests_s48 run_tests_s421 run_tests_s512 run_tests_s514 run_tests_s60 run_tests_s61 run_tests_s49 run_tests_s513 run_tests_s69 run_tests_s70 run_tests_s71 run_tests_s74 run_tests_s75 run_tests_s78 run_tests_s89 run_tests_s94 run_tests_s126 run_tests_s128 run_tests_s26 run_tests_s37 run_tests_s100 run_tests_s125 run_tests_s64; do
+    for _plat_suite in effects_cfnptr effects_pr3 stdlib_hof_effect_poly ffi_auto_pin_out_param modes_send_local_2a rc_cycle_deferred_drop effects_pr4b_core wave2b_stdlib_perf static_elim_track_a rc_implicit_local_elim wave_j3_bce_licm run_tests_s3 run_tests_s5 run_tests_s9 run_tests_s12 run_tests_s14 run_tests_s19 run_tests_s25 run_tests_s28 run_tests_s33 run_tests_s34 run_tests_s44 run_tests_s48 run_tests_s421 run_tests_s512 run_tests_s514 run_tests_s60 run_tests_s61 run_tests_s49 run_tests_s513 run_tests_s69 run_tests_s70 run_tests_s71 run_tests_s74 run_tests_s75 run_tests_s78 run_tests_s89 run_tests_s94 run_tests_s126 run_tests_s128 run_tests_s26 run_tests_s37 run_tests_s100 run_tests_s125 run_tests_s64; do
         CC="$CC" "$SIDRA_BIN" compiletest --dir "tests/cases/migrated/$_plat_suite" --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
     done
     CC="$CC" "$SIDRA_BIN" compiletest --dir tests/cases/run --filter stdout_file.sdr --runtime "$SIDRA_RUNTIME" --timeout 60 $CT_ARGS
