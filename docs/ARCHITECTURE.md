@@ -11,7 +11,7 @@ This document captures internal storage layout and concurrency details extracted
 - `SIDRA_CACHE_DIR` overrides **only** the `build/` cache root and moves `verify/` and `sf_locks/` under `$SIDRA_CACHE_DIR/{verify,sf_locks}` — it does **not** move `scripts/`, `benches/`, `watch-live/`, or `jobserver/`.
 - `SIDRA_JOBSERVER_DIR` overrides the `jobserver/` directory independently (defaults to `<global-cache-root>/jobserver`).
 - Bare Git repositories live in `$SIDRA_HOME/git/db/`; extracted content-addressed package snapshots live in `$SIDRA_HOME/cache/p/<name>-<ver>-<sha256_12>/` (default `~/.sidra/cache/p/`).
-- Deprecated `$HOME/.sidra/cache` is never written to once XDG cache is active; `sidra cache status` reports leftover legacy entries and `sidra cache gc` safely reclaims allowlisted legacy flat and deprecated home-cache files without touching unrelated user files or `$SIDRA_HOME/cache/p/`.
+- Disposable caches are never written to deprecated `$HOME/.sidra/cache` once XDG cache is active (default package snapshots still live in `$SIDRA_HOME/cache/p/`, i.e. `~/.sidra/cache/p/`); `sidra cache status` reports leftover legacy entries and `sidra cache gc` safely reclaims allowlisted legacy flat and deprecated home-cache files without touching unrelated user files or `$SIDRA_HOME/cache/p/`.
 
 ## Single-Flight Deduplication & Cross-Worktree Frontend CAS
 
