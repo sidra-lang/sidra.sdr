@@ -18,7 +18,7 @@
 
 ---
 
-**Sidra** (`.sdr`) gives you ML-level expressiveness and **compile-time Z3 contract proofs** (`sidra verify`) without garbage-collection pauses, Rust-style lifetime annotations, or `async`/`await` function coloring. Powered by **Perceus reference counting** (zero STW pauses), a **22-module zero-`sorry` Lean 4 core**, and dual **LLVM 20** + **pure-Sidra Roast native** backends (`--backend=native`), Sidra compiles one clean codebase to native macOS/Linux/Windows binaries, Xcode-free iOS & macOS `.app` bundles, WebAssembly GC, and zero-dependency ES Module JavaScript.
+**Sidra** (`.sdr`) gives you ML-level expressiveness and **compile-time Z3 contract proofs** (`sidra verify`) without garbage-collection pauses, Rust-style lifetime annotations, or `async`/`await` function coloring. Powered by **Perceus reference counting** (zero STW pauses), a **22-module zero-`sorry` Lean 4 core**, and dual **LLVM 20** + **pure-Sidra Roast native** backends (`--backend=native`), Sidra compiles one clean codebase to native macOS/Linux/Windows binaries, iOS & macOS `.app` bundles (no Xcode project or IDE required; Apple SDK / command-line tools are still used), WebAssembly GC, and zero-dependency ES Module JavaScript.
 
 <sub>Named after the Bourbon Sidra coffee varietal — prized for transparency and a clean finish, with nothing muddy between origin and cup.</sub>
 

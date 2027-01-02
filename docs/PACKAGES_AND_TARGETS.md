@@ -58,7 +58,7 @@ codesign = "Apple Development"
 
 ## 2. Native Target, Backends & C/ObjC/CUDA Interop (`[target.native]`)
 
-Native builds default to `--backend=llvm` (LLVM 20 with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`). For fast cold builds without invoking LLVM or `clang -c`, `--backend=native` selects the self-hosted pure-Sidra **Roast** native backend, emitting Mach-O (`arm64` macOS/iOS/Simulator + `.app`/`.appex` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) objects, static archives, and executables directly:
+Native builds default to `--backend=llvm` (LLVM 20 with `-O2`, ThinLTO, and `--cpu[=]<native|v3|v2|portable>`). For fast cold builds, `--backend=native` selects the self-hosted pure-Sidra **Roast** native backend, which skips LLVM IR emission and `clang -c` for Sidra compilation/object emission and directly emits Mach-O (`arm64` macOS/iOS/Simulator + `.app`/`.appex` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) object files (archiving, native `c_sources` compilation, and linking still invoke external platform tools such as `libtool`/`lld-link`/archiver and host `cc`):
 
 ```sh
 sidra build --backend=native -o build/app src/main.sdr

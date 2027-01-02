@@ -77,7 +77,7 @@ For a library package:
 sidra init --lib my_lib
 ```
 
-You can also use the self-hosted pure-Sidra **Roast** native backend (`--backend=native`), which emits Mach-O (`arm64` macOS/iOS/Simulator + `.app` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) directly without invoking LLVM:
+You can also use the self-hosted pure-Sidra **Roast** native backend (`--backend=native`), which skips LLVM IR emission and `clang -c` for Sidra object generation across Mach-O (`arm64` macOS/iOS/Simulator + `.app` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows); archiving, native host `c_sources` compilation, and linking still invoke external platform tools:
 
 ```sh
 sidra build --backend=native -o build/my_app
