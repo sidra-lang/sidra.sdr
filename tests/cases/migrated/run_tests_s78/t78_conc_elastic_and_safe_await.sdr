@@ -1,0 +1,100 @@
+// @mode: run
+// @flags: --dev --no-cache
+// @env: SIDRA_THREADS=2
+// @env: SIDRA_MAX_THREADS=16
+// @env: SIDRA_POOL_IDLE_MS=60
+// @expect-stdout: conc_elastic_safe_await_ok
+use std.conc.{
+    Task, spawn, await, par, waitAny,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarEmpty, mvarPut, mvarTake,
+    actorSpawn, actorCall, actorAsk, actorStop
+}
+use std.control.len
+use std.str.intToStr
+use sys.time.sleepMs
+
+extern "sdr_conc_pool_worker_count" def poolWorkerCount(): Int32
+extern "sdr_conc_pool_retire_completed" def poolRetireCompleted(): Int
+extern "rc_trim" def gcCollectMajor(): Void
+
+def parFib(n: Int): Int =
+    if (n <= 1) n
+    else {
+        let (a, b) = par(() -> parFib(n - 1), () -> parFib(n - 2));
+        a + b
+    }
+
+def deepSpawnChain(depth: Int): Int =
+    if (depth <= 0) 1
+    else await(spawn(() -> deepSpawnChain(depth - 1) + 1))
+
+def main(): Void = {
+    // 1. Starvation recovery: block 4 workers (> P=2) on MVar gate, then spawn unblocker
+    let gate = mvarEmpty();
+    let entered = atomicNew(0);
+    let b1 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b2 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b3 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    let b4 = spawn(() -> { let _ = atomicAdd(entered, 1); mvarTake(gate) });
+    for () {
+        if (atomicLoad(entered) < 2) {
+            sleepMs(1);
+            continue()
+        }
+    };
+    let unblocker = spawn(() -> {
+        mvarPut(gate, 10);
+        mvarPut(gate, 20);
+        mvarPut(gate, 30);
+        mvarPut(gate, 40);
+        100
+    });
+    let sum1 = await(unblocker) + await(b1) + await(b2) + await(b3) + await(b4);
+    if (sum1 != 200) panic("bad starvation sum: " + intToStr(sum1));
+
+    // 2. Nested par & deep spawn chain (> soft self-help depth cap 32, handing off to elastic pool)
+    let fibRes = parFib(10);
+    if (fibRes != 55) panic("bad parFib: " + intToStr(fibRes));
+    let deepRes = deepSpawnChain(40);
+    if (deepRes != 41) panic("bad deepSpawnChain: " + intToStr(deepRes));
+
+    // 3. Last-reference await + concurrent Major GC & sleepMs single-publisher test
+    let gcRunner = spawn(() -> {
+        for (i = 0) {
+            if (i < 8) {
+                gcCollectMajor();
+                sleepMs(2);
+                continue(i + 1)
+            }
+        };
+        1
+    });
+    let acc = for (acc = 0, j = 0) {
+        if (j < 20) {
+            let k = j;
+            // Intentionally drop Task handle immediately inside await(...)
+            let s = await(spawn(() -> {
+                sleepMs(1);
+                "ok-" + intToStr(k)
+            }));
+            let acc = acc + strLen(s);
+            continue(acc, k + 1)
+        } else acc
+    };
+    let _ = await(gcRunner);
+    if (acc <= 0) panic("bad last-ref acc");
+
+    // 4. Idle worker retirement (SIDRA_POOL_IDLE_MS=60 -> shrinks back to core P=2 and completes detach)
+    for (waited = 0) {
+        if (waited < 60 && (i32ToInt(poolWorkerCount()) > 2 || poolRetireCompleted() < 1)) {
+            sleepMs(25);
+            continue(waited + 1)
+        }
+    };
+    if (i32ToInt(poolWorkerCount()) != 2 || poolRetireCompleted() < 1) {
+        panic("excess workers did not retire/detach: count=" + intToStr(i32ToInt(poolWorkerCount())) + " retired=" + intToStr(poolRetireCompleted()))
+    };
+
+    printLn("conc_elastic_safe_await_ok")
+}
