@@ -28788,7 +28788,9 @@ echo "PASS [p73_sdri_red_conc_bfs]: .sdri red-light fast-path, concSink incremen
 PASS=$((PASS + 1))
 
 # ==============================================================================
-# 103. P7.2 LLVM IR Metadata (!tbaa/!range/!prof), Param/Ret Attributes, Freestanding Safety & Multi-CGU Propagation/Cache
+# 103. P7.2 LLVM IR Metadata (!tbaa/!range/!prof), Param/Ret Attributes,
+#      Freestanding Safety, TRMC Correctness & Multi-CGU Propagation/Cache
+# ==============================================================================
 CC="$CC" SIDRA_BIN="$SIDRA_BIN" SIDRA_RUNTIME="$SIDRA_RUNTIME" SIDRA_SKIP_VERIFY="${SIDRA_SKIP_VERIFY:-0}" "$SIDRA_BIN" test --runtime "$SIDRA_RUNTIME" tests/suites/p7_2_llvm_ir_attrs.sdr
 PASS=$((PASS + 1))
 

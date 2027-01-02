@@ -23,9 +23,10 @@ use std.result.{Ok, Err}
 use std.bytes.{Bytes, bytesLen, bytesGet, bytesSliceToString}
 use std.path.{pathJoin, isWinHost}
 use std.list.{listRev}
-use std.str.{intToStr, strContains, strStartsWith}
+use std.str.{intToStr, strContains, strStartsWith, strSplitChar}
 use sys.fs.{readFileBytes, mkdirAll}
 use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
 use suites.harness.{
   TestFail, CmdOut, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
   withTempDir, writeFileOrFail, tryRunCmdStdinTimeout, runCmdMerged,
@@ -78,15 +79,25 @@ def u32le(b: Bytes, off: Int): Int =
   | (bytesGet(b, off + 2) << 16)
   | (bytesGet(b, off + 3) << 24)
 
-def cstrAt(b: Bytes, off: Int, limit: Int): String = {
+def cstrAt(label: String, b: Bytes, off: Int, limit: Int): String / TestFail = {
+  if (off < 0 || off >= limit || limit > bytesLen(b)) {
+    failTest(f"FAIL [{label}]: string table offset {off} out of bounds [0, {limit})")
+  };
+  let end = for (i = off) {
+    if (i >= limit) failTest(f"FAIL [{label}]: missing NUL terminator in string table starting at {off}")
+    else if (bytesGet(b, i) == 0) i
+    else continue(i + 1)
+  };
+  if (end <= off) "" else bytesSliceToString(b, off, end - off)
+}
+
+def fixedName8(b: Bytes, off: Int): String = {
+  let limit = off + 8;
   let end = for (i = off) {
     if (i >= limit || bytesGet(b, i) == 0) i else continue(i + 1)
   };
   if (end <= off) "" else bytesSliceToString(b, off, end - off)
 }
-
-def fixedName8(b: Bytes, off: Int): String =
-  cstrAt(b, off, off + 8)
 
 data CoffSect {
   csNum: Int,
@@ -189,24 +200,51 @@ def collectLeaqRspOffsets(dis: String): List Int = {
   listRev(@outRev)
 }
 
-def parseFirstSubqRsp(dis: String): Option Int = {
-  let marker = "$0x";
-  let n = strLen(dis);
-  let p = findSubstr(dis, "subq");
+def parseSubqRspInLine(ln: String): Option Int = {
+  let n = strLen(ln);
+  let p = findSubstr(ln, "subq");
   if (p < 0) None
   else {
-    let tail = strSlice(dis, p, n);
-    let q = findSubstr(tail, marker);
-    if (q < 0) None
+    let afterSub = p + 4;
+    if (afterSub >= n || (strByteAt(ln, afterSub) != 32 && strByteAt(ln, afterSub) != 9)) None
     else {
-      let s = p + q + 3;
-      let e = for (k = s) {
-        if (k < n && isHexByte(strByteAt(dis, k))) continue(k + 1) else k
+      let ws1 = for (k = afterSub) {
+        if (k < n && (strByteAt(ln, k) == 32 || strByteAt(ln, k) == 9)) continue(k + 1) else k
       };
-      if (e > s) Some(parseHexVal(strSlice(dis, s, e))) else None
+      if (ws1 + 3 > n || strSlice(ln, ws1, ws1 + 3) != "$0x") None
+      else {
+        let hexStart = ws1 + 3;
+        let hexEnd = for (k = hexStart) {
+          if (k < n && isHexByte(strByteAt(ln, k))) continue(k + 1) else k
+        };
+        if (hexEnd == hexStart || hexEnd >= n || strByteAt(ln, hexEnd) != 44) None
+        else {
+          let ws2 = for (k = hexEnd + 1) {
+            if (k < n && (strByteAt(ln, k) == 32 || strByteAt(ln, k) == 9)) continue(k + 1) else k
+          };
+          if (ws2 + 4 <= n && strSlice(ln, ws2, ws2 + 4) == "%rsp") {
+            let tailOk = ws2 + 4 == n || {
+              let tc = strByteAt(ln, ws2 + 4);
+              tc == 32 || tc == 9 || tc == 13 || tc == 59
+            };
+            if (tailOk) Some(parseHexVal(strSlice(ln, hexStart, hexEnd))) else None
+          } else None
+        }
+      }
     }
   }
 }
+
+def parseFirstSubqRsp(dis: String): Option Int =
+  for (lines = strSplitChar(stripCrBytes(dis), '\n')) {
+    match lines {
+      Nil -> None,
+      Cons(ln, rest) -> match parseSubqRspInLine(ln) {
+        Some(v) -> Some(v),
+        None -> continue(rest),
+      },
+    }
+  }
 
 def verifyCoff64(label: String, objPath: String): Void / TestFail = {
   let d = readBytesOrFail(objPath);
@@ -222,9 +260,7 @@ def verifyCoff64(label: String, objPath: String): Void / TestFail = {
   assertEqInt(label + "_opthdr0", 0, optHdrSz);
   assertTrue(label + "_symtab_bounds", (ptrSym & 3) == 0 && ptrSym + nSyms * 18 + 4 <= n, "bad symtab bounds");
 
-  let sectsRev: Cell (List CoffSect) = cell Nil;
-  let sectNamesRev: Cell (List String) = cell Nil;
-  for (i = 0) {
+  let (sectsRev, sectNamesRev) = for (i = 0, sAcc = Nil, nAcc = Nil) {
     if (i < nSects) {
       let off = 20 + i * 40;
       let nm = fixedName8(d, off);
@@ -233,7 +269,7 @@ def verifyCoff64(label: String, objPath: String): Void / TestFail = {
       let ptrRel = u32le(d, off + 24);
       let nRel = u16le(d, off + 32);
       let schars = u32le(d, off + 36);
-      sectsRev <- Cons(CoffSect {
+      continue(i + 1, Cons(CoffSect {
         csNum: i + 1,
         csName: nm,
         csRawSz: rawSz,
@@ -241,14 +277,12 @@ def verifyCoff64(label: String, objPath: String): Void / TestFail = {
         csPtrRel: ptrRel,
         csNRel: nRel,
         csChars: schars,
-      }, @sectsRev);
-      sectNamesRev <- Cons(nm, @sectNamesRev);
-      continue(i + 1)
-    }
+      }, sAcc), Cons(nm, nAcc))
+    } else (sAcc, nAcc)
   };
-  let sects = listRev(@sectsRev);
+  let sects = listRev(sectsRev);
   let expectedNames = [".text", ".rdata", ".data", ".bss", ".CRT$XCU"];
-  let namesEq = for (a = listRev(@sectNamesRev), b = expectedNames) {
+  let namesEq = for (a = listRev(sectNamesRev), b = expectedNames) {
     match (a, b) {
       (Nil, Nil) -> true,
       (Cons(ha, ta), Cons(hb, tb)) -> if (ha == hb) continue(ta, tb) else false,
@@ -277,11 +311,7 @@ def verifyCoff64(label: String, objPath: String): Void / TestFail = {
   let strtabSz = u32le(d, strtabOff);
   assertTrue(label + "_strtab_sz", strtabSz >= 4 && strtabOff + strtabSz == n, "COFF string table size mismatch");
 
-  let symsRev: Cell (List CoffSym) = cell Nil;
-  let seen: Cell (List String) = cell Nil;
-  let sawInline = cell false;
-  let sawStrtab = cell false;
-  for (i = 0) {
+  let (symsRev, _, sawInline, sawStrtab) = for (i = 0, acc = Nil, seen = Nil, inlineFlag = false, strtabFlag = false) {
     if (i < nSyms) {
       let soff = ptrSym + i * 18;
       let z0 = u32le(d, soff);
@@ -292,33 +322,29 @@ def verifyCoff64(label: String, objPath: String): Void / TestFail = {
       let sclass = bytesGet(d, soff + 16);
       let naux = bytesGet(d, soff + 17);
       assertEqInt(label + "_naux0", 0, naux);
-      let nm = if (z0 == 0) {
+      let (nm, nextInline, nextStrtab) = if (z0 == 0) {
         assertTrue(label + "_stoff_rng", stOff >= 4 && stOff < strtabSz, "bad COFF string table offset");
-        let s = cstrAt(d, strtabOff + stOff, strtabOff + strtabSz);
+        let s = cstrAt(label + "_coff_strtab", d, strtabOff + stOff, strtabOff + strtabSz);
         assertTrue(label + "_long_name_" + s, strLen(s) > 8, "short name placed in COFF strtab: " + s);
-        sawStrtab <- true;
-        s
+        (s, inlineFlag, true)
       } else {
         let s = fixedName8(d, soff);
         assertTrue(label + "_inline_len", strLen(s) >= 1 && strLen(s) <= 8, "bad inline COFF name len");
-        sawInline <- true;
-        s
+        (s, true, strtabFlag)
       };
       assertTrue(label + "_no_darwin_" + nm, !strStartsWith(nm, "_main") && !strStartsWith(nm, "_s8fn"), "Darwin prefix leaked: " + nm);
-      assertTrue(label + "_dup_" + nm, !hasStr(@seen, nm), "duplicate COFF symbol: " + nm);
-      seen <- Cons(nm, @seen);
-      symsRev <- Cons(CoffSym {
+      assertTrue(label + "_dup_" + nm, !hasStr(seen, nm), "duplicate COFF symbol: " + nm);
+      continue(i + 1, Cons(CoffSym {
         csymName: nm,
         csymVal: val,
         csymSnum: snum,
         csymType: stype,
         csymClass: sclass,
-      }, @symsRev);
-      continue(i + 1)
-    }
+      }, acc), Cons(nm, seen), nextInline, nextStrtab)
+    } else (acc, seen, inlineFlag, strtabFlag)
   };
-  let syms = listRev(@symsRev);
-  assertTrue(label + "_inline_and_strtab", @sawInline && @sawStrtab, "expected both inline and strtab COFF symbols");
+  let syms = listRev(symsRev);
+  assertTrue(label + "_inline_and_strtab", sawInline && sawStrtab, "expected both inline and strtab COFF symbols");
   for expFn in ["main", "s8fn", "sidra_win64_make_big24", "sidra_win64_take_big16"] {
     match findCoffSym(syms, expFn) {
       None -> failTest(f"FAIL [{label}]: missing COFF func '{expFn}'"),
@@ -600,7 +626,11 @@ def test_native_backend_p3b_part_b_win64_oracles(): Void =
       let _ = runOk("06_on", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", o06n, s06], None, InheritEnv);
       let _ = runOk("06_ll", cc, [o06l, o06c, rt, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b06l], None, InheritEnv);
       let _ = runOk("06_ln", cc, [o06n, o06c, rt, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b06n], None, InheritEnv);
-      assertEqExact("06_cabi", runOk("06_rl", b06l, Nil, None, InheritEnv).stdout, runOk("06_rn", b06n, Nil, None, InheritEnv).stdout);
+      let outLlvm06 = runCmdMerged(b06l, Nil, None, InheritEnv);
+      let outNat06 = runCmdMerged(b06n, Nil, None, InheritEnv);
+      assertEqInt("06_llvm_rc", 0, outLlvm06.rc);
+      assertEqInt("06_nat_rc", 0, outNat06.rc);
+      assertEqExact("06_cabi", outLlvm06.output, outNat06.output);
 
       let s06b = pathJoin(tmp, "06b_win64_vararg.sdr");
       let o06bn = pathJoin(tmp, "06b_nat.o");
