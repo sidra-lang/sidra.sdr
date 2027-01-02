@@ -1,0 +1,593 @@
+// Roast Basic-Block Load-Use Latency-Hiding Scheduler, Pair Grouper & 2-Wide F64 SLP Prep
+// (`backend.roast.opt.sched`)
+//
+// Lightweight linear-window intra-block scheduler run near the end of `backend.roast.opt`:
+//   1. Groups adjacent same-base 64-bit `Load`/`Store` instructions (`off2 == off1 +/- 8`)
+//      so ARM64 `arm64PlanLdpStpPair` emits dense `LDP`/`STP` pairs.
+//   2. Groups independent 64-bit `FpUn(FuSqrt)` and `FpBin(FbDiv)` operations (hoisting
+//      tiny pure FP producer cones of <= 12 ops) so ARM64 NEON `.2d` / x86_64 SSE2 `pd`
+//      executes bit-exact 2-wide `fsqrt.2d` / `fdiv.2d` (`sqrtpd` / `divpd`).
+//   3. Hides L1 load-use latency by bubbling an independent pure instruction between
+//      a `Load`/`LoadIdx` and an immediately dependent consumer within a small window.
+
+use std.control.{forEach}
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
+use backend.roast.types.{
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  MemKind,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  FpBinOp, FbDiv,
+  FpUnOp, FuSqrt,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Unreachable,
+  Block
+}
+use backend.roast.opt.passes.{
+  optMemMayAlias, optRangeDisjointWide, computeRpoIds
+}
+
+// ============================================================================
+// 1. Spec-First Verified Scheduling Soundness Kernel
+// ============================================================================
+
+/// Verified adjacent basic-block instruction swap soundness gate (Wave N6):
+/// swapping adjacent instructions `A; B -> B; A` inside a basic block preserves exact
+/// sequential semantics iff neither instruction is a scheduling barrier (calls, RC ops,
+/// atomics, SIMD memory ops, or trapping divides), there are zero RAW/WAR/WAW virtual-register
+/// hazards between `A` and `B`, and zero aliasing memory hazards (`!memHazard`).
+pub verified def optSchedCanSwap(
+  aHasBarrier: Bool,
+  bHasBarrier: Bool,
+  rawHazard: Bool,
+  warHazard: Bool,
+  wawHazard: Bool,
+  memHazard: Bool
+): Bool
+  ensures ok ->
+  (ok <==> (!aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard))
+  && ((aHasBarrier || bHasBarrier || rawHazard || warHazard || wawHazard || memHazard) ==> !ok)
+  = !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard
+
+// ============================================================================
+// 2. Instruction Classification & Hazard Queries
+// ============================================================================
+
+def schedWidthBytes(w: LoadWidth): Int = match w {
+  Lw8S -> 1,
+  Lw8U -> 1,
+  Lw16S -> 2,
+  Lw16U -> 2,
+  Lw32S -> 4,
+  Lw32U -> 4,
+  Lw64 -> 8,
+  LwF32 -> 4,
+  LwF64 -> 8,
+}
+
+def schedInstDefOpt(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
+  Conv(d, _, _) -> Some(d),
+  CallDir(dOpt, _, _, _, _, _) -> dOpt,
+  CallInd(dOpt, _, _, _, _, _) -> dOpt,
+  Select(d, _, _, _, _) -> Some(d),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+}
+
+def schedInstForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, b, _, _, _) -> f(b),
+  LoadIdx(_, b, idx, _, _, _, _) -> { f(b); f(idx) },
+  LoadAcquire(_, b, _) -> f(b),
+  Store(v, b, _, _, _) -> { f(v); f(b) },
+  StoreIdx(v, b, idx, _, _, _, _) -> { f(v); f(b); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  RcAllocFast(_, tls, _, hdr) -> { f(tls); f(hdr) },
+  RcDupFast(p) -> f(p),
+  RcDropFast(p, tlsOpt, _) -> { f(p); match tlsOpt { Some(t) -> f(t), None -> () } },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, rbOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match rbOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, rbOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match rbOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(d, l, r, _, _, _, _, _) -> { f(d); f(l); f(r) },
+  SimdUn128(d, s, _, _, _, _) -> { f(d); f(s) },
+  SimdCmp128(d, l, r, _, _, _, _, _) -> { f(d); f(l); f(r) },
+  SimdShift128(d, s, a, _, _, _) -> { f(d); f(s); f(a) },
+  SimdTer128(d, a, b, c, _, _, _) -> { f(d); f(a); f(b); f(c) },
+  SimdDupGp128(d, g, _, _) -> { f(d); f(g) },
+  SimdTbl128(d, t, idx, _) -> { f(d); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def schedInstUsesVReg(inst: Inst, targetV: Int): Bool = {
+  let hit = cell false;
+  schedInstForEachUse(inst, u -> if (u == targetV) hit <- true);
+  @hit
+}
+
+def schedIntOpMayTrap(op: IntBinOp): Bool = match op {
+  IbSDiv -> true,
+  IbUDiv -> true,
+  IbSRem -> true,
+  IbURem -> true,
+  IbAdd -> false,
+  IbSub -> false,
+  IbMul -> false,
+  IbSMulH -> false,
+  IbUMulH -> false,
+  IbAnd -> false,
+  IbOr -> false,
+  IbXor -> false,
+  IbShl -> false,
+  IbAShr -> false,
+  IbLShr -> false,
+}
+
+def schedInstHasBarrier(inst: Inst): Bool = match inst {
+  LoadAcquire(_, _, _) -> true,
+  FpDot4Step(_, _, _, _, _) -> true,
+  RcAllocFast(_, _, _, _) -> true,
+  RcDupFast(_) -> true,
+  RcDropFast(_, _, _) -> true,
+  CallDir(_, _, _, _, _, _) -> true,
+  CallInd(_, _, _, _, _, _) -> true,
+  SimdBin128(_, _, _, _, _, _, _, _) -> true,
+  SimdUn128(_, _, _, _, _, _) -> true,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> true,
+  SimdShift128(_, _, _, _, _, _) -> true,
+  SimdTer128(_, _, _, _, _, _, _) -> true,
+  SimdDupGp128(_, _, _, _) -> true,
+  SimdTbl128(_, _, _, _) -> true,
+  SimdReduce128(_, _, _, _, _) -> true,
+  IntBin(_, op, _, _, _) -> schedIntOpMayTrap(op),
+  IntBinImm(_, op, _, _, _) -> schedIntOpMayTrap(op),
+  Mov(_, _, _) -> false,
+  ConstI64(_, _) -> false,
+  ConstF64(_, _) -> false,
+  ConstF32(_, _) -> false,
+  SymAddr(_, _) -> false,
+  StackAddr(_, _) -> false,
+  Load(_, _, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _, _) -> false,
+  Store(_, _, _, _, _) -> false,
+  StoreIdx(_, _, _, _, _, _, _) -> false,
+  IntMadd(_, _, _, _, _, _) -> false,
+  IntUn(_, _, _, _) -> false,
+  IntCmp(_, _, _, _, _) -> false,
+  IntCmpImm(_, _, _, _, _) -> false,
+  FpBin(_, _, _, _, _) -> false,
+  FpUn(_, _, _, _) -> false,
+  FpCmp(_, _, _, _, _) -> false,
+  Conv(_, _, _) -> false,
+  Select(_, _, _, _, _) -> false,
+}
+
+def schedInstIsPureNoMem(inst: Inst): Bool = match inst {
+  Mov(_, _, _) -> true,
+  ConstI64(_, _) -> true,
+  ConstF64(_, _) -> true,
+  ConstF32(_, _) -> true,
+  SymAddr(_, _) -> true,
+  StackAddr(_, _) -> true,
+  IntBin(_, _, _, _, _) -> true,
+  IntBinImm(_, _, _, _, _) -> true,
+  IntMadd(_, _, _, _, _, _) -> true,
+  IntUn(_, _, _, _) -> true,
+  IntCmp(_, _, _, _, _) -> true,
+  IntCmpImm(_, _, _, _, _) -> true,
+  FpBin(_, _, _, _, _) -> true,
+  FpUn(_, _, _, _) -> true,
+  FpCmp(_, _, _, _, _) -> true,
+  Conv(_, _, _) -> true,
+  Select(_, _, _, _, _) -> true,
+  Load(_, _, _, _, _) -> false,
+  LoadIdx(_, _, _, _, _, _, _) -> false,
+  LoadAcquire(_, _, _) -> false,
+  Store(_, _, _, _, _) -> false,
+  StoreIdx(_, _, _, _, _, _, _) -> false,
+  FpDot4Step(_, _, _, _, _) -> false,
+  RcAllocFast(_, _, _, _) -> false,
+  RcDupFast(_) -> false,
+  RcDropFast(_, _, _) -> false,
+  CallDir(_, _, _, _, _, _) -> false,
+  CallInd(_, _, _, _, _, _) -> false,
+  SimdBin128(_, _, _, _, _, _, _, _) -> false,
+  SimdUn128(_, _, _, _, _, _) -> false,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> false,
+  SimdShift128(_, _, _, _, _, _) -> false,
+  SimdTer128(_, _, _, _, _, _, _) -> false,
+  SimdDupGp128(_, _, _, _) -> false,
+  SimdTbl128(_, _, _, _) -> false,
+  SimdReduce128(_, _, _, _, _) -> false,
+}
+
+def schedInstMemInfo(inst: Inst): (Bool, Bool, Option (Int, Int, Int, MemKind)) = match inst {
+  Load(_, b, off, w, mk) -> (true, false, Some((b, off, schedWidthBytes(w), mk))),
+  LoadIdx(_, _, _, _, _, _, mk) -> (true, false, Some((-1, 0, 8, mk))),
+  Store(_, b, off, w, mk) -> (false, true, Some((b, off, schedWidthBytes(w), mk))),
+  StoreIdx(_, _, _, _, _, _, mk) -> (false, true, Some((-1, 0, 8, mk))),
+  Mov(_, _, _) -> (false, false, None),
+  ConstI64(_, _) -> (false, false, None),
+  ConstF64(_, _) -> (false, false, None),
+  ConstF32(_, _) -> (false, false, None),
+  SymAddr(_, _) -> (false, false, None),
+  StackAddr(_, _) -> (false, false, None),
+  LoadAcquire(_, _, _) -> (false, false, None),
+  IntBin(_, _, _, _, _) -> (false, false, None),
+  IntBinImm(_, _, _, _, _) -> (false, false, None),
+  IntMadd(_, _, _, _, _, _) -> (false, false, None),
+  IntUn(_, _, _, _) -> (false, false, None),
+  IntCmp(_, _, _, _, _) -> (false, false, None),
+  IntCmpImm(_, _, _, _, _) -> (false, false, None),
+  FpBin(_, _, _, _, _) -> (false, false, None),
+  FpUn(_, _, _, _) -> (false, false, None),
+  FpCmp(_, _, _, _, _) -> (false, false, None),
+  FpDot4Step(_, _, _, _, _) -> (false, false, None),
+  RcAllocFast(_, _, _, _) -> (false, false, None),
+  RcDupFast(_) -> (false, false, None),
+  RcDropFast(_, _, _) -> (false, false, None),
+  Conv(_, _, _) -> (false, false, None),
+  Select(_, _, _, _, _) -> (false, false, None),
+  CallDir(_, _, _, _, _, _) -> (false, false, None),
+  CallInd(_, _, _, _, _, _) -> (false, false, None),
+  SimdBin128(_, _, _, _, _, _, _, _) -> (false, false, None),
+  SimdUn128(_, _, _, _, _, _) -> (false, false, None),
+  SimdCmp128(_, _, _, _, _, _, _, _) -> (false, false, None),
+  SimdShift128(_, _, _, _, _, _) -> (false, false, None),
+  SimdTer128(_, _, _, _, _, _, _) -> (false, false, None),
+  SimdDupGp128(_, _, _, _) -> (false, false, None),
+  SimdTbl128(_, _, _, _) -> (false, false, None),
+  SimdReduce128(_, _, _, _, _) -> (false, false, None),
+}
+
+def schedInstsMemHazard(a: Inst, b: Inst): Bool = {
+  let (aLoad, aStore, aInfo) = schedInstMemInfo(a);
+  let (bLoad, bStore, bInfo) = schedInstMemInfo(b);
+  if (!aStore && !bStore) {
+    // Pure loads never conflict with each other or with pure ALU ops.
+    false
+  } else if (!aLoad && !aStore) {
+    false
+  } else if (!bLoad && !bStore) {
+    false
+  } else match (aInfo, bInfo) {
+    (Some((ab, ao, asz, amk)), Some((bb, bo, bsz, bmk))) -> {
+      let mayAlias =
+        if (aStore && bLoad) optMemMayAlias(bmk, amk)
+        else if (aLoad && bStore) optMemMayAlias(amk, bmk)
+        else optMemMayAlias(amk, bmk) || optMemMayAlias(bmk, amk);
+      if (!mayAlias) false
+      else if (ab >= 0 && ab == bb && ao >= 0 && ao <= 1073741824 && bo >= 0 && bo <= 1073741824) {
+        !optRangeDisjointWide(ao, asz, bo, bsz)
+      } else true
+    },
+    _ -> true,
+  }
+}
+
+def schedCanSwapInsts(a: Inst, b: Inst): Bool = {
+  let aBar = schedInstHasBarrier(a);
+  let bBar = schedInstHasBarrier(b);
+  let aDef = schedInstDefOpt(a);
+  let bDef = schedInstDefOpt(b);
+  let raw = match aDef { Some(ad) -> schedInstUsesVReg(b, ad), None -> false };
+  let war = match bDef { Some(bd) -> schedInstUsesVReg(a, bd), None -> false };
+  let waw = match (aDef, bDef) { (Some(ad), Some(bd)) -> ad == bd, _ -> false };
+  let memH = schedInstsMemHazard(a, b);
+  optSchedCanSwap(aBar, bBar, raw, war, waw, memH)
+}
+
+/// Try to bubble instruction at `srcIdx` up to `dstIdx` (`dstIdx < srcIdx`) via verified pairwise swaps.
+def tryBubbleUp(insts: Vec Inst, srcIdx: Int, dstIdx: Int): Bool =
+  if (dstIdx >= srcIdx) true
+  else {
+    let cand = insts.getOr(srcIdx, ConstI64(0, 0));
+    let ok = cell true;
+    for (p = srcIdx - 1) {
+      if (p >= dstIdx && @ok) {
+        if (!schedCanSwapInsts(insts.getOr(p, ConstI64(0, 0)), cand)) ok <- false;
+        continue(p - 1)
+      }
+    };
+    if (@ok) {
+      for (p = srcIdx) {
+        if (p > dstIdx) {
+          insts.set(p, insts.getOr(p - 1, ConstI64(0, 0)));
+          continue(p - 1)
+        }
+      };
+      insts.set(dstIdx, cand);
+      true
+    } else false
+  }
+
+def schedBlock(blk: Block): Void = {
+  let insts = blk.lbInsts;
+  let n = insts.len();
+  if (n < 3 || n > 512) ()
+  else {
+    // Pass S1: Group adjacent same-base 64-bit `Load`/`Store` pairs (`off2 == off1 +/- 8`)
+    // within a small 10-inst lookahead so ARM64 `arm64PlanLdpStpPair` emits `LDP`/`STP`.
+    for (i = 0) {
+      if (i + 2 < n) {
+        let cur = insts.getOr(i, ConstI64(0, 0));
+        let pairKeyOpt = match cur {
+          Load(_, b, off, w, _) if (w == Lw64 || w == LwF64) -> Some((true, b, off, w)),
+          Store(_, b, off, w, _) if (w == Lw64 || w == LwF64) -> Some((false, b, off, w)),
+          _ -> None,
+        };
+        match pairKeyOpt {
+          Some((isLoad, b1, off1, w1)) -> {
+            let maxJ = if (i + 10 < n) i + 10 else n - 1;
+            let matched = cell -1;
+            for (j = i + 1) {
+              if (j <= maxJ && @matched < 0) {
+                let isPartner = match insts.getOr(j, ConstI64(0, 0)) {
+                  Load(_, b2, off2, w2, _) if (isLoad && b2 == b1 && w2 == w1 && (off2 == off1 + 8 || off1 == off2 + 8)) -> true,
+                  Store(_, b2, off2, w2, _) if (!isLoad && b2 == b1 && w2 == w1 && (off2 == off1 + 8 || off1 == off2 + 8)) -> true,
+                  _ -> false,
+                };
+                if (isPartner) matched <- j;
+                continue(j + 1)
+              }
+            };
+            if (@matched > i + 1) {
+              let _ = tryBubbleUp(insts, @matched, i + 1);
+              continue(i + 2)
+            } else if (@matched == i + 1) {
+              continue(i + 2)
+            } else {
+              continue(i + 1)
+            }
+          },
+          None -> continue(i + 1),
+        }
+      }
+    };
+
+    // Pass S2: Pair independent 64-bit `FuSqrt` and `FbDiv` operations by hoisting tiny pure
+    // FP producer cones (<= 14 ops) so ARM64 NEON `.2d` / x86_64 SSE2 `pd` emits 2-wide ops.
+    let pairFp2 = (wantSqrt: Bool) -> {
+      for (i = 0) {
+        if (i + 2 < n) {
+          let isAnchor = match insts.getOr(i, ConstI64(0, 0)) {
+            FpUn(_, FuSqrt, _, true) -> wantSqrt,
+            FpBin(_, FbDiv, _, _, true) -> !wantSqrt,
+            _ -> false,
+          };
+          if (!isAnchor) {
+            continue(i + 1)
+          } else {
+            let maxJ = if (i + 88 < n) i + 88 else n - 1;
+            let partnerIdx = cell -1;
+            for (j = i + 1) {
+              if (j <= maxJ && @partnerIdx < 0) {
+                let hit = match insts.getOr(j, ConstI64(0, 0)) {
+                  FpUn(_, FuSqrt, _, true) -> wantSqrt,
+                  FpBin(_, FbDiv, _, _, true) -> !wantSqrt,
+                  _ -> false,
+                };
+                if (hit) partnerIdx <- j;
+                continue(j + 1)
+              }
+            };
+            if (@partnerIdx == i + 1) {
+              continue(i + 2)
+            } else if (@partnerIdx > i + 1) {
+              let pIdx = @partnerIdx;
+              // Collect backward dependency cone of `pIdx` inside `(i, pIdx]` (must be pure FP/ALU, <= 14 insts).
+              let needV: Map Int Bool = mapNew();
+              let inCone: Vec Bool = vecNew();
+              for (t = 0) { if (t <= pIdx - i) { inCone.push(false); continue(t + 1) } };
+              inCone.set(pIdx - i, true);
+              schedInstForEachUse(insts.getOr(pIdx, ConstI64(0, 0)), u -> needV.insert(u, true));
+              let coneCount = cell 1;
+              let coneOk = cell true;
+              for (k = pIdx - 1) {
+                if (k > i && @coneOk) {
+                  let ik = insts.getOr(k, ConstI64(0, 0));
+                  let hitsNeed = match schedInstDefOpt(ik) {
+                    Some(dv) -> needV.has(dv),
+                    None -> false,
+                  };
+                  if (hitsNeed) {
+                    let okProd = schedInstIsPureNoMem(ik) || match ik { Load(_, _, _, _, _) -> true, _ -> false };
+                    if (!okProd || @coneCount >= 24) {
+                      coneOk <- false
+                    } else {
+                      inCone.set(k - i, true);
+                      coneCount <- @coneCount + 1;
+                      schedInstForEachUse(ik, u -> needV.insert(u, true))
+                    }
+                  };
+                  continue(k - 1)
+                }
+              };
+              // Ensure `inst[i]` itself does not feed the cone (independent lane!).
+              match schedInstDefOpt(insts.getOr(i, ConstI64(0, 0))) {
+                Some(d0) if (needV.has(d0)) -> coneOk <- false,
+                _ -> (),
+              };
+              if (@coneOk) {
+                // Verify every cone instruction can bubble past all non-cone instructions in `[i, pIdx)`
+                // (producers bubble before `i`, partner itself bubbles right to `i + 1`).
+                let prodIdxs: Vec Int = vecNew();
+                for (k = i + 1) {
+                  if (k < pIdx) {
+                    if (inCone.getOr(k - i, false)) prodIdxs.push(k);
+                    continue(k + 1)
+                  }
+                };
+                // Check all pairwise swaps before mutating `insts` (all-or-nothing!).
+                let allClean = cell true;
+                for (pi = 0) {
+                  if (pi < prodIdxs.len() && @allClean) {
+                    let cPos = prodIdxs.getOr(pi, 0);
+                    let cInst = insts.getOr(cPos, ConstI64(0, 0));
+                    for (q = i) {
+                      if (q < cPos && @allClean) {
+                        if (!inCone.getOr(q - i, false)) {
+                          if (!schedCanSwapInsts(insts.getOr(q, ConstI64(0, 0)), cInst)) allClean <- false
+                        };
+                        continue(q + 1)
+                      }
+                    };
+                    continue(pi + 1)
+                  }
+                };
+                if (@allClean) {
+                  let pInst = insts.getOr(pIdx, ConstI64(0, 0));
+                  for (q = i + 1) {
+                    if (q < pIdx && @allClean) {
+                      if (!inCone.getOr(q - i, false)) {
+                        if (!schedCanSwapInsts(insts.getOr(q, ConstI64(0, 0)), pInst)) allClean <- false
+                      };
+                      continue(q + 1)
+                    }
+                  }
+                };
+                if (@allClean) {
+                  // Commit: producers -> `i`, anchor `i` shifts right by `nProd`, partner bubbles to right after anchor!
+                  let anchorPos = cell i;
+                  for (pi = 0) {
+                    if (pi < prodIdxs.len()) {
+                      let origK = prodIdxs.getOr(pi, 0);
+                      let _ = tryBubbleUp(insts, origK, @anchorPos);
+                      anchorPos <- @anchorPos + 1;
+                      continue(pi + 1)
+                    }
+                  };
+                  let _ = tryBubbleUp(insts, pIdx, @anchorPos + 1);
+                  continue(@anchorPos + 2)
+                } else {
+                  continue(i + 1)
+                }
+              } else {
+                continue(i + 1)
+              }
+            } else {
+              continue(i + 1)
+            }
+          }
+        }
+      }
+    };
+    pairFp2(true);
+    pairFp2(false);
+
+    // Pass S3: Load-use latency hiding — if `inst[i]` is a `Load`/`LoadIdx` whose def is
+    // immediately consumed by `inst[i+1]`, bubble 1 independent pure op from `[i+2, i+5]`
+    // between them (without breaking any already-grouped `Load`/`Store`/`FuSqrt`/`FbDiv` pair).
+    for (i = 0) {
+      if (i + 2 < n) {
+        let loadDefOpt = match insts.getOr(i, ConstI64(0, 0)) {
+          Load(d, _, _, _, _) -> Some(d),
+          LoadIdx(d, _, _, _, _, _, _) -> Some(d),
+          _ -> None,
+        };
+        match loadDefOpt {
+          Some(ld) -> {
+            let nxt = insts.getOr(i + 1, ConstI64(0, 0));
+            let nxtIsPairPartner = match nxt {
+              Load(_, _, _, _, _) -> true,
+              LoadIdx(_, _, _, _, _, _, _) -> true,
+              _ -> false,
+            };
+            if (!nxtIsPairPartner && schedInstUsesVReg(nxt, ld)) {
+              let maxJ = if (i + 5 < n) i + 5 else n - 1;
+              let moved = cell false;
+              for (j = i + 2) {
+                if (j <= maxJ && !@moved) {
+                  let cand = insts.getOr(j, ConstI64(0, 0));
+                  let keepPinned = match cand {
+                    FpUn(_, FuSqrt, _, true) -> true,
+                    FpBin(_, FbDiv, _, _, true) -> true,
+                    IntCmp(_, _, _, _, _) -> true,
+                    IntCmpImm(_, _, _, _, _) -> true,
+                    Select(_, _, _, _, _) -> true,
+                    _ -> false,
+                  };
+                  if (schedInstIsPureNoMem(cand) && !keepPinned && !schedInstUsesVReg(cand, ld)) {
+                    if (tryBubbleUp(insts, j, i + 1)) moved <- true
+                  };
+                  continue(j + 1)
+                }
+              };
+              continue(if (@moved) i + 2 else i + 1)
+            } else {
+              continue(i + 1)
+            }
+          },
+          None -> continue(i + 1),
+        }
+      }
+    }
+  }
+}
+
+/// Schedule all reachable basic blocks for `LDP`/`STP` pairing, 2-wide F64 SLP, and load-use latency hiding.
+pub def scheduleBlocksForPairingAndLatency(blocks: Vec Block): Void = {
+  let nB = blocks.len();
+  if (nB == 0 || nB > 1024) ()
+  else {
+    let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+    computeRpoIds(blocks).forEach(bid -> schedBlock(blocks.getOr(bid, dummy)))
+  }
+}

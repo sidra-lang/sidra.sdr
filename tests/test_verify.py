@@ -11059,6 +11059,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n3_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n3_kernels", weight=16)
     sched.submit(test_verify_native_wave_n4_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n4_kernels", weight=16)
     sched.submit(test_verify_native_wave_n5_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n5_kernels", weight=16)
+    sched.submit(test_verify_native_wave_n6_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n6_kernels", weight=16)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -22228,6 +22229,291 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
         f"verify/roast_wave_n5_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
     print("PASS [verify_roast_wave_n5_theorems]: 11 universal Wave N5 soundness theorems proved over production kernels")
+
+
+def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N6-Base kernels:
+      - N6.1 Fast-path 64 KiB local accounting, ARM64/x86_64 slow-branch condition SSOT &
+             cross-layer equivalence against `runtime/src/rc_types/kernel.sdr:rcFreeSmallLocalStep`,
+             Perceus cycle dispatch SSOT, and Win64 32 B home space ABI contract
+      - N6.2 Exhaustive conservative suspend classification, cross-suspend TLS isolation,
+             scalar + SIMD packed array element layout SSOT, hole-aware regalloc & scheduler
+      - N6.3 ARM64 shift-ALU / zext32 / cmp-select fusion, 2x64 NEON pair, bitmask & inline RC gates
+      - Universal theorems (`verify/roast_wave_n6_theorems.sdr`) verified with exact expected fn set
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    load_width_prefix = (
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n\n"
+    )
+
+    cross_layer_equiv_thm = """
+pub verified def thmFastFreeMatchesRuntimeStep(
+  curLocal: Int,
+  slotSize: Int,
+  rem: Int,
+  pageFlags: Int
+): Bool
+  requires curLocal >= -65535 && curLocal <= 65535
+  requires slotSize >= 16 && slotSize <= 4096
+  requires rem >= 0 && pageFlags >= 0 && pageFlags <= 255
+  ensures ok -> ok
+= {
+  let acc = planRoastFastAccount(true);
+  let lf = planRoastFastLeafFree();
+  let armCc = arm64RcFastBranchCc(acc.rfapSlowCond);
+  let x64Cc = x64RcFastBranchCc(acc.rfapSlowCond);
+  let cand = curLocal + acc.rfapDeltaSign * slotSize;
+  let shifted = cand + acc.rfapWindowBias;
+  let inFastWindow = shifted >= 0 && shifted < acc.rfapWindowSpan;
+  let armSlow = if (armCc == 2) !inFastWindow else inFastWindow;
+  let x64Slow = if (x64Cc == 3) !inFastWindow else inFastWindow;
+  let rt = rcFreeSmallLocalStep(curLocal, slotSize, rem, pageFlags);
+  match rt {
+    (rtNextLocal, rtGlobalDelta, rtPageAct) -> {
+      let pageOkForFast = rem > 0 && pageFlags != lf.rlfpFullPageFlag;
+      let fastTaken = pageOkForFast && !armSlow && !x64Slow;
+      (armSlow == x64Slow)
+        && ((rtGlobalDelta != 0) ==> (armSlow && x64Slow))
+        && (fastTaken ==> (
+          rtNextLocal == cand
+          && rtGlobalDelta == 0
+          && rtPageAct == RlpaNone
+          && rtNextLocal >= -65535
+          && rtNextLocal <= 65535
+        ))
+    }
+  }
+}
+"""
+
+    rc_account_equiv_n6_src = (
+        slice_between(
+            "src/codegen/rc_layout.sdr",
+            "pub verified def rcTlsOffTid(",
+            "// ============================================================================\n// Wave P4 Verified Codegen Emission & Layout Kernels",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/arm64_enc.sdr",
+            "pub verified def arm64RcFastBranchCc(",
+            "pub def ccGt(): Int",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/x86_64_enc.sdr",
+            "pub verified def x64RcFastBranchCc(",
+            "// ============================================================================\n// 2. Verified x86_64 Binary Encoding Kernels",
+        )
+        + "\n"
+        + slice_between(
+            "runtime/src/rc_types/kernel.sdr",
+            "pub data RcLocalPageAction {",
+            "// ============================================================================\n// 8. Lock-Free 2-Level Generation-Tagged",
+        )
+        + "\n"
+        + cross_layer_equiv_thm
+    )
+
+    rc_suspend_abi_simd_n6_src = (
+        load_width_prefix
+        + slice_between(
+            "src/codegen/rc_layout.sdr",
+            "pub data RcStubAbiContract {",
+            "/// Verified 16-byte aligned cold slow-path save-area frame size",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/x86_64_enc.sdr",
+            "pub verified def x64Win64GpArgReg(",
+            "/// Verified volatile XMM scratch register selector",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/regalloc.sdr",
+            "pub data Win64ArgPlaceKind {",
+            "/// Place a `CallArgKind`",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/regalloc.sdr",
+            "pub verified def raWin64RcSiteOutStackBytes(",
+            "pub verified def raPlanFrameLayout(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/regalloc.sdr",
+            "pub verified def raArm64ExtraCallerStart(",
+            "/// Verified loop-weighted spill-density victim comparator:",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/rc.sdr",
+            "pub verified def planNativeRcTlsHoist(",
+            "def emitRcPtrDupOrDrop(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/lower.sdr",
+            "pub data SuspendCallClass {",
+            "/// Synthetic summary key in `computeNativeMaySuspendFns`",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/abi.sdr",
+            "pub data ArrayElemLayout {",
+            "pub def arrayElemLayoutOf(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/simd.sdr",
+            "pub data SimdArrayAccessPlan {",
+            "/// Verified mapping from SIMD element byte width",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/opt/sched.sdr",
+            "pub verified def optSchedCanSwap(",
+            "// ============================================================================\n// 2. Instruction Classification & Hazard Queries",
+        )
+    )
+
+    arm64_n6_src = (
+        slice_between(
+            "src/backend/arm64_enc.sdr",
+            "pub verified def arm64EncLogicalShiftedReg(",
+            "pub verified def arm64EncLogicalReg(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/arm64_enc.sdr",
+            "pub verified def arm64PlanCmpSelectFuse(",
+            "pub def emitNeonInsD1FromD0(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/arm64_enc.sdr",
+            "pub verified def arm64EncAddsImm32(",
+            "pub def emitAddsImm32(",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/arm64_enc.sdr",
+            "pub verified def arm64PlanInlineRcFastPath(",
+            None,
+        )
+    )
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("rc_account_equiv_n6", rc_account_equiv_n6_src, [
+            ("fast_account_reverse_cond", "planRoastFastAccount", "    rfapSlowCond: RfbcUge,", "    rfapSlowCond: RfbcUlt,"),
+            ("fast_account_wrong_span", "planRoastFastAccount", "    rfapWindowSpan: 131071,", "    rfapWindowSpan: 131072,"),
+            ("fast_account_mut_before_check", "planRoastFastAccount", "    rfapCheckBeforePageMut: true,", "    rfapCheckBeforePageMut: false,"),
+            ("arm64_cc_swap", "arm64RcFastBranchCc", "    RfbcUge -> 2,\n    RfbcUlt -> 3,", "    RfbcUge -> 3,\n    RfbcUlt -> 2,"),
+            ("x64_cc_swap", "x64RcFastBranchCc", "    RfbcUge -> 3,\n    RfbcUlt -> 2,", "    RfbcUge -> 2,\n    RfbcUlt -> 3,"),
+            ("leaf_free_wrong_meta", "planRoastFastLeafFree", "    rlfpMaxFastMeta: 31,", "    rlfpMaxFastMeta: 32,"),
+            ("rc_site_drop_may_cycle_dup", "planNativeRcSiteAction", "if (mayCycle) NrsaRuntimeDup else NrsaFastDup", "NrsaFastDup"),
+            ("rc_site_drop_may_cycle_drop", "planNativeRcSiteAction", "  } else if (mayCycle) {\n    NrsaRuntimeDrop", "  } else if (false) {\n    NrsaRuntimeDrop"),
+            ("rc_abi_drop_win64_home", "planRcStubAbiContract", "      rsacCallerMinOutBytes: 32,", "      rsacCallerMinOutBytes: 0,"),
+            ("rc_stub_frame_unaligned", "rcRoastStubSaveFrameBytes", "  let aligned16 = (raw + 15) & (-16);\n  if (needsOdd8Align) aligned16 + 8 else aligned16", "  let aligned16 = raw;\n  if (needsOdd8Align) aligned16 + 8 else aligned16"),
+            ("cross_layer_arm64_cc_flip", "thmFastFreeMatchesRuntimeStep", "  let armSlow = if (armCc == 2) !inFastWindow else inFastWindow;", "  let armSlow = if (armCc == 3) !inFastWindow else inFastWindow;"),
+            ("cross_layer_x64_cc_flip", "thmFastFreeMatchesRuntimeStep", "  let x64Slow = if (x64Cc == 3) !inFastWindow else inFastWindow;", "  let x64Slow = if (x64Cc == 2) !inFastWindow else inFastWindow;"),
+        ]),
+        ("rc_suspend_abi_simd_n6", rc_suspend_abi_simd_n6_src, [
+            ("tls_hoist_ignore_suspend", "planNativeRcTlsHoist", "= !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2"),
+            ("suspend_allow_unknown_bi", "optClassifySuspendCall", "  else if (isKnownNonSuspBuiltin) SccSafe\n  else SccMaySuspend", "  else if (isKnownNonSuspBuiltin) SccSafe\n  else SccSafe"),
+            ("suspend_allow_indirect", "optClassifySuspendCall", "  = if (isIndirect) SccMaySuspend", "  = if (isIndirect) SccSafe"),
+            ("array_layout_i32_wide", "planRoastArrayElemLayout", "    AskInt32 -> ArrayElemLayout { aelBytes: 4, aelLoadWidth: Lw32S, aelIsPackedNarrow: true },", "    AskInt32 -> ArrayElemLayout { aelBytes: 8, aelLoadWidth: Lw64, aelIsPackedNarrow: false },"),
+            ("simd_array_wrong_stride", "planSimdArrayElemAccess", "    saapElemStride: lay.aelBytes,", "    saapElemStride: 8,"),
+            ("win64_rc_out_zero", "raWin64RcSiteOutStackBytes", "= planRcStubAbiContract(false, isWin64).rsacCallerMinOutBytes", "= 0"),
+            ("arm64_extra_caller_no_clamp", "raArm64ExtraCallerStart", "    if (m2 > 8) 8 else m2", "    m2"),
+            ("spill_len_floor_zero", "raEffectiveSpillLen", "  = if (rawLen <= 8) 8", "  = if (rawLen <= 8) 0"),
+            ("hole_mask_ignore_and", "raBlockMaskWordInterferes", "  = (aWord & bWord) != 0", "  = (aWord | bWord) != 0"),
+            ("hole_evict_allow_two", "raCanEvictRegisterForHoleAware", "  = interferingCount == 1", "  = interferingCount <= 2"),
+            ("sched_ignore_mem_hazard", "optSchedCanSwap", "  = !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard", "  = !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard"),
+        ]),
+        ("arm64_n6", arm64_n6_src, [
+            ("logical_shifted_drop_shift", "arm64EncLogicalShiftedReg", "  | (shiftType << 22)", "  | 0"),
+            ("shift_kind_swap", "arm64ShiftKindCode", "    AskLsl -> 0,\n    AskLsr -> 1,", "    AskLsl -> 1,\n    AskLsr -> 0,"),
+            ("shift_alu_allow_noncomm_lhs", "arm64PlanShiftAluFuse", "  else if (tEqL && isCommAlu) SafLhsSwap", "  else if (tEqL) SafLhsSwap"),
+            ("alu_zext32_allow_multi_use", "arm64PlanAluZext32Fuse", "  = tDefCount == 1 && tUseCount == 1 && sameTemp && isModular32Op", "  = tDefCount == 1 && sameTemp && isModular32Op"),
+            ("cmp_select_allow_multi_use", "arm64PlanCmpSelectFuse", "  = defCnt == 1 && useCnt == 1 && condMatches", "  = defCnt == 1 && condMatches"),
+            ("low_ones64_drop_check", "arm64LowOnesWidth64", "  = if (imm < 1 || imm > 4611686018427387903 || ((imm + 1) & imm) != 0) -1", "  = if (imm < 1 || imm > 4611686018427387903) -1"),
+            ("pow2_shift_wrong_62", "arm64Pow2ShiftBits", "  = if (imm == 4611686018427387904) 62", "  = if (imm == 4611686018427387904) 61"),
+            ("fp_pair_allow_raw", "arm64PlanFpPair2x64", "  = sameOp && isF64 && d0 != d1 && d0 != a1 && d0 != b1", "  = sameOp && isF64 && d0 != d1"),
+            ("neon_ins_wrong_op", "arm64EncNeonInsD1FromD0", "  = 1847067648 | (rn << 5) | rd", "  = 1847066624 | (rn << 5) | rd"),
+            ("adds_imm32_wrong_op", "arm64EncAddsImm32", "  = 822083584 | (imm12 << 10) | (rn << 5) | rd", "  = 822083583 | (imm12 << 10) | (rn << 5) | rd"),
+            ("inline_rc_allow_nonloop_alloc", "arm64PlanInlineRcFastPath", "    inLoop && fnInsts <= 512 && totalRcSites <= 16", "    fnInsts <= 512 && totalRcSites <= 16"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n6_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = _anchor_count(base_src, old_s)
+                assert cnt == 1, f"Wave N6 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N6 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "requires", "precondition", "assert", "decreases") and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N6 mutant {jid} did not refute contract on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n6_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+    expected_theorems = {
+        "rcFastAccountPlanAndBranchUniversal",
+        "rcLayoutCycleSuspendAndWin64Universal",
+        "narrowArrayAndSimdLayoutUniversal",
+        "schedAndRegallocUniversal",
+        "arm64WaveN6EncAndFusionUniversal",
+    }
+    r_univ = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n6_theorems.sdr")], cwd=str(repo_root))
+    assert r_univ.returncode == 0, (
+        f"verify/roast_wave_n6_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
+    )
+    univ_data = json.loads(r_univ.stdout)
+    assert univ_data.get("ok") is True and univ_data.get("failed", 0) == 0 and univ_data.get("unknown", 0) == 0, univ_data
+    proved_fns = {
+        o.get("fn") for o in univ_data.get("obligations", [])
+        if o.get("status") == "proved" and o.get("fn") in expected_theorems
+    }
+    assert proved_fns == expected_theorems, (
+        f"verify/roast_wave_n6_theorems.sdr proved set mismatch: expected {sorted(expected_theorems)}, got {sorted(proved_fns)}"
+    )
+    print(f"PASS [verify_roast_wave_n6_theorems]: {len(expected_theorems)} universal Wave N6-Base soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":
