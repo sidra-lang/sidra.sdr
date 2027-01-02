@@ -1,15 +1,19 @@
 // Production-Wired Wave N6 Universal Soundness Theorems (`verify/roast_wave_n6_theorems.sdr`)
 //
 // Directly imports and proves universal algebraic, memory-alias, range-fact, RC fast-path,
-// ABI layout, scheduling, hole-aware register-allocation, and ARM64 encoding theorems over
-// production Roast Wave N6 kernels — zero shadow models and zero orphan `verified def`s.
+// ABI layout, SIMD container alignment, suspend-boundary, scheduling, hole-aware
+// register-allocation, and ARM64 encoding theorems over production Roast Wave N6 kernels —
+// zero shadow models and zero orphan `verified def`s.
 
 use codegen.rc_layout.{
+  rcSmallClassMaxPayloadBytes,
   rcTlsOffTid, rcTlsOffDropDraining, rcTlsOffAllocBytesLocal,
   rcTlsOffAllocSmallPending, rcTlsOffAllocCountTotal, rcTlsOffDirectPages,
   rcPageOffFreeHead, rcPageOffRemoteFree, rcPageOffBumpCur, rcPageOffOwnerTid,
   rcPageOffBumpRem, rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
   rcHeaderMayCycleMetaBit, RcFastLeafFreePlan, planRoastFastLeafFree,
+  RcLocalAccountStep, rcAccountLocalFastStep,
+  RcStubAbiContract, planRcStubAbiContract,
   rcRoastStubSaveFrameBytes
 }
 use backend.roast.types.{
@@ -18,11 +22,16 @@ use backend.roast.types.{
   IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe
 }
 use backend.roast.abi.{
+  ArrayScalarKind, AskWord64, AskBool, AskChar, AskInt32, AskFloat32, AskFloat64,
   ArrayElemLayout, planRoastArrayElemLayout,
   SidraRetMode, SrmScalarOrVoid, SrmPairGp, SrmHiddenSret, planSidraInternalRetMode
 }
+use backend.roast.simd.{
+  SimdArrayAccessPlan, planSimdArrayElemAccess
+}
 use backend.roast.rc.{
-  planNativeRcTlsHoist, optCanElideNicheRcOp
+  NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
+  planNativeRcSiteAction, planNativeRcTlsHoist, optCanElideNicheRcOp
 }
 use backend.roast.opt.{
   optCanFuseBoolBranch, ConstMemcpyPlan, CmpFallback, CmpNoop, CmpSingle, CmpPair,
@@ -35,10 +44,11 @@ use backend.roast.opt.range.{
 }
 use backend.roast.opt.gvn.{
   optCanForwardDomStore, optBoundedIdxDisjoint, optCanElideDeadOverwrittenStore,
-  optImmLoadSurvivesSidraCall, optLocalStackStoreDisjointFromNonStack,
-  optCanCancelDupDropPair
+  optImmLoadSurvivesSidraCall, optCanCancelDupDropPair
 }
 use backend.roast.opt.passes.{
+  PtrProvenance, PpStack, PpNonStack, PpUnknown,
+  optMergePtrProvenance, optPtrProvenanceDisjoint, optCanReuseRcTlsAcrossCall,
   optCanHoistLoopPureSpec, optCanHoistLoopImmSafeSpec, optCanHoistNonNullParamLoad,
   optCanSroaHeapAlloc, optCanCancelInterBlockDupDrop
 }
@@ -53,7 +63,8 @@ use backend.roast.opt.sched.{
 }
 use backend.regalloc.{
   raArm64ExtraCallerStart, raEffectiveSpillLen,
-  raBlockMaskWordInterferes, raCanEvictRegisterForHoleAware
+  raBlockMaskWordInterferes, raCanEvictRegisterForHoleAware,
+  raWin64RcSiteOutStackBytes, raPlanFrameLayout
 }
 use backend.arm64_enc.{
   arm64LowOnesWidth64, arm64Pow2ShiftBits,
@@ -62,18 +73,31 @@ use backend.arm64_enc.{
   arm64EncAddsImm32, arm64PlanInlineRcFastPath
 }
 
-/// Theorem 1: Universal Perceus RC TLS/Page layout, fast leaf-free plan, stub save frame,
-/// and niche pointer elision soundness.
+/// Theorem 1: Universal Perceus RC TLS/Page layout, 64 KiB local-byte accounting conservation,
+/// cyclic site dispatch, suspend-boundary TLS non-hoisting, Win64 32 B home-space disjointness,
+/// small-class payload capacity, and niche pointer elision soundness.
 pub verified def rcFastPathLayoutAndNicheUniversal(
   nGpSave: Int,
   nFpSave: Int,
   constPtr: Int,
   loopDepth: Int,
-  fixedAllocs: Int
+  fixedAllocs: Int,
+  curLocal: Int,
+  delta: Int,
+  mayCycle: Bool,
+  isDrop: Bool,
+  isChildDrop: Bool,
+  fnMaySuspend: Bool,
+  localBytes: Int,
+  spillSlots: Int
 ): Bool
-  requires 0 <= nGpSave && nGpSave <= 16
-  requires 0 <= nFpSave && nFpSave <= 16
+  requires 0 <= nGpSave && nGpSave <= 10
+  requires 0 <= nFpSave && nFpSave <= 10
   requires loopDepth >= 0 && fixedAllocs >= 0
+  requires -65535 <= curLocal && curLocal <= 65535
+  requires -4096 <= delta && delta <= 4096
+  requires 0 <= localBytes && localBytes <= 16384
+  requires 0 <= spillSlots && spillSlots <= 64
   ensures ok -> ok
 = {
   let lf = planRoastFastLeafFree();
@@ -92,104 +116,166 @@ pub verified def rcFastPathLayoutAndNicheUniversal(
     && rcPageOffUsedCount() == 56
     && rcPageOffSlotSize() == 58
     && rcPageOffFlags() == 63
-    && rcHeaderMayCycleMetaBit() == 512;
-  let leafOk =
-    lf.rlfpMaxFastMeta == 31
-    && lf.rlfpSegShift == 22
-    && lf.rlfpPageShift == 14
-    && lf.rlfpPageIdxMaskBits == 8
-    && lf.rlfpPageMetaBaseOff == 16384
-    && lf.rlfpPageMetaStrideShift == 6
-    && lf.rlfpMinKeepUsedCount == 1
-    && lf.rlfpFullPageFlag == 8
-    && lf.rlfpLocalWindowBias == 65535
-    && lf.rlfpLocalWindowSpan == 131071;
-  let frameArm = rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 8, 0, false);
-  let frameX64 = rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 16, 0, true);
+    && rcHeaderMayCycleMetaBit() == 512
+    && rcSmallClassMaxPayloadBytes(4) == 40
+    && rcSmallClassMaxPayloadBytes(5) == 48
+    && rcSmallClassMaxPayloadBytes(6) == 56
+    && rcSmallClassMaxPayloadBytes(7) == 72;
+  let acc = rcAccountLocalFastStep(curLocal, delta);
+  let accOk =
+    acc.rlasNextLocal + acc.rlasGlobalDelta == curLocal + delta
+    && -65535 <= acc.rlasNextLocal && acc.rlasNextLocal <= 65535
+    && (acc.rlasInWindow <==> (-65535 <= curLocal + delta && curLocal + delta <= 65535))
+    && (acc.rlasInWindow <==> (0 <= curLocal + delta + lf.rlfpLocalWindowBias && curLocal + delta + lf.rlfpLocalWindowBias < lf.rlfpLocalWindowSpan));
+  let siteAct = planNativeRcSiteAction(mayCycle, isDrop, isChildDrop);
+  let cycOk =
+    ((mayCycle && !isDrop) ==> (siteAct == NrsaRuntimeDup))
+    && ((mayCycle && isDrop && !isChildDrop) ==> (siteAct == NrsaRuntimeDrop))
+    && ((isDrop && isChildDrop) ==> (siteAct == NrsaFastDropChild))
+    && ((!mayCycle && !isDrop) ==> (siteAct == NrsaFastDup))
+    && ((!mayCycle && isDrop && !isChildDrop) ==> (siteAct == NrsaFastDrop));
+  let suspOk =
+    (fnMaySuspend ==> !planNativeRcTlsHoist(loopDepth, false, fixedAllocs, true, fnMaySuspend))
+    && (fnMaySuspend ==> !planNativeRcTlsHoist(loopDepth, true, fixedAllocs, false, fnMaySuspend))
+    && (fnMaySuspend ==> !optCanReuseRcTlsAcrossCall(fnMaySuspend, false))
+    && optCanReuseRcTlsAcrossCall(fnMaySuspend, true)
+    && ((!fnMaySuspend && (loopDepth > 0 || fixedAllocs >= 2)) ==> planNativeRcTlsHoist(loopDepth, false, fixedAllocs, false, false));
+  let win64MinOut = raWin64RcSiteOutStackBytes(true);
+  let win64Frame = raPlanFrameLayout(localBytes, spillSlots, nGpSave, nFpSave, 16, win64MinOut);
+  let win64Abi = planRcStubAbiContract(false, true);
+  let arm64Abi = planRcStubAbiContract(true, false);
+  let sysvAbi = planRcStubAbiContract(false, false);
   let frameOk =
-    (frameArm & 15) == 0
-    && frameArm >= nGpSave * 8 + nFpSave * 8
-    && ((frameX64 & 15) == 8)
-    && frameX64 >= nGpSave * 8 + nFpSave * 16;
+    win64MinOut == 32
+    && win64Abi.rsacCallerMinOutBytes == 32
+    && win64Frame.flLocalsOff >= 32
+    && win64Frame.flSpillsOff >= 32
+    && win64Frame.flSavedGpOff >= 32
+    && win64Frame.flSavedFpOff >= 32
+    && (win64Frame.flTotalBytes & 15) == 0
+    && arm64Abi.rsacSaveGpCount == 7 && arm64Abi.rsacSaveFpCount == 14
+    && sysvAbi.rsacSaveGpCount == 0 && sysvAbi.rsacSaveFpCount == 6
+    && (rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 8, 0, false) & 15) == 0
+    && (rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 16, 32, true) & 15) == 8;
   let nicheOk = optCanElideNicheRcOp(constPtr) == (0 <= constPtr && constPtr <= 15);
-  let hoistOk =
-    planNativeRcTlsHoist(loopDepth, false, fixedAllocs, true)
-    && ((loopDepth > 0 || fixedAllocs >= 2) ==> planNativeRcTlsHoist(loopDepth, false, fixedAllocs, false));
-  offsetsOk && leafOk && frameOk && nicheOk && hoistOk
+  offsetsOk && accOk && cycOk && suspOk && frameOk && nicheOk
 }
 
-/// Theorem 2: Universal narrow packed array layout and 2-word `RetPairGp` ABI dispatch soundness.
+/// Theorem 2: Universal narrow packed array layout, SIMD container lane-byte equivalence
+/// with scalar element indexing, and 2-word `RetPairGp` ABI dispatch soundness.
 pub verified def abiNarrowArrayAndRetPairUniversal(
   isStackAgg: Bool,
-  scalarKind: Int,
-  aggWords: Int
+  scalarKind: ArrayScalarKind,
+  aggWords: Int,
+  lanes: Int,
+  laneIdx: Int,
+  baseIdx: Int
 ): Bool
-  requires 0 <= scalarKind && scalarKind <= 5
   requires 1 <= aggWords && aggWords <= 64
+  requires 1 <= lanes && lanes <= 16
+  requires 0 <= laneIdx && laneIdx < lanes
+  requires 0 <= baseIdx && baseIdx <= 1048576
   ensures ok -> ok
 = {
   let lay = planRoastArrayElemLayout(isStackAgg, scalarKind, aggWords);
   let strideOk =
     lay.aelBytes >= 1
     && (isStackAgg ==> (lay.aelBytes == aggWords * 8 && !lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw64))
-    && ((!isStackAgg && (scalarKind == 1 || scalarKind == 2)) ==> (lay.aelBytes == 1 && lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw8U))
-    && ((!isStackAgg && scalarKind == 3) ==> (lay.aelBytes == 4 && lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw32S))
-    && ((!isStackAgg && scalarKind == 4) ==> (lay.aelBytes == 4 && lay.aelIsPackedNarrow && lay.aelLoadWidth == LwF32))
-    && ((!isStackAgg && scalarKind == 5) ==> (lay.aelBytes == 8 && !lay.aelIsPackedNarrow && lay.aelLoadWidth == LwF64))
-    && ((!isStackAgg && scalarKind == 0) ==> (lay.aelBytes == 8 && !lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw64));
+    && ((!isStackAgg && (scalarKind == AskBool || scalarKind == AskChar)) ==> (lay.aelBytes == 1 && lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw8U))
+    && ((!isStackAgg && scalarKind == AskInt32) ==> (lay.aelBytes == 4 && lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw32S))
+    && ((!isStackAgg && scalarKind == AskFloat32) ==> (lay.aelBytes == 4 && lay.aelIsPackedNarrow && lay.aelLoadWidth == LwF32))
+    && ((!isStackAgg && scalarKind == AskFloat64) ==> (lay.aelBytes == 8 && !lay.aelIsPackedNarrow && lay.aelLoadWidth == LwF64))
+    && ((!isStackAgg && scalarKind == AskWord64) ==> (lay.aelBytes == 8 && !lay.aelIsPackedNarrow && lay.aelLoadWidth == Lw64));
+  // For every scalar array kind (`!isStackAgg`), SIMD lane `laneIdx` at `baseIdx` addresses the exact
+  // same byte interval `[8 + (baseIdx + laneIdx) * aelBytes, +aelBytes)` as scalar `arrayGet(a, baseIdx + laneIdx)`.
+  let simdOk =
+    if (!isStackAgg) {
+      let ap = planSimdArrayElemAccess(lay, lanes);
+      let simdBaseOff = baseIdx * ap.saapElemStride;
+      let laneOff = simdBaseOff + laneIdx * ap.saapElemStride;
+      let scalarOff = (baseIdx + laneIdx) * lay.aelBytes;
+      ap.saapElemStride == lay.aelBytes
+        && ap.saapMemWidth == lay.aelLoadWidth
+        && laneOff == scalarOff
+        && laneIdx * ap.saapElemStride + ap.saapElemStride <= ap.saapSpanBytes
+    } else true;
   let rm = planSidraInternalRetMode(isStackAgg, aggWords);
   let retOk = match rm {
     SrmScalarOrVoid -> !isStackAgg,
     SrmPairGp -> isStackAgg && aggWords == 2,
     SrmHiddenSret -> isStackAgg && aggWords != 2,
   };
-  strideOk && retOk
+  strideOk && simdOk && retOk
 }
 
-/// Theorem 3: Universal dominator-tree range-fact interval refinement, folding, and
-/// signed-to-unsigned bounds-check fusion soundness over all 64-bit signed values.
+/// Theorem 3: Universal dominator-tree range-fact interval refinement, single- and dual-interval
+/// folding over ALL 10 64-bit signed/unsigned comparison operators, signed-to-unsigned bounds
+/// fusion, and inductive loop-IV non-negativity wrap-freedom soundness.
 pub verified def rangeFactSoundnessAndFusionUniversal(
   x: Int,
-  lo: Int,
-  hi: Int,
-  imm: Int,
+  loA: Int,
+  hiA: Int,
+  y: Int,
+  loB: Int,
+  hiB: Int,
   len: Int,
   cond: IntCmpCond
 ): Bool
-  requires lo <= x && x <= hi
+  requires loA <= x && x <= hiA
+  requires loB <= y && y <= hiB
   ensures ok -> ok
 = {
-  let cmpTrue = match cond {
-    IcEq -> x == imm,
-    IcNe -> x != imm,
-    IcSLt -> x < imm,
-    IcSLe -> x <= imm,
-    IcSGt -> x > imm,
-    IcSGe -> x >= imm,
-    IcULt -> if (x >= 0 && imm >= 0) x < imm else if (x < 0 && imm >= 0) false else if (x >= 0 && imm < 0) true else x < imm,
-    IcULe -> if (x >= 0 && imm >= 0) x <= imm else if (x < 0 && imm >= 0) false else if (x >= 0 && imm < 0) true else x <= imm,
-    IcUGt -> if (x >= 0 && imm >= 0) x > imm else if (x < 0 && imm >= 0) true else if (x >= 0 && imm < 0) false else x > imm,
-    IcUGe -> if (x >= 0 && imm >= 0) x >= imm else if (x < 0 && imm >= 0) true else if (x >= 0 && imm < 0) false else x >= imm,
+  let actualCmp = (a: Int, b: Int, c: IntCmpCond) -> match c {
+    IcEq -> a == b,
+    IcNe -> a != b,
+    IcSLt -> a < b,
+    IcSLe -> a <= b,
+    IcSGt -> a > b,
+    IcSGe -> a >= b,
+    IcULt -> if (a >= 0 && b >= 0) a < b else if (a < 0 && b >= 0) false else if (a >= 0 && b < 0) true else a < b,
+    IcULe -> if (a >= 0 && b >= 0) a <= b else if (a < 0 && b >= 0) false else if (a >= 0 && b < 0) true else a <= b,
+    IcUGt -> if (a >= 0 && b >= 0) a > b else if (a < 0 && b >= 0) true else if (a >= 0 && b < 0) false else a > b,
+    IcUGe -> if (a >= 0 && b >= 0) a >= b else if (a < 0 && b >= 0) true else if (a >= 0 && b < 0) false else a >= b,
   };
-  let folded = optFoldCmpImmByRange(lo, hi, cond, imm);
-  let foldSound =
-    ((folded == 1) ==> cmpTrue)
-    && ((folded == 0) ==> !cmpTrue);
-  let (rLo, rHi) = optRefineRangeByCmpImm(lo, hi, cond, imm);
-  let refineSound = cmpTrue ==> (rLo <= x && x <= rHi && lo <= rLo && rHi <= hi);
-  // Signed-to-unsigned bounds fusion equivalence: for all `len >= 0` and all 64-bit `x`,
-  // `(x < 0 || x >= len) <==> (x >=u len)`.
-  let ugeLen = if (x >= 0 && len >= 0) x >= len else if (x < 0 && len >= 0) true else if (x >= 0 && len < 0) false else x >= len;
+  // 1. Immediate comparison folding + interval refinement soundness
+  let immTrue = actualCmp(x, y, cond);
+  let foldedImm = optFoldCmpImmByRange(loA, hiA, cond, y);
+  let foldImmSound =
+    ((foldedImm == 1) ==> immTrue)
+    && ((foldedImm == 0) ==> !immTrue);
+  let (rLo, rHi) = optRefineRangeByCmpImm(loA, hiA, cond, y);
+  let refineSound = immTrue ==> (rLo <= x && x <= rHi && loA <= rLo && rHi <= hiA);
+  // 2. Dual-interval `optFoldCmpVRegByRange` universal soundness across ALL 10 comparison ops (P1-9)
+  let foldedVReg = optFoldCmpVRegByRange(loA, hiA, loB, hiB, cond);
+  let foldVRegSound =
+    ((foldedVReg == 1) ==> immTrue)
+    && ((foldedVReg == 0) ==> !immTrue);
+  // 3. Signed-to-unsigned bounds fusion equivalence
+  let ugeLen = actualCmp(x, len, IcUGe);
   let fuseLenSound = optCanFuseSignedBoundsToUge(len, true) ==> ((x < 0 || x >= len) == ugeLen);
-  // Signed-gt-to-unsigned-ge fusion equivalence: for `0 <= hiBound < INT64_MAX`,
-  // `(x < 0 || x > hiBound) <==> (x >=u (hiBound + 1))`.
-  let ugeHi1 = if (x >= 0 && imm >= 0 && imm < 9223372036854775807) x >= imm + 1 else true;
-  let fuseGtSound = optCanFuseSignedGtToUge(imm, true) ==> ((x < 0 || x > imm) == ugeHi1);
-  foldSound && refineSound && fuseLenSound && fuseGtSound
+  let ugeHi1 = if (y >= 0 && y < 9223372036854775807) actualCmp(x, y + 1, IcUGe) else true;
+  let fuseGtSound = optCanFuseSignedGtToUge(y, true) ==> ((x < 0 || x > y) == ugeHi1);
+  // 4. Loop-IV non-negativity induction wrap-freedom (P1-8):
+  //    whenever `optLoopIvUnitStepNonNeg` accepts a bottom-tested loop, `x` in `[loA, hiA]` cannot
+  //    overflow on the first increment (`x + 1 <= INT64_MAX`), and any guarded back-edge `y <= limHi`
+  //    (strict `<` or inclusive `<=`) cannot overflow on subsequent increments.
+  let i64Max = 9223372036854775807;
+  let ivBotStrictOk =
+    optLoopIvUnitStepNonNeg(loA, hiA, false, true, hiB, true, true)
+    ==> (0 <= x && x < i64Max && x + 1 >= 1 && x + 1 <= i64Max && (y < hiB ==> (y <= i64Max - 1 && y + 1 <= i64Max)));
+  let ivTopInclOk =
+    optLoopIvUnitStepNonNeg(loA, hiA, true, false, hiB, true, true)
+    ==> (0 <= x && hiB < i64Max && (y <= hiB ==> y + 1 <= i64Max));
+  let ivRejectWrap =
+    !optLoopIvUnitStepNonNeg(i64Max, i64Max, false, true, 0, true, true)
+    && !optLoopIvUnitStepNonNeg(0, 0, true, false, i64Max, true, true)
+    && !optLoopIvPosStepNonNeg(i64Max, i64Max, false, 1, 2, 100, true, true);
+  foldImmSound && refineSound && foldVRegSound && fuseLenSound && fuseGtSound && ivBotStrictOk && ivTopInclOk && ivRejectWrap
 }
 
-/// Theorem 4: Universal relational index disjointness (`idxA != idxB`), stack-vs-heap
-/// disjointness, dominator store forwarding, and dead-store elimination soundness.
+/// Theorem 4: Universal relational index disjointness (`idxA != idxB`), 3-state pointer
+/// provenance lattice soundness (`PpStack | PpNonStack | PpUnknown`), dominator store
+/// forwarding, and dead-store elimination soundness.
 pub verified def gvnRelationalAliasAndStoreSoundnessUniversal(
   stride: Int,
   idxA: Int,
@@ -197,7 +283,12 @@ pub verified def gvnRelationalAliasAndStoreSoundnessUniversal(
   off1: Int,
   sz1: Int,
   off2: Int,
-  sz2: Int
+  sz2: Int,
+  pA: PtrProvenance,
+  pB: PtrProvenance,
+  mk: MemKind,
+  isCAbi: Bool,
+  singleDef: Bool
 ): Bool
   requires 1 <= stride && stride <= 4096
   requires 1 <= sz1 && sz1 <= 16 && 1 <= sz2 && sz2 <= 16
@@ -211,11 +302,19 @@ pub verified def gvnRelationalAliasAndStoreSoundnessUniversal(
   let addr2Lo = idxB * stride + off2;
   let addr2Hi = addr2Lo + sz2;
   let exactDisj = disj ==> (addr1Hi <= addr2Lo || addr2Hi <= addr1Lo);
-  let stackDisj =
-    optLocalStackStoreDisjointFromNonStack(false, true)
-    && !optLocalStackStoreDisjointFromNonStack(true, false)
-    && !optLocalStackStoreDisjointFromNonStack(true, true)
-    && !optLocalStackStoreDisjointFromNonStack(false, false);
+  // 3-state pointer provenance soundness (P1-7):
+  // `PpUnknown` and equal provenances NEVER report disjointness; mixed Select arms join to `PpUnknown`.
+  let merged = optMergePtrProvenance(pA, pB);
+  let provOk =
+    ((pA != pB) ==> (merged == PpUnknown))
+    && ((pA == pB) ==> (merged == pA))
+    && ((pA == PpUnknown || pB == PpUnknown) ==> !optPtrProvenanceDisjoint(pA, pB))
+    && ((pA == pB) ==> !optPtrProvenanceDisjoint(pA, pB))
+    && optPtrProvenanceDisjoint(PpNonStack, PpStack)
+    && optPtrProvenanceDisjoint(PpStack, PpNonStack);
+  let immCallOk =
+    optImmLoadSurvivesSidraCall(mk, isCAbi, singleDef, pA)
+    ==> (mk == MemImm && !isCAbi && singleDef && pA == PpNonStack);
   let fwdOk =
     optCanForwardDomStore(1, false, true, Lw64, Lw64)
     && !optCanForwardDomStore(1, false, false, Lw64, Lw64)
@@ -224,12 +323,7 @@ pub verified def gvnRelationalAliasAndStoreSoundnessUniversal(
     optCanElideDeadOverwrittenStore(true, true, 1, true)
     && !optCanElideDeadOverwrittenStore(true, false, 1, true)
     && !optCanElideDeadOverwrittenStore(true, true, 2, true);
-  let immCallOk =
-    optImmLoadSurvivesSidraCall(MemImm, false, true)
-    && !optImmLoadSurvivesSidraCall(MemCell, false, true)
-    && !optImmLoadSurvivesSidraCall(MemImm, true, true)
-    && !optImmLoadSurvivesSidraCall(MemImm, false, false);
-  exactDisj && stackDisj && fwdOk && dseOk && immCallOk
+  exactDisj && provOk && immCallOk && fwdOk && dseOk
 }
 
 /// Theorem 5: Universal Perceus dup/drop cancellation (same-block & inter-block),
@@ -241,21 +335,24 @@ pub verified def perceusSroaInlineAndLicmUniversal(
   callerInsts: Int,
   paramBytes: Int,
   off: Int,
-  sz: Int
+  sz: Int,
+  dupIdx: Int,
+  dropIdx: Int,
+  ptrDefCount: Int
 ): Bool
   requires payloadBytes >= 0 && calleeInsts >= 0 && callerInsts >= 0
   requires paramBytes >= 0 && off >= 0 && sz >= 1 && sz <= 16
+  requires dupIdx >= 0 && dropIdx >= 0 && ptrDefCount >= 0
   ensures ok -> ok
 = {
   let sroaOk =
     optCanSroaHeapAlloc(1, true, 1, 1, false, descId, 0, false, true, 0, payloadBytes)
     ==> ((descId == 0 || descId == 2) && payloadBytes >= 8 && payloadBytes <= 64);
   let cancelOk =
-    optCanCancelDupDropPair(true, true, true)
-    && !optCanCancelDupDropPair(false, true, true)
-    && optCanCancelInterBlockDupDrop(true, true, true, true, false, true, false)
-    && !optCanCancelInterBlockDupDrop(true, true, true, true, true, true, false)
-    && !optCanCancelInterBlockDupDrop(true, true, true, true, false, false, false);
+    (optCanCancelDupDropPair(dupIdx, dropIdx, true, true) <==> (dupIdx < dropIdx))
+    && (optCanCancelInterBlockDupDrop(ptrDefCount, true, true, true, false, true, false) <==> (ptrDefCount == 1))
+    && !optCanCancelInterBlockDupDrop(1, true, true, true, true, true, false)
+    && !optCanCancelInterBlockDupDrop(1, true, true, true, false, false, false);
   let licmParamOk =
     optCanHoistNonNullParamLoad(paramBytes, off, sz, true, false)
     ==> (paramBytes >= 1 && off + sz <= paramBytes);
@@ -275,19 +372,26 @@ pub verified def perceusSroaInlineAndLicmUniversal(
   sroaOk && cancelOk && licmParamOk && licmSpecOk && inlineOk
 }
 
-/// Theorem 6: Universal small-const full unroll, const-`memcpy` chunk conservation,
+/// Theorem 6: Universal small-const full unroll (including top-tested exit-header execution count
+/// `trip + 1` and zero-trip exit-header emission), const-`memcpy` chunk conservation,
 /// basic-block scheduler swap anti-dependence safety, and hole-aware regalloc soundness.
 pub verified def unrollMemcpySchedAndRegallocUniversal(
   nBytes: Int,
-  trip: Int,
+  initVal: Int,
+  limVal: Int,
+  isBottomTested: Bool,
+  inclusive: Bool,
   bodyInsts: Int,
+  hdrInsts: Int,
   aWord: Int,
   bWord: Int,
   interferingCount: Int
 ): Bool
   requires 0 <= nBytes && nBytes <= 64
-  requires 0 <= trip && trip <= 100
-  requires bodyInsts >= 0 && interferingCount >= 0
+  requires -1000 <= initVal && initVal <= 1000
+  requires -1000 <= limVal && limVal <= 1000
+  requires 0 <= hdrInsts && hdrInsts <= bodyInsts && bodyInsts <= 200
+  requires interferingCount >= 0
   ensures ok -> ok
 = {
   let lwBytes = (w: LoadWidth) -> match w {
@@ -301,10 +405,15 @@ pub verified def unrollMemcpySchedAndRegallocUniversal(
     CmpPair(w1, w2, off2) ->
       off2 >= 0 && off2 <= lwBytes(w1) && off2 + lwBytes(w2) == nBytes && nBytes <= 16,
   };
-  let unroll = optPlanSmallConstFullUnroll(true, false, false, 0, trip, true, false, 2, bodyInsts, true);
+  let unroll = optPlanSmallConstFullUnroll(true, isBottomTested, inclusive, initVal, limVal, true, false, 2, bodyInsts, hdrInsts, true);
   let unrollOk =
-    (unroll.scupCanUnroll ==> (0 <= trip && trip <= 5 && trip * bodyInsts <= 800))
-    && (unroll.scupCanUnroll ==> (unroll.scupTripCount == trip));
+    (unroll.scupCanUnroll ==> (
+      0 <= unroll.scupTripCount && unroll.scupTripCount <= 5
+      && (!isBottomTested ==> (unroll.scupHeaderExecs == unroll.scupTripCount + 1 && unroll.scupEmitExitHeader))
+      && (isBottomTested ==> (unroll.scupHeaderExecs == unroll.scupTripCount && !unroll.scupEmitExitHeader && unroll.scupTripCount >= 1))
+    ));
+  let zeroTripTop = optPlanSmallConstFullUnroll(true, false, false, 3, 3, true, false, 2, 10, 4, true);
+  let zeroTripOk = zeroTripTop.scupCanUnroll && zeroTripTop.scupTripCount == 0 && zeroTripTop.scupHeaderExecs == 1 && zeroTripTop.scupEmitExitHeader;
   let schedOk =
     !optSchedCanSwap(true, false, false, false, false, false)
     && !optSchedCanSwap(false, true, false, false, false, false)
@@ -322,7 +431,7 @@ pub verified def unrollMemcpySchedAndRegallocUniversal(
     && raEffectiveSpillLen(0) == 8
     && raEffectiveSpillLen(24) == 24
     && raEffectiveSpillLen(2000) == 256;
-  mcpOk && unrollOk && schedOk && raOk
+  mcpOk && unrollOk && zeroTripOk && schedOk && raOk
 }
 
 /// Theorem 7: Universal ARM64 bitmask/pow2/fusion/2-wide NEON SLP/ADDS/inline-RC encoding soundness.

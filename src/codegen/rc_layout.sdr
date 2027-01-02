@@ -86,6 +86,26 @@ pub verified def rcCodegenPayloadClass(payloadBytes: Int): Int
   && ((payloadBytes <= 4088) ==> (rcReuseSlotBytes(r) >= payloadBytes + 8))
   = rcReusePayloadClass(payloadBytes)
 
+/// Verified maximum payload byte capacity (`slotBytes - 8`) for any small RC size class `0..30`.
+/// Single source of truth consumed by SROA and LICM (`8, 16, 24, 32, 40, 48, 56, 72, ...`),
+/// directly derived from `core.rc.reuse_kernel.rcReuseSlotBytes`.
+pub verified def rcSmallClassMaxPayloadBytes(cls: Int): Int
+  requires 0 <= cls && cls <= 30
+  ensures maxPay ->
+  maxPay == rcReuseSlotBytes(cls) - 8
+  && maxPay >= 8
+  && maxPay <= 4088
+  && (maxPay & 7) == 0
+  && ((cls == 0) ==> maxPay == 8)
+  && ((cls == 1) ==> maxPay == 16)
+  && ((cls == 2) ==> maxPay == 24)
+  && ((cls == 3) ==> maxPay == 32)
+  && ((cls == 4) ==> maxPay == 40)
+  && ((cls == 5) ==> maxPay == 48)
+  && ((cls == 6) ==> maxPay == 56)
+  && ((cls == 7) ==> maxPay == 72)
+  = rcReuseSlotBytes(cls) - 8
+
 // Verified LP64 byte-offset single source of truth for `RcThreadState` & `RcPage`
 // (matching `runtime/src/rc_types.sdr` exact C-ABI field order & natural alignment):
 //   RcThreadState:
@@ -214,17 +234,130 @@ pub verified def planRoastFastLeafFree(): RcFastLeafFreePlan
   && ((65535 + p.rlfpLocalWindowBias) >= 0 && (65535 + p.rlfpLocalWindowBias) < p.rlfpLocalWindowSpan)
   && ((65536 + p.rlfpLocalWindowBias) >= p.rlfpLocalWindowSpan)
   && ((-65536 + p.rlfpLocalWindowBias) < 0)
-  = RcFastLeafFreePlan {
-    rlfpMaxFastMeta: 31,
-    rlfpFullPageFlag: 8,
-    rlfpMinKeepUsedCount: 1,
-    rlfpLocalWindowBias: 65535,
-    rlfpLocalWindowSpan: 131071,
-    rlfpSegShift: 22,
-    rlfpPageShift: 14,
-    rlfpPageIdxMaskBits: 8,
-    rlfpPageMetaBaseOff: 16384,
-    rlfpPageMetaStrideShift: 6,
+  = {
+    let flushThresh = rcAccountLocalFastStep(65535, 1).rlasGlobalDelta;
+    let winBias = flushThresh - 1;
+    let winSpan = flushThresh * 2 - 1;
+    RcFastLeafFreePlan {
+      rlfpMaxFastMeta: 31,
+      rlfpFullPageFlag: 8,
+      rlfpMinKeepUsedCount: 1,
+      rlfpLocalWindowBias: winBias,
+      rlfpLocalWindowSpan: winSpan,
+      rlfpSegShift: 22,
+      rlfpPageShift: 14,
+      rlfpPageIdxMaskBits: 8,
+      rlfpPageMetaBaseOff: 16384,
+      rlfpPageMetaStrideShift: 6,
+    }
+  }
+
+/// Verified local-byte accounting step matching `runtime/src/rc_alloc.sdr:rcAccountLocalBytes`:
+/// proves exact conservation `rlasNextLocal + rlasGlobalDelta == curLocal + delta`, strict bound
+/// `-65535 <= rlasNextLocal && rlasNextLocal <= 65535`, and exact equivalence between `rlasInWindow`
+/// and the unsigned range check `(next + 65535) <u 131071` used by both `RcAllocFast` and
+/// `RcDropFast` fast paths.
+pub data RcLocalAccountStep {
+  rlasInWindow: Bool,
+  rlasNextLocal: Int,
+  rlasGlobalDelta: Int,
+} : Eq
+
+pub verified def rcAccountLocalFastStep(curLocal: Int, delta: Int): RcLocalAccountStep
+  requires -65535 <= curLocal && curLocal <= 65535
+  requires -4096 <= delta && delta <= 4096
+  ensures s -> {
+    let next = curLocal + delta;
+    let inWin = (-65535 <= next && next <= 65535);
+    let uBias = next + 65535;
+    (s.rlasInWindow <==> inWin)
+      && (inWin <==> (0 <= uBias && uBias < 131071))
+      && (s.rlasNextLocal + s.rlasGlobalDelta == next)
+      && (-65535 <= s.rlasNextLocal && s.rlasNextLocal <= 65535)
+      && (inWin ==> (s.rlasNextLocal == next && s.rlasGlobalDelta == 0))
+      && (!inWin ==> (s.rlasNextLocal == 0 && s.rlasGlobalDelta == next))
+  }
+= {
+  let next = curLocal + delta;
+  if (-65535 <= next && next <= 65535) {
+    RcLocalAccountStep { rlasInWindow: true, rlasNextLocal: next, rlasGlobalDelta: 0 }
+  } else {
+    RcLocalAccountStep { rlasInWindow: false, rlasNextLocal: 0, rlasGlobalDelta: next }
+  }
+}
+
+/// Verified cross-target ABI contract for Roast preserve-regs RC stubs shared by
+/// `regalloc.sdr`, `arm64_codegen.sdr`, and `x86_64_codegen.sdr`.
+/// Proves that every register class left live across a fast RC site is either ABI callee-saved
+/// or explicitly saved by the cold slow-path wrapper, and that Win64 callers always reserve
+/// the mandatory 32-byte home space for tail-jumping RC stubs.
+pub data RcStubAbiContract {
+  rsacDropIsFullCall: Bool, // true on x86_64 where RcDropFast tail-jumps runtime
+  rsacExtraGpLo: Int, // ARM64: X9..X15 (9..15); x86_64: none (0..-1)
+  rsacExtraGpHi: Int,
+  rsacExtraFpLo: Int, // ARM64: D18..D31 (18..31); SysV x64: XMM8..XMM13 (8..13); Win64: none (0..-1)
+  rsacExtraFpHi: Int,
+  rsacSaveGpCount: Int, // count of extra caller-saved GP regs saved on slow path
+  rsacSaveFpCount: Int, // count of extra caller-saved FP regs saved on slow path
+  rsacCallerMinOutBytes: Int, // Win64: 32B home space; ARM64/SysV: 0
+} : Eq
+
+pub verified def planRcStubAbiContract(isArm64: Bool, isWin64: Bool): RcStubAbiContract
+  requires !(isArm64 && isWin64)
+  ensures c ->
+  (isArm64 ==> (
+    !c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 9 && c.rsacExtraGpHi == 15 && c.rsacSaveGpCount == 7
+    && c.rsacExtraFpLo == 18 && c.rsacExtraFpHi == 31 && c.rsacSaveFpCount == 14
+    && c.rsacCallerMinOutBytes == 0
+  ))
+  && ((!isArm64 && isWin64) ==> (
+    c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 0 && c.rsacExtraGpHi == -1 && c.rsacSaveGpCount == 0
+    && c.rsacExtraFpLo == 0 && c.rsacExtraFpHi == -1 && c.rsacSaveFpCount == 0
+    && c.rsacCallerMinOutBytes == 32
+  ))
+  && ((!isArm64 && !isWin64) ==> (
+    c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 0 && c.rsacExtraGpHi == -1 && c.rsacSaveGpCount == 0
+    && c.rsacExtraFpLo == 8 && c.rsacExtraFpHi == 13 && c.rsacSaveFpCount == 6
+    && c.rsacCallerMinOutBytes == 0
+  ))
+  && (c.rsacSaveGpCount == (if (c.rsacExtraGpHi >= c.rsacExtraGpLo) (c.rsacExtraGpHi - c.rsacExtraGpLo + 1) else 0))
+  && (c.rsacSaveFpCount == (if (c.rsacExtraFpHi >= c.rsacExtraFpLo) (c.rsacExtraFpHi - c.rsacExtraFpLo + 1) else 0))
+  = if (isArm64) {
+    RcStubAbiContract {
+      rsacDropIsFullCall: false,
+      rsacExtraGpLo: 9,
+      rsacExtraGpHi: 15,
+      rsacExtraFpLo: 18,
+      rsacExtraFpHi: 31,
+      rsacSaveGpCount: 7,
+      rsacSaveFpCount: 14,
+      rsacCallerMinOutBytes: 0,
+    }
+  } else if (isWin64) {
+    RcStubAbiContract {
+      rsacDropIsFullCall: true,
+      rsacExtraGpLo: 0,
+      rsacExtraGpHi: -1,
+      rsacExtraFpLo: 0,
+      rsacExtraFpHi: -1,
+      rsacSaveGpCount: 0,
+      rsacSaveFpCount: 0,
+      rsacCallerMinOutBytes: 32,
+    }
+  } else {
+    RcStubAbiContract {
+      rsacDropIsFullCall: true,
+      rsacExtraGpLo: 0,
+      rsacExtraGpHi: -1,
+      rsacExtraFpLo: 8,
+      rsacExtraFpHi: 13,
+      rsacSaveGpCount: 0,
+      rsacSaveFpCount: 6,
+      rsacCallerMinOutBytes: 0,
+    }
   }
 
 /// Verified 16-byte aligned cold slow-path save-area frame size for preserve-regs Roast RC stubs.

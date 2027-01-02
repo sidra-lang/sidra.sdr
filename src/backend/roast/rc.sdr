@@ -196,24 +196,65 @@ pub verified def planNativeFixedAlloc(byteSz: Int, zeroInit: Bool): NativeFixedA
   else NfaGeneric(zeroInit)
 }
 
+/// Verified RC site dispatch action unifying dup, non-child drop, and descriptor child drop
+/// across acyclic and potentially cyclic (`mayCycle`) objects:
+/// - Any `mayCycle` non-child dup/drop MUST route to the runtime (`rc_dup` / `rc_drop`) so
+///   PURPLE color clearing on dup and `rc_possible_root` candidate registration on 2->1 drop
+///   always execute faithfully.
+/// - Descriptor child drops (`isChildDrop`) route to `NrsaFastDropChild`, whose stub dynamically
+///   checks `(meta32 & rcHeaderMayCycleMetaBit()) != 0` before any non-unique fast decrement.
+/// - Acyclic (`!mayCycle`) non-child dups/drops safely use fast-path `RcDupFast`/`RcDropFast`.
+pub data NativeRcSiteAction {
+  NrsaFastDup,
+  NrsaRuntimeDup,
+  NrsaFastDrop,
+  NrsaFastDropChild,
+  NrsaRuntimeDrop,
+} : Eq
+
+pub verified def planNativeRcSiteAction(
+  mayCycle: Bool,
+  isDrop: Bool,
+  isChildDrop: Bool
+): NativeRcSiteAction
+  ensures act ->
+  ((!isDrop && !mayCycle) <==> (act == NrsaFastDup))
+  && ((!isDrop && mayCycle) <==> (act == NrsaRuntimeDup))
+  && ((isDrop && isChildDrop) <==> (act == NrsaFastDropChild))
+  && ((isDrop && !isChildDrop && !mayCycle) <==> (act == NrsaFastDrop))
+  && ((isDrop && !isChildDrop && mayCycle) <==> (act == NrsaRuntimeDrop))
+  = if (!isDrop) {
+    if (mayCycle) NrsaRuntimeDup else NrsaFastDup
+  } else if (isChildDrop) {
+    NrsaFastDropChild
+  } else if (mayCycle) {
+    NrsaRuntimeDrop
+  } else {
+    NrsaFastDrop
+  }
+
 /// Verified hoisting policy for function-entry `rc_tls_get()` caching (`RcAllocFast` / `RcDropFast`).
-/// Hoists TLS once at entry when already bound, inside a loop, inside a self-recursive function,
-/// or on the 2nd+ fixed small allocation site in the function.
+/// Strictly forbids function-entry TLS hoisting whenever `fnMaySuspend` is true (a fiber may
+/// yield and resume on a different OS worker thread, invalidating any cached TLS pointer).
+/// Otherwise hoists TLS once at entry when already bound, inside a loop, inside a self-recursive
+/// function, or on the 2nd+ fixed small allocation site in the function.
 pub verified def planNativeRcTlsHoist(
   loopDepth: Int,
   isSelfRec: Bool,
   fixedAllocCount: Int,
-  hasTlsAlready: Bool
+  hasTlsAlready: Bool,
+  fnMaySuspend: Bool
 ): Bool
   requires loopDepth >= 0 && fixedAllocCount >= 0
   ensures hoist ->
-  (hoist <==> (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2))
-  && (hasTlsAlready ==> hoist)
-  && (loopDepth > 0 ==> hoist)
-  && (isSelfRec ==> hoist)
-  && (fixedAllocCount >= 2 ==> hoist)
+  (hoist <==> (!fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)))
+  && (fnMaySuspend ==> !hoist)
+  && ((!fnMaySuspend && hasTlsAlready) ==> hoist)
+  && ((!fnMaySuspend && loopDepth > 0) ==> hoist)
+  && ((!fnMaySuspend && isSelfRec) ==> hoist)
+  && ((!fnMaySuspend && fixedAllocCount >= 2) ==> hoist)
   && ((!hasTlsAlready && loopDepth == 0 && !isSelfRec && fixedAllocCount < 2) ==> !hoist)
-  = hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2
+  = !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)
 
 /// Verified compile-time niche/null RC elision gate:
 /// any constant pointer value in `[0, 15]` is null or an unboxed niche sentinel (`<= nrfpMinPtr`),
@@ -226,29 +267,35 @@ pub verified def optCanElideNicheRcOp(constPtrVal: Int): Bool
   && ((0 <= constPtrVal && constPtrVal <= 15) ==> elide)
   = 0 <= constPtrVal && constPtrVal <= 15
 
-def emitRcPtrDupOrDrop(valReg: Int, _mayCycle: Bool, isDrop: Bool): Void / { RoastMod, RoastFn, Emit Inst } = {
+def emitRcPtrDupOrDrop(valReg: Int, mayCycle: Bool, isDrop: Bool): Void / { RoastMod, RoastFn, Emit Inst } = {
   let fc = curFn();
   let dropDescTlsOpt = match @fc.lfcRcTlsVReg {
     Some((tv, false)) -> Some(tv),
     _ -> None,
   };
-  if (isDrop) {
-    match dropDescTlsOpt {
+  let isChildDrop = match dropDescTlsOpt { Some(_) -> true, None -> false };
+  match planNativeRcSiteAction(mayCycle, isDrop, isChildDrop) {
+    NrsaFastDup -> emit(RcDupFast(valReg)),
+    NrsaRuntimeDup -> emitVoidCall("rc_dup", [(valReg, RcGp)]),
+    NrsaFastDropChild -> match dropDescTlsOpt {
       Some(dtls) -> emit(RcDropFast(valReg, Some(dtls), true)),
-      None -> {
-        let loopDepth = @fc.lfcLoopDepth;
-        let tlsOpt = match peekFnRcTlsVReg() {
+      None -> emitVoidCall("rc_drop", [(valReg, RcGp)]),
+    },
+    NrsaFastDrop -> {
+      let loopDepth = @fc.lfcLoopDepth;
+      let maySusp = @fc.lfcMaySuspend;
+      let tlsOpt =
+        if (maySusp) None
+        else match peekFnRcTlsVReg() {
           Some(tv) -> Some(tv),
           None ->
-            if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, 0, false))
+            if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, 0, false, maySusp))
               Some(ensureFnRcTlsVReg())
             else None,
         };
-        emit(RcDropFast(valReg, tlsOpt, false))
-      },
-    }
-  } else {
-    emit(RcDupFast(valReg))
+      emit(RcDropFast(valReg, tlsOpt, false))
+    },
+    NrsaRuntimeDrop -> emitVoidCall("rc_drop", [(valReg, RcGp)]),
   }
 }
 
@@ -1099,10 +1146,11 @@ pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Boo
       let cnt = @fc.lfcRcAllocCount + 1;
       fc.lfcRcAllocCount <- cnt;
       let loopDepth = @fc.lfcLoopDepth;
-      let hasTls = match peekFnRcTlsVReg() { Some(_) -> true, None -> false };
+      let maySusp = @fc.lfcMaySuspend;
+      let hasTls = !maySusp && match peekFnRcTlsVReg() { Some(_) -> true, None -> false };
       let hdrReg = emitRcHeaderWord(descId, cls, mayCycle);
       let tlsV =
-        if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, cnt, hasTls)) {
+        if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, cnt, hasTls, maySusp)) {
           ensureFnRcTlsVReg()
         } else {
           emitCall("rc_tls_get", Nil, RcGp)

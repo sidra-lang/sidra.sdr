@@ -56,6 +56,8 @@ pub use backend.roast.opt.passes.{
   ParCopyMode, PcmSequential, PcmStagedTemps,
   optParCopyPairConflicts, optParCopyAccumCollision, optPlanParallelCopyMode, optParCopyCommitSrc,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad,
+  PtrProvenance, PpStack, PpNonStack, PpUnknown, optMergePtrProvenance, optPtrProvenanceDisjoint,
+  optCanReuseRcTlsAcrossCall,
   optCanHoistLoopPureSpec, optCanHoistLoopImmSafeSpec, optCanHoistNonNullParamLoad,
   optCanSroaHeapAlloc, optCanCancelInterBlockDupDrop,
   optCanHoistLoopLoadSemantic,
@@ -65,16 +67,15 @@ pub use backend.roast.opt.passes.{
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, optDivMagicDoublePair, optSignedDivMagicStep, optFinalizeSignedDivMagic, optSignedDivMagicLoop,
   computeSignedDivMagic64,
   DomTree, computeDomTree, dtDominates, computeRpoIds, termForEachSucc,
-  mergeSinglePredBlocks, foldStackAddrNullCmps, promoteNonEscapingHeapAllocs, cancelInterBlockDupDropPairs, promoteStackSlots, hoistLoopInvariants, foldSwitchChains,
+  mergeSinglePredBlocks, foldStackAddrNullCmps, promoteNonEscapingHeapAllocs, cancelInterBlockDupDropPairs, promoteStackSlots, hoistLoopInvariants, hoistLoopInvariantsEx, foldSwitchChains,
   splitHotLoopLiveRanges
 }
 pub use backend.roast.opt.gvn.{
   optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optChainMaddEntrySurvivesDef,
   optCanElideRedundantStoreBack, optStridedFieldDisjoint, optCanInheritDomLoad,
   optCanCancelDupDropPair, optImmLoadSurvivesSidraCall,
-  optLocalStackStoreDisjointFromNonStack,
   optCanForwardDomStore, optBoundedIdxDisjoint, optCanElideDeadOverwrittenStore,
-  runDomTreeGvn
+  runDomTreeGvn, runDomTreeGvnEx
 }
 pub use backend.roast.opt.range.{
   optRangeAddImm, optRefineRangeByCmpImm, optFoldCmpImmByRange, optFoldCmpVRegByRange,
@@ -113,9 +114,9 @@ pub use backend.roast.opt.loops.{
 pub verified def optCanFuseBoolBranch(cond: IntCmpCond, imm: Int, is32: Bool): Int
   ensures mode ->
   (mode == 0 || mode == 1 || mode == 2)
-  && (is32 ==> (mode == 0))
-  && ((!is32 && ((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0))) ==> (mode == 1))
-  && ((!is32 && ((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1))) ==> (mode == 2))
+  && ((mode == 1) <==> (!is32 && ((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0))))
+  && ((mode == 2) <==> (!is32 && ((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1))))
+  && ((mode == 0) <==> (is32 || (!((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0)) && !((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1)))))
   = if (is32) 0
   else if ((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0)) 1
   else if ((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1)) 2
@@ -1473,6 +1474,12 @@ pub verified def optCanFoldBranchDiamondToSelect(
   && armsHavePred
   && armsDistinctFromHeadAndJoin
 
+data DiamondCmpSrc {
+  DcsImm(IntCmpCond, Int, Int, Bool),
+  DcsReg(IntCmpCond, Int, Int, Bool),
+  DcsBool(Int),
+}
+
 def foldBranchDiamondsToSelect(
   blocks: Vec Block,
   defCount: Vec Int,
@@ -1502,13 +1509,13 @@ def foldBranchDiamondsToSelect(
     rpo.forEach(bid -> {
       let blk = blocks.getOr(bid, dummy);
       let cmpInfo = match @blk.lbTerm {
-        Branch(c, tB, fB) -> Some((2, IcNe, c, 0, 0, false, tB, fB)),
-        BranchIntCmp(cond, l, r, is32, tB, fB) -> Some((1, cond, l, r, 0, is32, tB, fB)),
-        BranchIntCmpImm(cond, l, imm, is32, tB, fB) -> Some((0, cond, l, 0, imm, is32, tB, fB)),
+        Branch(c, tB, fB) -> Some((DcsBool(c), tB, fB)),
+        BranchIntCmp(cond, l, r, is32, tB, fB) -> Some((DcsReg(cond, l, r, is32), tB, fB)),
+        BranchIntCmpImm(cond, l, imm, is32, tB, fB) -> Some((DcsImm(cond, l, imm, is32), tB, fB)),
         _ -> None,
       };
       match cmpInfo {
-        Some((cmpMode, cond, l, r, imm, is32, tB, fB)) if (tB >= 0 && tB < nB && fB >= 0 && fB < nB) -> {
+        Some((cmpSrc, tB, fB)) if (tB >= 0 && tB < nB && fB >= 0 && fB < nB) -> {
           let tb = blocks.getOr(tB, dummy);
           let fb = blocks.getOr(fB, dummy);
           let tJoin = match @tb.lbTerm { Jump(j) -> j, _ -> -1 };
@@ -1543,14 +1550,19 @@ def foldBranchDiamondsToSelect(
                     blk.lbInsts.push(ConstI64(cv, fImm));
                     cv
                   };
-                  let condV =
-                    if (cmpMode == 2) l
-                    else {
+                  let condV = match cmpSrc {
+                    DcsBool(c) -> c,
+                    DcsReg(cond, l, r, is32) -> {
                       let cv = allocTmpGp();
-                      if (cmpMode == 1) blk.lbInsts.push(IntCmp(cv, cond, l, r, is32))
-                      else blk.lbInsts.push(IntCmpImm(cv, cond, l, imm, is32));
+                      blk.lbInsts.push(IntCmp(cv, cond, l, r, is32));
                       cv
-                    };
+                    },
+                    DcsImm(cond, l, imm, is32) -> {
+                      let cv = allocTmpGp();
+                      blk.lbInsts.push(IntCmpImm(cv, cond, l, imm, is32));
+                      cv
+                    },
+                  };
                   blk.lbInsts.push(Select(td, condV, tVal, fVal, tRc));
                   blk.lbTerm <- Jump(tJoin);
                   predCount.set(tB, tPreds - 1);
@@ -1686,9 +1698,18 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
     // Recompute RPO after critical-edge splitting and null-branch folding so Pass 1 visits all live blocks.
     let rpo0 = computeRpoForOpt(workBlocks);
 
+    // Build incoming non-local parameter set (proven disjoint from callee-local `StackAddr`).
+    let paramNonStack: Map Int Bool = mapNew();
+    fn.lfParams.forEach(((pv, _, slotOffOpt)) ->
+      match slotOffOpt {
+        None -> paramNonStack.insert(pv, true),
+        Some(_) -> (),
+      }
+    );
+
     // Pass 0c (Wave N5): Dominator-tree Global GVN/CSE + semantic `MemKind` load CSE + GP-to-FP load fusion.
     if (runHeavy) {
-      runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+      runDomTreeGvnEx(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg, paramNonStack, fn.lfMaySuspend)
     };
 
     runAsk(info, () -> {
@@ -2931,14 +2952,13 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
                 else match localCmp.get(cr) {
                   Some(KcNot(inner, vIn)) if (verOf(inner) == vIn) ->
                     recFuseBranch(inner, fBid, tBid, depth + 1),
-                  Some(KcIntImm(cond, l, imm, is32, vl)) if (verOf(l) == vl) ->
-                    if (!is32 && ((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0)) && match localCmp.get(l) { Some(_) -> true, None -> false }) {
-                      recFuseBranch(l, tBid, fBid, depth + 1)
-                    } else if (!is32 && ((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1)) && match localCmp.get(l) { Some(_) -> true, None -> false }) {
-                      recFuseBranch(l, fBid, tBid, depth + 1)
-                    } else {
-                      BranchIntCmpImm(cond, l, imm, is32, tBid, fBid)
-                    },
+                  Some(KcIntImm(cond, l, imm, is32, vl)) if (verOf(l) == vl) -> {
+                    let hasLocalBool = match localCmp.get(l) { Some(_) -> true, None -> false };
+                    let fMode = if (hasLocalBool) optCanFuseBoolBranch(cond, imm, is32) else 0;
+                    if (fMode == 1) recFuseBranch(l, tBid, fBid, depth + 1)
+                    else if (fMode == 2) recFuseBranch(l, fBid, tBid, depth + 1)
+                    else BranchIntCmpImm(cond, l, imm, is32, tBid, fBid)
+                  },
                   Some(KcIntReg(cond, l, r, is32, vl, vr)) if (verOf(l) == vl && verOf(r) == vr) ->
                     BranchIntCmp(cond, l, r, is32, tBid, fBid),
                   Some(KcFpReg(cond, l, r, isF64, vl, vr)) if (verOf(l) == vl && verOf(r) == vr) ->
@@ -2967,11 +2987,13 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
               Some(lc) -> Jump(if (foldIntCmpConst(cond, lc, imm, is32) != 0) t else f),
               None ->
                 if (t == f) Jump(t)
-                else if (!is32 && ((cond == IcEq && imm == 1) || (cond == IcNe && imm == 0)) && match localCmp.get(lr) { Some(_) -> true, None -> false }) {
-                  recFuseBranch(lr, t, f, 0)
-                } else if (!is32 && ((cond == IcEq && imm == 0) || (cond == IcNe && imm == 1)) && match localCmp.get(lr) { Some(_) -> true, None -> false }) {
-                  recFuseBranch(lr, f, t, 0)
-                } else BranchIntCmpImm(cond, lr, imm, is32, t, f),
+                else {
+                  let hasLocalBool = match localCmp.get(lr) { Some(_) -> true, None -> false };
+                  let fMode = if (hasLocalBool) optCanFuseBoolBranch(cond, imm, is32) else 0;
+                  if (fMode == 1) recFuseBranch(lr, t, f, 0)
+                  else if (fMode == 2) recFuseBranch(lr, f, t, 0)
+                  else BranchIntCmpImm(cond, lr, imm, is32, t, f)
+                },
             }
           },
           BranchFpCmp(cond, l, r, isF64, t, f) ->
@@ -3174,7 +3196,7 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
       // Pass 2b (Wave N5.4): Second GVN sweep after Pass 1 (`IntMadd` + copy-prop canonicalized
       // struct addresses so `optCanElideRedundantStoreBack` + `optCanElideDeadSameBaseLoad` fire).
       if (runHeavy) {
-        runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+        runDomTreeGvnEx(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg, paramNonStack, fn.lfMaySuspend)
       };
 
       // Pass 3: Recompute exact use counts after jump threading, then run reverse-RPO cascading
@@ -3401,7 +3423,7 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
         };
 
         // Pass 4 (Wave N4): Natural-loop LICM (hoists loop-invariant pure ops & write-free-loop loads).
-        hoistLoopInvariants(workBlocks, info.ofiDefCount, @info.ofiNextVReg, fn.lfNonNullParamBytes);
+        hoistLoopInvariantsEx(workBlocks, info.ofiDefCount, @info.ofiNextVReg, fn.lfNonNullParamBytes, paramNonStack, fn.lfMaySuspend);
         // Clean up single-def `Mov(d, hv)` copies introduced by LICM dedup so inner loops keep zero extra movs.
         {
           let movAlias: Map Int Int = mapNew();
@@ -3543,17 +3565,17 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool, strLitLenMap: Map String Int): Fn = {
           redirectEmptyJumps(workBlocks);
           let _ = runDomRangeProp(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
           mergeSinglePredBlocks(workBlocks);
-          runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg);
+          runDomTreeGvnEx(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg, paramNonStack, fn.lfMaySuspend);
           if (runDomRangeProp(workBlocks, info.ofiDefCount, @info.ofiNextVReg)) {
             mergeSinglePredBlocks(workBlocks);
             redirectEmptyJumps(workBlocks);
-            runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+            runDomTreeGvnEx(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg, paramNonStack, fn.lfMaySuspend)
           };
           fuseCmpBranchesAndClean(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
           fuseCmpBranchesAndClean(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
-          hoistLoopInvariants(workBlocks, info.ofiDefCount, @info.ofiNextVReg, fn.lfNonNullParamBytes)
+          hoistLoopInvariantsEx(workBlocks, info.ofiDefCount, @info.ofiNextVReg, fn.lfNonNullParamBytes, paramNonStack, fn.lfMaySuspend)
         } else if (rangeChanged) {
-          runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg);
+          runDomTreeGvnEx(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg, paramNonStack, fn.lfMaySuspend);
           fuseCmpBranchesAndClean(workBlocks, info.ofiDefCount, @info.ofiNextVReg)
         };
 

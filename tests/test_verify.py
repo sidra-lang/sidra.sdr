@@ -22261,11 +22261,23 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
 
     rc_abi_n6_src = (
         types_prefix
+        + slice_between("src/core/rc/reuse_kernel.sdr", "pub def rcReuseSlotBytes(", "\npub verified def rcReusePayloadClass(")
+        + "\n"
+        + slice_between("src/codegen/rc_layout.sdr", "pub verified def rcSmallClassMaxPayloadBytes(", "\n// Verified LP64 byte-offset")
+        + "\n"
         + slice_between("src/codegen/rc_layout.sdr", "pub verified def rcTlsOffTid(", "// ============================================================================")
         + "\n"
-        + slice_between("src/backend/roast/rc.sdr", "pub verified def planNativeRcTlsHoist(", "\ndef emitRcPtrDupOrDrop(")
+        + slice_between("src/backend/roast/rc.sdr", "pub data NativeRcSiteAction {", "\ndef emitRcPtrDupOrDrop(")
         + "\n"
         + slice_between("src/backend/roast/abi.sdr", "pub data ArrayElemLayout {", "\npub def sidraRetModeOfTy(")
+        + "\n"
+        + slice_between("src/backend/roast/simd.sdr", "pub data SimdArrayAccessPlan {", "\n/// Verified mapping from SIMD element byte width")
+        + "\n"
+        + slice_between("src/backend/x86_64_enc.sdr", "pub verified def x64Win64GpArgReg(", "\npub verified def x64FpScratchReg(")
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "pub data Win64ArgPlaceKind {", "\npub def placeWin64CallArgKind(")
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "pub verified def raWin64RcSiteOutStackBytes(", "\npub verified def raPlanFrameLayout(")
     )
 
     opt_sched_ra_n6_src = (
@@ -22278,7 +22290,7 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
         + "\n"
         + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFuseBoolBranch(", "\n/// Verified dead same-object load elimination gate:")
         + "\n"
-        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFoldBranchDiamondToSelect(", "\ndef foldBranchDiamondsToSelect(")
+        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFoldBranchDiamondToSelect(", "\ndata DiamondCmpSrc {")
         + "\n"
         + slice_between("src/backend/roast/opt/loops.sdr", "pub data SmallConstUnrollPlan {", "\ndef remapInstVRegs(")
         + "\n"
@@ -22299,27 +22311,36 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
         ("range_n6", range_n6_src, [
             ("range_add_ignore_overflow", "optRangeAddImm", "  let noOv = if (imm >= 0) (hi <= iMax - imm) else (lo >= iMin - imm);", "  let noOv = true;"),
             ("range_fold_slt_flip", "optFoldCmpImmByRange", "    IcSLt -> if (hi < imm) 1 else if (lo >= imm) 0 else -1,", "    IcSLt -> if (lo < imm) 1 else if (hi >= imm) 0 else -1,"),
+            ("range_fold_vreg_eq_always_true", "optFoldCmpVRegByRange", "    IcEq -> if (loA == hiA && loB == hiB && loA == loB) 1 else if (hiA < loB || hiB < loA) 0 else -1,", "    IcEq -> 1,"),
             ("range_fold_vreg_uge_drop_nonneg", "optFoldCmpVRegByRange", "    IcUGe ->\n      if (loA >= 0 && loB >= 0) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)", "    IcUGe ->\n      if (true) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)"),
-            ("range_iv_pos_allow_zero_step", "optLoopIvPosStepNonNeg", "= initLo >= 0 && stepLo >= 1 && stepHi <= 1073741824 && limHi <= 4611686018427387903", "= initLo >= 0 && stepLo >= 0 && stepHi <= 1073741824 && limHi <= 4611686018427387903"),
+            ("range_iv_unit_allow_bot_wrap", "optLoopIvUnitStepNonNeg", "= {\n  let i64Max = 9223372036854775807;\n  let firstUpdateSafe = isTopTested || initHi <= i64Max - 1;", "= {\n  let i64Max = 9223372036854775807;\n  let firstUpdateSafe = true;"),
+            ("range_iv_pos_allow_zero_step", "optLoopIvPosStepNonNeg", "    && stepLo >= 1\n    && stepHi <= 1073741824", "    && stepLo >= 0\n    && stepHi <= 1073741824"),
             ("range_fuse_uge_allow_neg_len", "optCanFuseSignedBoundsToUge", "= lenLo >= 0 && sameTrap", "= sameTrap"),
             ("range_fuse_gt_allow_i64max", "optCanFuseSignedGtToUge", "= 0 <= hi && hi < 9223372036854775807 && sameTrap", "= 0 <= hi && sameTrap"),
         ]),
         ("rc_abi_n6", rc_abi_n6_src, [
+            ("rc_small_payload_wrong_cls4", "rcSmallClassMaxPayloadBytes", "\n  = rcReuseSlotBytes(cls) - 8", "\n  = rcReuseSlotBytes(cls)"),
+            ("rc_account_skip_flush", "rcAccountLocalFastStep", "  if (-65535 <= next && next <= 65535) {", "  if (true) {"),
+            ("rc_site_drop_may_cycle", "planNativeRcSiteAction", "  } else if (mayCycle) {\n    NrsaRuntimeDrop", "  } else if (false) {\n    NrsaRuntimeDrop"),
+            ("rc_tls_hoist_allow_suspend", "planNativeRcTlsHoist", "= !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2"),
             ("rc_stub_frame_unaligned", "rcRoastStubSaveFrameBytes", "    if (needsOdd8Align) aligned16 + 8 else aligned16", "    raw"),
+            ("rc_win64_out_bytes_zero", "raWin64RcSiteOutStackBytes", "= planRcStubAbiContract(false, isWin64).rsacCallerMinOutBytes", "= 0"),
             ("rc_niche_allow_16", "optCanElideNicheRcOp", "= 0 <= constPtrVal && constPtrVal <= 15", "= 0 <= constPtrVal && constPtrVal <= 16"),
-            ("rc_tls_hoist_drop_loop", "planNativeRcTlsHoist", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2", "= hasTlsAlready || isSelfRec || fixedAllocCount >= 2"),
             ("abi_retpair_allow_3words", "planSidraInternalRetMode", "else if (aggWords == 2) SrmPairGp", "else if (aggWords <= 3) SrmPairGp"),
+            ("simd_arr_hardcode_8b", "planSimdArrayElemAccess", "    saapElemStride: lay.aelBytes,", "    saapElemStride: 8,"),
         ]),
         ("opt_sched_ra_n6", opt_sched_ra_n6_src, [
             ("gvn_dom_store_allow_redef", "optCanForwardDomStore", "= baseDefCount == 1 && (svSingleDef || svNoDomSubtreeDef) && optCanForwardStoreToLoad(storeW, loadW)", "= baseDefCount == 1 && optCanForwardStoreToLoad(storeW, loadW)"),
             ("gvn_bounded_disj_drop_distinct", "optBoundedIdxDisjoint", "= idxDistinct && bothBoundedNonNeg && off1 >= 0 && off1 <= stride - sz1 && off2 >= 0 && off2 <= stride - sz2", "= bothBoundedNonNeg && off1 >= 0 && off1 <= stride - sz1 && off2 >= 0 && off2 <= stride - sz2"),
             ("gvn_dse_allow_multi_def_base", "optCanElideDeadOverwrittenStore", "= sameAddr && sameWidth && baseDefCount == 1 && noInterveningReadOrCall", "= sameAddr && sameWidth && noInterveningReadOrCall"),
-            ("gvn_imm_call_allow_cabi", "optImmLoadSurvivesSidraCall", "= loadKind == MemImm && !isCAbiCall && baseSingleDef", "= loadKind == MemImm && baseSingleDef"),
-            ("gvn_stack_disj_allow_both_stack", "optLocalStackStoreDisjointFromNonStack", "= !loadIsStack && storeIsStack", "= storeIsStack"),
+            ("gvn_imm_call_allow_cabi", "optImmLoadSurvivesSidraCall", "= loadKind == MemImm && !isCAbiCall && baseSingleDef && loadProv == PpNonStack", "= loadKind == MemImm && baseSingleDef && loadProv == PpNonStack"),
+            ("gvn_prov_disj_allow_unknown", "optPtrProvenanceDisjoint", "\n  = (loadProv == PpNonStack && storeProv == PpStack) || (loadProv == PpStack && storeProv == PpNonStack)", "\n  = (loadProv != PpStack && storeProv == PpStack)"),
+            ("gvn_tls_reuse_allow_suspend", "optCanReuseRcTlsAcrossCall", "\n  = !fnMaySuspend || calleeKnownNoSuspend", "\n  = true"),
             ("sroa_allow_escaping", "optCanSroaHeapAlloc", "    && !escapes\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n", "    && true\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n"),
             ("inter_cancel_allow_escape", "optCanCancelInterBlockDupDrop", "    && !pEscapesInRegion\n    && (regionFreeFree || hasOuterDominatingDup)\n\n", "    && true\n    && (regionFreeFree || hasOuterDominatingDup)\n\n"),
             ("sched_swap_ignore_raw", "optSchedCanSwap", "= !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard", "= !aHasBarrier && !bHasBarrier && !warHazard && !wawHazard && !memHazard"),
             ("memcpy_wrong_12_off", "optPlanConstMemcpy", "  else CmpPair(Lw64, Lw64, nBytes - 8)", "  else CmpPair(Lw64, Lw64, nBytes - 6)"),
+            ("small_unroll_drop_exit_hdr", "optPlanSmallConstFullUnroll", "  SmallConstUnrollPlan {\n    scupCanUnroll: canU,\n    scupTripCount: if (canU) trip else 0,\n    scupHeaderExecs: if (canU) hdrExecs else 0,\n    scupEmitExitHeader: canU && emitExitHdr,", "  SmallConstUnrollPlan {\n    scupCanUnroll: canU,\n    scupTripCount: if (canU) trip else 0,\n    scupHeaderExecs: if (canU) hdrExecs else 0,\n    scupEmitExitHeader: false,"),
             ("small_unroll_allow_call", "optPlanSmallConstFullUnroll", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && !hasCall", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && true"),
             ("ra_hole_evict_allow_two", "raCanEvictRegisterForHoleAware", "= interferingCount == 1", "= interferingCount <= 2"),
         ]),

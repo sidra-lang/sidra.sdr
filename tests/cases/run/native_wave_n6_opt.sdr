@@ -2,20 +2,25 @@
 // @flags: --backend=native --no-cache -O2
 // @expect-stdout: NATIVE_WAVE_N6_OK
 //
-// End-to-End Native Backend Wave N6 Optimization Correctness Fixture:
-// Exercises packed narrow MutArray (Char / Int32 / Bool / Float32), 2-word RetPairGp,
-// inline TLS freelist + bump-pointer RC alloc/dup/drop fast paths & leaf-free,
-// inter-block Perceus dup/drop cancellation, non-escaping heap-to-stack SROA,
-// dominator-tree range-fact & multi-pred branch-diamond -> Select fusion,
-// 0..16B const memcpy inline expansion, native hashString, small-const loop full unroll
-// with relational `j > i` disjointness, 2-wide bit-exact F64 sqrt/div NEON/SSE2 SLP,
-// basic-block ldp/stp + load-use scheduling, and ARM64 bitmask/shift-ALU/zext32 fusion.
+// End-to-End Native Backend Wave N6 Optimization Correctness & R1 Regression Fixture:
+// Exercises packed narrow MutArray (Char / Int32 / Bool / Float32) + SIMD load/store/masked
+// parity against scalar indexing, 2-word RetPairGp, inline TLS freelist + bump-pointer RC
+// alloc/dup/drop fast paths with 64 KiB accounting flush & cycle collection, fiberYield
+// worker-thread TLS safety, inter-block Perceus dup/drop cancellation, scope-local heap-to-stack
+// SROA, dominator-tree range-fact & multi-pred branch-diamond -> Select fusion, 0..16B const
+// memcpy inline expansion, native hashString, small-const loop full unroll (with exit-header
+// preservation & zero-trip check), 2-wide bit-exact F64 sqrt/div NEON/SSE2 SLP with raw IEEE-754
+// bit verification, basic-block ldp/stp + load-use scheduling, and ARM64 bitmask/shift-ALU fusion.
 
+use std.option.{Option, Some, None}
 use std.str.{intToStr}
 use std.hash.{hash}
 use std.math.{sqrt}
+use std.simd.*
 use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecLen}
+use std.conc.{spawn, await, atomicNew, atomicLoad, atomicAdd, fiberSpawn, fiberAwait, fiberYield}
+use sys.rc.{trim as rcTrim, liveBytes, liveSmallBytes, collectCycles}
 
 data Pair2 {
   pFirst: Int,
@@ -37,11 +42,21 @@ data Tree6 {
   Node6(Int, Tree6, Tree6),
 }
 
-// 1. Packed narrow MutArray Char / Bool / Int32 / Float32 (1B and 4B strides)
-def testNarrowArrays(): Int = {
+data CycNode6 {
+  Cyc6(Int, Cell (Option CycNode6)),
+}
+
+data Chain6 {
+  End6,
+  Link6(Int, Chain6),
+}
+
+// 1. Packed narrow MutArray Char / Bool / Int32 / Float32 (1B and 4B strides) + raw Float32 bits + SIMD parity (P1-2)
+def testNarrowArraysAndSimd(): (Int, Int) = {
   let bytes = arrayNew(64, intToChar(0));
   let flags = arrayNew(64, false);
   let i32s = arrayNew(32, 0i32);
+  let f32s = arrayNew(16, floatToF32(0.0));
   for (i = 0) {
     if (i < 64) {
       arraySet(bytes, i, intToChar((i * 7 + 3) & 255));
@@ -52,6 +67,12 @@ def testNarrowArrays(): Int = {
   for (i = 0) {
     if (i < 32) {
       arraySet(i32s, i, intToI32(i * 11 - 50));
+      continue(i + 1)
+    }
+  };
+  for (i = 0) {
+    if (i < 16) {
+      arraySet(f32s, i, floatToF32(intToFloat(i + 1) * 0.5));
       continue(i + 1)
     }
   };
@@ -68,7 +89,55 @@ def testNarrowArrays(): Int = {
       continue(i + 1)
     }
   };
-  @acc
+  // SIMD head & tail load/store on packed Int32 (4B), Char (1B), and Float32 (4B) arrays
+  let a16 = arrayNew(16, 0i32);
+  for (i = 0) {
+    if (i < 16) { arraySet(a16, i, intToI32(i + 1)); continue(i + 1) }
+  };
+  let vHead: I32x4 = simdLoadArr(a16, 0);
+  let vTail: I32x4 = simdLoadArr(a16, 12);
+  if (reduceAdd(vHead) != 10) panic("P1-2 I32x4 head simdLoadArr mismatch: " + intToStr(reduceAdd(vHead)));
+  if (reduceAdd(vTail) != 58) panic("P1-2 I32x4 tail simdLoadArr mismatch: " + intToStr(reduceAdd(vTail)));
+  simdStoreArr(a16, 4, vHead);
+  if (i32ToInt(arrayGet(a16, 4)) != 1 || i32ToInt(arrayGet(a16, 7)) != 4) {
+    panic("P1-2 I32x4 simdStoreArr mismatch")
+  };
+  let mMask: Mask32x4 = simdMaskFirst(2);
+  let vMasked: I32x4 = simdLoadArrMasked(a16, 12, mMask, vHead);
+  if (reduceAdd(vMasked) != 34) panic("P1-2 I32x4 masked load mismatch: " + intToStr(reduceAdd(vMasked)));
+  simdStoreArrMasked(a16, 8, mMask, vTail);
+  if (i32ToInt(arrayGet(a16, 8)) != 13 || i32ToInt(arrayGet(a16, 9)) != 14 || i32ToInt(arrayGet(a16, 10)) != 11) {
+    panic("P1-2 I32x4 simdStoreArrMasked mismatch")
+  };
+  let immA16 = arrayFreeze(a16);
+  let vImm: I32x4 = simdLoadImmArr(immA16, 12);
+  if (reduceAdd(vImm) != 58) panic("P1-2 I32x4 ImmArray simdLoadImmArr mismatch");
+  let wideI = arrayNew(8, 0);
+  for (i = 0) { if (i < 8) { arraySet(wideI, i, (i + 1) * 10); continue(i + 1) } };
+  let vWide: I32x4 = simdLoadArr(wideI, 4);
+  if (reduceAdd(vWide) != 260) panic("P1-2 wide Int->I32x4 simdLoadArr mismatch");
+  let vfHead: F32x4 = simdLoadArr(f32s, 0);
+  let vfTail: F32x4 = simdLoadArr(f32s, 12);
+  simdStoreArr(f32s, 4, vfTail);
+  if (f32ToBits32(arrayGet(f32s, 4)) != f32ToBits32(floatToF32(6.5))
+    || f32ToBits32(arrayGet(f32s, 7)) != f32ToBits32(floatToF32(8.0))) {
+    panic("P1-2 F32x4 simdLoadArr/simdStoreArr raw bit mismatch")
+  };
+  let f32SumBits = f32ToBits32(reduceAdd(vfHead)) ^ f32ToBits32(reduceAdd(vfTail));
+  let cArr = arrayNew(32, intToChar(0));
+  for (i = 0) {
+    if (i < 32) { arraySet(cArr, i, intToChar(i + 1)); continue(i + 1) }
+  };
+  let vcHead: U8x16 = simdLoadArr(cArr, 0);
+  let vcTail: U8x16 = simdLoadArr(cArr, 16);
+  simdStoreArr(cArr, 8, vcHead);
+  if (charToInt(arrayGet(cArr, 8)) != 1 || charToInt(arrayGet(cArr, 23)) != 16 || charToInt(arrayGet(cArr, 31)) != 32) {
+    panic("P1-2 U8x16 Char simdLoadArr/simdStoreArr mismatch")
+  };
+  if (reduceAdd(vcHead) != 136 || reduceAdd(vcTail) != 136) {
+    panic("P1-2 U8x16 Char reduceAdd mismatch")
+  };
+  (@acc, f32SumBits)
 }
 
 // 2. 2-word internal RetPairGp + branchless Select diamond + range-fact BCE
@@ -121,8 +190,8 @@ def testRcAllocBumpAndFree(): Int = {
   @total
 }
 
-// 4. Small-const loop full unroll (0..5 with `j > i` relational disjointness) + 2-wide bit-exact F64 sqrt/div SLP
-def testNbodySlp2x64(): Int = {
+// 4. Small-const loop full unroll (0..5) + 2-wide bit-exact F64 sqrt/div SLP + raw IEEE-754 bit check
+def testNbodySlp2x64(): (Int, Int) = {
   let bs = arrayNew(5, Body6 { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: 1.0 });
   for (i = 0) {
     if (i < 5) {
@@ -170,7 +239,7 @@ def testNbodySlp2x64(): Int = {
       continue(i + 1)
     }
   };
-  floatToInt(@e * 100000.0)
+  (floatToInt(@e * 100000.0), floatToBits64(@e))
 }
 
 // 5. 0..16B const memcpy inline expansion + Vec.push bounds fusion + native hashString
@@ -215,18 +284,112 @@ def testBitOpsAndZext32(): Int = {
   @acc
 }
 
+// 7. P1-3: Full unroll of top-tested small loops MUST execute final exit header (including 0-trip!)
+def unrollHdrMul(n: Int): Int = for (i = 0) {
+  let x = i * n;
+  if (i < 3) continue(i + 1) else x
+}
+
+def unrollHdrAdd(n: Int): Int = for (i = 0) {
+  let x = i + n;
+  if (i < 3) continue(i + 1) else x
+}
+
+def unrollHdrZero(n: Int): Int = for (i = 3) {
+  let x = i * n;
+  if (i < 3) continue(i + 1) else x
+}
+
+// 8. P1-1: Bidirectional Cell cycles MUST be reclaimed by `collectCycles()`
+def testCycleCollection(): Void = {
+  rcTrim();
+  let start = liveBytes();
+  for (k = 0) {
+    if (k < 32) {
+      let a = Cyc6(k, cell None);
+      let b = Cyc6(k + 100, cell Some(a));
+      match a {
+        Cyc6(_, slotA) -> { slotA <- Some(b) },
+      };
+      continue(k + 1)
+    }
+  };
+  let reclaimed = collectCycles();
+  rcTrim();
+  let delta = liveBytes() - start;
+  if (reclaimed < 64 || delta != 0) {
+    panic("P1-1 cycle reclaim regression: reclaimed=" + intToStr(reclaimed) + " delta=" + intToStr(delta))
+  }
+}
+
+// 9. P1-4: Inline small-object allocation fast path MUST flush 64 KiB threshold to global `liveSmallBytes`
+def testSmallAllocAccountingFlush(): Void = {
+  let phase = atomicNew(0);
+  let t = spawn(() -> {
+    let _ = liveSmallBytes();
+    let _ = atomicAdd(phase, 1);
+    for () { if (atomicLoad(phase) < 2) continue() };
+    let xs = for (i = 0, acc = End6) {
+      if (i < 3200) continue(i + 1, Link6(i, acc)) else acc
+    };
+    let _ = atomicAdd(phase, 1);
+    for () { if (atomicLoad(phase) < 4) continue() };
+    let _ = liveSmallBytes();
+    let _ = atomicAdd(phase, 1);
+    for () { if (atomicLoad(phase) < 6) continue() };
+    match xs { End6 -> 0, Link6(a, _) -> a }
+  });
+  for () { if (atomicLoad(phase) < 1) continue() };
+  let b = liveSmallBytes();
+  let _ = atomicAdd(phase, 1);
+  for () { if (atomicLoad(phase) < 3) continue() };
+  let m = liveSmallBytes();
+  let _ = atomicAdd(phase, 1);
+  for () { if (atomicLoad(phase) < 5) continue() };
+  let e = liveSmallBytes();
+  let _ = atomicAdd(phase, 1);
+  let last = await(t);
+  if (last != 3199 || (m - b) < 65536 || (e - b) < 76800) {
+    panic("P1-4 64KiB accounting flush regression: last=" + intToStr(last) + " mid=" + intToStr(m - b) + " end=" + intToStr(e - b))
+  }
+}
+
+// 10. P1-5: Fiber yielding across allocations MUST NOT reuse stale worker-thread TLS
+def buildChainYield(n: Int): Chain6 = for (i = 0, xs = End6) {
+  if (i < n) {
+    fiberYield();
+    continue(i + 1, Link6(i, xs))
+  } else xs
+}
+
+def testFiberYieldAlloc(): Void = {
+  let f = fiberSpawn(() -> buildChainYield(50));
+  match fiberAwait(f) {
+    End6 -> panic("P1-5 fiberYield chain empty"),
+    Link6(a, _) -> if (a != 49) panic("P1-5 fiberYield head mismatch: " + intToStr(a)),
+  }
+}
+
 def main(): Void = {
-  let r1 = testNarrowArrays();
+  let (r1, f32Bits) = testNarrowArraysAndSimd();
   let r2 = testRetPairAndSelect();
   let r3 = testRcAllocBumpAndFree();
-  let r4 = testNbodySlp2x64();
+  let (r4, eBits) = testNbodySlp2x64();
   let r5 = testConstMemcpyVecAndHash();
   let r6 = testBitOpsAndZext32();
   if (r1 != 11264) panic("narrow arrays mismatch: " + intToStr(r1));
+  if (f32Bits != 21495808) panic("f32 SIMD raw bit mismatch: " + intToStr(f32Bits));
   if (r2 != 544) panic("retpair/select mismatch: " + intToStr(r2));
   if (r3 != 1197420) panic("rc bump/free mismatch: " + intToStr(r3));
   if (r4 != 13166626) panic("nbody slp mismatch: " + intToStr(r4));
+  if (eBits != 4638836611589956865) panic("nbody f64 raw bit mismatch: " + intToStr(eBits));
   if (r5 != 305648) panic("const memcpy/hash mismatch: " + intToStr(r5));
   if (r6 != 2536207872) panic("bitops/zext32 mismatch: " + intToStr(r6));
+  if (unrollHdrMul(5) != 15 || unrollHdrAdd(5) != 8 || unrollHdrZero(5) != 15) {
+    panic("P1-3 full-unroll exit-header regression")
+  };
+  testCycleCollection();
+  testSmallAllocAccountingFlush();
+  testFiberYieldAlloc();
   printLn("NATIVE_WAVE_N6_OK")
 }

@@ -12,6 +12,7 @@ use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
 use std.str.{strContains}
 use backend.arm64_enc.{arm64Align16}
+use codegen.rc_layout.{RcStubAbiContract, planRcStubAbiContract}
 use backend.roast.opt.passes.{computeDomTree, dtDominates}
 use backend.x86_64_enc.{x64Win64GpArgReg}
 use backend.target.{
@@ -856,6 +857,23 @@ pub def callArgDarwinAlign(k: CallArgKind): Int = match k {
   _ -> 8,
 }
 
+/// Verified minimum outgoing stack bytes reserved by a caller containing any fast RC site
+/// (`RcAllocFast`, `RcDupFast`, `RcDropFast`):
+/// on Win64 (`isWin64 == true`), tail-jumping RC stubs forward directly to Win64 runtime calls
+/// that may legally store into the caller's mandatory 32-byte home space (`[RSP+0..RSP+31]`),
+/// so callers MUST reserve `win64PlanCallInit(false).wcipShadowSpaceBytes == 32` bytes via
+/// `planRcStubAbiContract(false, isWin64)`, keeping all saved registers, spills, and locals
+/// strictly disjoint from `[0, 32)`.
+pub verified def raWin64RcSiteOutStackBytes(isWin64: Bool): Int
+  ensures b -> {
+    let abi = planRcStubAbiContract(false, isWin64);
+    let init = win64PlanCallInit(false);
+    b == abi.rsacCallerMinOutBytes
+      && (isWin64 ==> (b == init.wcipShadowSpaceBytes && b == 32))
+      && (!isWin64 ==> b == 0)
+  }
+= planRcStubAbiContract(false, isWin64).rsacCallerMinOutBytes
+
 pub verified def raPlanFrameLayout(
   localBytes: Int,
   spillSlots: Int,
@@ -1488,6 +1506,9 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
           let ob = match inst {
             CallDir(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
             CallInd(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
+            RcAllocFast(_, _, _, _) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
+            RcDupFast(_) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
+            RcDropFast(_, _, _) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
             _ -> 0,
           };
           if (ob > @maxOutBytes) maxOutBytes <- ob
@@ -1825,6 +1846,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   // call-crossing. Calls inside `Unreachable`-terminated trap stubs have empty `blkOut` and
   // therefore never force hot-loop variables out of caller-saved registers.
   let isArm64Arch = match spec.tsArch { TaArm64 -> true, TaX86_64 -> false };
+  let rcStubAbi = planRcStubAbiContract(isArm64Arch, !isArm64Arch && spec.tsAbi == TabiWin64);
   let fpVRegMask = newBitset(words);
   for (v = 0) {
     if (v < nVRegs) {
@@ -1839,17 +1861,17 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   let instIsCallForTarget = (inst: Inst) -> match inst {
     CallDir(_, _, _, _, _, _) -> true,
     CallInd(_, _, _, _, _, _) -> true,
-    RcDropFast(_, _, _) -> !isArm64Arch,
+    RcDropFast(_, _, _) -> rcStubAbi.rsacDropIsFullCall,
     _ -> false,
   };
   let instIsDropGpOnlyFastRc = (inst: Inst) -> match inst {
-    RcDropFast(_, _, _) -> isArm64Arch,
+    RcDropFast(_, _, _) -> !rcStubAbi.rsacDropIsFullCall,
     _ -> false,
   };
   let instIsFastRcStub = (inst: Inst) -> match inst {
     RcAllocFast(_, _, _, _) -> true,
     RcDupFast(_) -> true,
-    RcDropFast(_, _, _) -> isArm64Arch,
+    RcDropFast(_, _, _) -> !rcStubAbi.rsacDropIsFullCall,
     _ -> false,
   };
   let crossBs = newBitset(words);
@@ -2106,10 +2128,14 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     b.forEach(x -> rev <- Cons(x, @rev));
     (@rev).listRev()
   };
-  let rcSafeGpPool = match spec.tsArch {
-    TaArm64 -> [9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
-    TaX86_64 -> calleeGpPool,
+  let mkClosedRange = (lo: Int, hi: Int) -> {
+    let rev: Cell (List Int) = cell Nil;
+    for (r = lo) {
+      if (r <= hi) { rev <- Cons(r, @rev); continue(r + 1) }
+    };
+    (@rev).listRev()
   };
+  let rcSafeGpPool = appendIntLists(mkClosedRange(rcStubAbi.rsacExtraGpLo, rcStubAbi.rsacExtraGpHi), calleeGpPool);
   let fullGpPool = match spec.tsArch {
     TaArm64 -> appendIntLists(arm64ExtraGp, rcSafeGpPool),
     TaX86_64 -> calleeGpPool,
@@ -2120,12 +2146,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
       else Nil,
   };
-  let rcSafeFpPool = match spec.tsArch {
-    TaArm64 -> [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15],
-    TaX86_64 ->
-      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-      else [8, 9, 10, 11, 12, 13],
-  };
+  let rcSafeFpPool = appendIntLists(mkClosedRange(rcStubAbi.rsacExtraFpLo, rcStubAbi.rsacExtraFpHi), calleeFpPool);
   let fullFpPool = match spec.tsArch {
     TaArm64 -> appendIntLists(arm64ExtraFp, rcSafeFpPool),
     TaX86_64 -> rcSafeFpPool,

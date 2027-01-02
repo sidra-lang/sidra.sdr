@@ -266,6 +266,144 @@ pub def computeNativeNoreturnFns(prog: CoreProgram): Map String Bool = {
   out
 }
 
+def isNativeFiberPrimName(prog: CoreProgram, name: String): Bool =
+  name == "__concFiberSpawn"
+  || name == "__concFiberSpawnScoped"
+  || name == "__concFiberYield"
+  || name == "__effRun"
+  || name == "__effSuspend"
+  || name == "__effResume"
+  || name == "__effTryDiscontinue"
+  || name == "sdr_fiber_spawn"
+  || name == "sdr_fiber_spawn_scoped"
+  || name == "sdr_fiber_yield"
+  || name == "sdr_eff_run"
+  || name == "sdr_eff_suspend"
+  || name == "sdr_eff_resume"
+  || name == "sdr_eff_try_discontinue"
+  || match prog.coreExterns.get(name) {
+    Some(ed) ->
+      ed.extLink == "sdr_fiber_spawn"
+      || ed.extLink == "sdr_fiber_spawn_scoped"
+      || ed.extLink == "sdr_fiber_yield"
+      || ed.extLink == "sdr_eff_run"
+      || ed.extLink == "sdr_eff_suspend"
+      || ed.extLink == "sdr_eff_resume"
+      || ed.extLink == "sdr_eff_try_discontinue",
+    None -> false,
+  }
+
+def isNativeDirectSuspendCall(prog: CoreProgram, name: String): Bool =
+  isNativeFiberPrimName(prog, name)
+  || name == "__concFiberAwait"
+  || name == "__concFiberAwaitCancel"
+  || name == "__concFiberSleepMs"
+  || name == "__concMVarTake"
+  || name == "__concMVarPut"
+  || name == "__concMVarRead"
+  || name == "__concMVarReadCancel"
+  || name == "__concChanRecv"
+  || name == "__concChanSend"
+  || name == "__concTaskAwait"
+  || name == "__concTaskAwaitCancel"
+  || name == "__concActorCall"
+  || name == "__concSelect"
+  || match prog.coreExterns.get(name) {
+    Some(ed) ->
+      ed.extLink == "sdr_fiber_await" || ed.extLink == "sdr_fiber_sleep_ms"
+      || ed.extLink == "sdr_mvar_take" || ed.extLink == "sdr_mvar_put" || ed.extLink == "sdr_mvar_read"
+      || ed.extLink == "sdr_chan_recv" || ed.extLink == "sdr_chan_send"
+      || ed.extLink == "sdr_task_await" || ed.extLink == "sdr_actor_call",
+    None -> false,
+  }
+
+/// Compute the conservative program-wide set of functions that may suspend a Fiber
+/// (directly via fiber/blocking primitives, indirectly via closure/extern calls when
+/// the program uses fibers, or transitively through any callee in the call graph).
+/// Used by Roast RC TLS hoisting, GVN CSE, LICM, and inlining so cached `rc_tls_get()`
+/// pointers are never reused across a potential worker-thread migration.
+pub def computeNativeMaySuspendFns(prog: CoreProgram): Map String Bool = {
+  let usesFibers = cell false;
+  let revAdj: Map String (List String) = mapNew();
+  let directSusp: Map String Bool = mapNew();
+  let hasIndirectCall: Map String Bool = mapNew();
+  let scanTerm = (owner: String, tm: TaggedTerm) -> {
+    let rec = (t: TaggedTerm) -> match t.tnode {
+      TmLit(_) -> (),
+      TmVar(_) -> (),
+      TmGlobalVar(_) -> (),
+      TmTuple(es) -> es.forEach(rec),
+      TmMakeCls(_, _, capTm) -> rec(capTm),
+      TmApplyCls(f, args) -> {
+        hasIndirectCall.insert(owner, true);
+        rec(f);
+        args.forEach(rec)
+      },
+      TmApplyDir(vd, args) -> {
+        if (isNativeFiberPrimName(prog, vd.vname)) usesFibers <- true;
+        if (isNativeDirectSuspendCall(prog, vd.vname)) directSusp.insert(owner, true);
+        if (prog.coreFns.has(vd.vname)) {
+          revAdj.insert(vd.vname, Cons(owner, revAdj.get(vd.vname) ?? Nil))
+        } else if (prog.coreExterns.has(vd.vname)) {
+          // Unknown C extern could invoke a Sidra callback that suspends when fibers are active.
+          hasIndirectCall.insert(owner, true)
+        };
+        args.forEach(rec)
+      },
+      TmBin(_, a, b) -> { rec(a); rec(b) },
+      TmUn(_, a) -> rec(a),
+      TmLet(_, rhs, body) -> { rec(rhs); rec(body) },
+      TmBlock(items) -> items.forEach(rec),
+      TmIf(c, t1, t2) -> { rec(c); rec(t1); rec(t2) },
+      TmJoin(js, body) -> {
+        rec(js.jsBody);
+        rec(body)
+      },
+      TmJump(_, args) -> args.forEach(rec),
+      TmMatch(sc, arms) -> {
+        rec(sc);
+        arms.forEach((a: CoreArm) -> {
+          match a.caGuard { Some(g) -> rec(g), None -> () };
+          rec(a.caBody)
+        })
+      },
+      TmMakeData(_, _, args, _, _) -> args.forEach(rec),
+      TmGetTag(a) -> rec(a),
+      TmRcDup(_, _) -> (),
+      TmRcDrop(_, _) -> (),
+      TmRcReset(_, scrutTm, _, _, _, bodyTm) -> { rec(scrutTm); rec(bodyTm) },
+      TmRcReuse(_, _, _, args, _, _, _) -> args.forEach(rec),
+    };
+    rec(tm)
+  };
+  prog.coreFnNames.forEach((fnm: String) ->
+    match prog.coreFns.get(fnm) {
+      Some(fd) -> scanTerm(fnm, fd.fnBody),
+      None -> (),
+    }
+  );
+  prog.coreGlobals.forEach((g: GlobalValDef) -> scanTerm("$global:" + g.gvName, g.gvInit));
+
+  let out: Map String Bool = mapNew();
+  let q: Vec String = vecNew();
+  let enqueue = (fnm: String) ->
+    if (!out.has(fnm)) {
+      out.insert(fnm, true);
+      q.push(fnm)
+    };
+  prog.coreFnNames.forEach((fnm: String) ->
+    if (directSusp.has(fnm) || (@usesFibers && hasIndirectCall.has(fnm))) enqueue(fnm)
+  );
+  for (qi = 0) {
+    if (qi < q.len()) {
+      let cur = q.getOr(qi, "");
+      (revAdj.get(cur) ?? Nil).forEach(caller -> enqueue(caller));
+      continue(qi + 1)
+    }
+  };
+  out
+}
+
 def emitInlineMakeDataRoast(
   resTy: Type,
   spec: InlineCellAdtSpec,
@@ -1433,8 +1571,10 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
 // ============================================================================
 
 def lowerFunDef(fd: FunDef): Fn / { RoastMod, Ask TargetSpec } = {
+  let mc = curMod();
   let fnSym = allocUniqueFnSym(fd.fnName);
   let fc = newLowerFnCtxFull(fnSym, fd.fnName, termCallsFn(fd.fnBody, fd.fnName));
+  if (mc.lmMaySuspendFns.has(fd.fnName)) fc.lfcMaySuspend <- true;
   withRoastFn(fc, () -> {
     let fnRetTy = match schemeBody(fd.fnScm) {
       TyArr(_, _, _, r) -> r,
@@ -2039,8 +2179,8 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     Some(p) -> p,
     None -> InlineCellPlan { icpSpecs: mapNew(), icpDeferredCells: mapNew() },
   };
-  let (layout, cbTargetSet, hasAnyCallbackProg, noreturnFns) = match opts.neoPrecomputedOpt {
-    Some(pre) -> (pre.npLayout, pre.npCbTargetSet, pre.npHasAnyCallback, pre.npNoreturnFns),
+  let (layout, cbTargetSet, hasAnyCallbackProg, noreturnFns, maySuspendFns) = match opts.neoPrecomputedOpt {
+    Some(pre) -> (pre.npLayout, pre.npCbTargetSet, pre.npHasAnyCallback, pre.npNoreturnFns, pre.npMaySuspendFns),
     None -> {
       let icKeys: Map String Bool = mapNew();
       mapKeys(inlineCellPlan.icpSpecs).toList().forEach(k -> icKeys.insert(k, true));
@@ -2052,7 +2192,7 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
       let cbs = mapNew();
       cbTargets.forEach(t -> cbs.insert(t, true));
       let hasAny = match cbTargets { Nil -> false, _ -> true };
-      (lay, cbs, hasAny, computeNativeNoreturnFns(prog))
+      (lay, cbs, hasAny, computeNativeNoreturnFns(prog), computeNativeMaySuspendFns(prog))
     },
   };
   let (isMultiCgu, isBootUnit, targetFnNames, inlineOnlyFnNames) = match opts.neoCguUnitOpt {
@@ -2077,6 +2217,7 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     lmRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> m, None -> mapNew() },
     lmInlineCellPlan: inlineCellPlan,
     lmNoreturnFns: noreturnFns,
+    lmMaySuspendFns: maySuspendFns,
     lmHasFmtI64Helper: cell false,
     lmHasHashStrHelper: cell false,
     lmFnSymMap: mapNew(),

@@ -40,6 +40,8 @@ use backend.roast.types.{
 }
 use backend.roast.opt.passes.{
   DomTree, computeDomTree, dtDominates,
+  PtrProvenance, PpStack, PpNonStack, PpUnknown, optPtrProvenanceDisjoint,
+  optCanReuseRcTlsAcrossCall, isKnownNoSuspendCallSym, computePtrProvenance,
   optCanForwardStoreToLoad,
   optMemKindBit, optMemMayAlias, optMemAliasedByWriteMask, optCallMayInvalidateLoad, optRangeDisjointWide,
   isKnownNoFreeCallSym, instWriteMemMask, allPathsCleanFromIdom
@@ -225,50 +227,42 @@ pub verified def optCanElideRedundantStoreBack(
   = hasMatchingLoad && sameWidth && baseDefCount == 1 && valDefCount == 1
 
 /// Verified Sidra immutable-field persistence across non-C-ABI calls (Wave N6):
-/// in memory-safe Perceus Sidra, a live single-def heap object's `MemImm` fields (ADT fields,
-/// array/string length headers, string bytes, closure code pointers) are written once at
-/// allocation and never mutated during the object's lifetime. Thus a dominated `Load(..., MemImm)`
-/// of a still-live `base` survives arbitrary non-C-ABI Sidra calls.
+/// in Perceus Sidra, a proven non-stack (`loadProv == PpNonStack`) single-def heap/global
+/// object's `MemImm` fields (ADT fields, array/string length headers, string bytes, closure
+/// code pointers) are written once at initialization and never mutated during its lifetime.
+/// Callee-local stack or unknown-provenance bases (`PpStack`/`PpUnknown`) are conservatively
+/// invalidated across calls (e.g. stack-passed `sret` or local `Cell` buffers).
 pub verified def optImmLoadSurvivesSidraCall(
   loadKind: MemKind,
   isCAbiCall: Bool,
-  baseSingleDef: Bool
+  baseSingleDef: Bool,
+  loadProv: PtrProvenance
 ): Bool
   ensures keep ->
-  (keep <==> (loadKind == MemImm && !isCAbiCall && baseSingleDef))
+  (keep <==> (loadKind == MemImm && !isCAbiCall && baseSingleDef && loadProv == PpNonStack))
   && ((loadKind != MemImm) ==> !keep)
   && (isCAbiCall ==> !keep)
   && (!baseSingleDef ==> !keep)
-  = loadKind == MemImm && !isCAbiCall && baseSingleDef
-
-/// Verified Wave N6 stack-vs-heap/param disjointness gate:
-/// a store targeting a function-local `StackAddr` slot (`storeIsStack`) can never alias
-/// a load from a non-local heap allocation or incoming parameter pointer (`!loadIsStack`).
-pub verified def optLocalStackStoreDisjointFromNonStack(
-  loadIsStack: Bool,
-  storeIsStack: Bool
-): Bool
-  ensures disj ->
-  (disj <==> (!loadIsStack && storeIsStack))
-  && (loadIsStack ==> !disj)
-  && (!storeIsStack ==> !disj)
-  = !loadIsStack && storeIsStack
+  && ((loadProv != PpNonStack) ==> !keep)
+  = loadKind == MemImm && !isCAbiCall && baseSingleDef && loadProv == PpNonStack
 
 /// Verified Perceus local `RcDupFast`/`RcDropFast` pair cancellation gate:
-/// a `RcDropFast(p)` immediately dominated in the same basic block by an unmatched
-/// `RcDupFast(p)` with zero intervening observing calls or drops cancels both operations
-/// cleanly (leaving refcount unchanged and strictly `>= 1`) iff `hasPendingDup && samePtr && ptrSingleDef`.
+/// a `RcDropFast(p)` at `dropIdx` dominated in the same basic block by an unmatched
+/// `RcDupFast(p)` at `dupIdx < dropIdx` with zero intervening observing calls or drops
+/// cancels both operations cleanly iff `dupIdx < dropIdx && samePtr && ptrSingleDef`.
 pub verified def optCanCancelDupDropPair(
-  hasPendingDup: Bool,
+  dupIdx: Int,
+  dropIdx: Int,
   samePtr: Bool,
   ptrSingleDef: Bool
 ): Bool
+  requires dupIdx >= 0 && dropIdx >= 0
   ensures cancel ->
-  (cancel <==> (hasPendingDup && samePtr && ptrSingleDef))
-  && (!hasPendingDup ==> !cancel)
+  (cancel <==> (dupIdx < dropIdx && samePtr && ptrSingleDef))
+  && ((dupIdx >= dropIdx) ==> !cancel)
   && (!samePtr ==> !cancel)
   && (!ptrSingleDef ==> !cancel)
-  = hasPendingDup && samePtr && ptrSingleDef
+  = dupIdx < dropIdx && samePtr && ptrSingleDef
 
 /// Verified dominator-tree load-CSE inheritance gate:
 /// a block `B` may inherit a cached heap load of `base` from its immediate dominator `idom(B)`
@@ -495,6 +489,16 @@ pub def runDomTreeGvn(
   defCount: Vec Int,
   vregClasses: Vec RegClass,
   nVRegs: Int
+): Void =
+  runDomTreeGvnEx(blocks, defCount, vregClasses, nVRegs, mapNew(), false)
+
+pub def runDomTreeGvnEx(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  vregClasses: Vec RegClass,
+  nVRegs: Int,
+  paramNonStack: Map Int Bool,
+  fnMaySuspend: Bool
 ): Void = {
   let nBlocks = blocks.len();
   if (nBlocks == 0 || nBlocks > 2048 || nVRegs <= 0) ()
@@ -550,8 +554,14 @@ pub def runDomTreeGvn(
       let gvnStridedAddr: Map Int (Int, Int, Int) = mapNew();
       // Single-def constant base+offset addresses: `v -> (baseV, constOff)` from `IntBinImm(IbAdd)` or constant-index `IntMadd`.
       let gvnBaseOff: Map Int (Int, Int) = mapNew();
-      // Single-def function-local `StackAddr` vregs (strictly disjoint from heap allocations & incoming params).
-      let stackAddrSet: Map Int Bool = mapNew();
+      // Sound 3-state pointer provenance map (`PpStack | PpNonStack | PpUnknown`).
+      let ptrProv = computePtrProvenance(blocks, dt.dtRpo, defCount, nVRegs, paramNonStack);
+      let provOf = (v: Int) ->
+        if (paramNonStack.has(v) && (v < 0 || v >= defCount.len() || defCount.getOr(v, 0) == 0)) PpNonStack
+        else match ptrProv.get(v) {
+          Some(p) -> p,
+          None -> PpUnknown,
+        };
       dt.dtRpo.forEach(bid -> {
         let blk = blocks.getOr(bid, dummy);
         let nI = blk.lbInsts.len();
@@ -559,7 +569,6 @@ pub def runDomTreeGvn(
           if (k < nI) {
             match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
               ConstI64(d, imm) if (isSingleDef(d)) -> gvnConstI64.insert(d, imm),
-              StackAddr(d, _) if (isSingleDef(d)) -> stackAddrSet.insert(d, true),
               _ -> (),
             };
             continue(k + 1)
@@ -602,18 +611,14 @@ pub def runDomTreeGvn(
             match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
               IntMadd(d, ml, mr, acc, false, false) if (isSingleDef(d) && isSingleDef(acc)) ->
                 match (gvnConstI64.get(ml), gvnConstI64.get(mr)) {
-                  (Some(cl), Some(cr)) if (cl >= 0 && cl <= 1024 && cr >= 1 && cr <= 4096) -> {
-                    gvnBaseOff.insert(d, (acc, cl * cr));
-                    if (stackAddrSet.has(acc)) stackAddrSet.insert(d, true)
-                  },
+                  (Some(cl), Some(cr)) if (cl >= 0 && cl <= 1024 && cr >= 1 && cr <= 4096) ->
+                    gvnBaseOff.insert(d, (acc, cl * cr)),
                   (_, Some(st)) if (st >= 8 && st <= 4096) -> gvnStridedAddr.insert(d, (acc, ml, st)),
                   (Some(st), _) if (st >= 8 && st <= 4096) -> gvnStridedAddr.insert(d, (acc, mr, st)),
                   _ -> (),
                 },
-              IntBinImm(d, IbAdd, l, imm, false) if (isSingleDef(d) && isSingleDef(l) && imm >= 0 && imm <= 4096) -> {
-                gvnBaseOff.insert(d, (l, imm));
-                if (stackAddrSet.has(l)) stackAddrSet.insert(d, true)
-              },
+              IntBinImm(d, IbAdd, l, imm, false) if (isSingleDef(d) && isSingleDef(l) && imm >= 0 && imm <= 4096) ->
+                gvnBaseOff.insert(d, (l, imm)),
               _ -> (),
             };
             continue(k + 1)
@@ -631,9 +636,9 @@ pub def runDomTreeGvn(
             let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
             let setsImm = match inst {
               Store(_, sb, _, _, mk) ->
-                (mk == MemImm || mk == MemAny) && !stackAddrSet.has(sb),
+                (mk == MemImm || mk == MemAny) && provOf(sb) != PpStack,
               StoreIdx(_, sb, _, _, _, _, mk) ->
-                (mk == MemImm || mk == MemAny) && !stackAddrSet.has(sb),
+                (mk == MemImm || mk == MemAny) && provOf(sb) != PpStack,
               CallDir(_, _, _, _, _, isCAbi) -> isCAbi,
               CallInd(_, _, _, _, _, isCAbi) -> isCAbi,
               SimdBin128(_, _, _, _, _, _, _, _) -> true,
@@ -799,7 +804,7 @@ pub def runDomTreeGvn(
         let unkClean = idomBid < 0 || allPathsCleanFromIdom(dt, blkWriteMask, idomBid, bid, MemAny);
 
         let regionCleanForBase = (mk: MemKind, eb: Int) -> match mk {
-          MemImm -> immClean || (nonStackImmClean && !stackAddrSet.has(eb)),
+          MemImm -> immClean || (nonStackImmClean && optPtrProvenanceDisjoint(provOf(eb), PpStack)),
           MemArrayElem -> arrClean,
           MemCell -> cellClean,
           MemRcHdr -> rcClean,
@@ -822,6 +827,18 @@ pub def runDomTreeGvn(
           undoPure <- Cons((k, pureTab.get(k)), @undoPure);
           pureTab.insert(k, v)
         };
+        let invalidatePureKey = (k: String) ->
+          match pureTab.get(k) {
+            Some(oldV) -> {
+              undoPure <- Cons((k, Some(oldV)), @undoPure);
+              let _ = pureTab.mapRemove(k);
+              ()
+            },
+            None -> (),
+          };
+        // In a potentially suspending function, NEVER inherit `rc_tls_get` across CFG block
+        // boundaries (any intervening block may have yielded and migrated to another worker thread).
+        if (fnMaySuspend && idomBid >= 0) invalidatePureKey("rc_tls_get");
         let undoAlias: Cell (List (Int, Option Int)) = cell Nil;
         let bindAlias = (d: Int, prevV: Int) ->
           if (isSingleDef(d) && isSingleDef(prevV) && d != prevV) {
@@ -849,7 +866,7 @@ pub def runDomTreeGvn(
           else match storeBaseOpt {
             None -> false,
             Some(sBase) ->
-              if (optLocalStackStoreDisjointFromNonStack(stackAddrSet.has(loadBase), stackAddrSet.has(sBase))) true
+              if (optPtrProvenanceDisjoint(provOf(loadBase), provOf(sBase))) true
               else if (loadBase == sBase && isSingleDef(sBase) && loadOff >= 0 && loadOff <= 1073741824 && storeOff >= 0 && storeOff <= 1073741824) {
                 optRangeDisjointWide(loadOff, loadSz, storeOff, storeSz)
               } else match (gvnStridedAddr.get(loadBase), gvnStridedAddr.get(sBase)) {
@@ -896,27 +913,30 @@ pub def runDomTreeGvn(
           let keptL: Cell (List (Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
           (@curLoads).forEach(entry -> {
             let (lb, _, _, _, lmk) = entry;
+            let lbProv = provOf(lb);
             let survives =
-              (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb)))
-              && !(hasRetBuf && stackAddrSet.has(lb));
+              (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb), lbProv))
+              && !(hasRetBuf && !optPtrProvenanceDisjoint(lbProv, PpStack));
             if (survives) keptL <- Cons(entry, @keptL)
           });
           curLoads <- @keptL;
           let keptI: Cell (List (Int, Int, Int, Int, LoadWidth, Int, MemKind)) = cell Nil;
           (@curIdxLoads).forEach(entry -> {
             let (lb, _, _, _, _, _, lmk) = entry;
+            let lbProv = provOf(lb);
             let survives =
-              (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb)))
-              && !(hasRetBuf && stackAddrSet.has(lb));
+              (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb), lbProv))
+              && !(hasRetBuf && !optPtrProvenanceDisjoint(lbProv, PpStack));
             if (survives) keptI <- Cons(entry, @keptI)
           });
           curIdxLoads <- @keptI;
           let kept64: Cell (List (Int, Int, Int, Int, LoadWidth, MemKind, Bool)) = cell Nil;
           (@localLoad64).forEach(((li, lv, lb, lo, lw, lmk, nc)) -> {
+            let lbProv = provOf(lb);
             let stillClean =
               nc
-              && (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb)))
-              && !(hasRetBuf && stackAddrSet.has(lb));
+              && (!optCallMayInvalidateLoad(lmk, isNoFree) || optImmLoadSurvivesSidraCall(lmk, isCAbi, isSingleDef(lb), lbProv))
+              && !(hasRetBuf && !optPtrProvenanceDisjoint(lbProv, PpStack));
             kept64 <- Cons((li, lv, lb, lo, lw, lmk, stillClean), @kept64)
           });
           localLoad64 <- @kept64
@@ -1105,11 +1125,17 @@ pub def runDomTreeGvn(
                   }
                 } else {
                   pendingDups <- Nil;
+                  if (!optCanReuseRcTlsAcrossCall(fnMaySuspend, !isCAbi && isKnownNoSuspendCallSym(sym))) {
+                    invalidatePureKey("rc_tls_get")
+                  };
                   let hasRb = match retBufOpt { Some(_) -> true, None -> false };
                   clobberLoadsByCall(!isCAbi && isKnownNoFreeCallSym(sym), isCAbi, hasRb)
                 },
               CallInd(_, _, _, _, retBufOpt, isCAbi) -> {
                 pendingDups <- Nil;
+                if (!optCanReuseRcTlsAcrossCall(fnMaySuspend, false)) {
+                  invalidatePureKey("rc_tls_get")
+                };
                 let hasRb = match retBufOpt { Some(_) -> true, None -> false };
                 clobberLoadsByCall(false, isCAbi, hasRb)
               },
@@ -1399,7 +1425,7 @@ pub def runDomTreeGvn(
                 (@pendingDups).forEach(entry -> {
                   let (dupIdx, dp) = entry;
                   match @matchedDup {
-                    None if (optCanCancelDupDropPair(true, dp == p, isSingleDef(p))) ->
+                    None if (optCanCancelDupDropPair(dupIdx, k, dp == p, isSingleDef(p))) ->
                       matchedDup <- Some(dupIdx),
                     _ -> keptDupsRev <- Cons(entry, @keptDupsRev),
                   }
@@ -1461,13 +1487,13 @@ pub def runDomTreeGvn(
         // First run a linear backward same-block DSE sweep for dead overwritten `Store`s
         // (eliminates intermediate writebacks between unrolled constant-offset field updates).
         if (nI >= 2) {
-          // Track overwritten `(base, off, lw, mk)` slots seen later in this block without an intervening read/call.
-          let killedStores: Cell (List (Int, Int, LoadWidth, MemKind)) = cell Nil;
+          // Track overwritten `(storeIdx, base, off, lw, mk)` slots seen later in this block without an intervening read/call.
+          let killedStores: Cell (List (Int, Int, Int, LoadWidth, MemKind)) = cell Nil;
           let killAllStores = () -> killedStores <- Nil;
           let killStoresByLoad = (lBaseOpt: Option Int, lOff: Int, lSz: Int, lMk: MemKind) -> {
-            let kept: Cell (List (Int, Int, LoadWidth, MemKind)) = cell Nil;
+            let kept: Cell (List (Int, Int, Int, LoadWidth, MemKind)) = cell Nil;
             (@killedStores).forEach(entry -> {
-              let (sb, so, sw, smk) = entry;
+              let (_, sb, so, sw, smk) = entry;
               let disjoint =
                 if (!optMemMayAlias(lMk, smk)) true
                 else match lBaseOpt {
@@ -1485,7 +1511,7 @@ pub def runDomTreeGvn(
                 Store(sv, base0, off, w, mk) -> {
                   let base = resolveAlias(base0);
                   let hitOverwrite = cell false;
-                  (@killedStores).forEach(((sb, so, sw, _)) ->
+                  (@killedStores).forEach(((_, sb, so, sw, _)) ->
                     if (!@hitOverwrite && optCanElideDeadOverwrittenStore(sb == base && so == off, sw == w, defCount.getOr(base, 0), true)) {
                       hitOverwrite <- true
                     }
@@ -1493,7 +1519,7 @@ pub def runDomTreeGvn(
                   if (@hitOverwrite) {
                     blk.lbInsts.set(bk, Mov(sv, sv, rcOfLw(w)))
                   } else if (isSingleDef(base)) {
-                    killedStores <- Cons((base, off, w, mk), @killedStores)
+                    killedStores <- Cons((bk, base, off, w, mk), @killedStores)
                   }
                 },
                 Load(_, lb0, lo, lw, lmk) ->

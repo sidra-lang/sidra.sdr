@@ -2033,15 +2033,24 @@ pub def unrollCountedLoops4(
 // ============================================================================
 
 /// Verified emission plan for full unrolling of small constant-trip counted loops (`0 <= trip <= 5`).
+/// Explicitly tracks exact header execution count (`scupHeaderExecs`) and whether a final
+/// exit-header clone (`scupEmitExitHeader`) must run with `iv == initVal + trip` before branching
+/// to `exitBid`:
+///   - Top-tested (`!isBottomTested`): header executes `trip + 1` times (`it = 0..trip-1` PLUS the
+///     final exit-check header at `iv == initVal + trip`, including once when `trip == 0`).
+///   - Bottom-tested (`isBottomTested`, `trip >= 1`): header executes exactly `trip` times.
 pub data SmallConstUnrollPlan {
   scupCanUnroll: Bool,
   scupTripCount: Int,
+  scupHeaderExecs: Int,
+  scupEmitExitHeader: Bool,
 } : Eq
 
 /// Verified planner for full constant-trip small loop unrolling:
 /// proves exact trip count `trip = (if (inclusive) lim - init + 1 else lim - init)` lies in
-/// `[0, 5]` (or `[1, 5]` for bottom-tested `do-while` loops), zero calls, bounded loop blocks
-/// (`<= 12`) and total unrolled instructions (`trip * bodyInsts <= 360`), and exact single exit.
+/// `[0, 5]` (or `[1, 5]` for bottom-tested `do-while` loops), exact header execution count
+/// (`trip + 1` top-tested vs `trip` bottom-tested), exit-header emission flag, zero calls,
+/// bounded loop blocks (`<= 16`), and total emitted instructions (`trip * bodyInsts + exitHdr <= 800`).
 pub verified def optPlanSmallConstFullUnroll(
   hasDedicatedPreheader: Bool,
   isBottomTested: Bool,
@@ -2052,15 +2061,19 @@ pub verified def optPlanSmallConstFullUnroll(
   hasCall: Bool,
   loopBlockCount: Int,
   bodyInstCount: Int,
+  headerInstCount: Int,
   singleLoopExit: Bool
 ): SmallConstUnrollPlan
-  requires loopBlockCount >= 0 && bodyInstCount >= 0
+  requires loopBlockCount >= 0 && bodyInstCount >= 0 && headerInstCount >= 0 && headerInstCount <= bodyInstCount
   requires -1000000 <= initVal && initVal <= 1000000
   requires -1000000 <= limVal && limVal <= 1000000
   ensures p -> {
     let rawTrip = if (inclusive) (limVal - initVal + 1) else (limVal - initVal);
     let trip = if (rawTrip < 0) 0 else rawTrip;
     let tripOk = if (isBottomTested) (1 <= trip && trip <= 5) else (0 <= trip && trip <= 5);
+    let emitExitHdr = !isBottomTested;
+    let hdrExecs = if (isBottomTested) trip else (trip + 1);
+    let totalEmitted = trip * bodyInstCount + (if (emitExitHdr) headerInstCount else 0);
     let canU =
       hasDedicatedPreheader
       && stepIsConstOne
@@ -2069,7 +2082,7 @@ pub verified def optPlanSmallConstFullUnroll(
       && loopBlockCount >= 1 && loopBlockCount <= 16
       && bodyInstCount >= 1 && bodyInstCount <= 160
       && tripOk
-      && trip * bodyInstCount <= 800;
+      && totalEmitted <= 800;
     (p.scupCanUnroll <==> canU)
       && (!hasDedicatedPreheader ==> !p.scupCanUnroll)
       && (!stepIsConstOne ==> !p.scupCanUnroll)
@@ -2077,12 +2090,22 @@ pub verified def optPlanSmallConstFullUnroll(
       && (!singleLoopExit ==> !p.scupCanUnroll)
       && ((isBottomTested && trip == 0) ==> !p.scupCanUnroll)
       && ((trip > 5) ==> !p.scupCanUnroll)
-      && (p.scupCanUnroll ==> (p.scupTripCount == trip && 0 <= p.scupTripCount && p.scupTripCount <= 5))
+      && (p.scupCanUnroll ==> (
+        p.scupTripCount == trip
+        && 0 <= p.scupTripCount && p.scupTripCount <= 5
+        && p.scupHeaderExecs == hdrExecs
+        && p.scupEmitExitHeader == emitExitHdr
+        && (!isBottomTested ==> (p.scupHeaderExecs == p.scupTripCount + 1 && p.scupEmitExitHeader))
+        && (isBottomTested ==> (p.scupHeaderExecs == p.scupTripCount && !p.scupEmitExitHeader && p.scupTripCount >= 1))
+      ))
   }
 = {
   let rawTrip = if (inclusive) (limVal - initVal + 1) else (limVal - initVal);
   let trip = if (rawTrip < 0) 0 else rawTrip;
   let tripOk = if (isBottomTested) (1 <= trip && trip <= 5) else (0 <= trip && trip <= 5);
+  let emitExitHdr = !isBottomTested;
+  let hdrExecs = if (isBottomTested) trip else (trip + 1);
+  let totalEmitted = trip * bodyInstCount + (if (emitExitHdr) headerInstCount else 0);
   let canU =
     hasDedicatedPreheader
     && stepIsConstOne
@@ -2091,10 +2114,12 @@ pub verified def optPlanSmallConstFullUnroll(
     && loopBlockCount >= 1 && loopBlockCount <= 16
     && bodyInstCount >= 1 && bodyInstCount <= 160
     && tripOk
-    && trip * bodyInstCount <= 800;
+    && totalEmitted <= 800;
   SmallConstUnrollPlan {
     scupCanUnroll: canU,
     scupTripCount: if (canU) trip else 0,
+    scupHeaderExecs: if (canU) hdrExecs else 0,
+    scupEmitExitHeader: canU && emitExitHdr,
   }
 }
 
@@ -2367,13 +2392,15 @@ pub def unrollSmallConstLoops(
                     let ivStepOk = cell true;
                     let sawIvStep = cell false;
                     let loopDefs: Map Int Bool = mapNew();
+                    let hdrDefs: Map Int Bool = mapNew();
                     let loopUsesBeforeDef: Map Int Bool = mapNew();
                     // Track per-block local `t = iv + 1` defs in `hBid` / `latchBid`.
                     let ivPlusOneVRegs: Map Int Bool = mapNew();
+                    let ivUpdatedInLatch = cell false;
 
-                    for (li = 0) {
-                      if (li < nLoopB) {
-                        let b = loopBlocks.getOr(li, 0);
+                    // Scan loop blocks in RPO order so `hBid` always precedes body/latch for `loopUsesBeforeDef`.
+                    rpo.forEach(b ->
+                      if (inLoop.has(b)) {
                         let blk = blocks.getOr(b, dummy);
                         let nI = blk.lbInsts.len();
                         bodyInsts <- @bodyInsts + nI;
@@ -2400,15 +2427,19 @@ pub def unrollSmallConstLoops(
                               RcDropFast(_, _, _) -> hasCall <- true,
                               _ -> (),
                             };
+                            if (b == latchBid && @ivUpdatedInLatch) {
+                              loopInstForEachUse(inst, u -> if (u == iv) ivStepOk <- false)
+                            };
                             match inst {
                               IntBinImm(d, IbAdd, l, 1, false) if (l == iv) ->
                                 if (d == iv) {
-                                  if (b == latchBid && !@sawIvStep) sawIvStep <- true else ivStepOk <- false
+                                  if (b == latchBid && !@sawIvStep) { sawIvStep <- true; ivUpdatedInLatch <- true }
+                                  else ivStepOk <- false
                                 } else {
                                   ivPlusOneVRegs.insert(d, true)
                                 },
                               Mov(d, s, RcGp) if (d == iv) ->
-                                if (b == latchBid && ivPlusOneVRegs.has(s) && !@sawIvStep) sawIvStep <- true
+                                if (b == latchBid && ivPlusOneVRegs.has(s) && !@sawIvStep) { sawIvStep <- true; ivUpdatedInLatch <- true }
                                 else ivStepOk <- false,
                               _ -> match loopInstDefOpt(inst) {
                                 Some(d) if (d == iv) -> ivStepOk <- false,
@@ -2417,16 +2448,18 @@ pub def unrollSmallConstLoops(
                             };
                             loopInstForEachUse(inst, u -> if (!loopDefs.has(u)) loopUsesBeforeDef.insert(u, true));
                             match loopInstDefOpt(inst) {
-                              Some(d) -> loopDefs.insert(d, true),
+                              Some(d) -> {
+                                loopDefs.insert(d, true);
+                                if (b == hBid) hdrDefs.insert(d, true)
+                              },
                               None -> (),
                             };
                             continue(k + 1)
                           }
                         };
-                        loopTermForEachUse(@blk.lbTerm, u -> if (!loopDefs.has(u)) loopUsesBeforeDef.insert(u, true));
-                        continue(li + 1)
+                        loopTermForEachUse(@blk.lbTerm, u -> if (!loopDefs.has(u)) loopUsesBeforeDef.insert(u, true))
                       }
-                    };
+                    );
                     // Require latch jumps back to `hBid` cleanly when top-tested.
                     if (!isBottomTested) {
                       match @lBlk.lbTerm {
@@ -2435,32 +2468,103 @@ pub def unrollSmallConstLoops(
                       }
                     };
 
+                    let hdrInstCount = hBlk.lbInsts.len();
                     let plan = optPlanSmallConstFullUnroll(
                       true, isBottomTested, inclusive, initVal, limVal,
-                      @ivStepOk && @sawIvStep, @hasCall, nLoopB, @bodyInsts, @singleExit
+                      @ivStepOk && @sawIvStep, @hasCall, nLoopB, @bodyInsts, hdrInstCount, @singleExit
                     );
                     if (plan.scupCanUnroll) {
                       let trip = plan.scupTripCount;
+                      let emitExitHdr = plan.scupEmitExitHeader;
+                      // Compute which loop-defined vregs are used outside the loop (`liveOut`).
+                      let liveOut: Map Int Bool = mapNew();
+                      rpo.forEach(ob ->
+                        if (!inLoop.has(ob)) {
+                          let oblk = blocks.getOr(ob, dummy);
+                          let nOI = oblk.lbInsts.len();
+                          for (ok = 0) {
+                            if (ok < nOI) {
+                              loopInstForEachUse(oblk.lbInsts.getOr(ok, ConstI64(0, 0)), u -> liveOut.insert(u, true));
+                              continue(ok + 1)
+                            }
+                          };
+                          loopTermForEachUse(@oblk.lbTerm, u -> liveOut.insert(u, true))
+                        }
+                      );
+
+                      // Collect list of all loop-defined vregs for deterministic fresh renaming.
+                      let loopDefList: Vec Int = vecNew();
+                      let seenDef: Map Int Bool = mapNew();
+                      for (li = 0) {
+                        if (li < nLoopB) {
+                          let blk = blocks.getOr(loopBlocks.getOr(li, 0), dummy);
+                          let nI = blk.lbInsts.len();
+                          for (k = 0) {
+                            if (k < nI) {
+                              match loopInstDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+                                Some(d) if (!seenDef.has(d)) -> { seenDef.insert(d, true); loopDefList.push(d) },
+                                _ -> (),
+                              };
+                              continue(k + 1)
+                            }
+                          };
+                          continue(li + 1)
+                        }
+                      };
+                      let nLoopDefs = loopDefList.len();
+
+                      // For top-tested loops (`emitExitHdr == true`), emit a final exit-header block
+                      // cloning `hBid` at `iv == initVal + trip` and jumping to `exitBid`, preserving exact
+                      // `trip + 1` header executions, header side effects, and header live-outs (including `trip == 0`).
+                      let finalTargetBid =
+                        if (emitExitHdr) {
+                          let exitHdrBid = pushNewBlock(blocks, vecNew(), Jump(exitBid));
+                          let origH = blocks.getOr(hBid, dummy);
+                          let dstH = blocks.getOr(exitHdrBid, dummy);
+                          let exitVMap: Map Int Int = mapNew();
+                          let ivExitV =
+                            if (liveOut.has(iv)) iv
+                            else allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
+                          exitVMap.insert(iv, ivExitV);
+                          dstH.lbInsts.push(ConstI64(ivExitV, initVal + trip));
+                          if (ivExitV >= 0 && ivExitV < defCount.len()) {
+                            defCount.set(ivExitV, if (liveOut.has(iv)) (defCount.getOr(ivExitV, 0) + 1) else 1)
+                          };
+                          for (di = 0) {
+                            if (di < nLoopDefs) {
+                              let d = loopDefList.getOr(di, 0);
+                              if (d != iv && hdrDefs.has(d) && !loopUsesBeforeDef.has(d) && !liveOut.has(d)) {
+                                let rc = vregClasses.getOr(d, RcGp);
+                                let fv = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, rc);
+                                if (fv >= 0 && fv < defCount.len()) defCount.set(fv, 0);
+                                exitVMap.insert(d, fv)
+                              };
+                              continue(di + 1)
+                            }
+                          };
+                          let nHI = origH.lbInsts.len();
+                          for (k = 0) {
+                            if (k < nHI) {
+                              let riInst = remapInstVRegs(origH.lbInsts.getOr(k, ConstI64(0, 0)), exitVMap);
+                              dstH.lbInsts.push(riInst);
+                              match loopInstDefOpt(riInst) {
+                                Some(rd) if (rd >= 0 && rd < defCount.len()) ->
+                                  defCount.set(rd, defCount.getOr(rd, 0) + 1),
+                                _ -> (),
+                              };
+                              continue(k + 1)
+                            }
+                          };
+                          exitHdrBid
+                        } else exitBid;
+
                       if (trip == 0) {
-                        pBlk.lbTerm <- Jump(exitBid);
+                        pBlk.lbTerm <- Jump(finalTargetBid);
+                        for (li = 0) {
+                          if (li < nLoopB) { modifiedBlocks.insert(loopBlocks.getOr(li, 0), true); continue(li + 1) }
+                        };
                         anyUnrolled <- true
                       } else {
-                        // Compute which loop-defined vregs are used outside the loop (`liveOut`).
-                        let liveOut: Map Int Bool = mapNew();
-                        rpo.forEach(ob ->
-                          if (!inLoop.has(ob)) {
-                            let oblk = blocks.getOr(ob, dummy);
-                            let nOI = oblk.lbInsts.len();
-                            for (ok = 0) {
-                              if (ok < nOI) {
-                                loopInstForEachUse(oblk.lbInsts.getOr(ok, ConstI64(0, 0)), u -> liveOut.insert(u, true));
-                                continue(ok + 1)
-                              }
-                            };
-                            loopTermForEachUse(@oblk.lbTerm, u -> liveOut.insert(u, true))
-                          }
-                        );
-
                         // Allocate cloned block IDs for each iteration `it in 0..trip-1`.
                         let iterBlockMaps: Vec (Map Int Int) = vecNew();
                         for (it = 0) {
@@ -2479,37 +2583,17 @@ pub def unrollSmallConstLoops(
                           }
                         };
 
-                        // Collect list of all loop-defined vregs for deterministic fresh renaming.
-                        let loopDefList: Vec Int = vecNew();
-                        let seenDef: Map Int Bool = mapNew();
-                        for (li = 0) {
-                          if (li < nLoopB) {
-                            let blk = blocks.getOr(loopBlocks.getOr(li, 0), dummy);
-                            let nI = blk.lbInsts.len();
-                            for (k = 0) {
-                              if (k < nI) {
-                                match loopInstDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
-                                  Some(d) if (!seenDef.has(d)) -> { seenDef.insert(d, true); loopDefList.push(d) },
-                                  _ -> (),
-                                };
-                                continue(k + 1)
-                              }
-                            };
-                            continue(li + 1)
-                          }
-                        };
-
-                        let nLoopDefs = loopDefList.len();
                         let emptyMap: Map Int Int = mapNew();
                         for (it = 0) {
                           if (it < trip) {
                             let curBM = iterBlockMaps.getOr(it, emptyMap);
                             let nextHdrBid =
-                              if (it + 1 < trip) (iterBlockMaps.getOr(it + 1, emptyMap).get(hBid) ?? exitBid)
-                              else exitBid;
+                              if (it + 1 < trip) (iterBlockMaps.getOr(it + 1, emptyMap).get(hBid) ?? finalTargetBid)
+                              else finalTargetBid;
                             // Build per-iteration VReg rename map:
                             // - `iv` gets a fresh vreg initialized to `ConstI64(iv_it, initVal + it)` at iteration header!
-                            // - Non-carried (`!loopUsesBeforeDef`) defs get fresh vregs (or original on last iter if `liveOut`).
+                            // - Non-carried (`!loopUsesBeforeDef`) defs get fresh vregs (or original on last iter if `liveOut`
+                            //   and NOT overridden by `exitHdrBid`).
                             // - Loop-carried defs (`loopUsesBeforeDef`, != iv) stay in-place so iteration `it` sees `it-1`.
                             let vmap: Map Int Int = mapNew();
                             let ivItV = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, RcGp);
@@ -2518,7 +2602,7 @@ pub def unrollSmallConstLoops(
                               if (di < nLoopDefs) {
                                 let d = loopDefList.getOr(di, 0);
                                 if (d != iv && !loopUsesBeforeDef.has(d)) {
-                                  let keepOrig = liveOut.has(d) && it == trip - 1;
+                                  let keepOrig = liveOut.has(d) && it == trip - 1 && !(emitExitHdr && hdrDefs.has(d));
                                   if (!keepOrig) {
                                     let rc = vregClasses.getOr(d, RcGp);
                                     let fv = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, rc);
@@ -2546,7 +2630,7 @@ pub def unrollSmallConstLoops(
                                   if (k < nI) {
                                     let inst = origBlk.lbInsts.getOr(k, ConstI64(0, 0));
                                     // Drop the redundant `iv = iv + 1` / `Mov(iv, t)` update in `latchBid`
-                                    // (since each iteration defines its own constant `iv_it`, and last iter restores `iv` if liveOut).
+                                    // (since each iteration defines its own constant `iv_it`, and exit restores `iv` if liveOut).
                                     let isIvBackUpdate =
                                       origB == latchBid && match loopInstDefOpt(inst) { Some(d) -> d == iv, None -> false };
                                     if (!isIvBackUpdate) {
@@ -2561,14 +2645,14 @@ pub def unrollSmallConstLoops(
                                     continue(k + 1)
                                   }
                                 };
-                                // On the final iteration latch, if `iv` is live-out, materialize `iv = initVal + trip`.
-                                if (origB == latchBid && it == trip - 1 && liveOut.has(iv)) {
+                                // For bottom-tested loops (`!emitExitHdr`), materialize `iv = initVal + trip` on final latch if liveOut.
+                                if (!emitExitHdr && origB == latchBid && it == trip - 1 && liveOut.has(iv)) {
                                   dstBlk.lbInsts.push(ConstI64(iv, initVal + trip));
                                   if (iv >= 0 && iv < defCount.len()) defCount.set(iv, defCount.getOr(iv, 0) + 1)
                                 };
                                 // Set remapped terminator:
                                 // - Top-tested header: jumps straight to remapped `bodyBid`.
-                                // - Latch: jumps straight to `nextHdrBid` (next iteration's header, or `exitBid` on last iter).
+                                // - Latch: jumps straight to `nextHdrBid` (next iteration's header, or `finalTargetBid` on last iter).
                                 // - All other blocks (including any inner loop's own back-edge!): remap inside `curBM`.
                                 let newTerm =
                                   if (!isBottomTested && origB == hBid) {
@@ -2586,7 +2670,7 @@ pub def unrollSmallConstLoops(
                           }
                         };
 
-                        let firstHdr = iterBlockMaps.getOr(0, emptyMap).get(hBid) ?? exitBid;
+                        let firstHdr = iterBlockMaps.getOr(0, emptyMap).get(hBid) ?? finalTargetBid;
                         pBlk.lbTerm <- Jump(firstHdr);
                         for (li = 0) {
                           if (li < nLoopB) { modifiedBlocks.insert(loopBlocks.getOr(li, 0), true); continue(li + 1) }

@@ -13,6 +13,7 @@ use std.list.{listRev}
 use std.str.{intToStr}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
 use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
+use codegen.rc_layout.{rcSmallClassMaxPayloadBytes}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind,
@@ -535,15 +536,63 @@ pub verified def optCanSroaHeapAlloc(
   && slotBytes >= 8 && slotBytes <= 64
   && callerLocalBytes + slotBytes + 16 <= 16384
 
+/// Three-state pointer provenance lattice (Wave N6 P1-7):
+/// distinguishes proven function-local `StackAddr` pointers (`PpStack`), proven non-stack
+/// heap/global/incoming-param pointers (`PpNonStack`), and conservatively unknown pointers
+/// (`PpUnknown`, e.g. `Select` of mixed/unknown arms, loaded pointers, arbitrary calls, multi-def).
+/// Only proven `PpStack` vs proven `PpNonStack` may be declared disjoint; `PpUnknown` NEVER
+/// claims disjointness against any pointer.
+pub data PtrProvenance {
+  PpStack,
+  PpNonStack,
+  PpUnknown,
+} : Eq
+
+/// Verified conservative join for pointer provenance across `Select` / merge points.
+pub verified def optMergePtrProvenance(a: PtrProvenance, b: PtrProvenance): PtrProvenance
+  ensures r ->
+  ((a == b) ==> (r == a))
+  && ((a != b) ==> (r == PpUnknown))
+  && ((a == PpUnknown || b == PpUnknown) ==> (r == PpUnknown))
+  = if (a == b) a else PpUnknown
+
+/// Verified 3-state stack-vs-non-stack provenance disjointness predicate:
+/// returns `true` iff one pointer is proven callee-local `PpStack` and the other is proven
+/// `PpNonStack`. Any `PpUnknown` or matching provenance conservatively returns `false`.
+pub verified def optPtrProvenanceDisjoint(
+  loadProv: PtrProvenance,
+  storeProv: PtrProvenance
+): Bool
+  ensures disj ->
+  (disj <==> ((loadProv == PpNonStack && storeProv == PpStack) || (loadProv == PpStack && storeProv == PpNonStack)))
+  && ((loadProv == PpUnknown || storeProv == PpUnknown) ==> !disj)
+  && ((loadProv == storeProv) ==> !disj)
+  = (loadProv == PpNonStack && storeProv == PpStack) || (loadProv == PpStack && storeProv == PpNonStack)
+
+/// Verified suspend-boundary TLS reuse gate (Wave N6 P1-5):
+/// a cached `rc_tls_get()` pointer may survive across a call iff either the enclosing function
+/// is statically proven non-suspending (`!fnMaySuspend`) OR the callee is a known non-suspending
+/// runtime helper (`calleeKnownNoSuspend`).
+pub verified def optCanReuseRcTlsAcrossCall(
+  fnMaySuspend: Bool,
+  calleeKnownNoSuspend: Bool
+): Bool
+  ensures ok ->
+  (ok <==> (!fnMaySuspend || calleeKnownNoSuspend))
+  && ((fnMaySuspend && !calleeKnownNoSuspend) ==> !ok)
+  && (!fnMaySuspend ==> ok)
+  && (calleeKnownNoSuspend ==> ok)
+  = !fnMaySuspend || calleeKnownNoSuspend
+
 /// Verified Wave N6 inter-block Perceus `RcDupFast(p) ... RcDropFast(p)` cancellation gate:
-/// a single-def pointer `p` with `RcDupFast(p)` in `dupBid` and `RcDropFast(p)` in `dropBid`
-/// may have both RC operations cancelled iff `dupBid` dominates `dropBid`, `dropBid`
+/// a single-def pointer `p` (`ptrDefCount == 1`) with `RcDupFast(p)` in `dupBid` and `RcDropFast(p)`
+/// in `dropBid` may have both RC operations cancelled iff `dupBid` dominates `dropBid`, `dropBid`
 /// post-dominates `dupBid` on all non-`Unreachable` paths, both blocks share the same loop
-/// depth, `p` has zero escaping/consuming uses in the spanned region, and either the spanned
+/// depth, `p` has zero consuming/capturing uses in the spanned region, and either the spanned
 /// region is free-free (`regionFreeFree`) or an outer dominating `RcDupFast(p)` already holds
 /// an extra reference across the entire region (`hasOuterDominatingDup`).
 pub verified def optCanCancelInterBlockDupDrop(
-  pSingleDef: Bool,
+  ptrDefCount: Int,
   dupDomDrop: Bool,
   dropPostDomDup: Bool,
   sameLoopDepth: Bool,
@@ -551,18 +600,19 @@ pub verified def optCanCancelInterBlockDupDrop(
   regionFreeFree: Bool,
   hasOuterDominatingDup: Bool
 ): Bool
+  requires ptrDefCount >= 0
   ensures ok ->
   (ok <==> (
-    pSingleDef
+    ptrDefCount == 1
     && dupDomDrop
     && dropPostDomDup
     && sameLoopDepth
     && !pEscapesInRegion
     && (regionFreeFree || hasOuterDominatingDup)
   ))
-  && ((!pSingleDef || !dupDomDrop || !dropPostDomDup || !sameLoopDepth || pEscapesInRegion) ==> !ok)
+  && ((ptrDefCount != 1 || !dupDomDrop || !dropPostDomDup || !sameLoopDepth || pEscapesInRegion) ==> !ok)
   && ((!regionFreeFree && !hasOuterDominatingDup) ==> !ok)
-  = pSingleDef
+  = ptrDefCount == 1
   && dupDomDrop
   && dropPostDomDup
   && sameLoopDepth
@@ -1592,8 +1642,9 @@ pub def cancelInterBlockDupDropPairs(
                       );
                       if (@hasPriorDup && @hasAfterDrop) hasOuterDup <- true
                     };
+                    let pDefs = if (p >= 0 && p < defCount.len()) defCount.getOr(p, 0) else 0;
                     if (optCanCancelInterBlockDupDrop(
-                      true, dupDom, @postDomOk, sameD, @escHit, !@freeHit, @hasOuterDup
+                      pDefs, dupDom, @postDomOk, sameD, @escHit, !@freeHit, @hasOuterDup
                     )) {
                       let dupBlk = blocks.getOr(dupB, dummy);
                       let drpBlk = blocks.getOr(dropB, dummy);
@@ -1711,9 +1762,8 @@ pub def promoteNonEscapingHeapAllocs(
       let rootHasDtor: Map Int Bool = mapNew();
       let rootHasHdr: Map Int Bool = mapNew();
       let rootBytes: Map Int Int = mapNew();
-      let clsToBytes = (cls: Int) -> match cls {
-        0 -> 8, 1 -> 16, 2 -> 24, 3 -> 32, 4 -> 48, _ -> 64,
-      };
+      let clsToBytes = (cls: Int) ->
+        if (cls >= 0 && cls <= 30) rcSmallClassMaxPayloadBytes(cls) else 0;
       rpo.forEach(bid -> {
         let blk = blocks.getOr(bid, dummy);
         let nI = blk.lbInsts.len();
@@ -2937,6 +2987,106 @@ pub def isKnownNoFreeCallSym(sym: String): Bool =
   || sym == "rc_foreign_ptr_alloc"
   || sym == "rc_foreign_ptr_new"
 
+/// Known non-suspending direct runtime calls (never call `sdr_fiber_yield` or migrate workers).
+pub def isKnownNoSuspendCallSym(sym: String): Bool =
+  isKnownNoFreeCallSym(sym)
+  || sym == "memcpy"
+  || sym == "memmove"
+  || sym == "memset"
+  || sym == "memcmp"
+  || sym == "strlen"
+  || sym == "sdr_bounds_fail64"
+  || sym == "sdr_div_zero_fail"
+  || sym == "rc_drop"
+  || sym == "rc_drop_tls"
+  || sym == "rc_drop_child_tls"
+  || sym == "rc_destroy_obj"
+  || sym == "rc_destroy_obj_tls"
+
+def isFreshNonStackAllocSym(sym: String): Bool =
+  sym == "rc_alloc"
+  || sym == "rc_alloc_small"
+  || sym == "rc_alloc_small_tls"
+  || sym == "rc_alloc_zeroed"
+  || sym == "sdr_region_alloc"
+  || sym == "rc_foreign_ptr_alloc"
+  || sym == "rc_foreign_ptr_new"
+
+/// Compute sound 3-state `PtrProvenance` for every single-def vreg in `blocks` (shared by GVN & LICM).
+/// Incoming function parameters (`paramNonStack`), fresh heap allocations, and `SymAddr` globals
+/// cannot alias callee-local `StackAddr` slots (`PpNonStack`). `Select` joins both arms via
+/// `optMergePtrProvenance`; loads, arbitrary calls, and multi-def vregs remain `PpUnknown`.
+pub def computePtrProvenance(
+  blocks: Vec Block,
+  rpo: List Int,
+  defCount: Vec Int,
+  nVRegs: Int,
+  paramNonStack: Map Int Bool
+): Map Int PtrProvenance = {
+  let dummy = dummyBlock();
+  let prov: Map Int PtrProvenance = mapNew();
+  let isSingle = (v: Int) -> v >= 0 && v < nVRegs && defCount.getOr(v, 0) == 1;
+  let getP = (v: Int) ->
+    if (paramNonStack.has(v) && (v < 0 || v >= defCount.len() || defCount.getOr(v, 0) == 0)) PpNonStack
+    else match prov.get(v) {
+      Some(p) -> p,
+      None -> PpUnknown,
+    };
+  // Pass 1: seed direct provenance sources (`StackAddr`, `RcAllocFast`, `SymAddr`, fresh alloc calls).
+  rpo.forEach(bid -> {
+    let blk = blocks.getOr(bid, dummy);
+    let nI = blk.lbInsts.len();
+    for (k = 0) {
+      if (k < nI) {
+        match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+          StackAddr(d, _) if (isSingle(d)) -> prov.insert(d, PpStack),
+          RcAllocFast(d, _, _, _) if (isSingle(d)) -> prov.insert(d, PpNonStack),
+          SymAddr(d, _) if (isSingle(d)) -> prov.insert(d, PpNonStack),
+          CallDir(Some(d), sym, _, _, _, false) if (isSingle(d) && isFreshNonStackAllocSym(sym)) ->
+            prov.insert(d, PpNonStack),
+          _ -> (),
+        };
+        continue(k + 1)
+      }
+    }
+  });
+  // Pass 2: propagate through single-def `Mov`, base+offset `IntBinImm(IbAdd)` / `IntMadd`, and `Select`.
+  for (iter = 0) {
+    if (iter < 3) {
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              Mov(d, s, RcGp) if (isSingle(d)) -> {
+                let sp = getP(s);
+                if (sp != PpUnknown) prov.insert(d, sp)
+              },
+              IntBinImm(d, IbAdd, l, imm, false) if (isSingle(d) && imm >= 0 && imm <= 4096) -> {
+                let lp = getP(l);
+                if (lp != PpUnknown) prov.insert(d, lp)
+              },
+              IntMadd(d, _, _, acc, false, false) if (isSingle(d)) -> {
+                let ap = getP(acc);
+                if (ap != PpUnknown) prov.insert(d, ap)
+              },
+              Select(d, _, tV, fV, RcGp) if (isSingle(d)) -> {
+                let mp = optMergePtrProvenance(getP(tV), getP(fV));
+                if (mp != PpUnknown) prov.insert(d, mp)
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+      continue(iter + 1)
+    }
+  };
+  prov
+}
+
 /// Compute the 5-bit `MemKind` write bitmask of a single instruction.
 pub def instWriteMemMask(inst: Inst): Int = match inst {
   Store(_, _, _, _, mk) -> optMemKindBit(mk),
@@ -3032,6 +3182,16 @@ pub def hoistLoopInvariants(
   defCount: Vec Int,
   nVRegs: Int,
   nonNullParamBytes: Map Int Int
+): Void =
+  hoistLoopInvariantsEx(blocks, defCount, nVRegs, nonNullParamBytes, mapNew(), false)
+
+pub def hoistLoopInvariantsEx(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nVRegs: Int,
+  nonNullParamBytes: Map Int Int,
+  paramNonStack: Map Int Bool,
+  fnMaySuspend: Bool
 ): Void = {
   let nBlocks = blocks.len();
   if (nBlocks < 2 || nBlocks > 1024) ()
@@ -3062,24 +3222,26 @@ pub def hoistLoopInvariants(
         blkWriteMask.set(bid, @wm)
       });
 
-      // Precompute single-def `RcAllocFast` object sizes, local `StackAddr` vregs, & dropped-vreg set.
+      // Precompute single-def `RcAllocFast` object payload sizes (via SSOT `rcSmallClassMaxPayloadBytes`),
+      // 3-state `PtrProvenance`, and dropped-vreg set.
       let allocObjBytes: Map Int Int = mapNew();
       let allocDefBlock: Map Int Int = mapNew();
-      let stackAddrDef: Map Int Bool = mapNew();
       let droppedVRegs: Map Int Bool = mapNew();
+      let ptrProv = computePtrProvenance(blocks, rpo, defCount, nVRegs, paramNonStack);
+      let provOf = (v: Int) ->
+        if (paramNonStack.has(v) && (v < 0 || v >= defCount.len() || defCount.getOr(v, 0) == 0)) PpNonStack
+        else match ptrProv.get(v) {
+          Some(p) -> p,
+          None -> PpUnknown,
+        };
       rpo.forEach(bid -> {
         let blk = blocks.getOr(bid, dummy);
         let nI = blk.lbInsts.len();
         for (k = 0) {
           if (k < nI) {
             match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
-              StackAddr(d, _) if (d >= 0 && d < nVRegs && defCount.getOr(d, 0) == 1) ->
-                stackAddrDef.insert(d, true),
-              RcAllocFast(d, _, cls, _) if (d >= 0 && d < nVRegs && defCount.getOr(d, 0) == 1 && cls >= 0 && cls <= 7) -> {
-                let szB = match cls {
-                  0 -> 8, 1 -> 16, 2 -> 24, 3 -> 32, 4 -> 48, 5 -> 64, 6 -> 96, _ -> 128,
-                };
-                allocObjBytes.insert(d, szB);
+              RcAllocFast(d, _, cls, _) if (d >= 0 && d < nVRegs && defCount.getOr(d, 0) == 1 && cls >= 0 && cls <= 30) -> {
+                allocObjBytes.insert(d, rcSmallClassMaxPayloadBytes(cls));
                 allocDefBlock.insert(d, bid)
               },
               RcDropFast(p, _, _) -> droppedVRegs.insert(p, true),
@@ -3163,6 +3325,7 @@ pub def hoistLoopInvariants(
                     let loopDefs: Map Int Bool = mapNew();
                     let loopWriteMask = cell 0;
                     let loopHasCall = cell false;
+                    let loopMaySuspend = cell fnMaySuspend;
                     let loopHasImmStoreOrCAbi = cell false;
                     let loopHasNonStackImmStoreOrCAbi = cell false;
                     let loopRpoBlocks: Vec Int = vecNew();
@@ -3178,21 +3341,21 @@ pub def hoistLoopInvariants(
                             match inst {
                               Store(_, sb, _, _, MemImm) -> {
                                 loopHasImmStoreOrCAbi <- true;
-                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                                if (provOf(sb) != PpStack) loopHasNonStackImmStoreOrCAbi <- true
                               },
                               Store(_, sb, _, _, MemAny) -> {
                                 loopHasImmStoreOrCAbi <- true;
-                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                                if (provOf(sb) != PpStack) loopHasNonStackImmStoreOrCAbi <- true
                               },
                               StoreIdx(_, sb, _, _, _, _, MemImm) -> {
                                 loopHasImmStoreOrCAbi <- true;
-                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                                if (provOf(sb) != PpStack) loopHasNonStackImmStoreOrCAbi <- true
                               },
                               StoreIdx(_, sb, _, _, _, _, MemAny) -> {
                                 loopHasImmStoreOrCAbi <- true;
-                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                                if (provOf(sb) != PpStack) loopHasNonStackImmStoreOrCAbi <- true
                               },
-                              CallDir(_, _, _, _, rbOpt, isCAbi) -> {
+                              CallDir(_, sym, _, _, rbOpt, isCAbi) -> {
                                 loopHasCall <- true;
                                 if (isCAbi) {
                                   loopHasImmStoreOrCAbi <- true;
@@ -3200,10 +3363,15 @@ pub def hoistLoopInvariants(
                                 } else match rbOpt {
                                   Some(_) -> loopHasImmStoreOrCAbi <- true,
                                   None -> (),
+                                };
+                                if (!optCanReuseRcTlsAcrossCall(fnMaySuspend, !isCAbi && isKnownNoSuspendCallSym(sym))
+                                  || sym == "sdr_fiber_yield" || sym == "sdr_fiber_await") {
+                                  loopMaySuspend <- true
                                 }
                               },
                               CallInd(_, _, _, _, rbOpt, isCAbi) -> {
                                 loopHasCall <- true;
+                                loopMaySuspend <- true;
                                 if (isCAbi) {
                                   loopHasImmStoreOrCAbi <- true;
                                   loopHasNonStackImmStoreOrCAbi <- true
@@ -3412,7 +3580,12 @@ pub def hoistLoopInvariants(
                                             ConstI64(_, imm) -> !@loopHasCall && @hoistedCheapConst < 4 && immMinArm64Chunks(imm) <= 2,
                                             _ -> false,
                                           };
-                                          let isPure = instIsHoistablePure(inst) || isCheapCallFreeConst;
+                                          let isRcTlsGet = match inst {
+                                            CallDir(Some(_), "rc_tls_get", Nil, _, None, false) -> true,
+                                            _ -> false,
+                                          };
+                                          let tlsAllowed = !isRcTlsGet || optCanReuseRcTlsAcrossCall(@loopMaySuspend, false);
+                                          let isPure = (instIsHoistablePure(inst) && tlsAllowed) || isCheapCallFreeConst;
                                           let isAddrPure = match inst {
                                             IntBinImm(_, IbAdd, _, _, false) -> true,
                                             IntBinImm(_, IbSub, _, _, false) -> true,
@@ -3432,7 +3605,9 @@ pub def hoistLoopInvariants(
                                               Load(_, bv, off, w, mk) -> {
                                                 let aliased = optMemAliasedByWriteMask(mk, @loopWriteMask);
                                                 let safePre = isBaseSafeAtPreheader(bv, off, widthBytesLocal(w));
-                                                let effImmStore = if (stackAddrDef.has(bv)) @loopHasImmStoreOrCAbi else @loopHasNonStackImmStoreOrCAbi;
+                                                let effImmStore =
+                                                  if (optPtrProvenanceDisjoint(provOf(bv), PpStack)) @loopHasNonStackImmStoreOrCAbi
+                                                  else @loopHasImmStoreOrCAbi;
                                                 optCanHoistLoopLoadSemantic(
                                                   true, aliased, @usesInv, defCount.getOr(d, 0),
                                                   @domAll, isHeader, !@seenUnhoistedTrap, safePre
