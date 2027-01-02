@@ -15118,6 +15118,9 @@ if "$SIDRA_BIN" --freestanding --no-project -e tests/cases/migrated/run_tests_s8
     exit 1
 fi
 assert_eq "t89_escaping_cell_neg_msg" "1" "$(grep -c "freestanding mode forbids heap-allocated 'cell'" "$T89_DIR/t89_neg.err")"
+for _t89_mf in mixed_freeze mixed_freeze_ptr; do
+    t89_expect_forbidden rc_alloc "$SIDRA_BIN" --freestanding -g -e "tests/cases/migrated/run_tests_s89/${_t89_mf}.sdr" -o "$T89_DIR/${_t89_mf}.ll"
+done
 # 89ak. Track A3: freestanding native unsigned 64-bit intrinsics (__rtULt..__rtURem), UInt16 fields & C-ABI, CArray inline arrays, real runtime struct layout parity (non-null base), SysV x86_64 CAbiPair spill, & non-freestanding isolation
 cat > "$T89_DIR/t89_a3_layout.sdr" << 'EOF'
 use rc_types.*
