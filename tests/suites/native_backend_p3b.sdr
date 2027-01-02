@@ -1,0 +1,730 @@
+// Migrated from tests/native_backend_p3b.sh (Wave 5H).
+// Multi-Target Native Backend Phase 3B Verification & Differential Oracle Suite
+// (Windows x86_64 PE/COFF `.obj` + Win64 ABI).
+//
+//   Part A (all hosts):
+//     1. Cross-target PE/COFF (`IMAGE_FILE_MACHINE_AMD64`, `0x8664`) binary structure,
+//        `.text`/`.rdata`/`.data`/`.bss`/`.CRT$XCU`, `IMAGE_REL_AMD64_REL32`/`ADDR64`,
+//        18-byte symbol records (inline `<=8B` & COFF string table `>8B`), `__chkstk`
+//        large-frame stack probe, callee-saved `movaps` XMM6..XMM15, plus `llvm-readobj`
+//        and `llvm-objdump` validation.
+//     2. R1 regression: 40B outgoing area + consecutive 24B indirect copies strictly 16B aligned.
+//     (Cold Z3 negative mutation checks live in tests/test_verify.py.)
+//   Part B (Windows x86_64 native runner):
+//     Full end-to-end compile + link + execute differential oracle (`--backend=native`
+//     vs LLVM `-O0`) covering arithmetic/`INT_MIN/-1`, IEEE floats/NaN/XMM6..XMM15
+//     preservation, 20-arg stack spills + RC zero-leak, Win64 C ABI structs, `sret`,
+//     variadic float dual-pass, callbacks, `Cell` out-params, `>10KB` `__chkstk`,
+//     `.CRT$XCU` static init + `--no-main`/`--boot-sym`/`.a` archive, `std.conc`/L3 effects,
+//     `std.simd`, and multi-CGU cache.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{Bytes, bytesLen, bytesGet, bytesSliceToString}
+use std.path.{pathJoin, isWinHost}
+use std.list.{listRev}
+use std.str.{intToStr, strContains, strStartsWith}
+use sys.fs.{readFileBytes, mkdirAll}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use suites.harness.{
+  TestFail, CmdOut, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  withTempDir, writeFileOrFail, tryRunCmdStdinTimeout, runCmdMerged,
+  findSubstr, parseCacheStatInt, assertEqInt, assertEqExact, assertEqCmdSubst, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def readBytesOrFail(p: String): Bytes / TestFail =
+  match readFileBytes(p) {
+    Ok(b) -> b,
+    Err(e) -> failTest("readFileBytes failed for " + p + ": " + e),
+  }
+
+def runTimeout(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode
+): CmdOut / TestFail =
+  match tryRunCmdStdinTimeout(prog, args, cwdOpt, envMode, "", 120000) {
+    Ok(res) -> res,
+    Err(e) -> failTest(f"FAIL [{label}]: failed or timed out (>120s): {e}"),
+  }
+
+def runOk(
+  label: String,
+  prog: String,
+  args: List String,
+  cwdOpt: Option String,
+  envMode: EnvMode
+): CmdOut / TestFail = {
+  let r = runTimeout(label, prog, args, cwdOpt, envMode);
+  if (r.rc != 0) {
+    failTest(f"FAIL [{label}]: expected rc=0, got {r.rc}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+  };
+  r
+}
+
+def u16le(b: Bytes, off: Int): Int =
+  bytesGet(b, off) | (bytesGet(b, off + 1) << 8)
+
+def i16le(b: Bytes, off: Int): Int = {
+  let v = u16le(b, off);
+  if (v >= 32768) v - 65536 else v
+}
+
+def u32le(b: Bytes, off: Int): Int =
+  bytesGet(b, off)
+  | (bytesGet(b, off + 1) << 8)
+  | (bytesGet(b, off + 2) << 16)
+  | (bytesGet(b, off + 3) << 24)
+
+def cstrAt(b: Bytes, off: Int, limit: Int): String = {
+  let end = for (i = off) {
+    if (i >= limit || bytesGet(b, i) == 0) i else continue(i + 1)
+  };
+  if (end <= off) "" else bytesSliceToString(b, off, end - off)
+}
+
+def fixedName8(b: Bytes, off: Int): String =
+  cstrAt(b, off, off + 8)
+
+data CoffSect {
+  csNum: Int,
+  csName: String,
+  csRawSz: Int,
+  csPtrRaw: Int,
+  csPtrRel: Int,
+  csNRel: Int,
+  csChars: Int,
+}
+
+data CoffSym {
+  csymName: String,
+  csymVal: Int,
+  csymSnum: Int,
+  csymType: Int,
+  csymClass: Int,
+}
+
+def findCoffSect(xs: List CoffSect, name: String): Option CoffSect = match xs {
+  Nil -> None,
+  Cons(s, r) -> if (s.csName == name) Some(s) else findCoffSect(r, name),
+}
+
+def reqCoffSect(label: String, xs: List CoffSect, name: String): CoffSect / TestFail =
+  match findCoffSect(xs, name) {
+    Some(s) -> s,
+    None -> failTest(f"FAIL [{label}]: missing COFF section '{name}'"),
+  }
+
+def findCoffSym(xs: List CoffSym, name: String): Option CoffSym = match xs {
+  Nil -> None,
+  Cons(s, r) -> if (s.csymName == name) Some(s) else findCoffSym(r, name),
+}
+
+def hasStr(xs: List String, target: String): Bool = match xs {
+  Nil -> false,
+  Cons(x, r) -> if (x == target) true else hasStr(r, target),
+}
+
+def symAt(xs: List CoffSym, idx: Int): Option CoffSym =
+  for (cur = xs, i = 0) {
+    match cur {
+      Nil -> None,
+      Cons(s, r) -> if (i == idx) Some(s) else continue(r, i + 1),
+    }
+  }
+
+def findFirstTool(cands: List String): Option String = {
+  let found: Cell (Option String) = cell None;
+  for c in cands {
+    if (match @found { None -> true, Some(_) -> false }) {
+      match findTool(c) {
+        Some(p) -> found <- Some(p),
+        None -> (),
+      }
+    }
+  };
+  @found
+}
+
+def isHexByte(ch: Int): Bool =
+  (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+
+def parseHexVal(s: String): Int = {
+  let n = strLen(s);
+  for (i = 0, acc = 0) {
+    if (i < n) {
+      let c = strByteAt(s, i);
+      let d = if (c >= 48 && c <= 57) c - 48
+        else if (c >= 65 && c <= 70) c - 55
+        else if (c >= 97 && c <= 102) c - 87
+        else 0;
+      continue(i + 1, acc * 16 + d)
+    } else acc
+  }
+}
+
+def collectLeaqRspOffsets(dis: String): List Int = {
+  let n = strLen(dis);
+  let outRev: Cell (List Int) = cell Nil;
+  for (i = 0) {
+    if (i + 12 <= n) {
+      if (strSlice(dis, i, i + 4) == "leaq" && (strByteAt(dis, i + 4) == 32 || strByteAt(dis, i + 4) == 9)) {
+        let wsEnd = for (k = i + 4) {
+          if (k < n && (strByteAt(dis, k) == 32 || strByteAt(dis, k) == 9)) continue(k + 1) else k
+        };
+        if (wsEnd + 2 <= n && strSlice(dis, wsEnd, wsEnd + 2) == "0x") {
+          let j = for (k = wsEnd + 2) {
+            if (k < n && isHexByte(strByteAt(dis, k))) continue(k + 1) else k
+          };
+          if (j > wsEnd + 2 && j + 6 <= n && strSlice(dis, j, j + 6) == "(%rsp)") {
+            outRev <- Cons(parseHexVal(strSlice(dis, wsEnd + 2, j)), @outRev)
+          };
+          continue(j + 1)
+        } else continue(wsEnd + 1)
+      } else continue(i + 1)
+    }
+  };
+  listRev(@outRev)
+}
+
+def parseFirstSubqRsp(dis: String): Option Int = {
+  let marker = "$0x";
+  let n = strLen(dis);
+  let p = findSubstr(dis, "subq");
+  if (p < 0) None
+  else {
+    let tail = strSlice(dis, p, n);
+    let q = findSubstr(tail, marker);
+    if (q < 0) None
+    else {
+      let s = p + q + 3;
+      let e = for (k = s) {
+        if (k < n && isHexByte(strByteAt(dis, k))) continue(k + 1) else k
+      };
+      if (e > s) Some(parseHexVal(strSlice(dis, s, e))) else None
+    }
+  }
+}
+
+def verifyCoff64(label: String, objPath: String): Void / TestFail = {
+  let d = readBytesOrFail(objPath);
+  let n = bytesLen(d);
+  assertTrue(label + "_min_sz", n >= 20, "COFF too small");
+  let machine = u16le(d, 0);
+  let nSects = u16le(d, 2);
+  let ptrSym = u32le(d, 8);
+  let nSyms = u32le(d, 12);
+  let optHdrSz = u16le(d, 16);
+  assertEqInt(label + "_amd64", 34404, machine);
+  assertEqInt(label + "_nsects", 5, nSects);
+  assertEqInt(label + "_opthdr0", 0, optHdrSz);
+  assertTrue(label + "_symtab_bounds", (ptrSym & 3) == 0 && ptrSym + nSyms * 18 + 4 <= n, "bad symtab bounds");
+
+  let sectsRev: Cell (List CoffSect) = cell Nil;
+  let sectNamesRev: Cell (List String) = cell Nil;
+  for (i = 0) {
+    if (i < nSects) {
+      let off = 20 + i * 40;
+      let nm = fixedName8(d, off);
+      let rawSz = u32le(d, off + 16);
+      let ptrRaw = u32le(d, off + 20);
+      let ptrRel = u32le(d, off + 24);
+      let nRel = u16le(d, off + 32);
+      let schars = u32le(d, off + 36);
+      sectsRev <- Cons(CoffSect {
+        csNum: i + 1,
+        csName: nm,
+        csRawSz: rawSz,
+        csPtrRaw: ptrRaw,
+        csPtrRel: ptrRel,
+        csNRel: nRel,
+        csChars: schars,
+      }, @sectsRev);
+      sectNamesRev <- Cons(nm, @sectNamesRev);
+      continue(i + 1)
+    }
+  };
+  let sects = listRev(@sectsRev);
+  let expectedNames = [".text", ".rdata", ".data", ".bss", ".CRT$XCU"];
+  let namesEq = for (a = listRev(@sectNamesRev), b = expectedNames) {
+    match (a, b) {
+      (Nil, Nil) -> true,
+      (Cons(ha, ta), Cons(hb, tb)) -> if (ha == hb) continue(ta, tb) else false,
+      _ -> false,
+    }
+  };
+  assertTrue(label + "_sect_order", namesEq, "unexpected section order");
+
+  let sText = reqCoffSect(label, sects, ".text");
+  let sRdata = reqCoffSect(label, sects, ".rdata");
+  let sData = reqCoffSect(label, sects, ".data");
+  let sBss = reqCoffSect(label, sects, ".bss");
+  let sXcu = reqCoffSect(label, sects, ".CRT$XCU");
+
+  assertEqInt(label + "_text_chars", 1615855648, sText.csChars & 4278190079);
+  assertEqInt(label + "_rdata_chars", 1077936192, sRdata.csChars);
+  assertEqInt(label + "_data_chars", 3225419840, sData.csChars & 4278190079);
+  assertEqInt(label + "_bss_chars", 3225419904, sBss.csChars);
+  assertTrue(label + "_bss_raw", sBss.csPtrRaw == 0 && sBss.csRawSz > 0, "bad .bss");
+  assertTrue(label + "_xcu", sXcu.csChars == 1077936192 && sXcu.csRawSz >= 8 && sXcu.csNRel >= 1, "bad .CRT$XCU");
+  assertTrue(label + "_text_align", (sText.csPtrRaw & 15) == 0 && sText.csRawSz > 0, "bad .text align");
+  assertTrue(label + "_rdata_align", (sRdata.csPtrRaw & 7) == 0 && sRdata.csRawSz > 0, "bad .rdata align");
+  assertTrue(label + "_data_align", (sData.csPtrRaw & 7) == 0, "bad .data align");
+
+  let strtabOff = ptrSym + nSyms * 18;
+  let strtabSz = u32le(d, strtabOff);
+  assertTrue(label + "_strtab_sz", strtabSz >= 4 && strtabOff + strtabSz == n, "COFF string table size mismatch");
+
+  let symsRev: Cell (List CoffSym) = cell Nil;
+  let seen: Cell (List String) = cell Nil;
+  let sawInline = cell false;
+  let sawStrtab = cell false;
+  for (i = 0) {
+    if (i < nSyms) {
+      let soff = ptrSym + i * 18;
+      let z0 = u32le(d, soff);
+      let stOff = u32le(d, soff + 4);
+      let val = u32le(d, soff + 8);
+      let snum = i16le(d, soff + 12);
+      let stype = u16le(d, soff + 14);
+      let sclass = bytesGet(d, soff + 16);
+      let naux = bytesGet(d, soff + 17);
+      assertEqInt(label + "_naux0", 0, naux);
+      let nm = if (z0 == 0) {
+        assertTrue(label + "_stoff_rng", stOff >= 4 && stOff < strtabSz, "bad COFF string table offset");
+        let s = cstrAt(d, strtabOff + stOff, strtabOff + strtabSz);
+        assertTrue(label + "_long_name_" + s, strLen(s) > 8, "short name placed in COFF strtab: " + s);
+        sawStrtab <- true;
+        s
+      } else {
+        let s = fixedName8(d, soff);
+        assertTrue(label + "_inline_len", strLen(s) >= 1 && strLen(s) <= 8, "bad inline COFF name len");
+        sawInline <- true;
+        s
+      };
+      assertTrue(label + "_no_darwin_" + nm, !strStartsWith(nm, "_main") && !strStartsWith(nm, "_s8fn"), "Darwin prefix leaked: " + nm);
+      assertTrue(label + "_dup_" + nm, !hasStr(@seen, nm), "duplicate COFF symbol: " + nm);
+      seen <- Cons(nm, @seen);
+      symsRev <- Cons(CoffSym {
+        csymName: nm,
+        csymVal: val,
+        csymSnum: snum,
+        csymType: stype,
+        csymClass: sclass,
+      }, @symsRev);
+      continue(i + 1)
+    }
+  };
+  let syms = listRev(@symsRev);
+  assertTrue(label + "_inline_and_strtab", @sawInline && @sawStrtab, "expected both inline and strtab COFF symbols");
+  for expFn in ["main", "s8fn", "sidra_win64_make_big24", "sidra_win64_take_big16"] {
+    match findCoffSym(syms, expFn) {
+      None -> failTest(f"FAIL [{label}]: missing COFF func '{expFn}'"),
+      Some(s) -> assertTrue(label + "_fn_" + expFn, s.csymSnum == 1 && s.csymType == 32 && s.csymClass == 2, "bad COFF func " + expFn),
+    }
+  };
+  for extFn in ["__chkstk", "sdr_print_ln"] {
+    match findCoffSym(syms, extFn) {
+      None -> failTest(f"FAIL [{label}]: missing undef sym '{extFn}'"),
+      Some(s) -> assertTrue(label + "_ext_" + extFn, s.csymSnum == 0 && s.csymType == 0 && s.csymClass == 2, "bad undef sym " + extFn),
+    }
+  };
+
+  let checkRelocs = (sec: CoffSect, wantRt: Int, checkChkstk: Bool) -> {
+    let ext = (sec.csChars & 16777216) != 0;
+    let cnt = if (ext) u32le(d, sec.csPtrRel) - 1 else sec.csNRel;
+    let base = if (ext) sec.csPtrRel + 10 else sec.csPtrRel;
+    let sawChkstk = cell false;
+    let sawWant = cell false;
+    for (i = 0) {
+      if (i < cnt) {
+        let ro = base + i * 10;
+        let va = u32le(d, ro);
+        let sidx = u32le(d, ro + 4);
+        let rtype = u16le(d, ro + 8);
+        assertTrue(label + "_rel_va", va >= 0 && va < sec.csRawSz, "reloc va out of range");
+        assertTrue(label + "_rel_sidx", sidx >= 0 && sidx < nSyms, "reloc sidx out of range");
+        assertEqInt(label + "_rel_type_" + sec.csName, wantRt, rtype);
+        if (rtype == wantRt) sawWant <- true;
+        if (checkChkstk) {
+          match symAt(syms, sidx) {
+            Some(s) if (s.csymName == "__chkstk" && rtype == 4) -> sawChkstk <- true,
+            _ -> (),
+          }
+        };
+        continue(i + 1)
+      }
+    };
+    if (cnt > 0) assertTrue(label + "_saw_want_" + sec.csName, @sawWant, "missing expected reloc type");
+    if (checkChkstk) assertTrue(label + "_saw_chkstk", @sawChkstk, "missing __chkstk REL32 reloc")
+  };
+  checkRelocs(sText, 4, true);
+  assertTrue(label + "_xcu_nrel", sXcu.csNRel >= 1, "expected >= 1 .CRT$XCU reloc");
+  checkRelocs(sXcu, 1, false);
+  if (sData.csNRel > 0) checkRelocs(sData, 1, false)
+}
+
+def runOracle(tmp: String, sidra: String, rt: String, name: String, code: String): Void / TestFail = {
+  let src = pathJoin(tmp, name + ".sdr");
+  let binLlvm = exePath(tmp, name + "_llvm");
+  let binNat = exePath(tmp, name + "_nat");
+  writeFileOrFail(src, code);
+  let _ = runOk(name + "_llvm_build", sidra, ["build", "--no-project", "--no-cache", "-O0", "--runtime", rt, "-o", binLlvm, src], None, InheritEnv);
+  let _ = runOk(name + "_nat_build", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "--runtime", rt, "-o", binNat, src], None, InheritEnv);
+  let outLlvm = runCmdMerged(binLlvm, Nil, None, InheritEnv);
+  let outNat = runCmdMerged(binNat, Nil, None, InheritEnv);
+  assertEqInt(name + "_rc", outLlvm.rc, outNat.rc);
+  assertEqExact(name + "_out", outLlvm.output, outNat.output)
+}
+
+def test_native_backend_p3b_part_a_cross_coff64(): Void = {
+  let sidra = resolveSidraBin();
+  withTempDir("native_p3b_parta", tmp -> {
+    let crossSrc = pathJoin(tmp, "cross_coff.sdr");
+    let objPath = pathJoin(tmp, "cross_win64.obj");
+    writeFileOrFail(
+      crossSrc,
+      "use std.str.{intToStr, floatToStr}\n"
+      + "use std.bits.{popCount, leadingZeros, trailingZeros}\n"
+      + "use std.simd.{I64x4, splat, reduceAdd}\n"
+      + "extern data S8 { a: Int }\nextern data Big16 { x: Int, y: Float }\nextern data Big24 { x: Int, y: Int, z: Int }\n"
+      + "def gCounter: Cell Int = cell 0\nextern init def bootInit(): Void = { gCounter <- @gCounter + 11 }\n"
+      + "pub extern \"s8fn\" def s8fn(s: S8, k: Int): S8 = S8 { a: s.a + k + @gCounter }\n"
+      + "pub extern \"sidra_win64_make_big24\" def sidraWin64MakeBig24(a: Int, b: Int, c: Int, d: Float): Big24 = Big24 { x: a + 1, y: b + 2, z: c + floatToInt(d) }\n"
+      + "pub extern \"sidra_win64_take_big16\" def sidraWin64TakeBig16(m: Big16, k: Int): Float = intToFloat(m.x + k) + m.y\n"
+      + "def mk4(x: Int): (I64x4, I64x4, I64x4, I64x4) = (splat(x), splat(x + 1), splat(x + 2), splat(x + 3))\n"
+      + "def mk16(x: Int): ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)) = (mk4(x), mk4(x + 1), mk4(x + 2), mk4(x + 3))\n"
+      + "def mk64(x: Int): (((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4))) = (mk16(x), mk16(x + 4), mk16(x + 8), mk16(x + 12))\n"
+      + "def bigStackProbe(x: Int): Int = {\n"
+      + "  let a = mk64(x); let b = mk64(x + 16); let c = mk64(x + 32);\n"
+      + "  let ((a0, _, _, _), _, _, _) = a; let (_, _, _, (_, _, _, bLast)) = b; let ((c0, _, _, _), _, _, _) = c;\n"
+      + "  let (v0, _, _, _) = a0; let (_, _, _, v1) = bLast; let (v2, _, _, _) = c0;\n"
+      + "  reduceAdd(v0) + reduceAdd(v1) + reduceAdd(v2)\n}\n"
+      + "def helperFp(x: Float): Float = x * 1.25 + 0.5\n"
+      + "def xmmCalleeSaveTest(a: Float): Float = {\n"
+      + "  let f0 = helperFp(a + 1.0); let f1 = helperFp(a + 2.0); let f2 = helperFp(a + 3.0); let f3 = helperFp(a + 4.0); let f4 = helperFp(a + 5.0);\n"
+      + "  let f5 = helperFp(a + 6.0); let f6 = helperFp(a + 7.0); let f7 = helperFp(a + 8.0); let f8 = helperFp(a + 9.0); let f9 = helperFp(a + 10.0);\n"
+      + "  f0 + f1 + f2 + f3 + f4 + f5 + f6 + f7 + f8 + f9\n}\n"
+      + "def main(): Void = {\n"
+      + "  let b = sidraWin64MakeBig24(10, 20, 30, 4.0);\n"
+      + "  let s = s8fn(S8 { a: b.x + b.y + b.z }, popCount(0x5555) + leadingZeros(1 << 20) + trailingZeros(1 << 20));\n"
+      + "  let m = Big16 { x: s.a, y: xmmCalleeSaveTest(1.5) };\n"
+      + "  let r = sidraWin64TakeBig16(m, bigStackProbe(3));\n"
+      + "  printLn(\"coff:\" + floatToStr(r))\n}\n"
+    );
+    let _ = runOk("emit_win64", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", objPath, crossSrc], None, OverrideEnv([("SIDRA_NATIVE_TARGET", "windows-x86_64")]));
+    verifyCoff64("coff_x64", objPath);
+
+    let readobjOpt = findFirstTool([
+      "llvm-readobj-20",
+      "llvm-readobj",
+      "/opt/homebrew/Cellar/llvm@20/20.1.8/bin/llvm-readobj",
+      "/opt/homebrew/opt/llvm/bin/llvm-readobj",
+    ]);
+    match readobjOpt {
+      None -> (),
+      Some(roBin) -> {
+        let ro = runOk("readobj", roBin, ["--file-header", "--sections", "--relocations", "--symbols", objPath], None, InheritEnv).stdout;
+        assertContains("ro_fmt", ro, "COFF-x86-64");
+        assertContains("ro_mach", ro, "IMAGE_FILE_MACHINE_AMD64 (0x8664)");
+        for tok in [".text", ".rdata", ".data", ".bss", ".CRT$XCU", "IMAGE_REL_AMD64_REL32", "IMAGE_REL_AMD64_ADDR64", "__chkstk"] {
+          assertContains("ro_" + tok, ro, tok)
+        }
+      },
+    };
+
+    let objdumpOpt = findFirstTool([
+      "llvm-objdump-20",
+      "llvm-objdump",
+      "/opt/homebrew/Cellar/llvm@20/20.1.8/bin/llvm-objdump",
+      "/opt/homebrew/opt/llvm/bin/llvm-objdump",
+    ]);
+    match objdumpOpt {
+      None -> (),
+      Some(odBin) -> {
+        let dis = runOk("objdump_coff", odBin, ["-d", "-r", objPath], None, InheritEnv).stdout;
+        assertNotContains("od_no_unknown", dis, "<unknown>");
+        assertNotContains("od_no_bad", dis, "(bad)");
+        for tok in ["pushq", "movaps", "callq", "leaq", "retq", "IMAGE_REL_AMD64_REL32", "__chkstk"] {
+          assertContains("od_" + tok, dis, tok)
+        };
+
+        // 01b. R1 regression: 40B outgoing area + consecutive 24B indirect copies strictly 16B aligned
+        let alSrc = pathJoin(tmp, "win64_indirect_align.sdr");
+        let alObj = pathJoin(tmp, "win64_indirect_align.obj");
+        writeFileOrFail(
+          alSrc,
+          "extern data Triple { x: Int, y: Int, z: Int }\n"
+          + "extern \"consume_aligned\" def consumeAligned(a: Triple, b: Triple, c: Int, d: Int, e: Int): Int\n"
+          + "def main(): Void = { let t = Triple { x: 10, y: 20, z: 30 }; if (consumeAligned(t, t, 1, 2, 3) == 0) panic(\"zero\") }\n"
+        );
+        let _ = runOk("emit_align", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", alObj, alSrc], None, OverrideEnv([("SIDRA_NATIVE_TARGET", "windows-x86_64")]));
+        let alDis = runOk("od_align", odBin, ["-d", "-r", alObj], None, InheritEnv).stdout;
+        let mPos = findSubstr(alDis, "<__sdr_nfn_main>:");
+        assertTrue("01b_has_main", mPos >= 0, "missing __sdr_nfn_main in disassembly");
+        let afterMain = strSlice(alDis, mPos, strLen(alDis));
+        let endOff = findSubstr(afterMain, "\n\n");
+        let fnDis = if (endOff >= 0) strSlice(afterMain, 0, endOff) else afterMain;
+        match parseFirstSubqRsp(fnDis) {
+          None -> failTest("01b missing subq $imm, %rsp in __sdr_nfn_main"),
+          Some(frameSz) -> assertEqInt("01b_frame_align16", 0, frameSz & 15),
+        };
+        let leas = collectLeaqRspOffsets(fnDis);
+        let lastTwo = for (xs = leas, p1 = -1, p2 = -1) {
+          match xs {
+            Nil -> (p1, p2),
+            Cons(v, r) -> continue(r, p2, v),
+          }
+        };
+        let (copy1, copy2) = lastTwo;
+        assertTrue("01b_copy1", copy1 >= 48 && (copy1 & 15) == 0, "copy1 misaligned or < 0x30: " + intToStr(copy1));
+        assertTrue("01b_copy2", copy2 >= copy1 + 24 && (copy2 & 15) == 0, "copy2 misaligned or overlaps copy1: " + intToStr(copy2))
+      },
+    }
+  })
+}
+
+def test_native_backend_p3b_part_b_win64_oracles(): Void =
+  if (!isWinHost()) {
+    printLn("SKIP [native_p3b_part_b]: host is not Windows x86_64")
+  } else {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let cc = resolveCc();
+    withTempDir("native_p3b_partb", tmp -> {
+      // 03. Arithmetic, INT_MIN / -1, Int32 wraparound, shifts, bit ops
+      runOracle(
+        tmp, sidra, rt, "03_arith_overflow_div_bits",
+        "use std.str.intToStr\nuse std.bits.{popCount, leadingZeros, trailingZeros}\n"
+        + "def main(): Void = {\n"
+        + "  let iMin = -9223372036854775807 - 1; let qMin = iMin / -1; let rMin = iMin % -1;\n"
+        + "  let q32 = (-2147483648i32) / (-1i32); let r32 = (-2147483648i32) % (-1i32);\n"
+        + "  let sh = (1 << 40) >>> 12; let ashr = (-1024) >> 3;\n"
+        + "  let pc = popCount(0) + popCount(-1) + popCount(0x5555555555555555);\n"
+        + "  let clz = leadingZeros(0) + leadingZeros(1) + leadingZeros(1 << 40);\n"
+        + "  let ctz = trailingZeros(0) + trailingZeros(1) + trailingZeros(1 << 40);\n"
+        + "  printLn(intToStr(qMin) + \"|\" + intToStr(rMin) + \"|\" + intToStr(i32ToInt(q32)) + \"|\" + intToStr(i32ToInt(r32)) + \"|\" + intToStr(sh) + \"|\" + intToStr(ashr) + \"|\" + intToStr(pc) + \"|\" + intToStr(clz) + \"|\" + intToStr(ctz))\n}\n"
+      );
+
+      // 04. IEEE 754 Float/Float32, NaN/Inf/-0.0 & XMM6..XMM15 callee-save stress
+      runOracle(
+        tmp, sidra, rt, "04_ieee_float_nan_xmm_callee_save",
+        "use std.str.{intToStr, floatToStr}\n"
+        + "def mixFp(a: Float, b: Float, c: Float, d: Float, e: Float, f: Float): Float = (a * b) + (c / d) - (e + f)\n"
+        + "def deepXmmStress(seed: Float): Float = {\n"
+        + "  let x0 = mixFp(seed + 1.0, 2.0, 9.0, 3.0, 0.5, 0.25); let x1 = mixFp(seed + 2.0, 1.5, 8.0, 2.0, 0.25, 0.5);\n"
+        + "  let x2 = mixFp(seed + 3.0, 1.25, 7.0, 2.0, 0.125, 0.25); let x3 = mixFp(seed + 4.0, 0.5, 6.0, 3.0, 0.5, 0.5);\n"
+        + "  let x4 = mixFp(seed + 5.0, 2.5, 5.0, 2.0, 1.0, 0.25); let x5 = mixFp(seed + 6.0, 0.75, 4.0, 2.0, 0.25, 0.125);\n"
+        + "  let x6 = mixFp(seed + 7.0, 1.5, 3.0, 1.5, 0.5, 0.25); let x7 = mixFp(seed + 8.0, 0.5, 10.0, 4.0, 0.25, 0.25);\n"
+        + "  let x8 = mixFp(seed + 9.0, 1.25, 12.0, 3.0, 0.75, 0.25); let x9 = mixFp(seed + 10.0, 0.75, 14.0, 2.0, 0.5, 0.5);\n"
+        + "  let x10 = mixFp(seed + 11.0, 2.0, 16.0, 4.0, 0.25, 0.25); let x11 = mixFp(seed + 12.0, 1.5, 18.0, 3.0, 0.5, 0.5);\n"
+        + "  let _clob = mixFp(99.0, 88.0, 77.0, 11.0, 66.0, 55.0);\n"
+        + "  x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7 + x8 + x9 + x10 + x11\n}\n"
+        + "def main(): Void = {\n"
+        + "  let nan = 0.0 / 0.0; let inf = 1.0 / 0.0; let nz = -0.0;\n"
+        + "  let eqNan = if (nan == nan) 1 else 0; let neNan = if (nan != nan) 1 else 0; let ltNan = if (nan < 1.0) 1 else 0;\n"
+        + "  let f32v = 3.5f32 * 2.0f32 + 1.25f32;\n"
+        + "  printLn(intToStr(eqNan) + \"|\" + intToStr(neNan) + \"|\" + intToStr(ltNan) + \"|\" + intToStr(if (inf > 1.0e300) 1 else 0) + \"|\" + intToStr(floatToBits64(nz)) + \"|\" + intToStr(f32ToBits32(f32v)) + \"|\" + floatToStr(deepXmmStress(1.25)) + \"|\" + floatToStr(f32ToFloat(f32v)))\n}\n"
+      );
+
+      // 05. 20-arg positional + stack spill + closures + ADTs + RC zero-leak
+      runOracle(
+        tmp, sidra, rt, "05_20arg_spill_and_rc_zero_leak",
+        "use std.str.{intToStr, floatToStr}\n"
+        + "data Tree { Leaf(Int), Node(Tree, Tree) }\n"
+        + "def sum20(a0: Int, f1: Float, a2: Int, f3: Float, a4: Int, f5: Float, a6: Int, f7: Float, a8: Int, f9: Float, a10: Int, f11: Float, a12: Int, f13: Float, a14: Int, f15: Float, a16: Int, f17: Float, a18: Int, s19: String): String = s19 + \":\" + intToStr(a0 + a2 + a4 + a6 + a8 + a10 + a12 + a14 + a16 + a18) + \":\" + floatToStr(f1 + f3 + f5 + f7 + f9 + f11 + f13 + f15 + f17)\n"
+        + "def mkTree(d: Int, v: Int): Tree = if (d <= 0) Leaf(v) else Node(mkTree(d - 1, v * 2), mkTree(d - 1, v * 2 + 1))\n"
+        + "def sumTree(t: Tree): Int = match t { Leaf(x) -> x, Node(l, r) -> sumTree(l) + sumTree(r) }\n"
+        + "def workOnce(k: Int): Int = { let t = mkTree(6, k); let f = (x: Int) -> x + sumTree(t); let s = sum20(1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10, \"ok\"); f(strLen(s)) }\n"
+        + "def main(): Void = { let warm = workOnce(1); let live0 = gcHeapLiveBytes(); let total = for (i = 0, acc = 0) { if (i < 50) continue(i + 1, acc + workOnce(i % 5)) else acc }; let live1 = gcHeapLiveBytes(); let leak = live1 - live0; if (leak != 0) panic(\"unexpected RC heap leak: \" + intToStr(leak)); printLn(intToStr(warm) + \"|\" + intToStr(total) + \"|leak=\" + intToStr(leak)) }\n"
+      );
+
+      // 06. Full Win64 C ABI helper + structs/sret/callbacks + variadic/16B indirect align
+      let c06 = pathJoin(tmp, "win64_cabi_helper.c");
+      let o06c = pathJoin(tmp, "win64_cabi_helper.o");
+      writeFileOrFail(
+        c06,
+        "#include <stdint.h>\n#include <stdarg.h>\n#include <emmintrin.h>\n"
+        + "typedef struct { uint8_t a; } S1;\ntypedef struct { uint8_t a; uint8_t b; } S2;\ntypedef struct { uint8_t a; uint8_t b; uint8_t c; } S3;\n"
+        + "typedef struct { int32_t a; } S4;\ntypedef struct { int32_t a; int32_t b; } S8;\ntypedef struct { double d; } S8f;\n"
+        + "typedef struct { int32_t a; int32_t b; int32_t c; } S12;\ntypedef struct { int64_t a; double b; } S16;\ntypedef struct { int64_t x; int64_t y; int64_t z; } S24;\n"
+        + "S1 c_s1(S1 x, int64_t k) { S1 r = { (uint8_t)(x.a + k) }; return r; }\n"
+        + "S2 c_s2(S2 x, int64_t k) { S2 r = { (uint8_t)(x.a + k), (uint8_t)(x.b + 2 * k) }; return r; }\n"
+        + "S3 c_s3(S3 x, double d, int64_t k) { x.a += 1; S3 r = { (uint8_t)(x.a + k), (uint8_t)(x.b + (int)d), (uint8_t)(x.c + 3) }; return r; }\n"
+        + "S4 c_s4(S4 x, int32_t k) { S4 r = { x.a + k }; return r; }\n"
+        + "S8 c_s8(S8 x, int32_t k) { S8 r = { x.a + k, x.b - k }; return r; }\n"
+        + "S8f c_s8f(S8f x, double d) { S8f r = { x.d + d }; return r; }\n"
+        + "S12 c_s12(S12 x, int32_t k) { S12 r = { x.a + k, x.b + 2 * k, x.c + 3 * k }; return r; }\n"
+        + "S16 c_s16_sret_mixed(double d, int64_t k, S16 in, int64_t m) { in.a += 1000; S16 r = { in.a - 1000 + k + m, in.b + d }; return r; }\n"
+        + "S24 c_s24_sret_many(int64_t a, double b, S24 in, int64_t c, double d) { S24 r = { in.x + a + (int64_t)b, in.y + c, in.z + (int64_t)d }; return r; }\n"
+        + "int64_t c_win64_vararg(int64_t tag, ...) { va_list ap; va_start(ap, tag); double d1 = va_arg(ap, double); int64_t i2 = va_arg(ap, int64_t); double d3 = va_arg(ap, double); int64_t i4 = va_arg(ap, int64_t); double d5 = va_arg(ap, double); va_end(ap); return tag + (int64_t)(d1 * 10.0) + i2 + (int64_t)(d3 * 10.0) + i4 + (int64_t)(d5 * 10.0); }\n"
+        + "void c_cell_out_s16(int64_t a, double b, S16 *out) { out->a = a * 3; out->b = b * 2.5; }\n"
+        + "int64_t c_check_win64_indirect_align(S24 a, S24 b, S16 c, int64_t d, int64_t e) { int ok_a = (((uintptr_t)&a & 15) == 0) ? 1 : 0; int ok_b = (((uintptr_t)&b & 15) == 0) ? 1 : 0; int ok_c = (((uintptr_t)&c & 15) == 0) ? 1 : 0; __m128i va = _mm_load_si128((const __m128i *)&a); __m128i vb = _mm_load_si128((const __m128i *)&b); __m128i vc = _mm_load_si128((const __m128i *)&c); int64_t la = _mm_cvtsi128_si64(va); int64_t lb = _mm_cvtsi128_si64(vb); int64_t lc = _mm_cvtsi128_si64(vc); a.x += 500; b.x += 600; return (ok_a * 4 + ok_b * 2 + ok_c) * 10000 + la + lb + lc + a.z + b.z + d + e; }\n"
+        + "typedef S16 (*sidra_s16_cb)(double, int64_t, S16, int64_t);\n"
+        + "int64_t c_invoke_cb_check_xmm(sidra_s16_cb cb, S16 in) { __m128d keep6 = _mm_set_pd(11.25 + in.b, 22.5 + in.b); __m128d keep7 = _mm_set_pd(33.75 + in.b, 44.125 + in.b); __m128d keep8 = _mm_set_pd(55.5 + in.b, 66.25 + in.b); __m128d keep9 = _mm_set_pd(77.75 + in.b, 88.5 + in.b); __asm__ __volatile__(\"\" : \"+x\"(keep6), \"+x\"(keep7), \"+x\"(keep8), \"+x\"(keep9)); S16 out = cb(3.5, 10, in, 20); __asm__ __volatile__(\"\" : \"+x\"(keep6), \"+x\"(keep7), \"+x\"(keep8), \"+x\"(keep9)); double v6[2], v7[2], v8[2], v9[2]; _mm_storeu_pd(v6, keep6); _mm_storeu_pd(v7, keep7); _mm_storeu_pd(v8, keep8); _mm_storeu_pd(v9, keep9); int ok = (v6[0] == 22.5 + in.b && v6[1] == 11.25 + in.b && v7[0] == 44.125 + in.b && v7[1] == 33.75 + in.b && v8[0] == 66.25 + in.b && v8[1] == 55.5 + in.b && v9[0] == 88.5 + in.b && v9[1] == 77.75 + in.b) ? 1 : 0; return ok * 100000 + out.a * 10 + (int64_t)(out.b * 2.0); }\n"
+      );
+      let _ = runOk("06_cc", cc, ["-O1", "-c", c06, "-o", o06c], None, InheritEnv);
+
+      let s06 = pathJoin(tmp, "06_win64_cabi.sdr");
+      let o06l = pathJoin(tmp, "06_llvm.o");
+      let o06n = pathJoin(tmp, "06_nat.o");
+      let b06l = exePath(tmp, "06_llvm");
+      let b06n = exePath(tmp, "06_nat");
+      writeFileOrFail(
+        s06,
+        "use std.str.{intToStr, floatToStr}\nuse sys.ffi.{fnPtrTyped}\n"
+        + "extern data S1 { a: Char }\nextern data S2 { a: Char, b: Char }\nextern data S3 { a: Char, b: Char, c: Char }\n"
+        + "extern data S4 { a: Int32 }\nextern data S8 { a: Int32, b: Int32 }\nextern data S8f { d: Float }\n"
+        + "extern data S12 { a: Int32, b: Int32, c: Int32 }\nextern data S16 { a: Int, b: Float }\nextern data S24 { x: Int, y: Int, z: Int }\n"
+        + "extern \"c_s1\" def cS1(x: S1, k: Int): S1\nextern \"c_s2\" def cS2(x: S2, k: Int): S2\nextern \"c_s3\" def cS3(x: S3, d: Float, k: Int): S3\n"
+        + "extern \"c_s4\" def cS4(x: S4, k: Int32): S4\nextern \"c_s8\" def cS8(x: S8, k: Int32): S8\nextern \"c_s8f\" def cS8f(x: S8f, d: Float): S8f\n"
+        + "extern \"c_s12\" def cS12(x: S12, k: Int32): S12\nextern \"c_s16_sret_mixed\" def cS16SretMixed(d: Float, k: Int, inp: S16, m: Int): S16\n"
+        + "extern \"c_s24_sret_many\" def cS24SretMany(a: Int, b: Float, inp: S24, c: Int, d: Float): S24\n"
+        + "extern \"c_cell_out_s16\" def cCellOutS16(a: Int, b: Float, out: Cell S16): Void\n"
+        + "extern \"c_invoke_cb_check_xmm\" def cInvokeCbCheckXmm(cb: CFnPtr ((Float, Int, S16, Int) -> S16), inp: S16): Int\n"
+        + "def sidraS16Cb(d: Float, k: Int, inp: S16, m: Int): S16 = { let f0 = d + 1.0; let f1 = f0 * 2.0; let f2 = f1 + 3.0; let f3 = f2 * 0.5; let f4 = f3 + 4.0; let f5 = f4 - 1.5; let f6 = f5 + 0.5; let f7 = f6 - f0 - f1 - f2 - f3 - f4 - f5 + d; S16 { a: inp.a + k + m, b: inp.b + f7 - f6 + f0 + f1 + f2 + f3 + f4 + f5 } }\n"
+        + "def main(): Void = {\n"
+        + "  let r1 = cS1(S1 { a: intToChar(10) }, 5); let r2 = cS2(S2 { a: intToChar(2), b: intToChar(3) }, 4);\n"
+        + "  let s3Orig = S3 { a: intToChar(10), b: intToChar(20), c: intToChar(30) }; let r3 = cS3(s3Orig, 4.0, 2);\n"
+        + "  let r4 = cS4(S4 { a: 100i32 }, 23i32); let r8 = cS8(S8 { a: 50i32, b: 80i32 }, 15i32);\n"
+        + "  let r8f = cS8f(S8f { d: 1.5 }, 2.25); let r12 = cS12(S12 { a: 1i32, b: 2i32, c: 3i32 }, 10i32);\n"
+        + "  let s16Orig = S16 { a: 7, b: 2.5 }; let r16 = cS16SretMixed(1.5, 10, s16Orig, 20);\n"
+        + "  let s24Orig = S24 { x: 10, y: 20, z: 30 }; let r24 = cS24SretMany(5, 6.0, s24Orig, 7, 8.0);\n"
+        + "  let outCell: Cell S16 = cell (S16 { a: 0, b: 0.0 }); cCellOutS16(9, 4.0, outCell); let outVal = @outCell;\n"
+        + "  let cbRes = cInvokeCbCheckXmm(fnPtrTyped(sidraS16Cb), S16 { a: 5, b: 1.5 });\n"
+        + "  printLn(intToStr(charToInt(r1.a)) + \"|\" + intToStr(charToInt(r2.a)) + \",\" + intToStr(charToInt(r2.b)) + \"|\" + intToStr(charToInt(r3.a)) + \",\" + intToStr(charToInt(r3.b)) + \",\" + intToStr(charToInt(r3.c)) + \":\" + intToStr(charToInt(s3Orig.a)) + \"|\" + intToStr(i32ToInt(r4.a)) + \"|\" + intToStr(i32ToInt(r8.a)) + \",\" + intToStr(i32ToInt(r8.b)) + \"|\" + floatToStr(r8f.d) + \"|\" + intToStr(i32ToInt(r12.a)) + \",\" + intToStr(i32ToInt(r12.b)) + \",\" + intToStr(i32ToInt(r12.c)) + \"|\" + intToStr(r16.a) + \",\" + floatToStr(r16.b) + \":\" + intToStr(s16Orig.a) + \"|\" + intToStr(r24.x) + \",\" + intToStr(r24.y) + \",\" + intToStr(r24.z) + \"|\" + intToStr(outVal.a) + \",\" + floatToStr(outVal.b) + \"|\" + intToStr(cbRes))\n}\n"
+      );
+      let _ = runOk("06_ol", sidra, ["build", "--no-project", "--no-cache", "-O0", "-c", "-o", o06l, s06], None, InheritEnv);
+      let _ = runOk("06_on", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", o06n, s06], None, InheritEnv);
+      let _ = runOk("06_ll", cc, [o06l, o06c, rt, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b06l], None, InheritEnv);
+      let _ = runOk("06_ln", cc, [o06n, o06c, rt, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b06n], None, InheritEnv);
+      assertEqExact("06_cabi", runOk("06_rl", b06l, Nil, None, InheritEnv).stdout, runOk("06_rn", b06n, Nil, None, InheritEnv).stdout);
+
+      let s06b = pathJoin(tmp, "06b_win64_vararg.sdr");
+      let o06bn = pathJoin(tmp, "06b_nat.o");
+      let b06bn = exePath(tmp, "06b_nat");
+      writeFileOrFail(
+        s06b,
+        "use std.str.intToStr\nuse sys.ffi.{fnPtrTyped}\n"
+        + "extern data S16 { a: Int, b: Float }\nextern data S24 { x: Int, y: Int, z: Int }\n"
+        + "extern \"c_win64_vararg\" def cWin64Vararg(tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int\n"
+        + "extern ptr def callVarargFp(fp: CFnPtr ((Int, Float, Int, Float, Int, Float) -> Int), tag: Int, d1: Float, i2: Int, d3: Float, i4: Int, d5: Float): Int\n"
+        + "extern \"c_check_win64_indirect_align\" def cCheckWin64IndirectAlign(a: S24, b: S24, c: S16, d: Int, e: Int): Int\n"
+        + "def main(): Void = { let vaDir = cWin64Vararg(100, 1.5, 20, 2.5, 30, 3.5); let vaInd = callVarargFp(fnPtrTyped(cWin64Vararg), 100, 1.5, 20, 2.5, 30, 3.5); let s24Orig = S24 { x: 10, y: 20, z: 30 }; let s16Orig = S16 { a: 7, b: 2.5 }; let alignRes = cCheckWin64IndirectAlign(s24Orig, S24 { x: 40, y: 50, z: 60 }, s16Orig, 100, 200); printLn(intToStr(vaDir) + \":\" + intToStr(vaInd) + \"|\" + intToStr(alignRes) + \":\" + intToStr(s24Orig.x)) }\n"
+      );
+      let _ = runOk("06b_on", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "-c", "-o", o06bn, s06b], None, InheritEnv);
+      let _ = runOk("06b_ln", cc, [o06bn, o06c, rt, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b06bn], None, InheritEnv);
+      assertEqCmdSubst("06b_va_align", "225:225|70447:10", runOk("06b_rn", b06bn, Nil, None, InheritEnv).stdout);
+
+      // 07. Large stack frame (>10KB) exercising real Win64 `__chkstk` guard-page probing
+      runOracle(
+        tmp, sidra, rt, "07_large_stack_chkstk",
+        "use std.str.intToStr\nuse std.simd.{I64x4, splat, reduceAdd}\n"
+        + "def mk4(x: Int): (I64x4, I64x4, I64x4, I64x4) = (splat(x), splat(x + 1), splat(x + 2), splat(x + 3))\n"
+        + "def mk16(x: Int): ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)) = (mk4(x), mk4(x + 1), mk4(x + 2), mk4(x + 3))\n"
+        + "def mk64(x: Int): (((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4)), ((I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4), (I64x4, I64x4, I64x4, I64x4))) = (mk16(x), mk16(x + 4), mk16(x + 8), mk16(x + 12))\n"
+        + "def probeOver10KB(seed: Int): Int = {\n"
+        + "  let b0 = mk64(seed); let b1 = mk64(seed + 10); let b2 = mk64(seed + 20); let b3 = mk64(seed + 30); let b4 = mk64(seed + 40);\n"
+        + "  let ((a0, _, _, _), _, _, _) = b0; let (_, (a1, _, _, _), _, _) = b1; let (_, _, (a2, _, _, _), _) = b2; let (_, _, _, (a3, _, _, _)) = b3; let (_, _, _, (_, _, _, a4)) = b4;\n"
+        + "  let (v0, _, _, _) = a0; let (_, v1, _, _) = a1; let (_, _, v2, _) = a2; let (_, _, _, v3) = a3; let (_, _, _, v4) = a4;\n"
+        + "  reduceAdd(v0) + reduceAdd(v1) + reduceAdd(v2) + reduceAdd(v3) + reduceAdd(v4)\n}\n"
+        + "def main(): Void = printLn(\"chkstk:\" + intToStr(probeOver10KB(7)))\n"
+      );
+
+      // 08a. `.CRT$XCU` static init priority order
+      runOracle(
+        tmp, sidra, rt, "08a_crt_xcu_static_init",
+        "use std.str.intToStr\ndef log: Cell String = cell \"\"\n"
+        + "extern init(200) def initSecond(): Void = { log <- @log + \"B\" }\n"
+        + "extern init(100) def initFirst(): Void = { log <- @log + \"A\" }\n"
+        + "extern init(300) def initThird(): Void = { log <- @log + \"C\" }\n"
+        + "def main(): Void = printLn(\"xcu:\" + @log)\n"
+      );
+
+      // 08b. `--no-main --boot-sym` + static archive linked into C host
+      let s08b = pathJoin(tmp, "08b_lib.sdr");
+      let c08b = pathJoin(tmp, "08b_host.c");
+      let lib08b = pathJoin(tmp, "libwin_p3b.a");
+      let b08b = exePath(tmp, "08b_host");
+      writeFileOrFail(s08b, "def gBias: Cell Int = cell 100\nextern init def libInit(): Void = { gBias <- @gBias + 23 }\npub extern \"sidra_win_add\" def sidraWinAdd(x: Int, y: Int): Int = x + y + @gBias\ndef main(): Void = { gBias <- @gBias + 7 }\n");
+      writeFileOrFail(c08b, "#include <stdio.h>\n#include <stdint.h>\nextern void my_win_boot(void);\nextern int64_t sidra_win_add(int64_t x, int64_t y);\nint main(void) { my_win_boot(); printf(\"arc:%lld\\n\", (long long)sidra_win_add(10, 20)); return 0; }\n");
+      let _ = runOk("08b_ar", sidra, ["build", "--no-project", "--no-cache", "--backend=native", "--no-main", "--boot-sym", "my_win_boot", "--runtime", rt, "-o", lib08b, s08b], None, InheritEnv);
+      let _ = runOk("08b_link", cc, [c08b, lib08b, "-lws2_32", "-lbcrypt", "-ladvapi32", "-Wl,/STACK:16777216", "-o", b08b], None, InheritEnv);
+      assertEqCmdSubst("08b_arc", "arc:160", runOk("08b_run", b08b, Nil, None, InheritEnv).stdout);
+
+      // 09. `std.conc` + L3 algebraic effects
+      runOracle(
+        tmp, sidra, rt, "09_conc_fiber_actor_effects",
+        "use std.str.intToStr\nuse std.conc.{atomicNew, atomicAdd, atomicLoad, mvarEmpty, mvarPut, mvarTake, chanNew, chanSend, chanRecv, spawn, await, fiberSpawn, fiberYield, fiberAwait, actorSpawn, actorSend, actorCall, actorStop}\n"
+        + "effect Yield { def emit(x: Int): Int }\n"
+        + "def runGen(): Int / Yield = { let a = Yield.emit(10); let b = Yield.emit(20); a + b }\n"
+        + "def main(): Void = {\n"
+        + "  let at = atomicNew(0); let mv = mvarEmpty();\n"
+        + "  let t1 = spawn(() -> { let _ = atomicAdd(at, 17); mvarPut(mv, 42); 1 });\n"
+        + "  let mvVal = mvarTake(mv); let _ = await(t1);\n"
+        + "  let ch = chanNew(4); let f1 = fiberSpawn(() -> { let _ = chanSend(ch, 100); fiberYield(); let _ = chanSend(ch, 200); 7 });\n"
+        + "  let cSum = (chanRecv(ch) ?? -1) + (chanRecv(ch) ?? -1) + fiberAwait(f1);\n"
+        + "  let arr = parTabulate(16, i -> i * i);\n"
+        + "  let arrSum = for (i = 0, acc = 0) { if (i < immArrayLen(arr)) continue(i + 1, acc + immArrayGet(arr, i)) else acc };\n"
+        + "  let act = actorSpawn(() -> cell 10);\n"
+        + "  actorSend(act, (st: Cell Int) -> { st <- @st + 5 });\n"
+        + "  let actRes = await(actorCall(act, (st: Cell Int) -> { st <- @st + 20; @st }));\n"
+        + "  actorStop(act);\n"
+        + "  let effSum = match runGen() { v -> v, effect Yield.emit(v), k -> resumeWith(k, v * 3) };\n"
+        + "  printLn(intToStr(atomicLoad(at)) + \"|\" + intToStr(mvVal) + \"|\" + intToStr(cSum) + \"|\" + intToStr(arrSum) + \"|\" + intToStr(actRes) + \"|\" + intToStr(effSum))\n}\n"
+      );
+
+      // 10. `std.simd` full parity
+      runOracle(
+        tmp, sidra, rt, "10_simd_full_parity",
+        "use std.simd.*\nuse std.str.{intToStr, floatToStr}\n"
+        + "def main(): Void = {\n"
+        + "  let a: I32x4 = iota(); let b: I32x4 = splat(10); let c = (a * b) + (b - a);\n"
+        + "  let mn = simdMin(a, splat(2)); let mx = simdMax(a, splat(2)); let mask = c >~ splat(25); let sel = select(mask, c, splat(-7));\n"
+        + "  let u200: U8x16 = splat(200); let u100: U8x16 = splat(100); let u10: U8x16 = splat(10); let u50: U8x16 = splat(50);\n"
+        + "  let su = addSat(u200, u100); let sd = subSat(u10, u50);\n"
+        + "  let tbl: U8x16 = iota(); let idx5: U8x16 = splat(5); let sw = swizzleZero(tbl, replace(idx5, 0, 14));\n"
+        + "  let fa: F64x2 = splat(2.5); let fb: F64x2 = splat(4.0); let fm = simdFma(fa, fb, splat(1.5));\n"
+        + "  let fn12: F64x2 = splat(-1.2); let fp12: F64x2 = splat(1.2); let fp25: F64x2 = splat(2.5);\n"
+        + "  let fr = simdFloor(fn12) + simdCeil(fp12) + simdRound(fp25);\n"
+        + "  let f9: F64x2 = splat(9.0); let fs = simdSqrt(f9);\n"
+        + "  let fNanV: F64x2 = splat(0.0 / 0.0); let f7V: F64x2 = splat(7.0);\n"
+        + "  let fnan = simdMin(fNanV, f7V); let fmax = simdMax(f7V, fNanV);\n"
+        + "  let v8: I32x8 = iota(); let v8b = (v8 + splat(1)) * splat(3);\n"
+        + "  let f32s: F32x4 = splat(1.5f32); let castV: I32x4 = castSimd(replace(f32s, 0, 0.0f32 / 0.0f32));\n"
+        + "  let r64a: F64x2 = simdRound(splat(-0.25)); let r64b: F64x2 = simdRound(splat(-0.5)); let r32a: F32x4 = simdRound(splat(-0.25f32));\n"
+        + "  let m32x4: Mask L4 Float32 = simdMaskFirst(3); let m64x4: Mask L4 Float = simdMaskFirst(2);\n"
+        + "  printLn(intToStr(reduceAdd(sel)) + \"|\" + intToStr(reduceAdd(mn)) + \"|\" + intToStr(reduceAdd(mx)) + \"|\" + intToStr(bitmask(mask)) + \"|\" + intToStr(reduceAdd(su)) + \"|\" + intToStr(reduceAdd(sd)) + \"|\" + intToStr(extract(sw, 0)) + \"|\" + intToStr(extract(sw, 1)) + \"|\" + floatToStr(reduceAdd(fm)) + \"|\" + floatToStr(reduceAdd(fr)) + \"|\" + floatToStr(extract(fs, 0)) + \"|\" + floatToStr(extract(fnan, 0)) + \"|\" + floatToStr(extract(fmax, 0)) + \"|\" + intToStr(reduceAdd(v8b)) + \"|\" + intToStr(reduceAdd(castV)) + \"|\" + intToStr(floatToBits64(extract(r64a, 0))) + \":\" + intToStr(floatToBits64(extract(r64b, 0))) + \":\" + intToStr(f32ToBits32(extract(r32a, 0))) + \"|\" + intToStr(bitmask(m32x4)) + \":\" + intToStr(bitmask(m64x4)))\n}\n"
+      );
+
+      // 11. Multi-CGU native COFF build + warm cache hit + 1-module incremental rebuild
+      let proj11 = pathJoin(tmp, "mcgu_proj");
+      let cache11 = pathJoin(tmp, "mcgu_cache");
+      let env11 = OverrideEnv([("SIDRA_CACHE_DIR", cache11), ("SIDRA_CACHE_STATS", "1")]);
+      let _ = mkdirAll(pathJoin(proj11, "src"));
+      writeFileOrFail(pathJoin(proj11, "sidra.toml"), "name = \"mcgu_p3b\"\nversion = \"0.1.0\"\n");
+      writeFileOrFail(pathJoin(proj11, "src/mod_a.sdr"), "pub def valA(x: Int): Int = x * 3 + 1\n");
+      writeFileOrFail(pathJoin(proj11, "src/mod_b.sdr"), "pub def valB(x: Int): Int = x * 5 + 2\n");
+      writeFileOrFail(pathJoin(proj11, "src/main.sdr"), "use std.str.intToStr\nuse mod_a.valA\nuse mod_b.valB\ndef main(): Void = printLn(intToStr(valA(10) + valB(10)))\n");
+      let app1 = exePath(proj11, "app1");
+      let app2 = exePath(proj11, "app2");
+      let app3 = exePath(proj11, "app3");
+      let _ = runOk("11_b1", sidra, ["build", "--backend=native", "-O0", "--runtime", rt, "-o", app1], Some(proj11), env11);
+      assertEqCmdSubst("11_o1", "83", runOk("11_r1", app1, Nil, None, InheritEnv).stdout);
+      let isPositiveStat = (out: String, key: String) -> match parseCacheStatInt(out, key) {
+        Some(v) -> v > 0,
+        None -> false,
+      };
+      let l2 = runCmdMerged(sidra, ["build", "--backend=native", "-O0", "--runtime", rt, "-o", app2], Some(proj11), env11);
+      assertEqInt("11_b2_rc", 0, l2.rc);
+      assertEqCmdSubst("11_o2", "83", runOk("11_r2", app2, Nil, None, InheritEnv).stdout);
+      assertTrue("11_b2_hit", isPositiveStat(l2.output, "project_hit") || isPositiveStat(l2.output, "cgu_hit"), "expected cache hit in:\n" + l2.output);
+      writeFileOrFail(pathJoin(proj11, "src/mod_a.sdr"), "pub def valA(x: Int): Int = x * 4 + 1\n");
+      let l3 = runCmdMerged(sidra, ["build", "--backend=native", "-O0", "--runtime", rt, "-o", app3], Some(proj11), env11);
+      assertEqInt("11_b3_rc", 0, l3.rc);
+      assertEqCmdSubst("11_o3", "93", runOk("11_r3", app3, Nil, None, InheritEnv).stdout);
+      assertTrue("11_b3_cgu_hit", isPositiveStat(l3.output, "cgu_hit"), "expected cgu_hit>=1 in:\n" + l3.output)
+    })
+  }

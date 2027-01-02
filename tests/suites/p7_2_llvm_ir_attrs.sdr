@@ -1,0 +1,378 @@
+// Migrated from tests/run_tests.sh # 103. (Wave 5H).
+// P7.2 LLVM IR Metadata (`!tbaa`/`!range`/`!prof`), Param/Ret Attributes,
+// Freestanding Cell Safety, TRMC Correctness & Multi-CGU Declare Propagation/Cache Invalidation.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, isWinHost}
+use std.list.{listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim}
+use sys.fs.{readDir, mkdirAll, readFile}
+use sys.proc.{InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  withTempDir, writeFileOrFail, readFileOrFail, runOkStdout,
+  findLlvmFn, requireLlvmFnNamed, fnHeaderLine, findSubstr,
+  assertEqInt, assertEqCmdSubst, assertTrue, assertContains, assertNotContains, failTest,
+}
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest("mkdirAll failed for " + p + ": " + e),
+  }
+
+def splitParams(hdr: String): List String / TestFail = {
+  let atPos = findSubstr(hdr, "@");
+  if (atPos < 0) failTest("missing '@' in header: " + hdr);
+  let tail = strSlice(hdr, atPos, strLen(hdr));
+  let openRel = findSubstr(tail, "(");
+  if (openRel < 0) failTest("missing '(' in header: " + hdr);
+  let start = atPos + openRel + 1;
+  let n = strLen(hdr);
+  let closePos = for (i = start, depth = 1) {
+    if (i < n && depth > 0) {
+      let c = strByteAt(hdr, i);
+      let nd = if (c == 40) depth + 1 else if (c == 41) depth - 1 else depth;
+      if (nd == 0) i else continue(i + 1, nd)
+    } else n
+  };
+  let inner = strSlice(hdr, start, closePos);
+  let partsRev: Cell (List String) = cell Nil;
+  let curStart = cell 0;
+  let inLen = strLen(inner);
+  for (i = 0, depth = 0) {
+    if (i <= inLen) {
+      let isEnd = i == inLen;
+      let ch = if (isEnd) 0 else strByteAt(inner, i);
+      let nd = if (ch == 40) depth + 1 else if (ch == 41) depth - 1 else depth;
+      if (isEnd || (ch == 44 && nd == 0)) {
+        let tok = strTrim(strSlice(inner, @curStart, i));
+        if (strLen(tok) > 0 && !strEndsWith(tok, "%fvs")) partsRev <- Cons(tok, @partsRev);
+        curStart <- i + 1
+      };
+      continue(i + 1, nd)
+    }
+  };
+  listRev(@partsRev)
+}
+
+def nthStr(xs: List String, idx: Int): String / TestFail =
+  for (cur = xs, i = 0) {
+    match cur {
+      Nil -> failTest("param index out of bounds: " + intToStr(idx)),
+      Cons(h, t) -> if (i == idx) h else continue(t, i + 1),
+    }
+  }
+
+def beforeArg(hdr: String, argName: String): String / TestFail = {
+  let p = findSubstr(hdr, argName);
+  if (p < 0) failTest("missing arg '" + argName + "' in header: " + hdr);
+  strSlice(hdr, 0, p)
+}
+
+def findDeclsContaining(ir: String, needle: String): List String = {
+  let outRev: Cell (List String) = cell Nil;
+  for ln in strSplitChar(stripCrBytes(ir), '\n') {
+    if (strStartsWith(ln, "declare ") && strContains(ln, needle)) outRev <- Cons(ln, @outRev)
+  };
+  listRev(@outRev)
+}
+
+def readAllLlUnder(dir: String): String =
+  match readDir(dir) {
+    Err(_) -> "",
+    Ok(entries) -> {
+      let acc = cell "";
+      for nm in entries {
+        if (strEndsWith(nm, ".ll")) {
+          match readFile(pathJoin(dir, nm)) {
+            Ok(txt) -> acc <- @acc + txt + "\n",
+            Err(_) -> (),
+          }
+        }
+      };
+      @acc
+    },
+  }
+
+def test_p7_2_llvm_ir_attrs_and_multicgu(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("p72_attrs", tmp -> {
+    let src = pathJoin(tmp, "p72_attrs.sdr");
+    let ll = pathJoin(tmp, "p72_attrs.ll");
+    let dbgLl = pathJoin(tmp, "p72_attrs_dbg.ll");
+    let exe = exePath(tmp, "p72_attrs_o2");
+    writeFileOrFail(
+      src,
+      "use std.str.intToStr\nuse std.conc.{MVar, mvarEmpty, mvarNew, mvarTake, mvarTryTake, mvarPut}\nuse sys.ffi.{toInt, allocBytes, byteAt, setByte, foreignBorrowed}\n"
+      + "pub data BoxedSum { SumLeaf(Int), SumNode(BoxedSum, BoxedSum), SumMix(Int, String) }\n"
+      + "pub data NonRecBox { NrBig(Int, Int, Int, Int), NrSmall(Int32) }\n"
+      + "pub data RecBigSmall { RbsBig(Int, RecBigSmall, Int), RbsSmall(Int32) }\n"
+      + "pub data NonReg a { NR(a, List (NonReg (a, a))) }\n"
+      + "pub data BoxedWithEmpty { BwEmpty, BwFull(Int), BwRec(BoxedWithEmpty, BoxedWithEmpty) }\n"
+      + "pub data ListBox { LbNil, LbCons(Int, ListBox) }\n"
+      + "pub def globalSink: Cell (Option String) = cell None\n"
+      + "def addScalar(a: Int, b: Int): Int = a + b + 1\n"
+      + "def readStrNoCap(s: String): Int = { let n = strLen(s); if (n > 0) n + strByteAt(s, 0) else 0 }\n"
+      + "def escapeStr(c: Cell (Option String), s: String): Void = { c <- Some(s); () }\n"
+      + "def globalEscapeStr(s: String): Void = { globalSink <- Some(s); () }\n"
+      + "def lenMutNoCap(xs: MutArray Int): Int = arrayLen(xs)\n"
+      + "def sumImm(xs: ImmArray Int, i: Int): Int = { let n = immArrayLen(xs); if (i < n) immArrayGet(xs, i) + sumImm(xs, i + 1) else 0 }\n"
+      + "def touchMut(xs: MutArray Int, i: Int, v: Int): Void = { arraySet(xs, i, v); () }\n"
+      + "def useCellScalar(c: Cell Int, delta: Int): Int = { c <- @c + delta; @c }\n"
+      + "def useBoxedSum(b: BoxedSum): Int = match b { SumLeaf(x) -> x, SumNode(l, r) -> useBoxedSum(l) + useBoxedSum(r), SumMix(k, s) -> k + strLen(s) }\n"
+      + "def useBoxedWithEmpty(b: BoxedWithEmpty): Int = 10 + (match b { BwEmpty -> -10, BwFull(a) -> a, BwRec(l, r) -> match (l, r) { (BwEmpty, BwEmpty) -> 0, _ -> 1 } })\n"
+      + "def ptrId(p: Ptr): Ptr = p\ndef maybeBoxedId(m: Option BoxedSum): Option BoxedSum = m\ndef listBoxId(xs: ListBox): ListBox = xs\n"
+      + "def useMVar(mv: MVar BoxedSum): Int = { let b = mvarTake(mv); mvarPut(mv, b); useBoxedSum(b) }\n"
+      + "def buildListTrmc(n: Int, acc: Int): ListBox = if (n <= 0) LbNil else LbCons(n + acc, buildListTrmc(n - 1, acc + 1))\n"
+      + "def sumListBox(xs: ListBox): Int = match xs { LbNil -> 0, LbCons(h, t) -> h + sumListBox(t) }\n"
+      + "def checkedDiv(a: Int, b: Int): Int = a / b\ndef isEmptyNullStr(s: String): Bool = s == \"\"\ndef idBoxedSum(b: BoxedSum): BoxedSum = b\n"
+      + "def useNonRecBox(b: NonRecBox): Int = match b { NrBig(a, _, c, _) -> a + c, NrSmall(x) -> i32ToInt(x) }\n"
+      + "def useRecBigSmall(b: RecBigSmall): Int = match b { RbsBig(a, r, c) -> a + c + useRecBigSmall(r), RbsSmall(x) -> i32ToInt(x) }\n"
+      + "def buildRecBigSmall(n: Int): RecBigSmall = if (n <= 0) RbsSmall(1i32) else RbsBig(n, buildRecBigSmall(n - 1), n + 1)\n"
+      + "def localBigSmallSum(flag: Bool): Int = { let x = if (flag) RbsBig(3, RbsSmall(4i32), 5) else RbsSmall(7i32); useRecBigSmall(x) }\n"
+      + "def cmpPtrInt(a: Ptr, b: Ptr): Bool = toInt(a) == toInt(b)\ndef readPtrOnly(a: Ptr): Int = byteAt(a, 0)\ndef touchForeignPtr(f: ForeignPtr): Int = 1\n"
+      + "def setFirstStr(arr: MutArray String, s: String): Void = arraySet(arr, 0, s)\ndef wrapSetFirstStr(arr: MutArray String, s: String): Void = setFirstStr(arr, s)\n"
+      + "pub def takeImmNonReg(xs: ImmArray (NonReg Int)): Int = immArrayLen(xs)\n"
+      + "def emptyIdentityLeft(s: String): String = \"\" + s\ndef concatEmptyStr(s: String): String = strConcat(\"\", s)\n"
+      + "def wrapSomeEmptyConcat(s: String): Option String = Some(\"\" + s)\ndef strLenConcatNoCap(a: String, b: String): Int = strLen(strConcat(a, b))\n"
+      + "def matchHello(s: String): Bool = match s { \"hello\" -> true, _ -> false }\n"
+      + "def isNilTag(xs: List Int): Int = { let t = match xs { Nil -> 0, Cons(_, _) -> 1 }; t + 1 }\n"
+      + "pub def logStr(s: String): Void = printLn(s)\ndef makeClsSum(k: Int): (Int) -> Int = (x: Int) -> x + k\n"
+      + "pub extern \"p72_c_str\" def cStrFn(p: Ptr, s: String): Int = strLen(s) + (if (byteAt(p, 0) > 0) 1 else 0)\n"
+      + "def main(): Void = {\n"
+      + "  let s = strSlice(\"hello!\", 0, 5); let ma = arrayNew(3, 0); arraySet(ma, 0, 10); arraySet(ma, 1, 20); touchMut(ma, 2, 30); let ia = arrayFreeze(ma);\n"
+      + "  let bs = SumNode(SumLeaf(addScalar(3, 4)), SumMix(5, s)); let bw = BwFull(7); let sc = cell 11;\n"
+      + "  let escC: Cell (Option String) = cell None; escapeStr(escC, s); globalEscapeStr(\"glob\");\n"
+      + "  let mv = mvarNew(bs); let lb = buildListTrmc(4, 1); let f = makeClsSum(9);\n"
+      + "  let rawP = allocBytes(8); setByte(rawP, 0, 1); let pRes = byteAt(ptrId(rawP), 0);\n"
+      + "  let mb = match maybeBoxedId(Some(bs)) { Some(v) -> useBoxedSum(v), None -> 0 };\n"
+      + "  let gsLen = match @escC { Some(v) -> strLen(v), None -> 0 };\n"
+      + "  let arrZStr: MutArray String = arrayNewZeroed(1); let zStrEmpty = if (isEmptyNullStr(arrayGet(arrZStr, 0))) 1 else 0;\n"
+      + "  let arrZCell: MutArray (Cell Int) = arrayNewZeroed(1); let zCellOpt: MutArray (Option (Cell Int)) = arrayNew(1, None); arraySet(zCellOpt, 0, Some(arrayGet(arrZCell, 0))); let zCellSome = match arrayGet(zCellOpt, 0) { Some(_) -> 1, None -> 0 };\n"
+      + "  let arrZNr: MutArray NonRecBox = arrayNewZeroed(1); let zNrVal = useNonRecBox(arrayGet(arrZNr, 0));\n"
+      + "  let arrZBs: MutArray BoxedSum = arrayNewZeroed(1); let zBsOpt: MutArray (Option BoxedSum) = arrayNew(1, None); arraySet(zBsOpt, 0, Some(idBoxedSum(arrayGet(arrZBs, 0)))); let zBsSome = match arrayGet(zBsOpt, 0) { Some(_) -> 1, None -> 0 };\n"
+      + "  let mvNr: MVar NonRecBox = mvarEmpty(); let mvEmptyRes = match mvarTryTake(mvNr) { Some(_) -> 1, None -> 0 };\n"
+      + "  let rbs = buildRecBigSmall(2); let rbsVal = useRecBigSmall(rbs) + localBigSmallSum(false) + useNonRecBox(NrSmall(5i32));\n"
+      + "  let fp = foreignBorrowed(rawP); let ptrSame = if (cmpPtrInt(rawP, ptrId(rawP))) readPtrOnly(rawP) + touchForeignPtr(fp) else 0;\n"
+      + "  wrapSetFirstStr(arrZStr, \"ok\");\n"
+      + "  let nrRes = strLen(arrayGet(arrZStr, 0)) + (if (emptyIdentityLeft(\"hi\") == concatEmptyStr(\"hi\")) 0 else 100) + (match wrapSomeEmptyConcat(\"zz\") { Some(v) -> strLen(v) - 2, None -> 100 }) + (strLenConcatNoCap(\"ab\", \"c\") - 3) + (if (matchHello(\"hello\")) 0 else 100) + (isNilTag([1, 2]) - 2);\n"
+      + "  if (lenMutNoCap(ma) < 0) logStr(\"unused\") else ();\n"
+      + "  printLn(intToStr(readStrNoCap(s)) + \"|\" + intToStr(sumImm(ia, 0) + lenMutNoCap(ma) - 3) + \"|\" + intToStr(useCellScalar(sc, 4)) + \"|\" + intToStr(useBoxedWithEmpty(bw)) + \"|\" + intToStr(mb) + \"|\" + intToStr(useMVar(mv)) + \"|\" + intToStr(sumListBox(listBoxId(lb))) + \"|\" + intToStr(checkedDiv(84, 2)) + \"|\" + intToStr(f(6)) + \"|\" + intToStr(pRes) + \"|\" + intToStr(gsLen) + \"|\" + intToStr(zStrEmpty) + \"|\" + intToStr(zCellSome) + \"|\" + intToStr(zNrVal) + \"|\" + intToStr(zBsSome) + \"|\" + intToStr(mvEmptyRes) + \"|\" + intToStr(rbsVal) + \"|\" + intToStr(ptrSame) + \"|\" + intToStr(nrRes))\n}\n"
+    );
+    let _ = runOkStdout("emit_o2", sidra, ["-c", "-e", "-O2", "-o", ll, src], None, InheritEnv);
+    let _ = runOkStdout("emit_dbg", sidra, ["-g", "-e", "-o", dbgLl, src], None, InheritEnv);
+    let _ = runOkStdout("build_o2", sidra, ["-O2", "--runtime", rt, "-o", exe, src], None, InheritEnv);
+    let exp = "109|60|15|17|18|18|20|42|15|1|5|0|1|0|1|0|21|2|2";
+    assertEqCmdSubst("p72_attrs_o2", exp, runOkStdout("r_o2", exe, Nil, None, InheritEnv));
+    assertEqCmdSubst("p72_attrs_gc", exp, runOkStdout("rs_o2", exe, Nil, None, OverrideEnv([("SIDRA_GC_STRESS", "1"), ("SIDRA_GC_POISON", "1"), ("SIDRA_GC_VERIFY_WB", "1")])));
+
+    let ir = readFileOrFail(ll);
+    let dbgIr = readFileOrFail(dbgLl);
+    for node in [
+      "\"Sidra TBAA\"", "\"omnipotent char\"", "\"sidra_adt_tag\"", "\"sidra_adt_field_scalar\"",
+      "\"sidra_adt_field_ptr\"", "\"sidra_cls_field\"", "\"sidra_str_len\"", "\"sidra_str_bytes\"",
+      "\"sidra_arr_len\"", "\"sidra_arr_elem_i64\"", "\"sidra_immarr_elem_i64\"", "\"sidra_cell_i64\"",
+    ] {
+      assertContains("tbaa_" + node, ir, node)
+    };
+    assertContains("range_boxed", ir, "!{i32 0, i32 3}");
+    assertContains("range_len", ir, "!{i64 0, i64 -9223372036854775808}");
+    assertContains("range_bs_fn", requireLlvmFnNamed(ir, "useBoxedSum"), "!range !");
+    assertContains("range_str_fn", requireLlvmFnNamed(ir, "readStrNoCap"), "!range !");
+    let sumImmFn = match findLlvmFn(ir, "sumImm$acc$") {
+      Some(b) -> b,
+      None -> requireLlvmFnNamed(ir, "sumImm"),
+    };
+    assertContains("range_imm_fn", sumImmFn, "!range !");
+    assertContains("prof_cold", ir, "!{!\"branch_weights\", i32 1, i32 2000}");
+    assertContains("prof_hot", ir, "!{!\"branch_weights\", i32 2000, i32 1}");
+    assertContains("prof_div", requireLlvmFnNamed(ir, "checkedDiv"), "!prof !");
+    assertContains("prof_mut", requireLlvmFnNamed(ir, "touchMut"), "!prof !");
+    assertContains("prof_dbg_str", requireLlvmFnNamed(dbgIr, "readStrNoCap"), "!prof !");
+    assertNotContains("bce_str", requireLlvmFnNamed(ir, "readStrNoCap"), "sdr_bounds_fail64");
+
+    let hdrAdd = fnHeaderLine(requireLlvmFnNamed(ir, "addScalar"));
+    assertContains("hdr_add_ret", hdrAdd, "noundef i64");
+    assertContains("hdr_add_arg", hdrAdd, "i64 noundef %arg0");
+    assertContains("hdr_add_mem", hdrAdd, "willreturn memory(none)");
+
+    let hdrStr = fnHeaderLine(requireLlvmFnNamed(ir, "readStrNoCap"));
+    assertContains("hdr_str", hdrStr, "ptr noundef noalias dereferenceable_or_null(8) align 8 readonly nocapture %arg0");
+    assertNotContains("hdr_str_nn", hdrStr, "nonnull");
+
+    let hdrEmp = fnHeaderLine(requireLlvmFnNamed(ir, "isEmptyNullStr"));
+    assertContains("hdr_emp", hdrEmp, "dereferenceable_or_null(8) align 8 readonly");
+    assertNotContains("hdr_emp_nn", hdrEmp, "nonnull");
+    assertNotContains("hdr_emp_nc", beforeArg(hdrEmp, "%arg0"), "nocapture");
+
+    let hdrEsc = fnHeaderLine(requireLlvmFnNamed(ir, "escapeStr"));
+    assertContains("hdr_esc", hdrEsc, "ptr noundef dereferenceable_or_null(8) align 8");
+    assertNotContains("hdr_esc_nn", hdrEsc, "nonnull");
+    let escPs = splitParams(hdrEsc);
+    assertNotContains("hdr_esc_p0_ro", nthStr(escPs, 0), "readonly");
+    assertContains("hdr_esc_p1_ro", nthStr(escPs, 1), "readonly");
+    assertNotContains("hdr_esc_p1_nc", nthStr(escPs, 1), "nocapture");
+
+    assertNotContains("hdr_gesc_nc", beforeArg(fnHeaderLine(requireLlvmFnNamed(ir, "globalEscapeStr")), "%arg0"), "nocapture");
+    let hdrImm = fnHeaderLine(requireLlvmFnNamed(ir, "sumImm"));
+    assertContains("hdr_imm", hdrImm, "dereferenceable_or_null(8) align 8 readonly");
+    assertNotContains("hdr_imm_nn", hdrImm, "nonnull");
+    let hdrLmut = fnHeaderLine(requireLlvmFnNamed(ir, "lenMutNoCap"));
+    assertContains("hdr_lmut", hdrLmut, "dereferenceable_or_null(8) align 8 readonly nocapture %arg0");
+    assertNotContains("hdr_lmut_nn", hdrLmut, "nonnull");
+    let hdrMut = fnHeaderLine(requireLlvmFnNamed(ir, "touchMut"));
+    assertContains("hdr_mut", hdrMut, "dereferenceable_or_null(8) align 8");
+    assertNotContains("hdr_mut_nn", hdrMut, "nonnull");
+    assertNotContains("hdr_mut_ro", beforeArg(hdrMut, "%arg0"), "readonly");
+
+    let hdrBs = fnHeaderLine(requireLlvmFnNamed(ir, "useBoxedSum"));
+    assertContains("hdr_bs", hdrBs, "dereferenceable_or_null(12) align 8 readonly");
+    assertNotContains("hdr_bs_nn", hdrBs, "nonnull");
+    assertContains("hdr_nr", fnHeaderLine(requireLlvmFnNamed(ir, "useNonRecBox")), "nonnull dereferenceable(12) align 8 readonly");
+    let hdrRbs = fnHeaderLine(requireLlvmFnNamed(ir, "useRecBigSmall"));
+    assertContains("hdr_rbs", hdrRbs, "dereferenceable_or_null(12) align 8 readonly");
+    assertNotContains("hdr_rbs_32", hdrRbs, "dereferenceable(32)");
+    assertNotContains("hdr_rbs_nn", hdrRbs, "nonnull");
+    assertContains("hdr_bwe", fnHeaderLine(requireLlvmFnNamed(ir, "useBoxedWithEmpty")), "nonnull dereferenceable(4) align 8 readonly nocapture %arg0");
+
+    let hdrPtr = fnHeaderLine(requireLlvmFnNamed(ir, "ptrId"));
+    let retPtr = beforeArg(hdrPtr, "@");
+    assertNotContains("ptr_ret_nu", retPtr, "noundef");
+    assertNotContains("ptr_ret_nn", retPtr, "nonnull");
+    assertNotContains("ptr_ret_dr", retPtr, "dereferenceable");
+    assertContains("ptr_arg_bare", hdrPtr, "ptr %arg0");
+
+    for rawFn in ["cmpPtrInt", "readPtrOnly", "touchForeignPtr"] {
+      for p in splitParams(fnHeaderLine(requireLlvmFnNamed(ir, rawFn))) {
+        assertNotContains("raw_nc_" + rawFn, p, "nocapture")
+      }
+    };
+    for wbFn in ["setFirstStr", "wrapSetFirstStr"] {
+      let ps = splitParams(fnHeaderLine(requireLlvmFnNamed(ir, wbFn)));
+      assertContains("wb_p0_" + wbFn, nthStr(ps, 0), "nocapture");
+      assertNotContains("wb_p1_" + wbFn, nthStr(ps, 1), "nocapture")
+    };
+    assertNotContains("nr_imm_ro", nthStr(splitParams(fnHeaderLine(requireLlvmFnNamed(ir, "takeImmNonReg"))), 0), "readonly");
+    for rsFn in ["emptyIdentityLeft", "concatEmptyStr", "wrapSomeEmptyConcat"] {
+      let p0 = nthStr(splitParams(fnHeaderLine(requireLlvmFnNamed(ir, rsFn))), 0);
+      assertContains("rs_ro_" + rsFn, p0, "readonly");
+      assertNotContains("rs_nc_" + rsFn, p0, "nocapture")
+    };
+    for acFn in ["isEmptyNullStr", "matchHello", "isNilTag", "logStr"] {
+      assertNotContains("ac_nc_" + acFn, nthStr(splitParams(fnHeaderLine(requireLlvmFnNamed(ir, acFn))), 0), "nocapture")
+    };
+    for p in splitParams(fnHeaderLine(requireLlvmFnNamed(ir, "strLenConcatNoCap"))) {
+      assertContains("slc_ro", p, "readonly");
+      assertContains("slc_nc", p, "nocapture")
+    };
+    for fn in ["maybeBoxedId", "listBoxId"] {
+      let h = fnHeaderLine(requireLlvmFnNamed(ir, fn));
+      assertNotContains("nn_" + fn, h, "nonnull");
+      assertNotContains("dr_" + fn, h, "dereferenceable")
+    };
+    assertNotContains("mv_ro", beforeArg(fnHeaderLine(requireLlvmFnNamed(ir, "useMVar")), "%arg0"), "readonly");
+    let hdrCexp = fnHeaderLine(requireLlvmFnNamed(ir, "p72_c_str"));
+    for bad in ["noundef", "nonnull", "readonly", "nocapture"] {
+      assertNotContains("cexp_" + bad, hdrCexp, bad)
+    };
+    for ln in strSplitChar(stripCrBytes(dbgIr), '\n') {
+      if (strStartsWith(ln, "define ")) {
+        assertNotContains("dbg_nc", ln, "nocapture");
+        assertNotContains("dbg_mn", ln, "memory(none)");
+        assertNotContains("dbg_mr", ln, "memory(read)")
+      }
+    };
+
+    // Freestanding Cell safety
+    let fsSrc = pathJoin(tmp, "p72_fs_cell.sdr");
+    let fsLl = pathJoin(tmp, "p72_fs_cell.ll");
+    let fsObj = pathJoin(tmp, "p72_fs_cell.o");
+    writeFileOrFail(fsSrc, "def readCell(c: Cell Int): Int = @c\npub extern \"p72_fs_entry\" def fsEntry(): Int = { let raw = __rtPtrToCell(__rtIntToPtr(0)); let _ = raw; let c: Cell Int = cell 77; readCell(c) }\n");
+    let _ = runOkStdout("fs_ll", sidra, ["--freestanding", "-e", "-o", fsLl, fsSrc], None, InheritEnv);
+    let _ = runOkStdout("fs_obj", sidra, ["--freestanding", "-c", "-O2", fsSrc, "-o", fsObj], None, InheritEnv);
+    let fsIr = readFileOrFail(fsLl);
+    assertNotContains("fs_no_cell_tbaa", fsIr, "sidra_cell_");
+    let fsHdr = fnHeaderLine(requireLlvmFnNamed(fsIr, "readCell"));
+    assertNotContains("fs_nn", fsHdr, "nonnull");
+    assertNotContains("fs_dr", fsHdr, "dereferenceable");
+    assertNotContains("fs_al", fsHdr, "align 8");
+
+    // Multi-CGU cross-module declare propagation + cache invalidation
+    let mcDir = pathJoin(tmp, "mcgu_prop");
+    let mcCache = pathJoin(mcDir, "cache");
+    let mcApp = exePath(mcDir, "app");
+    mkdirOrFail(pathJoin(mcDir, "src"));
+    writeFileOrFail(pathJoin(mcDir, "sidra.toml"), "[package]\nname = \"p72_mcgu\"\nversion = \"0.1.0\"\nedition = \"2026\"\n");
+    let calleeCold = "pub data PairBox { PbA(Int, PairBox), PbB(Int, Int), PbC(Int, String) }\n"
+      + "pub def capSink: Cell (Option PairBox) = cell None\n"
+      + "pub def inspectPair(s: String, p: PairBox): Int = {\n"
+      + "  let n0 = strLen(s); let n1 = match p { PbA(a, _) -> a, PbB(a, b) -> a + b, PbC(a, _) -> a };\n"
+      + "  let t0 = n0 + n1; let t1 = t0 + 1; let t2 = t1 - 1; let t3 = t2 + 2; let t4 = t3 - 2; let t5 = t4 + 3; let t6 = t5 - 3;\n"
+      + "  let t7 = t6 + 4; let t8 = t7 - 4; let t9 = t8 + 5; let t10 = t9 - 5; let t11 = t10 + 6; t11 - 6\n}\n";
+    let calleeFlip = "pub data PairBox { PbA(Int, PairBox), PbB(Int, Int), PbC(Int, String) }\n"
+      + "pub def capSink: Cell (Option PairBox) = cell None\n"
+      + "pub def inspectPair(s: String, p: PairBox): Int = {\n"
+      + "  capSink <- Some(p);\n"
+      + "  let n0 = strLen(s); let n1 = match p { PbA(a, _) -> a, PbB(a, b) -> a + b, PbC(a, _) -> a };\n"
+      + "  let t0 = n0 + n1; let t1 = t0 + 1; let t2 = t1 - 1; let t3 = t2 + 2; let t4 = t3 - 2; let t5 = t4 + 3; let t6 = t5 - 3;\n"
+      + "  let t7 = t6 + 4; let t8 = t7 - 4; let t9 = t8 + 5; let t10 = t9 - 5; let t11 = t10 + 6; t11 - 6\n}\n";
+    let extraApis = for (i = 1, acc = "") {
+      if (i <= 16) continue(i + 1, acc + "pub def api" + intToStr(i) + "(x: Int): Int = x + " + intToStr(i) + "\n") else acc
+    };
+    writeFileOrFail(pathJoin(mcDir, "src/callee.sdr"), calleeCold);
+    writeFileOrFail(pathJoin(mcDir, "src/main.sdr"), "use std.str.intToStr\nuse callee.{PairBox, PbB, capSink, inspectPair}\ndef main(): Void = { let p = PbB(3, 4); let r1 = inspectPair(\"abcd\", p); let r2 = inspectPair(\"abcd\", p); let s = match @capSink { Some(_) -> 1, None -> 0 }; printLn(intToStr(r1 + r2 + s)) }\n" + extraApis);
+
+    if (!isWinHost()) {
+      let ccWrap = pathJoin(mcDir, "cc_wrap.sh");
+      let irColdDir = pathJoin(mcDir, "ir_cold");
+      let irWarmDir = pathJoin(mcDir, "ir_warm");
+      writeFileOrFail(
+        ccWrap,
+        "#!/bin/sh\nis_ir=0\nir_src=\"\"\nfor arg in \"$@\"; do\n  if [ \"$is_ir\" -eq 1 ]; then ir_src=\"$arg\"; is_ir=0\n  elif [ \"$arg\" = \"ir\" ]; then is_ir=1; fi\ndone\nif [ -n \"$ir_src\" ] && [ -n \"${T92_IR_LOG_DIR:-}\" ]; then\n  mkdir -p \"$T92_IR_LOG_DIR\"\n  tmp_ir=\"$T92_IR_LOG_DIR/cgu_$$_$(date +%s).ll\"\n  if [ \"$ir_src\" = \"-\" ]; then cat > \"$tmp_ir\"; exec \"$REAL_CC\" \"$@\" < \"$tmp_ir\"\n  elif [ -f \"$ir_src\" ]; then cp \"$ir_src\" \"$tmp_ir\"; fi\nfi\nexec \"$REAL_CC\" \"$@\"\n"
+      );
+      let chmodBin = match findTool("chmod") { Some(p) -> p, None -> failTest("missing chmod") };
+      let _ = runOkStdout("chmod_wrap", chmodBin, ["+x", ccWrap], None, InheritEnv);
+      let _ = runOkStdout("mc_b_cold", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), OverrideEnv([("SIDRA_CACHE_DIR", mcCache), ("REAL_CC", cc), ("T92_IR_LOG_DIR", irColdDir), ("CC", ccWrap)]));
+      let coldDecls = findDeclsContaining(readAllLlUnder(irColdDir), "callee.inspectPair");
+      assertTrue("mc_cold_decls", match coldDecls { Cons(_, _) -> true, Nil -> false }, "expected cross-CGU declare for callee.inspectPair");
+      for d in coldDecls {
+        assertContains("mc_cold_ret", d, "noundef i64");
+        let ps = splitParams(d);
+        assertContains("mc_cold_p0", nthStr(ps, 0), "dereferenceable_or_null(8) align 8 readonly nocapture");
+        assertNotContains("mc_cold_p0_nn", nthStr(ps, 0), "nonnull");
+        assertContains("mc_cold_p1", nthStr(ps, 1), "dereferenceable_or_null(20) align 8 readonly nocapture");
+        assertNotContains("mc_cold_p1_nn", nthStr(ps, 1), "nonnull");
+        assertContains("mc_cold_mem", d, "willreturn memory(read)")
+      };
+      assertEqCmdSubst("mc_cold_out", "22", runOkStdout("mc_r_cold", mcApp, Nil, None, InheritEnv));
+
+      writeFileOrFail(pathJoin(mcDir, "src/callee.sdr"), calleeFlip);
+      let _ = runOkStdout("mc_b_warm", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), OverrideEnv([("SIDRA_CACHE_DIR", mcCache), ("REAL_CC", cc), ("T92_IR_LOG_DIR", irWarmDir), ("CC", ccWrap)]));
+      let warmDecls = findDeclsContaining(readAllLlUnder(irWarmDir), "callee.inspectPair");
+      assertTrue("mc_warm_decls", match warmDecls { Cons(_, _) -> true, Nil -> false }, "expected caller CGU re-emit after flip");
+      for d in warmDecls {
+        assertContains("mc_warm_fastcc", d, "fastcc ");
+        assertNotContains("mc_warm_wr", d, "willreturn");
+        assertNotContains("mc_warm_mem", d, "memory(");
+        let ps = splitParams(d);
+        assertEqInt("mc_warm_argc", 2, match ps { Cons(_, Cons(_, Nil)) -> 2, _ -> 0 });
+        assertContains("mc_warm_p0_ro", nthStr(ps, 0), "readonly");
+        assertContains("mc_warm_p0_nc", nthStr(ps, 0), "nocapture");
+        assertNotContains("mc_warm_p1_ro", nthStr(ps, 1), "readonly");
+        assertNotContains("mc_warm_p1_nc", nthStr(ps, 1), "nocapture")
+      };
+      assertEqCmdSubst("mc_warm_out", "23", runOkStdout("mc_r_warm", mcApp, Nil, None, InheritEnv))
+    } else {
+      let _ = runOkStdout("mc_b_cold_w", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), OverrideEnv([("SIDRA_CACHE_DIR", mcCache)]));
+      assertEqCmdSubst("mc_cold_out_w", "22", runOkStdout("mc_r_cold_w", mcApp, Nil, None, InheritEnv));
+      writeFileOrFail(pathJoin(mcDir, "src/callee.sdr"), calleeFlip);
+      let _ = runOkStdout("mc_b_warm_w", sidra, ["build", "-O2", "--runtime", rt, "-o", mcApp], Some(mcDir), OverrideEnv([("SIDRA_CACHE_DIR", mcCache)]));
+      assertEqCmdSubst("mc_warm_out_w", "23", runOkStdout("mc_r_warm_w", mcApp, Nil, None, InheritEnv))
+    }
+  })
+}

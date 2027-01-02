@@ -1,0 +1,331 @@
+// Migrated from tests/run_tests.sh # 68. (Wave 5H).
+// Generalized Non-Null GC Pointer Null-Niche & Pure Nullary Enum Unboxing,
+// Sentinel-1 soundness (`arrayNewZeroed`, `std.vec.__arrayClearSlot`, C NULL, `MaybeRev`,
+// `local (Option Ptr)`, `data Fn` cache collision, C extern ABI parity, DWARF niche structs).
+
+use std.option.{Option, Some, None}
+use std.list.{listAppend}
+use std.path.{pathJoin, isWinHost}
+use std.str.{strContains, strStartsWith, strSplitChar}
+use sys.proc.{EnvMode, InheritEnv, OverrideEnv}
+use compiletest.ir_blocks.{stripCrBytes}
+use suites.harness.{
+  TestFail, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool, exePath,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags,
+  withTempDir, writeFileOrFail, readFileOrFail, runOkStdout,
+  findLlvmFnNamed, requireLlvmFnNamed, fnHeaderLine, assertEqInt, assertEqExact, assertEqCmdSubst, assertTrue, assertContains, failTest,
+}
+
+def stressEnv(): EnvMode =
+  OverrideEnv([("SIDRA_GC_STRESS", "1"), ("SIDRA_GC_POISON", "1"), ("SIDRA_GC_VERIFY_WB", "1")])
+
+def assertFnHeaderFastcc(label: String, ir: String, fnName: String, retTok: String, argTok: String): Void / TestFail = {
+  let hdr = fnHeaderLine(requireLlvmFnNamed(ir, fnName));
+  assertTrue(
+    label,
+    strStartsWith(hdr, "define ") && strContains(hdr, "fastcc ") && strContains(hdr, retTok) && strContains(hdr, argTok) && !strContains(hdr, "%fvs"),
+    "unexpected header for " + fnName + ": " + hdr
+  )
+}
+
+def findFirstFnMatching(ir: String, tok1: String, tok2: String): String / TestFail = {
+  let found = cell "";
+  let inFn = cell false;
+  let cur = cell "";
+  for ln in strSplitChar(stripCrBytes(ir), '\n') {
+    if (strLen(@found) == 0) {
+      if (!@inFn) {
+        if (strStartsWith(ln, "define internal ") && strContains(ln, tok1) && strContains(ln, tok2)) {
+          inFn <- true;
+          cur <- ln + "\n"
+        }
+      } else {
+        cur <- @cur + ln + "\n";
+        if (ln == "}") {
+          found <- @cur;
+          inFn <- false
+        }
+      }
+    }
+  };
+  if (strLen(@found) == 0) failTest("missing IR fn matching '" + tok1 + "' & '" + tok2 + "'") else @found
+}
+
+def test_null_niche_and_unboxed_enums(): Void = {
+  let sidra = resolveSidraBin();
+  let rt = resolveSidraRuntime();
+  let cc = resolveCc();
+  withTempDir("t68_niche", tmp -> {
+    // 68a. Core null-niche & pure nullary enum unboxing
+    let src67 = pathJoin(tmp, "t67_null_niche_and_unboxed_enums.sdr");
+    let ll67 = pathJoin(tmp, "t67_niche.ll");
+    let exe67 = exePath(tmp, "t67_niche");
+    let dbg67 = exePath(tmp, "t67_niche_dbg");
+    writeFileOrFail(
+      src67,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse std.conc.{spawn, await}\nuse sys.gc.{pin, deref, unpin}\n"
+      + "extern \"rc_trim\" def gcCollectMajor(): Void\n"
+      + "data Color6 { C0, C1, C2, C3, C4, C5 }\ndata MaybeRev a { Just(a), Empty }\ndata RecNode { RLeaf(Int), RBranch(Int, Option RecNode) }\n"
+      + "def gOptStr: Option String = Some(\"glob-\" + intToStr(77))\ndef gOptNone: Option String = None\n"
+      + "def optStrId(x: Option String): Option String = x\ndef optListId(x: Option (List Int)): Option (List Int) = x\n"
+      + "def optFnId(x: Option (Int -> Int)): Option (Int -> Int) = x\ndef optArrId(x: Option (MutArray Int)): Option (MutArray Int) = x\n"
+      + "def optNodeId(x: Option RecNode): Option RecNode = x\ndef optOptStrId(x: Option (Option String)): Option (Option String) = x\n"
+      + "def colorId(c: Color6): Color6 = c\ndef optColorId(x: Option Color6): Option Color6 = x\n"
+      + "def makeColorArr(n: Int): MutArray Color6 = arrayNew(n, C3)\n"
+      + "def colorToInt(c: Color6): Int = match c { C0 -> 0, C1 -> 1, C2 -> 2, C3 -> 3, C4 -> 4, C5 -> 5 }\n"
+      + "def main(): Void = {\n"
+      + "  let ol0: Option (List Int) = optListId(None); let ol1: Option (List Int) = optListId(Some(Nil)); let ol2: Option (List Int) = optListId(Some(Cons(10, Cons(20, Nil))));\n"
+      + "  let classifyList = (o: Option (List Int)) -> match o { None -> 0, Some(Nil) -> 1, Some(Cons(a, Cons(b, _))) -> a + b, Some(Cons(a, Nil)) -> a };\n"
+      + "  let lRes = intToStr(classifyList(ol0)) + \",\" + intToStr(classifyList(ol1)) + \",\" + intToStr(classifyList(ol2));\n"
+      + "  let oo0: Option (Option String) = optOptStrId(None); let oo1: Option (Option String) = optOptStrId(Some(None)); let oo2: Option (Option String) = optOptStrId(Some(Some(\"ok-\" + intToStr(9))));\n"
+      + "  let classifyOO = (o: Option (Option String)) -> match o { None -> \"N\", Some(None) -> \"SN\", Some(Some(\"ok-9\")) -> \"SS9\", Some(Some(s)) -> s };\n"
+      + "  let ooRes = classifyOO(oo0) + \",\" + classifyOO(oo1) + \",\" + classifyOO(oo2);\n"
+      + "  let revArr: MutArray (MaybeRev String) = arrayNew(8, Empty); arraySet(revArr, 3, Just(\"rev-\" + intToStr(42)));\n"
+      + "  let r0 = match arrayGet(revArr, 0) { Empty -> \"E\", Just(s) -> s }; let r3 = match arrayGet(revArr, 3) { Empty -> \"E\", Just(s) -> s };\n"
+      + "  let fnRes = match optFnId(Some((k: Int) -> k * 3 + 1)) { Some(f) -> f(7), None -> -1 };\n"
+      + "  let arrRes = match optArrId(Some(arrayNew(4, 15))) { Some(a) -> arrayGet(a, 2), None -> -1 };\n"
+      + "  let nodeRes = match optNodeId(Some(RBranch(5, Some(RLeaf(9))))) { Some(RBranch(x, Some(RLeaf(y)))) -> x + y, _ -> -1 };\n"
+      + "  let cArr = makeColorArr(16); arraySet(cArr, 5, colorId(C5));\n"
+      + "  let oc0 = match optColorId(None) { None -> -1, Some(c) -> colorToInt(c) };\n"
+      + "  let oc1 = match optColorId(Some(C4)) { None -> -1, Some(c) -> colorToInt(c) };\n"
+      + "  let cRes = intToStr(colorToInt(arrayGet(cArr, 0))) + \",\" + intToStr(colorToInt(arrayGet(cArr, 5))) + \",\" + intToStr(oc0) + \",\" + intToStr(oc1);\n"
+      + "  let oldCell: Cell (Option String) = cellNew(None); let oldArr: MutArray (Option String) = arrayNew(32, None);\n"
+      + "  gcCollectMajor();\n"
+      + "  for (k = 0) { if (k < 64) { let s = \"live-\" + intToStr(k); cellSet(oldCell, optStrId(Some(s))); arraySet(oldArr, k % 32, optStrId(Some(s))); continue(k + 1) } };\n"
+      + "  gcCollectMajor();\n"
+      + "  let cellS = match cellGet(oldCell) { Some(s) -> s, None -> \"bad\" }; let arrS = match arrayGet(oldArr, 31) { Some(s) -> s, None -> \"bad\" };\n"
+      + "  let globS = match gOptStr { Some(s) -> s, None -> \"bad\" }; let globN = match gOptNone { Some(s) -> s, None -> \"none\" };\n"
+      + "  let h1 = pin(optStrId(Some(\"pin-\" + intToStr(8)))); let h2 = pin(optStrId(None)); let h3 = pin(C2); gcCollectMajor();\n"
+      + "  let p1 = match deref(h1) { Some(s) -> s, None -> \"bad\" }; let p2 = match deref(h2) { Some(s) -> s, None -> \"none\" }; let p3 = colorToInt(deref(h3));\n"
+      + "  unpin(h1); unpin(h2); unpin(h3);\n"
+      + "  let (tsOpt, tc) = await(spawn(() -> (optStrId(Some(\"tsk\")), C4)));\n"
+      + "  let ts = match tsOpt { Some(s) -> s, None -> \"bad\" };\n"
+      + "  printLn(lRes + \"|\" + ooRes + \"|\" + r0 + \",\" + r3 + \"|\" + intToStr(fnRes) + \",\" + intToStr(arrRes) + \",\" + intToStr(nodeRes) + \"|\" + cRes + \"|\" + cellS + \",\" + arrS + \",\" + globS + \",\" + globN + \"|\" + p1 + \",\" + p2 + \",\" + intToStr(p3) + \"|\" + ts + \",\" + intToStr(colorToInt(tc)))\n}\n"
+    );
+    let exp67 = "0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4";
+    let _ = runOkStdout("emit_67", sidra, ["-c", "-e", "-o", ll67, src67], None, InheritEnv);
+    let ir67 = readFileOrFail(ll67);
+    for fn in ["optStrId", "optListId", "optFnId", "optArrId", "optNodeId"] {
+      assertFnHeaderFastcc("t67_ir_" + fn, ir67, fn, "ptr ", "%arg0)")
+    };
+    assertFnHeaderFastcc("t67_ir_nested", ir67, "optOptStrId", "ptr ", "%arg0)");
+    assertFnHeaderFastcc("t67_ir_color", ir67, "colorId", "i8 ", "%arg0)");
+    assertFnHeaderFastcc("t67_ir_opt_color", ir67, "optColorId", "i8 ", "%arg0)");
+    let mkArrFn = requireLlvmFnNamed(ir67, "makeColorArr");
+    assertContains("t67_noscan_arr", mkArrFn, ", i64 1)");
+    let _ = runOkStdout("b_67", sidra, ["--runtime", rt, "-o", exe67, src67], None, InheritEnv);
+    assertEqCmdSubst("t67_native", exp67, runOkStdout("r_67", exe67, Nil, None, InheritEnv));
+    assertEqCmdSubst("t67_gc_stress", exp67, runOkStdout("rs_67", exe67, Nil, None, stressEnv()));
+    let _ = runOkStdout("bd_67", sidra, ["-g", "--runtime", rt, "-o", dbg67, src67], None, InheritEnv);
+    assertEqCmdSubst("t67_debug", exp67, runOkStdout("rd_67", dbg67, Nil, None, InheritEnv));
+
+    match findTool("node") {
+      None -> (),
+      Some(nodeBin) -> {
+        let pSrc = pathJoin(tmp, "t67_niche_portable.sdr");
+        let jsOut = pathJoin(tmp, "t67_niche.mjs");
+        let wgcOut = pathJoin(tmp, "t67_niche_wgc.wasm");
+        let wgcMjs = pathJoin(tmp, "t67_niche_wgc.mjs");
+        writeFileOrFail(
+          pSrc,
+          "use std.option.{Option, Some, None}\nuse std.str.intToStr\n"
+          + "data Color6 { C0, C1, C2, C3, C4, C5 }\ndata MaybeRev a { Just(a), Empty }\ndata RecNode { RLeaf(Int), RBranch(Int, Option RecNode) }\n"
+          + "def colorToInt(c: Color6): Int = match c { C0 -> 0, C1 -> 1, C2 -> 2, C3 -> 3, C4 -> 4, C5 -> 5 }\n"
+          + "def main(): Void = {\n"
+          + "  let ol1: Option (List Int) = Some(Nil); let ol2: Option (List Int) = Some(Cons(10, Cons(20, Nil)));\n"
+          + "  let a = match ol1 { None -> 0, Some(Nil) -> 1, Some(Cons(x, _)) -> x };\n"
+          + "  let b = match ol2 { Some(Cons(x, Cons(y, _))) -> x + y, _ -> 0 };\n"
+          + "  let oo: Option (Option String) = Some(None); let c = match oo { None -> \"N\", Some(None) -> \"SN\", Some(Some(s)) -> s };\n"
+          + "  let r: MaybeRev String = Just(\"rev\"); let d = match r { Empty -> \"E\", Just(s) -> s };\n"
+          + "  let n: Option RecNode = Some(RBranch(5, Some(RLeaf(9)))); let e = match n { Some(RBranch(x, Some(RLeaf(y)))) -> x + y, _ -> 0 };\n"
+          + "  let arr: MutArray Color6 = arrayNew(4, C3); arraySet(arr, 1, C5);\n"
+          + "  printLn(intToStr(a) + \",\" + intToStr(b) + \"|\" + c + \"|\" + d + \"|\" + intToStr(e) + \"|\" + intToStr(colorToInt(arrayGet(arr, 0))) + \",\" + intToStr(colorToInt(arrayGet(arr, 1))))\n}\n"
+        );
+        let expPort = "1,30|SN|rev|14|3,5";
+        let _ = runOkStdout("js_67", sidra, ["--target", "js", "-o", jsOut, pSrc], None, InheritEnv);
+        assertEqCmdSubst("t67_js", expPort, runOkStdout("rjs_67", nodeBin, [jsOut], None, InheritEnv));
+        let _ = runOkStdout("wgc_67", sidra, ["--target", "wasm-gc", "-o", wgcOut, pSrc], None, InheritEnv);
+        assertEqCmdSubst("t67_wasmgc", expPort, runOkStdout("rwgc_67", nodeBin, [wgcMjs], None, InheritEnv))
+      },
+    };
+
+    // 68b. Sentinel-1 null-niche soundness
+    let edgeSrc = pathJoin(tmp, "t67_sentinel_and_edge.sdr");
+    let edgeExe = exePath(tmp, "t67_edge");
+    writeFileOrFail(
+      edgeSrc,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\nuse std.vec.{Vec, vecNew, vecPush, vecPop}\nuse sys.ffi.withStack\n"
+      + "extern \"sdr_sys_getenv\" def nullString(s: String): String\n"
+      + "data MaybeRev a { Just(a), Empty }\ndata Fn { A, B }\ndata WrapOpt { WOpt(Option String), WInt(Int) }\n"
+      + "def isSomeStr(x: Option String): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeAt(x: Option AtomicInt): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeFp(x: Option ForeignPtr): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeFn(x: Option (Int -> Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeCell(x: Option (Cell Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeMut(x: Option (MutArray Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeImm(x: Option (ImmArray Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeMv(x: Option (MVar Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeCh(x: Option (Chan Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeTk(x: Option (Task Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeAc(x: Option (Actor Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def isSomeLst(x: Option (List Int)): String = match x { Some(_) -> \"S\", None -> \"N\" }\n"
+      + "def ofFnEnum(o: Option Fn): String = match o { Some(A) -> \"A\", Some(B) -> \"B\", None -> \"none\" }\n"
+      + "def ofClosure(o: Option (Int -> Int)): Int = match o { Some(f) -> f(1), None -> 0 }\n"
+      + "def ofRev(r: MaybeRev String): String = match r { Just(_) -> \"J\", Empty -> \"E\" }\n"
+      + "def ofWrap(w: WrapOpt): String = match w { WOpt(None) -> \"WN\", WOpt(Some(_)) -> \"WS\", WInt(_) -> \"WI\" }\n"
+      + "def ofScoped(o: local (Option Ptr)): String = match o { Some(_) -> \"SP\", None -> \"SN\" }\n"
+      + "def main(): Void = {\n"
+      + "  let a0: MutArray String = arrayNewZeroed(1); let a1: MutArray AtomicInt = arrayNewZeroed(1); let a2: MutArray ForeignPtr = arrayNewZeroed(1); let a3: MutArray (Int -> Int) = arrayNewZeroed(1);\n"
+      + "  let a4: MutArray (Cell Int) = arrayNewZeroed(1); let a5: MutArray (MutArray Int) = arrayNewZeroed(1); let a6: MutArray (ImmArray Int) = arrayNewZeroed(1); let a7: MutArray (MVar Int) = arrayNewZeroed(1);\n"
+      + "  let a8: MutArray (Chan Int) = arrayNewZeroed(1); let a9: MutArray (Task Int) = arrayNewZeroed(1); let a10: MutArray (Actor Int) = arrayNewZeroed(1); let a11: MutArray (List Int) = arrayNewZeroed(1);\n"
+      + "  let o0: MutArray (Option String) = arrayNew(1, None); arraySet(o0, 0, Some(arrayGet(a0, 0)));\n"
+      + "  let o1: MutArray (Option AtomicInt) = arrayNew(1, None); arraySet(o1, 0, Some(arrayGet(a1, 0)));\n"
+      + "  let o2: MutArray (Option ForeignPtr) = arrayNew(1, None); arraySet(o2, 0, Some(arrayGet(a2, 0)));\n"
+      + "  let o3: MutArray (Option (Int -> Int)) = arrayNew(1, None); arraySet(o3, 0, Some(arrayGet(a3, 0)));\n"
+      + "  let o4: MutArray (Option (Cell Int)) = arrayNew(1, None); arraySet(o4, 0, Some(arrayGet(a4, 0)));\n"
+      + "  let o5: MutArray (Option (MutArray Int)) = arrayNew(1, None); arraySet(o5, 0, Some(arrayGet(a5, 0)));\n"
+      + "  let o6: MutArray (Option (ImmArray Int)) = arrayNew(1, None); arraySet(o6, 0, Some(arrayGet(a6, 0)));\n"
+      + "  let o7: MutArray (Option (MVar Int)) = arrayNew(1, None); arraySet(o7, 0, Some(arrayGet(a7, 0)));\n"
+      + "  let o8: MutArray (Option (Chan Int)) = arrayNew(1, None); arraySet(o8, 0, Some(arrayGet(a8, 0)));\n"
+      + "  let o9: MutArray (Option (Task Int)) = arrayNew(1, None); arraySet(o9, 0, Some(arrayGet(a9, 0)));\n"
+      + "  let o10: MutArray (Option (Actor Int)) = arrayNew(1, None); arraySet(o10, 0, Some(arrayGet(a10, 0)));\n"
+      + "  let o11: MutArray (Option (List Int)) = arrayNew(1, None); arraySet(o11, 0, Some(arrayGet(a11, 0)));\n"
+      + "  let all12 = isSomeStr(arrayGet(o0, 0)) + isSomeAt(arrayGet(o1, 0)) + isSomeFp(arrayGet(o2, 0)) + isSomeFn(arrayGet(o3, 0)) + isSomeCell(arrayGet(o4, 0)) + isSomeMut(arrayGet(o5, 0)) + isSomeImm(arrayGet(o6, 0)) + isSomeMv(arrayGet(o7, 0)) + isSomeCh(arrayGet(o8, 0)) + isSomeTk(arrayGet(o9, 0)) + isSomeAc(arrayGet(o10, 0)) + isSomeLst(arrayGet(o11, 0));\n"
+      + "  let vs: Vec String = vecNew(); vecPush(vs, \"ok\"); let clrS = match vecPop(vs) { Some(s) if (s == \"ok\") -> \"S\", _ -> \"X\" };\n"
+      + "  arraySet(o0, 0, Some(nullString(\"\"))); let extS = isSomeStr(arrayGet(o0, 0));\n"
+      + "  let zOpt: MutArray (Option String) = arrayNewZeroed(2); let zOptS = isSomeStr(arrayGet(zOpt, 0)) + isSomeStr(arrayGet(zOpt, 1));\n"
+      + "  let vo: Vec (Option String) = vecNew(); vecPush(vo, Some(\"x\")); let zOptClr = match vecPop(vo) { Some(Some(_)) -> \"N\", _ -> \"X\" };\n"
+      + "  let zPair: MutArray (Int, Option String) = arrayNewZeroed(1); let (zp0, zp1) = arrayGet(zPair, 0); let zPairS = intToStr(zp0) + isSomeStr(zp1);\n"
+      + "  let zWrap: MutArray WrapOpt = arrayNewZeroed(1); let zWrapS = ofWrap(arrayGet(zWrap, 0));\n"
+      + "  let zRev: MutArray (MaybeRev String) = arrayNewZeroed(1); let zRevS = ofRev(arrayGet(zRev, 0));\n"
+      + "  let fArr: MutArray (Option Fn) = arrayNew(1, Some(B)); let cArr: MutArray (Option (Int -> Int)) = arrayNew(1, Some((x: Int) -> x + 1));\n"
+      + "  let fnRes = ofFnEnum(arrayGet(fArr, 0)) + intToStr(ofClosure(arrayGet(cArr, 0)));\n"
+      + "  let spRes = withStack(8, p -> ofScoped(Some(p)) + ofScoped(None));\n"
+      + "  printLn(all12 + \"|\" + clrS + extS + \"|\" + zOptS + zOptClr + \"|\" + zPairS + \"|\" + zWrapS + \"|\" + zRevS + \"|\" + fnRes + \"|\" + spRes)\n}\n"
+    );
+    let expEdge = "SSSSSSSSSSSS|SS|NNN|0N|WN|J|B2|SPSN";
+    let _ = runOkStdout("b_edge", sidra, ["--runtime", rt, "-o", edgeExe, edgeSrc], None, InheritEnv);
+    assertEqCmdSubst("t67_edge_native", expEdge, runOkStdout("r_edge", edgeExe, Nil, None, InheritEnv));
+    assertEqCmdSubst("t67_edge_gc", expEdge, runOkStdout("rs_edge", edgeExe, Nil, None, stressEnv()));
+
+    // Boxed zero-init & vecPop __arrayClearSlot defaults
+    let bzSrc = pathJoin(tmp, "t67_boxed_zero_init.sdr");
+    let bzLl = pathJoin(tmp, "t67_bzero.ll");
+    let bzDbgLl = pathJoin(tmp, "t67_bzero_dbg.ll");
+    let bzExe = exePath(tmp, "t67_bzero");
+    writeFileOrFail(
+      bzSrc,
+      "use std.option.{Option, Some, None}\nuse std.vec.{Vec, vecNew, vecPush, vecPop}\nuse sys.gc.{pin, isValid, unpin}\n"
+      + "data Six(Option String, Option String, Option String, Option String, Option String, Option String)\n"
+      + "data Eight(Option String, Option String, Option String, Option String, Option String, Option String, Option String, Option String)\n"
+      + "data RevSix { JustSix(Six), EmptySix }\ndata Rev a { Yes(a), Empty }\ndata Reset a { ResetStep(Reset (List Int)), ResetEnd(a) }\n"
+      + "data Ten a { Ten(a, a, a, a, a, a, a, a, a, a) }\ndata Hold a { Hold(a) }\n"
+      + "data TreeOrderA a { TreeA(Hold (List a), Hold (TreeOrderA (List a))), LeafA(a) }\n"
+      + "data TreeOrderB a { TreeB(Hold (TreeOrderB (List a)), Hold (List a)), LeafB(a) }\n"
+      + "data Carrier a { Carrier(a) }\ndata HkLayer f a { HkStep(f (HkLayer f (List a))), HkEnd(a) }\n"
+      + "data EnvReset { EnvResetPresent(Six, Reset Int), EnvResetEmpty }\n"
+      + "data EnvDag { EnvDagPresent(Six, Ten (Ten (Ten Int))), EnvDagEmpty }\n"
+      + "data EnvGrow { EnvGrowPresent(Six, LayerGrow Int), EnvGrowEmpty }\n"
+      + "data LayerGrow a { WrapGrow(LayerGrow (List a)), LeafGrow(a) }\ndata LayerNull a { EmptyNull, NextNull(LayerNull (List a)) }\n"
+      + "data Wide65(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)\n"
+      + "def checkOptSix(x: Option Six): String = { let h = pin(x); let ok = if (isValid(h)) { unpin(h); \"V\" } else \"I\"; ok + (match x { None -> \"N\", Some(_) -> \"S\" }) }\n"
+      + "def checkOptEight(x: Option Eight): String = { let h = pin(x); let ok = if (isValid(h)) { unpin(h); \"V\" } else \"I\"; ok + (match x { None -> \"N\", Some(_) -> \"S\" }) }\n"
+      + "def checkRevSix(x: RevSix): String = { let h = pin(x); let ok = if (isValid(h)) { unpin(h); \"V\" } else \"I\"; ok + (match x { EmptySix -> \"E\", JustSix(Six(a, _, _, _, _, f)) -> match (a, f) { (None, None) -> \"JNN\", _ -> \"JBAD\" } }) }\n"
+      + "def checkRevOptSix(v: Rev (Option Six)): String = match v { Empty -> \"E\", Yes(x) -> checkOptSix(x) }\n"
+      + "def checkWide65(x: Wide65): String = { let h = pin(x); if (isValid(h)) { unpin(h); \"V\" } else \"I\" }\n"
+      + "def clearLayerGrow(v: Vec (LayerGrow Int)): Option (LayerGrow Int) = vecPop(v)\n"
+      + "def clearLayerNull(v: Vec (LayerNull Int)): Option (LayerNull Int) = vecPop(v)\n"
+      + "def clearEnvGrow(v: Vec EnvGrow): Option EnvGrow = vecPop(v)\n"
+      + "def clearTreeA(v: Vec (TreeOrderA Int)): Option (TreeOrderA Int) = vecPop(v)\n"
+      + "def clearTreeB(v: Vec (TreeOrderB Int)): Option (TreeOrderB Int) = vecPop(v)\n"
+      + "def clearHkCarrier(v: Vec (HkLayer Carrier Int)): Option (HkLayer Carrier Int) = vecPop(v)\n"
+      + "def clearHkOption(v: Vec (HkLayer Option Int)): Option (HkLayer Option Int) = vecPop(v)\n"
+      + "def checkEnvReset(x: EnvReset): String = { let h = pin(x); if (isValid(h)) { unpin(h); match x { EnvResetPresent(_, _) -> \"P\", EnvResetEmpty -> \"E\" } } else \"I\" }\n"
+      + "def checkEnvDag(x: EnvDag): String = { let h = pin(x); if (isValid(h)) { unpin(h); match x { EnvDagPresent(_, _) -> \"P\", EnvDagEmpty -> \"E\" } } else \"I\" }\n"
+      + "def main(): Void = {\n"
+      + "  let z6: MutArray (Option Six) = arrayNewZeroed(1); let v6: Vec (Option Six) = vecNew(); vecPush(v6, None); let p6 = match vecPop(v6) { Some(x) -> checkOptSix(x), None -> \"X\" }; let r6 = checkOptSix(arrayGet(z6, 0)) + \"/\" + p6 + \"/\" + checkOptSix(None);\n"
+      + "  let z8: MutArray (Option Eight) = arrayNewZeroed(1); let v8: Vec (Option Eight) = vecNew(); vecPush(v8, None); let p8 = match vecPop(v8) { Some(x) -> checkOptEight(x), None -> \"X\" }; let r8 = checkOptEight(arrayGet(z8, 0)) + \"/\" + p8 + \"/\" + checkOptEight(None);\n"
+      + "  let zr: MutArray RevSix = arrayNewZeroed(1); let vr: Vec RevSix = vecNew(); vecPush(vr, arrayGet(zr, 0)); let pr = match vecPop(vr) { Some(x) -> checkRevSix(x), None -> \"X\" }; let rr = checkRevSix(arrayGet(zr, 0)) + \"/\" + pr;\n"
+      + "  let zro: MutArray (Rev (Option Six)) = arrayNewZeroed(1); let vro: Vec (Rev (Option Six)) = vecNew(); vecPush(vro, Yes(None)); let pro = match vecPop(vro) { Some(x) -> checkRevOptSix(x), None -> \"X\" }; let rro = checkRevOptSix(arrayGet(zro, 0)) + \"/\" + pro + \"/\" + checkRevOptSix(Yes(None));\n"
+      + "  let zer: MutArray EnvReset = arrayNewZeroed(1); let ver: Vec EnvReset = vecNew(); vecPush(ver, arrayGet(zer, 0)); let per = match vecPop(ver) { Some(x) -> checkEnvReset(x), None -> \"X\" }; let rer = checkEnvReset(arrayGet(zer, 0)) + per + checkEnvReset(EnvResetEmpty);\n"
+      + "  let zed: MutArray EnvDag = arrayNewZeroed(1); let ved: Vec EnvDag = vecNew(); vecPush(ved, arrayGet(zed, 0)); let ped = match vecPop(ved) { Some(x) -> checkEnvDag(x), None -> \"X\" }; let red = checkEnvDag(arrayGet(zed, 0)) + ped + checkEnvDag(EnvDagEmpty);\n"
+      + "  let z65: MutArray Wide65 = arrayNewZeroed(1); let v65: Vec Wide65 = vecNew(); vecPush(v65, arrayGet(z65, 0)); let p65 = match vecPop(v65) { Some(x) -> checkWide65(x), None -> \"X\" }; let r65 = checkWide65(arrayGet(z65, 0)) + \"/\" + p65;\n"
+      + "  printLn(r6 + \"|\" + r8 + \"|\" + rr + \"|\" + rro + \"|\" + rer + \"/\" + red + \"|\" + r65)\n}\n"
+    );
+    let _ = runOkStdout("bz_ll", sidra, ["-c", "-e", "-o", bzLl, bzSrc], None, InheritEnv);
+    let _ = runOkStdout("bz_dbg_ll", sidra, ["-e", "-g", "-o", bzDbgLl, bzSrc], None, InheritEnv);
+    let bzIr = readFileOrFail(bzLl);
+    for fn in ["clearLayerGrow", "clearTreeA", "clearTreeB", "clearHkCarrier", "clearHkOption"] {
+      let hdr = fnHeaderLine(requireLlvmFnNamed(bzIr, fn));
+      assertTrue("bz_ir_" + fn, strStartsWith(hdr, "define internal ") && strContains(hdr, "ptr "), "bad hdr: " + hdr)
+    };
+    let bzDbgIr = readFileOrFail(bzDbgLl);
+    assertContains("bz_layer_null", findFirstFnMatching(bzDbgIr, "vecPop", "LayerNull"), "store atomic ptr null");
+    assertContains("bz_env_grow", findFirstFnMatching(bzDbgIr, "vecPop", "EnvGrow"), "@.adt.zero.");
+    assertContains("bz_opteight", findFirstFnMatching(bzDbgIr, "vecPop_", "$B$Eight$E\""), "store atomic ptr null");
+    assertContains("bz_optsix", findFirstFnMatching(bzDbgIr, "vecPop_", "$B$Six$E\""), "inttoptr (i64 2 to ptr)");
+    assertContains("bz_revsix", findFirstFnMatching(bzDbgIr, "vecPop", "RevSix"), "inttoptr (i64 1 to ptr)");
+    let expBz = "VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V";
+    let _ = runOkStdout("bz_b", sidra, ["--runtime", rt, "-o", bzExe, bzSrc], None, InheritEnv);
+    assertEqCmdSubst("bz_native", expBz, runOkStdout("bz_r", bzExe, Nil, None, InheritEnv));
+    assertEqCmdSubst("bz_gc", expBz, runOkStdout("bz_rs", bzExe, Nil, None, stressEnv()));
+
+    // C ABI parity for Option Ptr
+    let cabiSrc = pathJoin(tmp, "t67_cabi.sdr");
+    let cabiC = pathJoin(tmp, "t67_cabi.c");
+    let cabiLl = pathJoin(tmp, "t67_cabi.ll");
+    writeFileOrFail(
+      cabiSrc,
+      "use std.option.{Option, Some, None}\npub extern data T67Pair { a: Int, b: Option Ptr }\n"
+      + "extern \"t67_host_opt_ptr\" def hostOptPtr(p: Option Ptr): Bool\nextern \"t67_host_pair\" def hostPair(x: T67Pair): Bool\n"
+      + "pub extern \"t67_opt_ptr_id\" def optPtrId(p: Option Ptr): Option Ptr = p\npub extern \"t67_pair_id\" def pairId(x: T67Pair): T67Pair = x\n"
+      + "def main(): Void = { let raw = ptrAllocBytes(8); let r1 = if (hostOptPtr(Some(raw)) && hostOptPtr(None)) \"P\" else \"x\"; let r2 = if (hostPair(T67Pair { a: 42, b: Some(raw) }) && hostPair(T67Pair { a: 0, b: None })) \"S\" else \"x\"; printLn(r1 + r2) }\n"
+    );
+    writeFileOrFail(
+      cabiC,
+      "#include <stdint.h>\n#include <stdbool.h>\nstruct T67Pair { int64_t a; void *b; };\nextern void *t67_opt_ptr_id(void *p);\nextern struct T67Pair t67_pair_id(struct T67Pair x);\n"
+      + "bool t67_host_opt_ptr(void *p) { return t67_opt_ptr_id(p) == p; }\nbool t67_host_pair(struct T67Pair x) { struct T67Pair rt = t67_pair_id(x); return rt.a == x.a && rt.b == x.b; }\n"
+    );
+    let _ = runOkStdout("cabi_ll", sidra, ["-e", "-o", cabiLl, cabiSrc], None, InheritEnv);
+    assertContains("cabi_ir_opt_ptr", readFileOrFail(cabiLl), "define ptr @t67_opt_ptr_id(ptr %carg0)");
+    if (!isWinHost()) {
+      let cabiExe = exePath(tmp, "t67_cabi");
+      let flags = listAppend(
+        hostCcTargetFlags(),
+        listAppend(
+          ["-O1", "-Wno-override-module"],
+          listAppend(
+            hostCcPthreadFlags(),
+            listAppend(["-x", "ir", cabiLl, "-x", "c", cabiC, "-x", "none", rt], listAppend(hostCcLibsFlags(), ["-o", cabiExe]))
+          )
+        )
+      );
+      let _ = runOkStdout("cabi_link", cc, flags, None, InheritEnv);
+      assertEqCmdSubst("cabi_rt", "PS", runOkStdout("cabi_r", cabiExe, Nil, None, InheritEnv))
+    };
+
+    // DWARF sdr_niche_adt structs
+    let dbgSrc = pathJoin(tmp, "t67_dbg_niche.sdr");
+    let dbgLl = pathJoin(tmp, "t67_dbg_niche.ll");
+    writeFileOrFail(
+      dbgSrc,
+      "use std.option.{Option, Some, None}\nuse std.str.intToStr\n"
+      + "def inspectOpts(a: Option String, b: Option String, c: Option Ptr): Int = (match a { None -> 0, Some(_) -> 1 }) + (match b { None -> 0, Some(_) -> 2 }) + (match c { None -> 0, Some(_) -> 4 })\n"
+      + "def main(): Void = { let x: Option String = None; let y: Option String = Some(\"hello\"); let z: Option Ptr = None; printLn(intToStr(inspectOpts(x, y, z))) }\n"
+    );
+    let _ = runOkStdout("dbg_niche_ll", sidra, ["-g", "-e", "-o", dbgLl, dbgSrc], None, InheritEnv);
+    let dbgIr = readFileOrFail(dbgLl);
+    assertTrue(
+      "dbg_niche_str",
+      strContains(dbgIr, "name: \"sdr_niche_adt<Option (String)|1|0|1>\"")
+      || strContains(dbgIr, "name: \"sdr_niche_adt<std.option.Option (String)|1|0|1>\""),
+      "missing sdr_niche_adt DWARF struct for Option String"
+    );
+    assertTrue(
+      "dbg_niche_ptr",
+      strContains(dbgIr, "name: \"sdr_niche_adt<Option (Ptr)|0|0|1>\"")
+      || strContains(dbgIr, "name: \"sdr_niche_adt<std.option.Option (Ptr)|0|0|1>\""),
+      "missing sdr_niche_adt DWARF struct for Option Ptr"
+    )
+  })
+}
