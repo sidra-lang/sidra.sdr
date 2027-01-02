@@ -1,16 +1,21 @@
 // Roast LIR -> SMT-LIB2 Symbolic Translation Validation Encoder (`backend.roast.tv.encode`)
 //
-// Encodes a `(before, after)` pair of Roast LIR `Fn` values into a single
-// quantifier-free `QF_AUFBV` SMT-LIB2 equivalence query:
+// Encodes a `(before, after)` pair of Roast LIR `Fn` values into a quantifier-free
+// `QF_AUFBV` SMT-LIB2 equivalence query + loop-bound reachability query:
 //   - Bit-exact 64-bit & 32-bit two's-complement bitvector arithmetic, overflow
-//     wraparound, shifts, bitwise ops, high-half multiplies, division/remainder traps.
-//   - Exact `{0, 1}` boolean comparison results vs arbitrary nonzero integers.
+//     wraparound, shifts, bitwise ops, high-half multiplies, width-accurate CLZ/CTZ,
+//     and target-accurate division/remainder semantics (`INT_MIN / -1` guarded).
+//   - Exact `{0, 1}` boolean comparison results distinct from arbitrary nonzero integers.
+//   - Exact 4-wide ordered `FpDot4Step` expansion matching scalar IEEE-754 dot loops.
 //   - Byte-addressable little-endian memory with `MemKind` region typing (`MemImm`,
-//     `MemArrayElem`, `MemCell`, `MemRcHdr` disjoint; `MemAny` may alias any region)
-//     and local stack frame deallocation exclusion via quantifier-free probe address.
-//   - Perceus RC balance (`rc_bal`) + observable effect trace (`eff`) distinguishing
-//     executable side-effect/consuming prefixes before `Unreachable` from pure abort traps.
-//   - Natural & general loop bounded unrolling to a linear-size DAG.
+//     `MemArrayElem`, `MemCell`, `MemRcHdr` disjoint; `MemAny` unconstrained), unified
+//     RC header word (`[p - 8]`) updates across `RcAllocFast`/`RcDupFast`/`RcDropFast`,
+//     ordered `LoadAcquire` barrier events, and non-local memory & RC-balance probe
+//     addresses checked on BOTH normal returns and `Unreachable`/trap exits.
+//   - Strict pre-encoding definition completeness and return-kind contract checks
+//     (zero silent zero-fill on missing definitions or mismatched `Ret(None)`).
+//   - Separate loop-bound reachability check so reachable unroll bounds never produce
+//     vacuous `TvValid` verdicts.
 
 use std.control.{forEach, len}
 use std.option.{Option, Some, None}
@@ -20,6 +25,7 @@ use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushStr as pushStr, bytesToString as toStr}
 use std.str.{intToStr}
+use backend.target.{TargetArch, TaArm64, TaX86_64}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, RetKind, RetVoid, RetScalar,
@@ -61,16 +67,16 @@ pub verified def tvCanEncodeFnSize(
   && ((nBlocks == 0 || nBlocks > maxBlocks || totalInsts > maxInsts) ==> !ok)
   = nBlocks >= 1 && nBlocks <= maxBlocks && totalInsts <= maxInsts
 
-/// Verified bounded loop unroll count clamped to `[1, 12]` for cyclic CFGs and `1` for acyclic CFGs.
+/// Verified bounded loop unroll count clamped to `[1, 16]` for cyclic CFGs and `1` for acyclic CFGs.
 pub verified def tvEffectiveUnrollBound(hasLoops: Bool, requestedBound: Int): Int
   requires requestedBound >= 0
   ensures k ->
   (!hasLoops ==> (k == 1))
-  && (hasLoops ==> (1 <= k && k <= 12))
-  && ((hasLoops && 1 <= requestedBound && requestedBound <= 12) ==> (k == requestedBound))
+  && (hasLoops ==> (1 <= k && k <= 16))
+  && ((hasLoops && 1 <= requestedBound && requestedBound <= 16) ==> (k == requestedBound))
   = if (!hasLoops) 1
   else if (requestedBound < 1) 1
-  else if (requestedBound > 12) 12
+  else if (requestedBound > 16) 16
   else requestedBound
 
 /// Verified byte-width extractor for Roast `LoadWidth`.
@@ -114,30 +120,70 @@ pub verified def tvShiftMaskForWidth(is32: Bool): Int
   ensures m -> (is32 ==> (m == 31)) && (!is32 ==> (m == 63))
 = if (is32) 31 else 63
 
+/// Verified bit-width for `IuClz` / `IuCtz` counting (`32` for 32-bit ops, `64` for 64-bit ops).
+pub verified def tvBitCountWidth(is32: Bool): Int
+  ensures w -> (is32 ==> (w == 32)) && (!is32 ==> (w == 64))
+= if (is32) 32 else 64
+
+/// Verified target-aware `INT_MIN / -1` & `INT_MIN % -1` trap predicate:
+/// Both ARM64 (`SDIV`/`MSUB`) and Roast x86_64 codegen (explicit `cmp rhs, -1` guard)
+/// yield `INT_MIN` / `0` without trapping; only division by zero traps.
+pub verified def tvSignedDivMinNegOneTraps(arch: TargetArch): Bool
+  ensures t -> !t
+= match arch {
+  TaArm64 -> false,
+  TaX86_64 -> false,
+}
+
+/// Verified return-value contract check: a `Ret` terminator carries a value iff `lfRetKind != RetVoid`.
+pub verified def tvRetTermMatchesKind(retIsVoid: Bool, termHasVal: Bool): Bool
+  ensures ok -> (ok <==> (retIsVoid == !termHasVal))
+= retIsVoid == !termHasVal
+
+/// Verified admission guard for two-stage `QF_LIA` discharge of 64-bit signed constant-division
+/// magic multipliers (`divisor >= 3`, shift in `[0, 62]` so `1 << shift` fits in positive signed 64-bit `Int`).
+pub verified def tvCanDischargeDivMagicLia(divisor: Int, shift: Int): Bool
+  ensures ok -> (ok <==> (divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 62))
+= divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 62
+
 // ============================================================================
 // 2. Encoder Options & Encoded Query Output
 // ============================================================================
+
+pub data TvDivMagicProof {
+  tdmpIdx: Int,
+  tdmpDivisor: Int,
+  tdmpMagicM: Int,
+  tdmpShift: Int,
+  tdmpAddInput: Bool,
+} : Eq
 
 pub data TvEncodeOpts {
   teoUnrollBound: Int,
   teoMaxBlocks: Int,
   teoMaxInsts: Int,
   teoMaxDagNodes: Int,
+  teoTargetArch: TargetArch,
 }
 
 pub def defaultTvEncodeOpts(): TvEncodeOpts = TvEncodeOpts {
-  teoUnrollBound: 8,
+  teoUnrollBound: 10,
   teoMaxBlocks: 64,
   teoMaxInsts: 512,
-  teoMaxDagNodes: 192,
+  teoMaxDagNodes: 256,
+  teoTargetArch: TaArm64,
 }
 
 pub data TvEncodedQuery {
-  teqSmtBody: String,
+  teqPrefixBody: String,
+  teqEquivAssert: String,
+  teqBoundReachAssert: String,
+  teqHasLoops: Bool,
   teqParamNames: List String,
   teqHasRetVal: Bool,
   teqBeforeDagNodes: Int,
   teqAfterDagNodes: Int,
+  teqDivMagicProofs: List TvDivMagicProof,
 }
 
 // ============================================================================
@@ -161,9 +207,21 @@ pub def bvHex64(v: Int): String = {
   b.toStr()
 }
 
+/// Encode a verified non-negative 3-bit region tag (`0..7`) directly as an SMT-LIB2 `#bXYZ` literal.
+def bvBin3FromTag(tag: Int): String = {
+  let b = bytesWithCap(5);
+  b.pushByte(35); // '#'
+  b.pushByte(98); // 'b'
+  b.pushByte(if (((tag >>> 2) & 1) != 0) 49 else 48);
+  b.pushByte(if (((tag >>> 1) & 1) != 0) 49 else 48);
+  b.pushByte(if ((tag & 1) != 0) 49 else 48);
+  b.toStr()
+}
+
 def bvZero64(): String = "#x0000000000000000"
 def bvOne64(): String = "#x0000000000000001"
 def bvNegOne64(): String = "#xffffffffffffffff"
+def bvNegEight64(): String = "#xfffffffffffffff8"
 def bvInt64Min(): String = "#x8000000000000000"
 def bvInt32Min(): String = "#xffffffff80000000"
 
@@ -202,12 +260,13 @@ def encodeIntCmpBool(cond: IntCmpCond, lRaw: String, rRaw: String, is32: Bool): 
   }
 }
 
-/// Returns `(resultExpr, optionalTrapCond)` for an integer binary op.
-def encodeIntBinExpr(op: IntBinOp, lRaw: String, rRaw: String, is32: Bool): (String, Option String) = {
+/// Returns `(resultExpr, optionalTrapCond)` for an integer binary op respecting target architecture.
+def encodeIntBinExpr(op: IntBinOp, lRaw: String, rRaw: String, is32: Bool, arch: TargetArch): (String, Option String) = {
   let l = if (is32) sext32Smt(lRaw) else lRaw;
   let r = if (is32) sext32Smt(rRaw) else rRaw;
   let wrap = (e: String) -> if (is32) sext32Smt(e) else e;
   let shMask = bvHex64(tvShiftMaskForWidth(is32));
+  let sdivMinTraps = tvSignedDivMinNegOneTraps(arch);
   match op {
     IbAdd -> (wrap("(bvadd " + l + " " + r + ")"), None),
     IbSub -> (wrap("(bvsub " + l + " " + r + ")"), None),
@@ -235,13 +294,35 @@ def encodeIntBinExpr(op: IntBinOp, lRaw: String, rRaw: String, is32: Bool): (Str
       ),
     IbSDiv -> {
       let minLit = if (is32) bvInt32Min() else bvInt64Min();
-      let trap = "(or (= " + r + " " + bvZero64() + ") (and (= " + l + " " + minLit + ") (= " + r + " " + bvNegOne64() + ")))";
-      (wrap("(bvsdiv " + l + " " + r + ")"), Some(trap))
+      let zeroTrap = "(= " + r + " " + bvZero64() + ")";
+      let trap =
+        if (sdivMinTraps) "(or " + zeroTrap + " (and (= " + l + " " + minLit + ") (= " + r + " " + bvNegOne64() + ")))"
+        else zeroTrap;
+      let res =
+        if (is32) {
+          let l32 = "((_ extract 31 0) " + lRaw + ")";
+          let r32 = "((_ extract 31 0) " + rRaw + ")";
+          "((_ sign_extend 32) (ite (and (= " + l32 + " #x80000000) (= " + r32 + " #xffffffff)) #x80000000 (bvsdiv " + l32 + " " + r32 + ")))"
+        } else {
+          "(ite (and (= " + l + " " + bvInt64Min() + ") (= " + r + " " + bvNegOne64() + ")) " + bvInt64Min() + " (bvsdiv " + l + " " + r + "))"
+        };
+      (res, Some(trap))
     },
     IbSRem -> {
       let minLit = if (is32) bvInt32Min() else bvInt64Min();
-      let trap = "(or (= " + r + " " + bvZero64() + ") (and (= " + l + " " + minLit + ") (= " + r + " " + bvNegOne64() + ")))";
-      (wrap("(bvsrem " + l + " " + r + ")"), Some(trap))
+      let zeroTrap = "(= " + r + " " + bvZero64() + ")";
+      let trap =
+        if (sdivMinTraps) "(or " + zeroTrap + " (and (= " + l + " " + minLit + ") (= " + r + " " + bvNegOne64() + ")))"
+        else zeroTrap;
+      let res =
+        if (is32) {
+          let l32 = "((_ extract 31 0) " + lRaw + ")";
+          let r32 = "((_ extract 31 0) " + rRaw + ")";
+          "((_ sign_extend 32) (ite (and (= " + l32 + " #x80000000) (= " + r32 + " #xffffffff)) #x00000000 (bvsrem " + l32 + " " + r32 + ")))"
+        } else {
+          "(ite (and (= " + l + " " + bvInt64Min() + ") (= " + r + " " + bvNegOne64() + ")) " + bvZero64() + " (bvsrem " + l + " " + r + "))"
+        };
+      (res, Some(trap))
     },
     IbUDiv -> {
       let lu = if (is32) zext32Smt(lRaw) else lRaw;
@@ -261,6 +342,7 @@ def encodeIntBinExpr(op: IntBinOp, lRaw: String, rRaw: String, is32: Bool): (Str
 def encodeIntUnExpr(op: IntUnOp, sRaw: String, is32: Bool): String = {
   let s = if (is32) sext32Smt(sRaw) else sRaw;
   let wrap = (e: String) -> if (is32) sext32Smt(e) else e;
+  let bcWidth = tvBitCountWidth(is32);
   match op {
     IuNeg -> wrap("(bvneg " + s + ")"),
     IuNot -> wrap("(bvnot " + s + ")"),
@@ -270,9 +352,14 @@ def encodeIntUnExpr(op: IntUnOp, sRaw: String, is32: Bool): String = {
     IuSext8 -> "((_ sign_extend 56) ((_ extract 7 0) " + sRaw + "))",
     IuSext16 -> "((_ sign_extend 48) ((_ extract 15 0) " + sRaw + "))",
     IuSext32 -> sext32Smt(sRaw),
-    IuClz -> "(tv_clz64 " + (if (is32) zext32Smt(sRaw) else sRaw) + ")",
-    IuCtz -> "(tv_ctz64 " + (if (is32) zext32Smt(sRaw) else sRaw) + ")",
-    IuPopCnt -> "(tv_popcnt64 " + (if (is32) zext32Smt(sRaw) else sRaw) + ")",
+    IuClz ->
+      if (bcWidth == 32) "(tv_clz32 ((_ extract 31 0) " + sRaw + "))"
+      else "(tv_clz64 " + sRaw + ")",
+    IuCtz ->
+      if (bcWidth == 32) "(tv_ctz32 ((_ extract 31 0) " + sRaw + "))"
+      else "(tv_ctz64 " + sRaw + ")",
+    IuPopCnt ->
+      "(tv_popcnt64 " + (if (bcWidth == 32) zext32Smt(sRaw) else sRaw) + ")",
   }
 }
 
@@ -377,7 +464,6 @@ data DagNode {
 def findBackedges(nodes: Vec DagNode, startId: Int): List (Int, Int) = {
   let n = nodes.len();
   let dummy = DagNode { dnId: 0, dnOrigBid: 0, dnIsBoundSink: false, dnInsts: vecNew(), dnTerm: Unreachable };
-  // color: 0 = unvisited, 1 = on-stack (grey), 2 = finished (black)
   let color: Vec Int = vecNew();
   for (i = 0) {
     if (i < n) { color.push(0); continue(i + 1) }
@@ -451,8 +537,8 @@ def collectLoopBodyNodes(nodes: Vec DagNode, headerId: Int, backSources: List In
 }
 
 /// Build an acyclic DAG from `fn.lfBlocks` by iteratively unrolling innermost loops `K` times.
-/// Backedges exceeding the bound redirect to a dedicated `boundSinkId` node.
-def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) String = {
+/// Returns `(nodes, boundSinkId, hadAnyLoops)`.
+def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int, Bool) String = {
   let n0 = fn.lfBlocks.len();
   if (n0 <= 0) Err("empty function")
   else {
@@ -480,6 +566,7 @@ def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) Stri
       dnTerm: Unreachable,
     });
 
+    let hadLoops = cell false;
     let errOpt: Cell (Option String) = cell None;
     let dDummy = DagNode { dnId: 0, dnOrigBid: 0, dnIsBoundSink: false, dnInsts: vecNew(), dnTerm: Unreachable };
     for (round = 0) {
@@ -488,7 +575,7 @@ def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) Stri
         match backedges {
           Nil -> (),
           _ -> {
-            // Group backedges by header and pick the smallest (innermost) loop body first!
+            hadLoops <- true;
             let hdrSources: Map Int (List Int) = mapNew();
             let hdrOrderRev: Cell (List Int) = cell Nil;
             backedges.forEach(((u, h)) -> {
@@ -523,12 +610,30 @@ def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) Stri
               }
             };
             let bodyList = listRev(@bodyListRev);
-            let k = tvEffectiveUnrollBound(true, opts.teoUnrollBound);
+            let bodyHasWideStep = cell false;
+            let bodyStepAdds = cell 0;
+            bodyList.forEach(b -> {
+              let nd = nodes.getOr(b, dDummy);
+              let ni = nd.dnInsts.len();
+              for (ii = 0) {
+                if (ii < ni) {
+                  match nd.dnInsts.getOr(ii, ConstI64(0, 0)) {
+                    FpDot4Step(_, _, _, _, _) -> bodyHasWideStep <- true,
+                    IntBinImm(_, IbAdd, _, imm, false) if (imm >= 1) -> bodyStepAdds <- @bodyStepAdds + 1,
+                    _ -> (),
+                  };
+                  continue(ii + 1)
+                }
+              }
+            });
+            let kBase = tvEffectiveUnrollBound(true, opts.teoUnrollBound);
+            let k =
+              if ((@bodyHasWideStep || @bodyStepAdds >= 4) && kBase > 4) 4
+              else kBase;
             let needed = nodes.len() + bodyList.len() * (k - 1);
             if (needed > opts.teoMaxDagNodes) {
               errOpt <- Some("unrolled DAG exceeds budget (" + intToStr(needed) + " > " + intToStr(opts.teoMaxDagNodes) + ")")
             } else {
-              // Copy 0 reuses existing node IDs in `bodyList`; copies 1..k-1 allocate fresh IDs.
               let copyMaps: Vec (Map Int Int) = vecNew();
               let m0: Map Int Int = mapNew();
               bodyList.forEach(b -> m0.insert(b, b));
@@ -552,10 +657,6 @@ def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) Stri
                   continue(ci + 1)
                 }
               };
-              // Rewire terminators in each copy ci = 0..k-1:
-              //   - Edge to `h`: if ci + 1 < k -> next copy's header, else -> `boundSinkId`.
-              //   - Edge to other node `t` in `body`: copy `ci`'s clone of `t`.
-              //   - Edge to external node `e` not in `body`: unchanged `e`.
               for (ci = 0) {
                 if (ci < k) {
                   let curMap = copyMaps.getOr(ci, m0);
@@ -585,7 +686,7 @@ def buildUnrolledDag(fn: Fn, opts: TvEncodeOpts): Result (Vec DagNode, Int) Stri
       Some(e) -> Err(e),
       None ->
         match findBackedges(nodes, 0) {
-          Nil -> Ok((nodes, boundSinkId)),
+          Nil -> Ok((nodes, boundSinkId, @hadLoops)),
           _ -> Err("residual cycle after bounded loop unrolling"),
         },
     }
@@ -627,17 +728,25 @@ data FnSymSummary {
   fssRetReach: String,
   fssRetVal: String,
   fssRetMem: String,
+  fssRetMemArr: String,
+  fssRetMemCell: String,
+  fssRetMemHdr: String,
   fssRetRc: String,
   fssRetEff: String,
   fssTrapReach: String,
+  fssTrapMem: String,
+  fssTrapMemArr: String,
+  fssTrapMemCell: String,
+  fssTrapMemHdr: String,
   fssTrapEff: String,
   fssDagNodes: Int,
+  fssHadLoops: Bool,
 }
 
 data SymTable {
   stNextId: Cell Int,
   stSymIds: Map String Int,
-  stHelperMask: Cell Int, // bit0=clz, bit1=ctz, bit2=popcnt
+  stHelperMask: Cell Int, // bit0=clz64, bit1=ctz64, bit2=popcnt64, bit3=clz32, bit4=ctz32
 }
 
 def symTableId(st: SymTable, sym: String): Int = match st.stSymIds.get(sym) {
@@ -683,11 +792,337 @@ def encodeMemStore(mem: String, addr: String, val: String, w: LoadWidth): String
   }
 }
 
+data DivMagicMatchState {
+  dmsDivToIdx: Map Int Int,
+  dmsKeyToIdx: Map String Int,
+  dmsProofs: List TvDivMagicProof,
+}
+
+def divMagicKey(magicM: Int, addInput: Bool, shift: Int): String =
+  intToStr(magicM) + ":" + (if (addInput) "1" else "0") + ":" + intToStr(shift)
+
+def smulh64Concrete(x: Int, m: Int): Int = {
+  let mask32 = 4294967295;
+  let xLo = x & mask32;
+  let xHi = x >> 32;
+  let mLo = m & mask32;
+  let mHi = m >> 32;
+  let p0 = xLo * mLo;
+  let p1 = xHi * mLo;
+  let p2 = xLo * mHi;
+  let p3 = xHi * mHi;
+  let mid = (p0 >>> 32) + (p1 & mask32) + (p2 & mask32);
+  p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32)
+}
+
+def evalMagicProbe(x: Int, magicM: Int, addInput: Bool, shift: Int): Int = {
+  let hi = smulh64Concrete(x, magicM);
+  let t = if (addInput) hi + x else hi;
+  (t >> shift) + (x >>> 63)
+}
+
+def isNonPow2PosDivisor(d: Int): Bool =
+  tvCanDischargeDivMagicLia(d, 0) && (d & (d - 1)) != 0
+
+def collectBeforeSignedDivisors(fn: Fn): List Int = {
+  let dummy = dummyBlock();
+  let nb = fn.lfBlocks.len();
+  let seen: Map Int Bool = mapNew();
+  let outRev: Cell (List Int) = cell Nil;
+  for (bi = 0) {
+    if (bi < nb) {
+      let blk = fn.lfBlocks.getOr(bi, dummy);
+      let cMap: Map Int Int = mapNew();
+      let ni = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni) {
+          match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+            ConstI64(d, k) -> cMap.insert(d, k),
+            Mov(d, s, _) -> match cMap.get(s) { Some(k) -> cMap.insert(d, k), None -> () },
+            IntBinImm(_, IbSDiv, _, imm, false) if (isNonPow2PosDivisor(imm) && !seen.has(imm)) -> {
+              seen.insert(imm, true);
+              outRev <- Cons(imm, @outRev)
+            },
+            IntBinImm(_, IbSRem, _, imm, false) if (isNonPow2PosDivisor(imm) && !seen.has(imm)) -> {
+              seen.insert(imm, true);
+              outRev <- Cons(imm, @outRev)
+            },
+            IntBin(_, IbSDiv, _, r, false) -> match cMap.get(r) {
+              Some(imm) if (isNonPow2PosDivisor(imm) && !seen.has(imm)) -> {
+                seen.insert(imm, true);
+                outRev <- Cons(imm, @outRev)
+              },
+              _ -> (),
+            },
+            IntBin(_, IbSRem, _, r, false) -> match cMap.get(r) {
+              Some(imm) if (isNonPow2PosDivisor(imm) && !seen.has(imm)) -> {
+                seen.insert(imm, true);
+                outRev <- Cons(imm, @outRev)
+              },
+              _ -> (),
+            },
+            _ -> (),
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  listRev(@outRev)
+}
+
+def collectAfterDivMagicPatterns(fn: Fn): List (Int, Bool, Int) = {
+  let dummy = dummyBlock();
+  let nb = fn.lfBlocks.len();
+  let seen: Map String Bool = mapNew();
+  let outRev: Cell (List (Int, Bool, Int)) = cell Nil;
+  for (bi = 0) {
+    if (bi < nb) {
+      let blk = fn.lfBlocks.getOr(bi, dummy);
+      let cMap: Map Int Int = mapNew();
+      let smMap: Map Int (Int, Int, Bool, Int) = mapNew();
+      let sgnMap: Map Int Int = mapNew();
+      let ni = blk.lbInsts.len();
+      let record = (m: Int, addIn: Bool, sh: Int) -> {
+        let k = divMagicKey(m, addIn, sh);
+        if (sh >= 0 && sh <= 62 && !seen.has(k)) {
+          seen.insert(k, true);
+          outRev <- Cons((m, addIn, sh), @outRev)
+        }
+      };
+      for (ki = 0) {
+        if (ki < ni) {
+          match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+            ConstI64(d, k) -> cMap.insert(d, k),
+            Mov(d, s, _) -> {
+              match cMap.get(s) { Some(k) -> cMap.insert(d, k), None -> () };
+              match smMap.get(s) { Some(v) -> smMap.insert(d, v), None -> () };
+              match sgnMap.get(s) { Some(v) -> sgnMap.insert(d, v), None -> () }
+            },
+            IntBin(d, IbSMulH, l, r, false) ->
+              match cMap.get(r) {
+                Some(m) -> smMap.insert(d, (l, m, false, 0)),
+                None -> match cMap.get(l) {
+                  Some(m) -> smMap.insert(d, (r, m, false, 0)),
+                  None -> (),
+                },
+              },
+            IntBinImm(d, IbAShr, l, sh, false) if (sh >= 0 && sh <= 62) ->
+              match smMap.get(l) {
+                Some((xv, m, addIn, 0)) -> smMap.insert(d, (xv, m, addIn, sh)),
+                _ -> (),
+              },
+            IntBinImm(d, IbLShr, l, 63, false) -> sgnMap.insert(d, l),
+            IntBin(d, IbAdd, l, r, false) ->
+              match (smMap.get(l), smMap.get(r), sgnMap.get(l), sgnMap.get(r)) {
+                (Some((xv, m, false, 0)), _, _, _) if (r == xv) -> smMap.insert(d, (xv, m, true, 0)),
+                (_, Some((xv, m, false, 0)), _, _) if (l == xv) -> smMap.insert(d, (xv, m, true, 0)),
+                (Some((xv, m, addIn, sh)), _, _, Some(sx)) if (sx == xv) -> record(m, addIn, sh),
+                (_, Some((xv, m, addIn, sh)), Some(sx), _) if (sx == xv) -> record(m, addIn, sh),
+                _ -> (),
+              },
+            _ -> (),
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  listRev(@outRev)
+}
+
+def buildDivMagicMatchState(beforeFn: Fn, afterFn: Fn): DivMagicMatchState = {
+  let divToIdx: Map Int Int = mapNew();
+  let keyToIdx: Map String Int = mapNew();
+  let proofsRev: Cell (List TvDivMagicProof) = cell Nil;
+  let beforeDivs = collectBeforeSignedDivisors(beforeFn);
+  match beforeDivs {
+    Nil -> DivMagicMatchState { dmsDivToIdx: divToIdx, dmsKeyToIdx: keyToIdx, dmsProofs: Nil },
+    _ -> {
+      let afterPats = collectAfterDivMagicPatterns(afterFn);
+      let nextIdx = cell 0;
+      let probeX = 1000000007;
+      afterPats.forEach(((m, addIn, sh)) -> {
+        let probeQ = evalMagicProbe(probeX, m, addIn, sh);
+        let matchedDiv: Option Int = for (cur = beforeDivs) {
+          match cur {
+            Nil -> None,
+            Cons(d, rest) ->
+              if (!divToIdx.has(d) && (probeX / d) == probeQ) Some(d)
+              else continue(rest),
+          }
+        };
+        // If exactly one divisor in `beforeFn` and one magic pattern in `afterFn`, pair even when
+        // concrete probe mismatches so Stage-1 Z3 `QF_LIA` immediately catches and refutes the fault!
+        let chosenDiv = match matchedDiv {
+          Some(d) -> Some(d),
+          None -> match (beforeDivs, afterPats) {
+            (Cons(d0, Nil), Cons(_, Nil)) if (!divToIdx.has(d0)) -> Some(d0),
+            _ -> None,
+          },
+        };
+        match chosenDiv {
+          Some(d) if (tvCanDischargeDivMagicLia(d, sh)) -> {
+            let idx = @nextIdx;
+            nextIdx <- idx + 1;
+            divToIdx.insert(d, idx);
+            keyToIdx.insert(divMagicKey(m, addIn, sh), idx);
+            proofsRev <- Cons(TvDivMagicProof {
+              tdmpIdx: idx,
+              tdmpDivisor: d,
+              tdmpMagicM: m,
+              tdmpShift: sh,
+              tdmpAddInput: addIn,
+            }, @proofsRev)
+          },
+          _ -> (),
+        }
+      });
+      DivMagicMatchState { dmsDivToIdx: divToIdx, dmsKeyToIdx: keyToIdx, dmsProofs: listRev(@proofsRev) }
+    },
+  }
+}
+
+/// Sound read-only 64-bit memory check: returns `true` iff `fn` performs zero memory writes,
+/// calls, RC ops, or `LoadAcquire`, and every load is 64-bit (`Lw64`/`LwF64`/`FpDot4Step`).
+/// For such functions, modeling loads via an uninterpreted function `ro_load64 : BV64 -> BV64`
+/// is a mathematically sound over-approximation of byte-addressable memory (`forall ro_load64 => forall byte_mem`)
+/// while reducing memory select terms by 8x for vectorized `FpDot4Step` proofs.
+def fnUsesOnlyReadOnly64Mem(fn: Fn): Bool = {
+  let dummy = dummyBlock();
+  let nb = fn.lfBlocks.len();
+  let ok = cell true;
+  for (bi = 0) {
+    if (bi < nb && @ok) {
+      let blk = fn.lfBlocks.getOr(bi, dummy);
+      let ni = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni && @ok) {
+          match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+            Load(_, _, _, w, _) -> if (w != Lw64 && w != LwF64) ok <- false,
+            LoadIdx(_, _, _, _, _, w, _) -> if (w != Lw64 && w != LwF64) ok <- false,
+            FpDot4Step(_, _, _, _, _) -> (),
+            LoadAcquire(_, _, _) -> ok <- false,
+            Store(_, _, _, _, _) -> ok <- false,
+            StoreIdx(_, _, _, _, _, _, _) -> ok <- false,
+            RcAllocFast(_, _, _, _) -> ok <- false,
+            RcDupFast(_) -> ok <- false,
+            RcDropFast(_, _, _) -> ok <- false,
+            CallDir(_, sym, _, _, _, _) -> if (!isPureAbortTrapSym(sym)) ok <- false,
+            CallInd(_, _, _, _, _, _) -> ok <- false,
+            Mov(_, _, _) -> (),
+            ConstI64(_, _) -> (),
+            ConstF64(_, _) -> (),
+            ConstF32(_, _) -> (),
+            SymAddr(_, _) -> (),
+            StackAddr(_, _) -> (),
+            IntBin(_, _, _, _, _) -> (),
+            IntBinImm(_, _, _, _, _) -> (),
+            IntMadd(_, _, _, _, _, _) -> (),
+            IntUn(_, _, _, _) -> (),
+            IntCmp(_, _, _, _, _) -> (),
+            IntCmpImm(_, _, _, _, _) -> (),
+            FpBin(_, _, _, _, _) -> (),
+            FpUn(_, _, _, _) -> (),
+            FpCmp(_, _, _, _, _) -> (),
+            Conv(_, _, _) -> (),
+            Select(_, _, _, _, _) -> (),
+            SimdBin128(_, _, _, _, _, _, _, _) -> ok <- false,
+            SimdUn128(_, _, _, _, _, _) -> ok <- false,
+            SimdCmp128(_, _, _, _, _, _, _, _) -> ok <- false,
+            SimdShift128(_, _, _, _, _, _) -> ok <- false,
+            SimdTer128(_, _, _, _, _, _, _) -> ok <- false,
+            SimdDupGp128(_, _, _, _) -> ok <- false,
+            SimdTbl128(_, _, _, _) -> ok <- false,
+            SimdReduce128(_, _, _, _, _) -> ok <- false,
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  @ok
+}
+
+/// Burstall-Bornat typed-bank eligibility check: returns `true` iff `fn` accesses ONLY typed
+/// disjoint `MemKind` partitions (`MemImm`, `MemArrayElem`, `MemCell`, `MemRcHdr`), with zero
+/// untyped `MemAny`, zero `LoadAcquire`, zero `CallInd`, zero `RcDropFast`, and only pure-abort /
+/// `rc_tls_get` / `rc_dup` calls. Under these conditions, separating the 4 typed byte arrays is
+/// isomorphic to a single byte array with disjoint `MemKind` regions and avoids O(N^2) cross-region
+/// array axioms in `QF_AUFBV`.
+def fnUsesOnlyTypedMem(fn: Fn): Bool = {
+  let dummy = dummyBlock();
+  let nb = fn.lfBlocks.len();
+  let ok = cell true;
+  for (bi = 0) {
+    if (bi < nb && @ok) {
+      let blk = fn.lfBlocks.getOr(bi, dummy);
+      let ni = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni && @ok) {
+          match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+            Load(_, _, _, _, MemAny) -> ok <- false,
+            LoadIdx(_, _, _, _, _, _, MemAny) -> ok <- false,
+            Store(_, _, _, _, MemAny) -> ok <- false,
+            StoreIdx(_, _, _, _, _, _, MemAny) -> ok <- false,
+            LoadAcquire(_, _, _) -> ok <- false,
+            RcDropFast(_, _, _) -> ok <- false,
+            CallInd(_, _, _, _, _, _) -> ok <- false,
+            CallDir(_, sym, _, _, _, _) ->
+              if (!isPureAbortTrapSym(sym) && sym != "rc_tls_get" && sym != "rc_dup") ok <- false,
+            Load(_, _, _, _, _) -> (),
+            LoadIdx(_, _, _, _, _, _, _) -> (),
+            Store(_, _, _, _, _) -> (),
+            StoreIdx(_, _, _, _, _, _, _) -> (),
+            FpDot4Step(_, _, _, _, _) -> (),
+            RcAllocFast(_, _, _, _) -> (),
+            RcDupFast(_) -> (),
+            Mov(_, _, _) -> (),
+            ConstI64(_, _) -> (),
+            ConstF64(_, _) -> (),
+            ConstF32(_, _) -> (),
+            SymAddr(_, _) -> (),
+            StackAddr(_, _) -> (),
+            IntBin(_, _, _, _, _) -> (),
+            IntBinImm(_, _, _, _, _) -> (),
+            IntMadd(_, _, _, _, _, _) -> (),
+            IntUn(_, _, _, _) -> (),
+            IntCmp(_, _, _, _, _) -> (),
+            IntCmpImm(_, _, _, _, _) -> (),
+            FpBin(_, _, _, _, _) -> (),
+            FpUn(_, _, _, _) -> (),
+            FpCmp(_, _, _, _, _) -> (),
+            Conv(_, _, _) -> (),
+            Select(_, _, _, _, _) -> (),
+            SimdBin128(_, _, _, _, _, _, _, _) -> ok <- false,
+            SimdUn128(_, _, _, _, _, _) -> ok <- false,
+            SimdCmp128(_, _, _, _, _, _, _, _) -> ok <- false,
+            SimdShift128(_, _, _, _, _, _) -> ok <- false,
+            SimdTer128(_, _, _, _, _, _, _) -> ok <- false,
+            SimdDupGp128(_, _, _, _) -> ok <- false,
+            SimdTbl128(_, _, _, _) -> ok <- false,
+            SimdReduce128(_, _, _, _, _) -> ok <- false,
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  @ok
+}
+
 def encodeFnSide(
   tag: String,
   fn: Fn,
   opts: TvEncodeOpts,
   isBefore: Bool,
+  useRoLoad64: Bool,
+  useTypedMemBanks: Bool,
+  dms: DivMagicMatchState,
   st: SymTable,
   buf: Bytes,
   precondsRev: Cell (List String)
@@ -704,10 +1139,11 @@ def encodeFnSide(
   if (!tvCanEncodeFnSize(nBlocks0, @totalInsts, opts.teoMaxBlocks, opts.teoMaxInsts)) {
     Err("function '" + fn.lfName + "' exceeds TV size budget (blocks=" + intToStr(nBlocks0) + ", insts=" + intToStr(@totalInsts) + ")")
   } else {
-    let (nodes, boundSinkId) = buildUnrolledDag(fn, opts)?;
+    let (nodes, boundSinkId, hadLoops) = buildUnrolledDag(fn, opts)?;
     let nNodes = nodes.len();
     let order = topoOrderDag(nodes);
     let dDummy = DagNode { dnId: 0, dnOrigBid: 0, dnIsBoundSink: false, dnInsts: vecNew(), dnTerm: Unreachable };
+    let fnRetIsVoid = match fn.lfRetKind { RetVoid -> true, _ -> false };
 
     let nextSym = cell 0;
     let fresh = (stem: String) -> {
@@ -720,9 +1156,19 @@ def encodeFnSide(
       buf.pushStr("(define-fun " + nm + " () (_ BitVec 64) " + expr + ")\n");
       nm
     };
+    let defBvShared = (stem: String, expr: String) -> {
+      let nm = fresh(stem);
+      buf.pushStr("(declare-const " + nm + " (_ BitVec 64))\n(assert (= " + nm + " " + expr + "))\n");
+      nm
+    };
     let defBool = (stem: String, expr: String) -> {
       let nm = fresh(stem);
       buf.pushStr("(define-fun " + nm + " () Bool " + expr + ")\n");
+      nm
+    };
+    let defBoolShared = (stem: String, expr: String) -> {
+      let nm = fresh(stem);
+      buf.pushStr("(declare-const " + nm + " Bool)\n(assert (= " + nm + " " + expr + "))\n");
       nm
     };
     let defMem = (stem: String, expr: String) -> {
@@ -736,11 +1182,12 @@ def encodeFnSide(
       nm
     };
 
-    // Per-DAG-node incoming edge list: `(predNodeId, edgeCondSym)`.
     let inEdges: Vec (List (Int, String)) = vecNew();
-    // Per-DAG-node outgoing state snapshots: `(vregMap, memSym, rcSym, effSym)`.
     let outVRegs: Vec (Map Int String) = vecNew();
     let outMem: Vec String = vecNew();
+    let outMemArr: Vec String = vecNew();
+    let outMemCell: Vec String = vecNew();
+    let outMemHdr: Vec String = vecNew();
     let outRc: Vec String = vecNew();
     let outEff: Vec String = vecNew();
     for (i = 0) {
@@ -748,15 +1195,22 @@ def encodeFnSide(
         inEdges.push(Nil);
         outVRegs.push(mapNew());
         outMem.push("mem_0");
+        outMemArr.push("mem_arr_0");
+        outMemCell.push("mem_cell_0");
+        outMemHdr.push("mem_hdr_0");
         outRc.push("rc_0");
         outEff.push(bvZero64());
         continue(i + 1)
       }
     };
 
-    let retExitsRev: Cell (List (String, String, String, String, String)) = cell Nil;
-    let trapExitsRev: Cell (List (String, String)) = cell Nil;
+    let retExitsRev: Cell (List (String, String, (String, String, String, String), String, String)) = cell Nil;
+    let trapExitsRev: Cell (List (String, (String, String, String, String), String)) = cell Nil;
     let errOpt: Cell (Option String) = cell None;
+    let failEncode = (msg: String) ->
+      if (match @errOpt { None -> true, Some(_) -> false }) {
+        errOpt <- Some(msg)
+      };
 
     let addEdge = (srcId: Int, tgtId: Int, condSym: String) ->
       if (tgtId >= 0 && tgtId < nNodes) {
@@ -773,17 +1227,43 @@ def encodeFnSide(
       },
     };
 
-    let mergeStateExpr = (edges: List (Int, String), pick: Int -> String, fallback: String) -> match edges {
-      Nil -> fallback,
-      Cons((p0, _), Nil) -> pick(p0),
-      Cons((p0, _), rest) ->
-        for (cur = rest, acc = pick(p0)) {
+    let mergeStateOpt = (edges: List (Int, String), pick: Int -> String, fallback: String) -> match edges {
+      Nil -> (true, fallback),
+      Cons((p0, _), Nil) -> (true, pick(p0)),
+      Cons((p0, _), rest) -> {
+        let firstVal = pick(p0);
+        let allSame = for (cur = rest, same = true) {
           match cur {
-            Nil -> acc,
-            Cons((pi, ci), more) ->
-              continue(more, "(ite " + ci + " " + pick(pi) + " " + acc + ")"),
+            Nil -> same,
+            Cons((pi, _), more) ->
+              if (pick(pi) == firstVal) continue(more, same)
+              else false,
           }
-        },
+        };
+        if (allSame) (true, firstVal)
+        else (
+          false,
+          for (cur = rest, acc = firstVal) {
+            match cur {
+              Nil -> acc,
+              Cons((pi, ci), more) ->
+                continue(more, "(ite " + ci + " " + pick(pi) + " " + acc + ")"),
+            }
+          }
+        )
+      },
+    };
+    let mergeMemNode = (edges: List (Int, String), stem: String, pick: Int -> String, fb: String) -> {
+      let (isTriv, expr) = mergeStateOpt(edges, pick, fb);
+      if (isTriv) expr else defMem(stem, expr)
+    };
+    let mergeRcNode = (edges: List (Int, String), stem: String, pick: Int -> String, fb: String) -> {
+      let (isTriv, expr) = mergeStateOpt(edges, pick, fb);
+      if (isTriv) expr else defRc(stem, expr)
+    };
+    let mergeBvNode = (edges: List (Int, String), stem: String, pick: Int -> String, fb: String) -> {
+      let (isTriv, expr) = mergeStateOpt(edges, pick, fb);
+      if (isTriv) expr else defBv(stem, expr)
     };
 
     order.forEach(nid -> {
@@ -800,11 +1280,14 @@ def encodeFnSide(
                   Cons((_, c), more) -> continue(more, Cons(c, acc)),
                 }
               };
-              defBool("reach", mergeBoolOr(conds))
+              defBoolShared("reach", mergeBoolOr(conds))
             };
 
           let curRegs: Map Int String = mapNew();
           let curMem = cell "mem_0";
+          let curMemArr = cell "mem_arr_0";
+          let curMemCell = cell "mem_cell_0";
+          let curMemHdr = cell "mem_hdr_0";
           let curRc = cell "rc_0";
           let curEff = cell bvZero64();
 
@@ -819,60 +1302,66 @@ def encodeFnSide(
               None -> (),
             }
           } else {
-            curMem <- defMem("mem_in", mergeStateExpr(edges, p -> outMem.getOr(p, "mem_0"), "mem_0"));
-            curRc <- defRc("rc_in", mergeStateExpr(edges, p -> outRc.getOr(p, "rc_0"), "rc_0"));
-            curEff <- defBv("eff_in", mergeStateExpr(edges, p -> outEff.getOr(p, bvZero64()), bvZero64()));
-            // Collect all VRegs defined on any incoming predecessor edge and merge via `ite`.
-            let seenV: Map Int Bool = mapNew();
-            edges.forEach(((p, _)) -> {
-              let pm = outVRegs.getOr(p, mapNew());
-              let nV = fn.lfNextVReg;
-              for (v = 0) {
-                if (v < nV) {
-                  if (pm.has(v) && !seenV.has(v)) {
-                    seenV.insert(v, true);
-                    let merged = mergeStateExpr(edges, pi -> (outVRegs.getOr(pi, mapNew())).get(v) ?? bvZero64(), bvZero64());
-                    let allSame = match edges {
-                      Nil -> true,
-                      Cons((p0, _), rest) -> {
-                        let firstVal = (outVRegs.getOr(p0, mapNew())).get(v) ?? bvZero64();
-                        for (c = rest, same = true) {
-                          match c {
-                            Nil -> same,
-                            Cons((pi, _), more) ->
-                              continue(more, same && ((outVRegs.getOr(pi, mapNew())).get(v) ?? bvZero64()) == firstVal),
+            curMem <- mergeMemNode(edges, "mem_in", p -> outMem.getOr(p, "mem_0"), "mem_0");
+            if (useTypedMemBanks) {
+              curMemArr <- mergeMemNode(edges, "marr_in", p -> outMemArr.getOr(p, "mem_arr_0"), "mem_arr_0");
+              curMemCell <- mergeMemNode(edges, "mcell_in", p -> outMemCell.getOr(p, "mem_cell_0"), "mem_cell_0");
+              curMemHdr <- mergeMemNode(edges, "mhdr_in", p -> outMemHdr.getOr(p, "mem_hdr_0"), "mem_hdr_0")
+            };
+            curRc <- mergeRcNode(edges, "rc_in", p -> outRc.getOr(p, "rc_0"), "rc_0");
+            curEff <- mergeBvNode(edges, "eff_in", p -> outEff.getOr(p, bvZero64()), bvZero64());
+            // Merge ONLY VRegs defined along EVERY incoming predecessor edge (definite assignment).
+            // Any read of a VReg missing on an incoming edge will be caught strictly by `getV`.
+            match edges {
+              Nil -> (),
+              Cons((p0, _), restEdges) -> {
+                let m0 = outVRegs.getOr(p0, mapNew());
+                let nV = fn.lfNextVReg;
+                for (v = 0) {
+                  if (v < nV) {
+                    match m0.get(v) {
+                      Some(firstVal) -> {
+                        let (defAll, allSame) = for (cur = restEdges, okAll = true, same = true) {
+                          match cur {
+                            Nil -> (okAll, same),
+                            Cons((pi, _), more) -> match (outVRegs.getOr(pi, mapNew())).get(v) {
+                              Some(vi) -> continue(more, okAll, same && vi == firstVal),
+                              None -> (false, false),
+                            },
+                          }
+                        };
+                        if (defAll) {
+                          if (allSame) {
+                            curRegs.insert(v, firstVal)
+                          } else {
+                            let (_, merged) = mergeStateOpt(edges, pi -> (outVRegs.getOr(pi, mapNew())).get(v) ?? firstVal, firstVal);
+                            curRegs.insert(v, defBvShared("phi_v" + intToStr(v), merged))
                           }
                         }
                       },
+                      None -> (),
                     };
-                    if (allSame) {
-                      match edges {
-                        Cons((p0, _), _) -> curRegs.insert(v, (outVRegs.getOr(p0, mapNew())).get(v) ?? bvZero64()),
-                        Nil -> curRegs.insert(v, bvZero64()),
-                      }
-                    } else {
-                      curRegs.insert(v, defBv("phi_v" + intToStr(v), merged))
-                    }
-                  };
-                  continue(v + 1)
+                    continue(v + 1)
+                  }
                 }
-              }
-            })
+              },
+            }
           };
 
-          let getV = (v: Int) -> curRegs.get(v) ?? bvZero64();
+          // Strict VReg lookup: never silently zero-fill undefined/unmerged VRegs.
+          let getV = (v: Int) -> match curRegs.get(v) {
+            Some(s) -> s,
+            None -> {
+              failEncode("undefined or partially-defined v" + intToStr(v) + " in fn '" + fn.lfName + "' B" + intToStr(nd.dnOrigBid));
+              bvZero64()
+            },
+          };
           let alive = cell reach;
 
           let recordRegionPrecond = (addr: String, w: LoadWidth, mk: MemKind) -> {
             let rtag = tvMemKindRegionTag(mk);
-            if (isBefore && rtag >= 0) {
-              let tagLit = match mk {
-                MemImm -> "#b000",
-                MemArrayElem -> "#b001",
-                MemCell -> "#b010",
-                MemRcHdr -> "#b011",
-                MemAny -> "#b000",
-              };
+            if (!useRoLoad64 && !useTypedMemBanks && isBefore && rtag >= 0) {
+              let tagLit = bvBin3FromTag(rtag);
               let nb = tvLoadWidthBytes(w);
               for (bi = 0) {
                 if (bi < nb) {
@@ -884,13 +1373,58 @@ def encodeFnSide(
             }
           };
 
+          let getBankMem = (mk: MemKind) ->
+            if (!useTypedMemBanks) @curMem
+            else match mk {
+              MemImm -> @curMem,
+              MemArrayElem -> @curMemArr,
+              MemCell -> @curMemCell,
+              MemRcHdr -> @curMemHdr,
+              MemAny -> @curMem,
+            };
+          let setBankMem = (mk: MemKind, nextM: String) ->
+            if (!useTypedMemBanks) curMem <- nextM
+            else match mk {
+              MemImm -> curMem <- nextM,
+              MemArrayElem -> curMemArr <- nextM,
+              MemCell -> curMemCell <- nextM,
+              MemRcHdr -> curMemHdr <- nextM,
+              MemAny -> curMem <- nextM,
+            };
+          let curMemTuple = () -> (@curMem, @curMemArr, @curMemCell, @curMemHdr);
+
+          let encodeLoadWord = (mk: MemKind, addr: String, w: LoadWidth) ->
+            if (useRoLoad64 && (w == Lw64 || w == LwF64)) "(ro_load64 " + addr + ")"
+            else encodeMemLoad(getBankMem(mk), addr, w);
+
+          let constI64Local: Map Int Int = mapNew();
+          let smulhLocal: Map Int (String, Int, Bool, Int) = mapNew();
+          let sgnShiftLocal: Map Int String = mapNew();
+
+          // Helper updating the 32-bit refcount field at `[ptr - 8]` in unified/header memory.
+          let bumpRcHeaderWord = (pExpr: String, isInc: Bool) -> {
+            let hdrAddr = defBv("rchdr_a", "(bvadd " + pExpr + " " + bvNegEight64() + ")");
+            recordRegionPrecond(hdrAddr, Lw32U, MemRcHdr);
+            let oldRc32 = defBv("rchdr_old", encodeMemLoad(getBankMem(MemRcHdr), hdrAddr, Lw32U));
+            let newRc32 = defBv("rchdr_new", if (isInc) "(bvadd " + oldRc32 + " " + bvOne64() + ")" else "(bvsub " + oldRc32 + " " + bvOne64() + ")");
+            setBankMem(MemRcHdr, defMem("mem_rchdr", encodeMemStore(getBankMem(MemRcHdr), hdrAddr, newRc32, Lw32U)))
+          };
+
           let nI = nd.dnInsts.len();
           for (ki = 0) {
             if (ki < nI && match @errOpt { None -> true, Some(_) -> false }) {
               let inst = nd.dnInsts.getOr(ki, ConstI64(0, 0));
               match inst {
-                Mov(d, s, _) -> curRegs.insert(d, getV(s)),
-                ConstI64(d, k) -> curRegs.insert(d, bvHex64(k)),
+                Mov(d, s, _) -> {
+                  match constI64Local.get(s) { Some(k) -> constI64Local.insert(d, k), None -> () };
+                  match smulhLocal.get(s) { Some(v) -> smulhLocal.insert(d, v), None -> () };
+                  match sgnShiftLocal.get(s) { Some(v) -> sgnShiftLocal.insert(d, v), None -> () };
+                  curRegs.insert(d, getV(s))
+                },
+                ConstI64(d, k) -> {
+                  constI64Local.insert(d, k);
+                  curRegs.insert(d, bvHex64(k))
+                },
                 ConstF64(d, bits) -> curRegs.insert(d, bvHex64(bits)),
                 ConstF32(d, bits) -> curRegs.insert(d, bvHex64(bits)),
                 SymAddr(d, sym) -> {
@@ -902,56 +1436,141 @@ def encodeFnSide(
                 Load(d, base, off, w, mk) -> {
                   let addr = if (off == 0) getV(base) else defBv("laddr", "(bvadd " + getV(base) + " " + bvHex64(off) + ")");
                   recordRegionPrecond(addr, w, mk);
-                  curRegs.insert(d, defBv("ld", encodeMemLoad(@curMem, addr, w)))
+                  curRegs.insert(d, defBv("ld", encodeLoadWord(mk, addr, w)))
                 },
                 LoadIdx(d, base, idx, sc, off, w, mk) -> {
                   let scaled = if (sc == 0) getV(idx) else "(bvshl " + getV(idx) + " " + bvHex64(sc) + ")";
                   let withIdx = "(bvadd " + getV(base) + " " + scaled + ")";
                   let addr = defBv("lidx", if (off == 0) withIdx else "(bvadd " + withIdx + " " + bvHex64(off) + ")");
                   recordRegionPrecond(addr, w, mk);
-                  curRegs.insert(d, defBv("ldx", encodeMemLoad(@curMem, addr, w)))
+                  curRegs.insert(d, defBv("ldx", encodeLoadWord(mk, addr, w)))
                 },
                 LoadAcquire(d, base, is64) -> {
                   let w = if (is64) Lw64 else Lw32U;
-                  curRegs.insert(d, defBv("ldacq", encodeMemLoad(@curMem, getV(base), w)))
+                  let addr = getV(base);
+                  let val = defBv("ldacq", encodeMemLoad(@curMem, addr, w));
+                  let nextEff = defBv("eff_acq", "(uf_acq_eff " + @curEff + " " + addr + " " + val + " " + @curMem + ")");
+                  curEff <- nextEff;
+                  curMem <- defMem("mem_acq", "(uf_acq_mem " + @curMem + " " + nextEff + ")");
+                  curRegs.insert(d, val)
                 },
                 Store(valV, base, off, w, mk) -> {
                   let addr = if (off == 0) getV(base) else defBv("staddr", "(bvadd " + getV(base) + " " + bvHex64(off) + ")");
                   recordRegionPrecond(addr, w, mk);
-                  curMem <- defMem("mem", encodeMemStore(@curMem, addr, getV(valV), w))
+                  setBankMem(mk, defMem("mem", encodeMemStore(getBankMem(mk), addr, getV(valV), w)))
                 },
                 StoreIdx(valV, base, idx, sc, off, w, mk) -> {
                   let scaled = if (sc == 0) getV(idx) else "(bvshl " + getV(idx) + " " + bvHex64(sc) + ")";
                   let withIdx = "(bvadd " + getV(base) + " " + scaled + ")";
                   let addr = defBv("stidx", if (off == 0) withIdx else "(bvadd " + withIdx + " " + bvHex64(off) + ")");
                   recordRegionPrecond(addr, w, mk);
-                  curMem <- defMem("mem", encodeMemStore(@curMem, addr, getV(valV), w))
+                  setBankMem(mk, defMem("mem", encodeMemStore(getBankMem(mk), addr, getV(valV), w)))
                 },
                 IntBin(d, op, l, r, is32) -> {
-                  let (resExpr, trapOpt) = encodeIntBinExpr(op, getV(l), getV(r), is32);
-                  match trapOpt {
-                    Some(tc) -> {
-                      let didTrap = defBool("divtrap", "(and " + @alive + " " + tc + ")");
-                      let trapEff = defBv("divteff", "(uf_abort_eff " + @curEff + " #x0000000000000002 " + getV(l) + " " + getV(r) + ")");
-                      trapExitsRev <- Cons((didTrap, trapEff), @trapExitsRev);
-                      alive <- defBool("alive", "(and " + @alive + " (not " + tc + "))")
-                    },
-                    None -> (),
+                  let lv = getV(l);
+                  let rv = getV(r);
+                  let beforeDivReplaced: Option String =
+                    if (isBefore && !is32 && (op == IbSDiv || op == IbSRem)) {
+                      match constI64Local.get(r) {
+                        Some(divC) -> match dms.dmsDivToIdx.get(divC) {
+                          Some(idx) -> {
+                            let qCall = "(tv_sdiv_c_" + intToStr(idx) + " " + lv + ")";
+                            Some(if (op == IbSDiv) qCall else "(bvsub " + lv + " (bvmul " + qCall + " " + bvHex64(divC) + "))")
+                          },
+                          None -> None,
+                        },
+                        None -> None,
+                      }
+                    } else None;
+                  let afterMagicReplaced: Option String =
+                    if (!isBefore && !is32 && op == IbAdd) {
+                      match (smulhLocal.get(l), smulhLocal.get(r), sgnShiftLocal.get(l), sgnShiftLocal.get(r)) {
+                        (Some((xExpr, m, addIn, sh)), _, _, Some(sx)) if (sx == xExpr) ->
+                          match dms.dmsKeyToIdx.get(divMagicKey(m, addIn, sh)) {
+                            Some(idx) -> Some("(tv_sdiv_c_" + intToStr(idx) + " " + xExpr + ")"),
+                            None -> None,
+                          },
+                        (_, Some((xExpr, m, addIn, sh)), Some(sx), _) if (sx == xExpr) ->
+                          match dms.dmsKeyToIdx.get(divMagicKey(m, addIn, sh)) {
+                            Some(idx) -> Some("(tv_sdiv_c_" + intToStr(idx) + " " + xExpr + ")"),
+                            None -> None,
+                          },
+                        _ -> None,
+                      }
+                    } else None;
+                  if (!isBefore && !is32) {
+                    match op {
+                      IbSMulH -> match constI64Local.get(r) {
+                        Some(m) -> smulhLocal.insert(d, (lv, m, false, 0)),
+                        None -> match constI64Local.get(l) {
+                          Some(m) -> smulhLocal.insert(d, (rv, m, false, 0)),
+                          None -> (),
+                        },
+                      },
+                      IbAdd -> match (smulhLocal.get(l), smulhLocal.get(r)) {
+                        (Some((xExpr, m, false, 0)), _) if (rv == xExpr) -> smulhLocal.insert(d, (xExpr, m, true, 0)),
+                        (_, Some((xExpr, m, false, 0))) if (lv == xExpr) -> smulhLocal.insert(d, (xExpr, m, true, 0)),
+                        _ -> (),
+                      },
+                      _ -> (),
+                    }
                   };
-                  curRegs.insert(d, defBv("ibin", resExpr))
+                  match (beforeDivReplaced, afterMagicReplaced) {
+                    (Some(re), _) -> curRegs.insert(d, defBv("sdivc", re)),
+                    (_, Some(re)) -> curRegs.insert(d, defBv("qmagic", re)),
+                    _ -> {
+                      let (resExpr, trapOpt) = encodeIntBinExpr(op, lv, rv, is32, opts.teoTargetArch);
+                      match trapOpt {
+                        Some(tc) -> {
+                          let didTrap = defBool("divtrap", "(and " + @alive + " " + tc + ")");
+                          let trapEff = defBv("divteff", "(uf_abort_eff " + @curEff + " #x0000000000000002 " + lv + " " + rv + ")");
+                          trapExitsRev <- Cons((didTrap, curMemTuple(), trapEff), @trapExitsRev);
+                          alive <- defBool("alive", "(and " + @alive + " (not " + tc + "))")
+                        },
+                        None -> (),
+                      };
+                      curRegs.insert(d, defBv("ibin", resExpr))
+                    },
+                  }
                 },
                 IntBinImm(d, op, l, imm, is32) -> {
-                  let (resExpr, trapOpt) = encodeIntBinExpr(op, getV(l), bvHex64(imm), is32);
-                  match trapOpt {
-                    Some(tc) -> {
-                      let didTrap = defBool("divtrap", "(and " + @alive + " " + tc + ")");
-                      let trapEff = defBv("divteff", "(uf_abort_eff " + @curEff + " #x0000000000000002 " + getV(l) + " " + bvHex64(imm) + ")");
-                      trapExitsRev <- Cons((didTrap, trapEff), @trapExitsRev);
-                      alive <- defBool("alive", "(and " + @alive + " (not " + tc + "))")
-                    },
-                    None -> (),
+                  let lv = getV(l);
+                  if (!isBefore && !is32) {
+                    match op {
+                      IbAShr if (imm >= 0 && imm <= 62) -> match smulhLocal.get(l) {
+                        Some((xExpr, m, addIn, 0)) -> smulhLocal.insert(d, (xExpr, m, addIn, imm)),
+                        _ -> (),
+                      },
+                      IbLShr if (imm == 63) -> sgnShiftLocal.insert(d, lv),
+                      _ -> (),
+                    }
                   };
-                  curRegs.insert(d, defBv("ibini", resExpr))
+                  let beforeDivReplaced: Option String =
+                    if (isBefore && !is32 && (op == IbSDiv || op == IbSRem)) {
+                      match dms.dmsDivToIdx.get(imm) {
+                        Some(idx) -> {
+                          let qCall = "(tv_sdiv_c_" + intToStr(idx) + " " + lv + ")";
+                          Some(if (op == IbSDiv) qCall else "(bvsub " + lv + " (bvmul " + qCall + " " + bvHex64(imm) + "))")
+                        },
+                        None -> None,
+                      }
+                    } else None;
+                  match beforeDivReplaced {
+                    Some(re) -> curRegs.insert(d, defBv("sdivci", re)),
+                    None -> {
+                      let (resExpr, trapOpt) = encodeIntBinExpr(op, lv, bvHex64(imm), is32, opts.teoTargetArch);
+                      match trapOpt {
+                        Some(tc) -> {
+                          let didTrap = defBool("divtrap", "(and " + @alive + " " + tc + ")");
+                          let trapEff = defBv("divteff", "(uf_abort_eff " + @curEff + " #x0000000000000002 " + lv + " " + bvHex64(imm) + ")");
+                          trapExitsRev <- Cons((didTrap, curMemTuple(), trapEff), @trapExitsRev);
+                          alive <- defBool("alive", "(and " + @alive + " (not " + tc + "))")
+                        },
+                        None -> (),
+                      };
+                      curRegs.insert(d, defBv("ibini", resExpr))
+                    },
+                  }
                 },
                 IntMadd(d, ml, mr, acc, isSub, is32) -> {
                   let l = if (is32) sext32Smt(getV(ml)) else getV(ml);
@@ -962,11 +1581,19 @@ def encodeFnSide(
                   curRegs.insert(d, defBv("madd", if (is32) sext32Smt(raw) else raw))
                 },
                 IntUn(d, op, s, is32) -> {
+                  let bcWidth = tvBitCountWidth(is32);
                   match op {
-                    IuClz -> st.stHelperMask <- @st.stHelperMask | 1,
-                    IuCtz -> st.stHelperMask <- @st.stHelperMask | 2,
+                    IuClz -> st.stHelperMask <- @st.stHelperMask | (if (bcWidth == 32) 8 else 1),
+                    IuCtz -> st.stHelperMask <- @st.stHelperMask | (if (bcWidth == 32) 16 else 2),
                     IuPopCnt -> st.stHelperMask <- @st.stHelperMask | 4,
-                    _ -> (),
+                    IuNeg -> (),
+                    IuNot -> (),
+                    IuSext32 -> (),
+                    IuZext32 -> (),
+                    IuZext8 -> (),
+                    IuZext16 -> (),
+                    IuSext8 -> (),
+                    IuSext16 -> (),
                   };
                   curRegs.insert(d, defBv("iun", encodeIntUnExpr(op, getV(s), is32)))
                 },
@@ -986,56 +1613,102 @@ def encodeFnSide(
                   let raw = "(uf_fpcmp " + bvHex64(fpCmpCondTag(cond, isF64)) + " " + getV(l) + " " + getV(r) + ")";
                   curRegs.insert(d, defBv("fpc", "(ite (not (= " + raw + " " + bvZero64() + ")) " + bvOne64() + " " + bvZero64() + ")"))
                 },
-                FpDot4Step(_, _, _, _, _) ->
-                  errOpt <- Some("FpDot4Step not yet modeled in scalar BV TV"),
+                FpDot4Step(d, accIn, baseA, baseB, idx) -> {
+                  // Exact IEEE-754 ordered 4-wide F64 dot-product step matching `arm64_codegen` & `x86_64_codegen`:
+                  // loads `a[idx+k]`, `b[idx+k]` for `k = 0..3` at `base + (idx << 3) + 8*k` and accumulates
+                  // `(((accIn + a0*b0) + a1*b1) + a2*b2) + a3*b3` in strict lane order.
+                  let idxBytes = defBv("dot_ib", "(bvshl " + getV(idx) + " " + bvHex64(3) + ")");
+                  let aBase0 = defBv("dot_a0", "(bvadd " + getV(baseA) + " " + idxBytes + ")");
+                  let bBase0 = defBv("dot_b0", "(bvadd " + getV(baseB) + " " + idxBytes + ")");
+                  let mulTag = bvHex64(fpBinOpTag(FbMul, true));
+                  let addTag = bvHex64(fpBinOpTag(FbAdd, true));
+                  let accFinal = for (lane = 0, curAcc = getV(accIn)) {
+                    if (lane < 4) {
+                      let off = lane * 8;
+                      let addrA = if (off == 0) aBase0 else defBv("dot_aa", "(bvadd " + aBase0 + " " + bvHex64(off) + ")");
+                      let addrB = if (off == 0) bBase0 else defBv("dot_ab", "(bvadd " + bBase0 + " " + bvHex64(off) + ")");
+                      recordRegionPrecond(addrA, LwF64, MemArrayElem);
+                      recordRegionPrecond(addrB, LwF64, MemArrayElem);
+                      let valA = defBv("dot_va", encodeLoadWord(MemArrayElem, addrA, LwF64));
+                      let valB = defBv("dot_vb", encodeLoadWord(MemArrayElem, addrB, LwF64));
+                      let prod = defBv("dot_p", "(uf_fpbin " + mulTag + " " + valA + " " + valB + ")");
+                      let nextAcc = defBv("dot_s", "(uf_fpbin " + addTag + " " + curAcc + " " + prod + ")");
+                      continue(lane + 1, nextAcc)
+                    } else curAcc
+                  };
+                  curRegs.insert(d, accFinal)
+                },
                 RcAllocFast(d, tls, cls, hdr) -> {
-                  let nextEff = defBv("eff_alloc", "(uf_alloc_eff " + @curEff + " " + getV(tls) + " " + bvHex64(cls) + " " + getV(hdr) + ")");
+                  let hdrVal = getV(hdr);
+                  let nextEff = defBv("eff_alloc", "(uf_alloc_eff " + @curEff + " " + getV(tls) + " " + bvHex64(cls) + " " + hdrVal + ")");
                   curEff <- nextEff;
-                  curRegs.insert(d, defBv("rc_ptr", "(uf_alloc_ptr " + nextEff + ")"))
+                  let ptr = defBv("rc_ptr", "(uf_alloc_ptr " + nextEff + ")");
+                  let hdrAddr = defBv("rcalloc_ha", "(bvadd " + ptr + " " + bvNegEight64() + ")");
+                  recordRegionPrecond(hdrAddr, Lw64, MemRcHdr);
+                  setBankMem(MemRcHdr, defMem("mem_rcalloc", encodeMemStore(getBankMem(MemRcHdr), hdrAddr, hdrVal, Lw64)));
+                  curRegs.insert(d, ptr)
                 },
                 RcDupFast(p) -> {
                   let pv = getV(p);
+                  bumpRcHeaderWord(pv, true);
                   curRc <- defRc("rc", "(store " + @curRc + " " + pv + " (bvadd (select " + @curRc + " " + pv + ") " + bvOne64() + "))")
                 },
                 RcDropFast(p, _, _) -> {
                   let pv = getV(p);
+                  bumpRcHeaderWord(pv, false);
                   let curBal = "(select " + @curRc + " " + pv + ")";
                   let localOnly = "(bvsgt " + curBal + " " + bvZero64() + ")";
-                  let dropEff = "(uf_drop_eff " + @curEff + " " + pv + " " + @curRc + ")";
+                  let dropEff = "(uf_drop_eff " + @curEff + " " + pv + " " + @curRc + " " + @curMem + ")";
                   let nextEff = defBv("eff_drop", "(ite " + localOnly + " " + @curEff + " " + dropEff + ")");
                   curMem <- defMem("mem_drop", "(ite " + localOnly + " " + @curMem + " (uf_call_mem " + @curMem + " " + nextEff + "))");
                   curEff <- nextEff;
                   curRc <- defRc("rc", "(store " + @curRc + " " + pv + " (bvsub " + curBal + " " + bvOne64() + "))")
                 },
-                Conv(d, op, s) -> match op {
-                  CvF64ToBits -> curRegs.insert(d, getV(s)),
-                  CvBitsToF64 -> curRegs.insert(d, getV(s)),
-                  CvF32ToBits -> curRegs.insert(d, zext32Smt(getV(s))),
-                  CvBitsToF32 -> curRegs.insert(d, zext32Smt(getV(s))),
-                  _ -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + getV(s) + ")")),
+                Conv(d, op, s) -> {
+                  let sv = getV(s);
+                  match op {
+                    CvF64ToBits -> curRegs.insert(d, sv),
+                    CvBitsToF64 -> curRegs.insert(d, sv),
+                    CvF32ToBits -> curRegs.insert(d, zext32Smt(sv)),
+                    CvBitsToF32 -> curRegs.insert(d, zext32Smt(sv)),
+                    CvI64ToF64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF64ToI64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvI64ToF32 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF32ToI64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvU64ToF64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvU64ToF32 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF64ToU64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF32ToU64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvI32ToF64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF64ToI32 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF64ToF32 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                    CvF32ToF64 -> curRegs.insert(d, defBv("conv", "(uf_conv " + bvHex64(convOpTag(op)) + " " + sv + ")")),
+                  }
                 },
                 CallDir(dstOpt, sym, args, _, retBufOpt, _) ->
                   if (sym == "rc_dup") {
                     match args {
                       Cons((pv, _), Nil) -> {
                         let pExpr = getV(pv);
+                        bumpRcHeaderWord(pExpr, true);
                         curRc <- defRc("rc", "(store " + @curRc + " " + pExpr + " (bvadd (select " + @curRc + " " + pExpr + ") " + bvOne64() + "))")
                       },
-                      _ -> (),
+                      _ -> failEncode("malformed rc_dup call arity"),
                     }
                   } else if (sym == "rc_drop") {
                     match args {
                       Cons((pv, _), Nil) -> {
                         let pExpr = getV(pv);
+                        bumpRcHeaderWord(pExpr, false);
                         let curBal = "(select " + @curRc + " " + pExpr + ")";
                         let localOnly = "(bvsgt " + curBal + " " + bvZero64() + ")";
-                        let dropEff = "(uf_drop_eff " + @curEff + " " + pExpr + " " + @curRc + ")";
+                        let dropEff = "(uf_drop_eff " + @curEff + " " + pExpr + " " + @curRc + " " + @curMem + ")";
                         let nextEff = defBv("eff_drop", "(ite " + localOnly + " " + @curEff + " " + dropEff + ")");
                         curMem <- defMem("mem_drop", "(ite " + localOnly + " " + @curMem + " (uf_call_mem " + @curMem + " " + nextEff + "))");
                         curEff <- nextEff;
                         curRc <- defRc("rc", "(store " + @curRc + " " + pExpr + " (bvsub " + curBal + " " + bvOne64() + "))")
                       },
-                      _ -> (),
+                      _ -> failEncode("malformed rc_drop call arity"),
                     }
                   } else if (sym == "rc_tls_get") {
                     match dstOpt {
@@ -1088,14 +1761,14 @@ def encodeFnSide(
                 },
                 Select(d, condV, tV, fV, _) ->
                   curRegs.insert(d, defBv("sel", "(ite (not (= " + getV(condV) + " " + bvZero64() + ")) " + getV(tV) + " " + getV(fV) + ")")),
-                SimdBin128(_, _, _, _, _, _, _, _) -> errOpt <- Some("SimdBin128 not modeled in scalar BV TV"),
-                SimdUn128(_, _, _, _, _, _) -> errOpt <- Some("SimdUn128 not modeled in scalar BV TV"),
-                SimdCmp128(_, _, _, _, _, _, _, _) -> errOpt <- Some("SimdCmp128 not modeled in scalar BV TV"),
-                SimdShift128(_, _, _, _, _, _) -> errOpt <- Some("SimdShift128 not modeled in scalar BV TV"),
-                SimdTer128(_, _, _, _, _, _, _) -> errOpt <- Some("SimdTer128 not modeled in scalar BV TV"),
-                SimdDupGp128(_, _, _, _) -> errOpt <- Some("SimdDupGp128 not modeled in scalar BV TV"),
-                SimdTbl128(_, _, _, _) -> errOpt <- Some("SimdTbl128 not modeled in scalar BV TV"),
-                SimdReduce128(_, _, _, _, _) -> errOpt <- Some("SimdReduce128 not modeled in scalar BV TV"),
+                SimdBin128(_, _, _, _, _, _, _, _) -> failEncode("SimdBin128 not modeled in scalar BV TV"),
+                SimdUn128(_, _, _, _, _, _) -> failEncode("SimdUn128 not modeled in scalar BV TV"),
+                SimdCmp128(_, _, _, _, _, _, _, _) -> failEncode("SimdCmp128 not modeled in scalar BV TV"),
+                SimdShift128(_, _, _, _, _, _) -> failEncode("SimdShift128 not modeled in scalar BV TV"),
+                SimdTer128(_, _, _, _, _, _, _) -> failEncode("SimdTer128 not modeled in scalar BV TV"),
+                SimdDupGp128(_, _, _, _) -> failEncode("SimdDupGp128 not modeled in scalar BV TV"),
+                SimdTbl128(_, _, _, _) -> failEncode("SimdTbl128 not modeled in scalar BV TV"),
+                SimdReduce128(_, _, _, _, _) -> failEncode("SimdReduce128 not modeled in scalar BV TV"),
               };
               continue(ki + 1)
             }
@@ -1104,6 +1777,11 @@ def encodeFnSide(
           if (match @errOpt { None -> true, Some(_) -> false }) {
             outVRegs.set(nid, curRegs);
             outMem.set(nid, @curMem);
+            if (useTypedMemBanks) {
+              outMemArr.set(nid, @curMemArr);
+              outMemCell.set(nid, @curMemCell);
+              outMemHdr.set(nid, @curMemHdr)
+            };
             outRc.set(nid, @curRc);
             outEff.set(nid, @curEff);
 
@@ -1152,11 +1830,19 @@ def encodeFnSide(
                 addEdge(nid, defBid, eDef)
               },
               Ret(Some((rv, _))) ->
-                retExitsRev <- Cons((@alive, getV(rv), @curMem, @curRc, @curEff), @retExitsRev),
+                if (!tvRetTermMatchesKind(fnRetIsVoid, true)) {
+                  failEncode("void function '" + fn.lfName + "' has Ret(Some) in B" + intToStr(nd.dnOrigBid))
+                } else {
+                  retExitsRev <- Cons((@alive, getV(rv), curMemTuple(), @curRc, @curEff), @retExitsRev)
+                },
               Ret(None) ->
-                retExitsRev <- Cons((@alive, bvZero64(), @curMem, @curRc, @curEff), @retExitsRev),
+                if (!tvRetTermMatchesKind(fnRetIsVoid, false)) {
+                  failEncode("non-void function '" + fn.lfName + "' has Ret(None) in B" + intToStr(nd.dnOrigBid))
+                } else {
+                  retExitsRev <- Cons((@alive, bvZero64(), curMemTuple(), @curRc, @curEff), @retExitsRev)
+                },
               Unreachable ->
-                trapExitsRev <- Cons((@alive, @curEff), @trapExitsRev),
+                trapExitsRev <- Cons((@alive, curMemTuple(), @curEff), @trapExitsRev),
             }
           }
         }
@@ -1183,52 +1869,125 @@ def encodeFnSide(
           }
         };
         let retReach = defBool("ret_reach", mergeBoolOr(retReachConds));
-        let foldRet = (pick: (String, String, String, String) -> String, fb: String) ->
+        let foldRetOpt = (pick: (String, (String, String, String, String), String, String) -> String, fb: String) ->
           match retExits {
-            Nil -> fb,
-            Cons((_, rv, rm, rr, re), rest) ->
-              for (cur = rest, acc = pick(rv, rm, rr, re)) {
+            Nil -> (true, fb),
+            Cons((_, rv, rm, rr, re), rest) -> {
+              let firstV = pick(rv, rm, rr, re);
+              let allSame = for (cur = rest, same = true) {
                 match cur {
-                  Nil -> acc,
-                  Cons((c, rv2, rm2, rr2, re2), more) ->
-                    continue(more, "(ite " + c + " " + pick(rv2, rm2, rr2, re2) + " " + acc + ")"),
+                  Nil -> same,
+                  Cons((_, rv2, rm2, rr2, re2), more) ->
+                    if (pick(rv2, rm2, rr2, re2) == firstV) continue(more, same)
+                    else false,
                 }
-              },
+              };
+              if (allSame) (true, firstV)
+              else (
+                false,
+                for (cur = rest, acc = firstV) {
+                  match cur {
+                    Nil -> acc,
+                    Cons((c, rv2, rm2, rr2, re2), more) ->
+                      continue(more, "(ite " + c + " " + pick(rv2, rm2, rr2, re2) + " " + acc + ")"),
+                  }
+                }
+              )
+            },
           };
-        let retVal = defBv("ret_val", foldRet((rv, _, _, _) -> rv, bvZero64()));
-        let retMem = defMem("ret_mem", foldRet((_, rm, _, _) -> rm, "mem_0"));
-        let retRc = defRc("ret_rc", foldRet((_, _, rr, _) -> rr, "rc_0"));
-        let retEff = defBv("ret_eff", foldRet((_, _, _, re) -> re, bvZero64()));
+        let (_, retValExpr) = foldRetOpt((rv, _, _, _) -> rv, bvZero64());
+        let retVal = defBv("ret_val", retValExpr);
+        let emitFoldRetMem = (stem: String, pickM: (String, String, String, String) -> String, fb: String) -> {
+          let (triv, ex) = foldRetOpt((_, rm, _, _) -> match rm { (m0, m1, m2, m3) -> pickM(m0, m1, m2, m3) }, fb);
+          if (triv) ex else defMem(stem, ex)
+        };
+        let retMem = emitFoldRetMem("ret_mem", (m0, _, _, _) -> m0, "mem_0");
+        let retMemArr = if (useTypedMemBanks) emitFoldRetMem("ret_marr", (_, m1, _, _) -> m1, "mem_arr_0") else "mem_arr_0";
+        let retMemCell = if (useTypedMemBanks) emitFoldRetMem("ret_mcell", (_, _, m2, _) -> m2, "mem_cell_0") else "mem_cell_0";
+        let retMemHdr = if (useTypedMemBanks) emitFoldRetMem("ret_mhdr", (_, _, _, m3) -> m3, "mem_hdr_0") else "mem_hdr_0";
+        let (rcTriv, rcExpr) = foldRetOpt((_, _, rr, _) -> rr, "rc_0");
+        let retRc = if (rcTriv) rcExpr else defRc("ret_rc", rcExpr);
+        let (effTriv, effExpr) = foldRetOpt((_, _, _, re) -> re, bvZero64());
+        let retEff = if (effTriv) effExpr else defBv("ret_eff", effExpr);
 
         let trapExits = listRev(@trapExitsRev);
         let trapReachConds = for (cur = trapExits, acc = Nil) {
           match cur {
             Nil -> listRev(acc),
-            Cons((c, _), more) -> continue(more, Cons(c, acc)),
+            Cons((c, _, _), more) -> continue(more, Cons(c, acc)),
           }
         };
         let trapReach = defBool("trap_reach", mergeBoolOr(trapReachConds));
-        let trapEff = defBv("trap_eff", match trapExits {
-          Nil -> bvZero64(),
-          Cons((_, te), rest) ->
-            for (cur = rest, acc = te) {
-              match cur {
-                Nil -> acc,
-                Cons((c, te2), more) -> continue(more, "(ite " + c + " " + te2 + " " + acc + ")"),
-              }
+        let emitFoldTrapMem = (stem: String, pickM: (String, String, String, String) -> String, fb: String) ->
+          match trapExits {
+            Nil -> fb,
+            Cons((_, tm, _), rest) -> {
+              let firstV = match tm { (m0, m1, m2, m3) -> pickM(m0, m1, m2, m3) };
+              let allSame = for (cur = rest, same = true) {
+                match cur {
+                  Nil -> same,
+                  Cons((_, tm2, _), more) ->
+                    if ((match tm2 { (m0, m1, m2, m3) -> pickM(m0, m1, m2, m3) }) == firstV) continue(more, same)
+                    else false,
+                }
+              };
+              if (allSame) firstV
+              else defMem(
+                stem,
+                for (cur = rest, acc = firstV) {
+                  match cur {
+                    Nil -> acc,
+                    Cons((c, tm2, _), more) ->
+                      continue(more, "(ite " + c + " " + (match tm2 { (m0, m1, m2, m3) -> pickM(m0, m1, m2, m3) }) + " " + acc + ")"),
+                  }
+                }
+              )
             },
-        });
+          };
+        let trapMem = emitFoldTrapMem("trap_mem", (m0, _, _, _) -> m0, "mem_0");
+        let trapMemArr = if (useTypedMemBanks) emitFoldTrapMem("trap_marr", (_, m1, _, _) -> m1, "mem_arr_0") else "mem_arr_0";
+        let trapMemCell = if (useTypedMemBanks) emitFoldTrapMem("trap_mcell", (_, _, m2, _) -> m2, "mem_cell_0") else "mem_cell_0";
+        let trapMemHdr = if (useTypedMemBanks) emitFoldTrapMem("trap_mhdr", (_, _, _, m3) -> m3, "mem_hdr_0") else "mem_hdr_0";
+        let trapEff = match trapExits {
+          Nil -> bvZero64(),
+          Cons((_, _, te), rest) -> {
+            let allSame = for (cur = rest, same = true) {
+              match cur {
+                Nil -> same,
+                Cons((_, _, te2), more) -> if (te2 == te) continue(more, same) else false,
+              }
+            };
+            if (allSame) te
+            else defBv(
+              "trap_eff",
+              for (cur = rest, acc = te) {
+                match cur {
+                  Nil -> acc,
+                  Cons((c, _, te2), more) -> continue(more, "(ite " + c + " " + te2 + " " + acc + ")"),
+                }
+              }
+            )
+          },
+        };
 
         Ok(FnSymSummary {
           fssBoundExceeded: boundExceeded,
           fssRetReach: retReach,
           fssRetVal: retVal,
           fssRetMem: retMem,
+          fssRetMemArr: retMemArr,
+          fssRetMemCell: retMemCell,
+          fssRetMemHdr: retMemHdr,
           fssRetRc: retRc,
           fssRetEff: retEff,
           fssTrapReach: trapReach,
+          fssTrapMem: trapMem,
+          fssTrapMemArr: trapMemArr,
+          fssTrapMemCell: trapMemCell,
+          fssTrapMemHdr: trapMemHdr,
           fssTrapEff: trapEff,
           fssDagNodes: nNodes,
+          fssHadLoops: hadLoops,
         })
       },
     }
@@ -1273,13 +2032,38 @@ def emitBitHelperDefs(st: SymTable, pre: Bytes): Void = {
     pre.pushStr("  (let ((n4 (bvadd n3 (ite (= ((_ extract 1 0) x3) #b00) #x0000000000000002 #x0000000000000000)))\n");
     pre.pushStr("        (x4 (ite (= ((_ extract 1 0) x3) #b00) (bvlshr x3 #x0000000000000002) x3)))\n");
     pre.pushStr("  (bvadd n4 (ite (= ((_ extract 0 0) x4) #b0) #x0000000000000001 #x0000000000000000)))))))))\n")
+  };
+  if ((mask & 8) != 0) {
+    pre.pushStr("(define-fun tv_clz32 ((x (_ BitVec 32))) (_ BitVec 64)\n");
+    pre.pushStr("  (ite (= x #x00000000) #x0000000000000020\n");
+    pre.pushStr("  (let ((n0 (ite (= ((_ extract 31 16) x) #x0000) #x0000000000000010 #x0000000000000000))\n");
+    pre.pushStr("        (x0 (ite (= ((_ extract 31 16) x) #x0000) (bvshl x #x00000010) x)))\n");
+    pre.pushStr("  (let ((n1 (bvadd n0 (ite (= ((_ extract 31 24) x0) #x00) #x0000000000000008 #x0000000000000000)))\n");
+    pre.pushStr("        (x1 (ite (= ((_ extract 31 24) x0) #x00) (bvshl x0 #x00000008) x0)))\n");
+    pre.pushStr("  (let ((n2 (bvadd n1 (ite (= ((_ extract 31 28) x1) #x0) #x0000000000000004 #x0000000000000000)))\n");
+    pre.pushStr("        (x2 (ite (= ((_ extract 31 28) x1) #x0) (bvshl x1 #x00000004) x1)))\n");
+    pre.pushStr("  (let ((n3 (bvadd n2 (ite (= ((_ extract 31 30) x2) #b00) #x0000000000000002 #x0000000000000000)))\n");
+    pre.pushStr("        (x3 (ite (= ((_ extract 31 30) x2) #b00) (bvshl x2 #x00000002) x2)))\n");
+    pre.pushStr("  (bvadd n3 (ite (= ((_ extract 31 31) x3) #b0) #x0000000000000001 #x0000000000000000))))))))\n")
+  };
+  if ((mask & 16) != 0) {
+    pre.pushStr("(define-fun tv_ctz32 ((x (_ BitVec 32))) (_ BitVec 64)\n");
+    pre.pushStr("  (ite (= x #x00000000) #x0000000000000020\n");
+    pre.pushStr("  (let ((n0 (ite (= ((_ extract 15 0) x) #x0000) #x0000000000000010 #x0000000000000000))\n");
+    pre.pushStr("        (x0 (ite (= ((_ extract 15 0) x) #x0000) (bvlshr x #x00000010) x)))\n");
+    pre.pushStr("  (let ((n1 (bvadd n0 (ite (= ((_ extract 7 0) x0) #x00) #x0000000000000008 #x0000000000000000)))\n");
+    pre.pushStr("        (x1 (ite (= ((_ extract 7 0) x0) #x00) (bvlshr x0 #x00000008) x0)))\n");
+    pre.pushStr("  (let ((n2 (bvadd n1 (ite (= ((_ extract 3 0) x1) #x0) #x0000000000000004 #x0000000000000000)))\n");
+    pre.pushStr("        (x2 (ite (= ((_ extract 3 0) x1) #x0) (bvlshr x1 #x00000004) x1)))\n");
+    pre.pushStr("  (let ((n3 (bvadd n2 (ite (= ((_ extract 1 0) x2) #b00) #x0000000000000002 #x0000000000000000)))\n");
+    pre.pushStr("        (x3 (ite (= ((_ extract 1 0) x2) #b00) (bvlshr x2 #x00000002) x2)))\n");
+    pre.pushStr("  (bvadd n3 (ite (= ((_ extract 0 0) x3) #b0) #x0000000000000001 #x0000000000000000))))))))\n")
   }
 }
 
-/// Encode `(beforeFn, afterFn)` into a complete `QF_AUFBV` SMT-LIB2 translation-validation query.
-/// The query is `unsat` iff `afterFn` is semantically equivalent to `beforeFn` on all inputs
-/// (return value, non-local memory, RC balance, observable effects, and trap behavior) within
-/// the configured loop unroll bound.
+/// Encode `(beforeFn, afterFn)` into a complete `QF_AUFBV` SMT-LIB2 translation-validation query
+/// paired with a separate loop-bound reachability assertion so reachable loop bounds never yield
+/// vacuous `TvValid` verdicts.
 pub def encodeFnEquivQuery(
   beforeFn: Fn,
   afterFn: Fn,
@@ -1289,6 +2073,8 @@ pub def encodeFnEquivQuery(
   let nParamsAfter = afterFn.lfParams.len();
   if (nParamsBefore != nParamsAfter) {
     Err("parameter count mismatch (" + intToStr(nParamsBefore) + " vs " + intToStr(nParamsAfter) + ")")
+  } else if (beforeFn.lfRetKind != afterFn.lfRetKind) {
+    Err("return kind mismatch between before and after")
   } else {
     let st = SymTable {
       stNextId: cell 1,
@@ -1297,21 +2083,31 @@ pub def encodeFnEquivQuery(
     };
     let bodyBuf = bytesWithCap(4096);
     let precondsRev: Cell (List String) = cell Nil;
+    let useRoLoad64 = fnUsesOnlyReadOnly64Mem(beforeFn) && fnUsesOnlyReadOnly64Mem(afterFn);
+    let useTypedMemBanks = !useRoLoad64 && fnUsesOnlyTypedMem(beforeFn) && fnUsesOnlyTypedMem(afterFn);
+    let dms = buildDivMagicMatchState(beforeFn, afterFn);
 
-    let beforeSum = encodeFnSide("b", beforeFn, opts, true, st, bodyBuf, precondsRev)?;
-    let afterSum = encodeFnSide("a", afterFn, opts, false, st, bodyBuf, precondsRev)?;
+    let beforeSum = encodeFnSide("b", beforeFn, opts, true, useRoLoad64, useTypedMemBanks, dms, st, bodyBuf, precondsRev)?;
+    let afterSum = encodeFnSide("a", afterFn, opts, false, useRoLoad64, useTypedMemBanks, dms, st, bodyBuf, precondsRev)?;
 
     let pre = bytesWithCap(2048);
-    // Uninterpreted functions for FP, conversions, RC allocation/drop, and external call effects.
     pre.pushStr("(declare-fun mem_region ((_ BitVec 64)) (_ BitVec 3))\n");
+    if (useRoLoad64) {
+      pre.pushStr("(declare-fun ro_load64 ((_ BitVec 64)) (_ BitVec 64))\n")
+    };
+    dms.dmsProofs.forEach(p ->
+      pre.pushStr("(declare-fun tv_sdiv_c_" + intToStr(p.tdmpIdx) + " ((_ BitVec 64)) (_ BitVec 64))\n")
+    );
     pre.pushStr("(declare-fun uf_fpbin ((_ BitVec 64) (_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_fpun ((_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_fpcmp ((_ BitVec 64) (_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_conv ((_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_tls_of ((_ BitVec 64)) (_ BitVec 64))\n");
+    pre.pushStr("(declare-fun uf_acq_eff ((_ BitVec 64) (_ BitVec 64) (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 8))) (_ BitVec 64))\n");
+    pre.pushStr("(declare-fun uf_acq_mem ((Array (_ BitVec 64) (_ BitVec 8)) (_ BitVec 64)) (Array (_ BitVec 64) (_ BitVec 8)))\n");
     pre.pushStr("(declare-fun uf_alloc_eff ((_ BitVec 64) (_ BitVec 64) (_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_alloc_ptr ((_ BitVec 64)) (_ BitVec 64))\n");
-    pre.pushStr("(declare-fun uf_drop_eff ((_ BitVec 64) (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64))) (_ BitVec 64))\n");
+    pre.pushStr("(declare-fun uf_drop_eff ((_ BitVec 64) (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64)) (Array (_ BitVec 64) (_ BitVec 8))) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_abort_eff ((_ BitVec 64) (_ BitVec 64) (_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_arg_fold ((_ BitVec 64) (_ BitVec 64)) (_ BitVec 64))\n");
     pre.pushStr("(declare-fun uf_call_eff ((_ BitVec 64) (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64)) (Array (_ BitVec 64) (_ BitVec 8))) (_ BitVec 64))\n");
@@ -1319,7 +2115,6 @@ pub def encodeFnEquivQuery(
     pre.pushStr("(declare-fun uf_call_ret ((_ BitVec 64)) (_ BitVec 64))\n");
     emitBitHelperDefs(st, pre);
 
-    // Declare shared symbolic inputs, initial memory, zero RC balance, stack frame base, and symbol addresses.
     let paramNamesRev: Cell (List String) = cell Nil;
     for (pi = 0) {
       if (pi < nParamsBefore) {
@@ -1344,6 +2139,11 @@ pub def encodeFnEquivQuery(
       }
     };
     pre.pushStr("(declare-const mem_0 (Array (_ BitVec 64) (_ BitVec 8)))\n");
+    if (useTypedMemBanks) {
+      pre.pushStr("(declare-const mem_arr_0 (Array (_ BitVec 64) (_ BitVec 8)))\n");
+      pre.pushStr("(declare-const mem_cell_0 (Array (_ BitVec 64) (_ BitVec 8)))\n");
+      pre.pushStr("(declare-const mem_hdr_0 (Array (_ BitVec 64) (_ BitVec 8)))\n")
+    };
     pre.pushStr("(define-fun rc_0 () (Array (_ BitVec 64) (_ BitVec 64)) ((as const (Array (_ BitVec 64) (_ BitVec 64))) #x0000000000000000))\n");
     pre.pushStr("(declare-const stack_base (_ BitVec 64))\n");
     pre.pushStr("(assert (bvule #x0000000100000000 stack_base))\n");
@@ -1360,13 +2160,9 @@ pub def encodeFnEquivQuery(
       pre.pushStr("(assert (or (bvult probe_addr stack_base) (bvuge probe_addr (bvadd stack_base " + bvHex64(frameBytes) + "))))\n")
     };
 
-    // Append encoded before/after definitions.
     pre.pushStr(bodyBuf.toStr());
-
-    // Assert `before` typed-memory region preconditions.
     listRev(@precondsRev).forEach(pc -> pre.pushStr("(assert " + pc + ")\n"));
 
-    // Export canonical top-level summary aliases for counterexample `(get-value ...)` inspection.
     let hasRetVal = match beforeFn.lfRetKind { RetVoid -> false, _ -> true };
     pre.pushStr("(define-fun tv_b_bound () Bool " + beforeSum.fssBoundExceeded + ")\n");
     pre.pushStr("(define-fun tv_a_bound () Bool " + afterSum.fssBoundExceeded + ")\n");
@@ -1381,30 +2177,68 @@ pub def encodeFnEquivQuery(
     pre.pushStr("(define-fun tv_b_trap_eff () (_ BitVec 64) " + beforeSum.fssTrapEff + ")\n");
     pre.pushStr("(define-fun tv_a_trap_eff () (_ BitVec 64) " + afterSum.fssTrapEff + ")\n");
 
-    // Negated equivalence query: `SAT` iff there exists an input within the unroll bound where
-    // `after` diverges from `before` in return value, non-local memory, RC balance, effect trace, or trap behavior.
-    pre.pushStr("(assert (not tv_b_bound))\n");
-    pre.pushStr("(assert (not (and\n");
-    pre.pushStr("  (not tv_a_bound)\n");
-    pre.pushStr("  (= tv_b_ret_reach tv_a_ret_reach)\n");
-    pre.pushStr("  (= tv_b_trap_reach tv_a_trap_reach)\n");
-    pre.pushStr("  (=> tv_b_ret_reach (and\n");
+    let eqBuf = bytesWithCap(512);
+    eqBuf.pushStr("(assert (not tv_b_bound))\n");
+    eqBuf.pushStr("(assert (not (and\n");
+    eqBuf.pushStr("  (not tv_a_bound)\n");
+    eqBuf.pushStr("  (= tv_b_ret_reach tv_a_ret_reach)\n");
+    eqBuf.pushStr("  (= tv_b_trap_reach tv_a_trap_reach)\n");
+    eqBuf.pushStr("  (=> tv_b_ret_reach (and\n");
+    eqBuf.pushStr("    true\n");
     if (hasRetVal) {
-      pre.pushStr("    (= tv_b_ret_val tv_a_ret_val)\n")
+      eqBuf.pushStr("    (= tv_b_ret_val tv_a_ret_val)\n")
     };
-    pre.pushStr("    (= (select " + beforeSum.fssRetMem + " probe_addr) (select " + afterSum.fssRetMem + " probe_addr))\n");
-    pre.pushStr("    (= (select " + beforeSum.fssRetRc + " probe_rc_ptr) (select " + afterSum.fssRetRc + " probe_rc_ptr))\n");
-    pre.pushStr("    (= tv_b_eff tv_a_eff)\n");
-    pre.pushStr("  ))\n");
-    pre.pushStr("  (=> tv_b_trap_reach (= tv_b_trap_eff tv_a_trap_eff))\n");
-    pre.pushStr(")))\n");
+    if (beforeSum.fssRetMem != afterSum.fssRetMem) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssRetMem + " probe_addr) (select " + afterSum.fssRetMem + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssRetMemArr != afterSum.fssRetMemArr) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssRetMemArr + " probe_addr) (select " + afterSum.fssRetMemArr + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssRetMemCell != afterSum.fssRetMemCell) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssRetMemCell + " probe_addr) (select " + afterSum.fssRetMemCell + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssRetMemHdr != afterSum.fssRetMemHdr) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssRetMemHdr + " probe_addr) (select " + afterSum.fssRetMemHdr + " probe_addr))\n")
+    };
+    if (beforeSum.fssRetRc != afterSum.fssRetRc) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssRetRc + " probe_rc_ptr) (select " + afterSum.fssRetRc + " probe_rc_ptr))\n")
+    };
+    if (beforeSum.fssRetEff != afterSum.fssRetEff) {
+      eqBuf.pushStr("    (= tv_b_eff tv_a_eff)\n")
+    };
+    eqBuf.pushStr("  ))\n");
+    eqBuf.pushStr("  (=> tv_b_trap_reach (and\n");
+    eqBuf.pushStr("    true\n");
+    if (beforeSum.fssTrapEff != afterSum.fssTrapEff) {
+      eqBuf.pushStr("    (= tv_b_trap_eff tv_a_trap_eff)\n")
+    };
+    if (beforeSum.fssTrapMem != afterSum.fssTrapMem) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssTrapMem + " probe_addr) (select " + afterSum.fssTrapMem + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssTrapMemArr != afterSum.fssTrapMemArr) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssTrapMemArr + " probe_addr) (select " + afterSum.fssTrapMemArr + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssTrapMemCell != afterSum.fssTrapMemCell) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssTrapMemCell + " probe_addr) (select " + afterSum.fssTrapMemCell + " probe_addr))\n")
+    };
+    if (useTypedMemBanks && beforeSum.fssTrapMemHdr != afterSum.fssTrapMemHdr) {
+      eqBuf.pushStr("    (= (select " + beforeSum.fssTrapMemHdr + " probe_addr) (select " + afterSum.fssTrapMemHdr + " probe_addr))\n")
+    };
+    eqBuf.pushStr("  ))\n");
+    eqBuf.pushStr(")))\n");
+
+    let boundReachAssert = "(assert (or tv_b_bound tv_a_bound))\n";
 
     Ok(TvEncodedQuery {
-      teqSmtBody: pre.toStr(),
+      teqPrefixBody: pre.toStr(),
+      teqEquivAssert: eqBuf.toStr(),
+      teqBoundReachAssert: boundReachAssert,
+      teqHasLoops: beforeSum.fssHadLoops || afterSum.fssHadLoops,
       teqParamNames: listRev(@paramNamesRev),
       teqHasRetVal: hasRetVal,
       teqBeforeDagNodes: beforeSum.fssDagNodes,
       teqAfterDagNodes: afterSum.fssDagNodes,
+      teqDivMagicProofs: dms.dmsProofs,
     })
   }
 }

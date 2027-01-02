@@ -2,13 +2,14 @@
 //
 // Directly reuses the compiler's built-in `verify.solver.{session,pool}` Z3
 // infrastructure (persistent `z3 -in -smt2` pool with automatic one-shot fallback)
-// to discharge `QF_AUFBV` equivalence queries and extract concrete counterexamples.
+// to discharge `QF_AUFBV` equivalence + loop-bound reachability queries and
+// extract concrete counterexamples.
 
 use std.control.{forEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.bytes.{bytesWithCap, bytesPushStr as pushStr, bytesToString as toStr}
-use std.str.{intToStr, strTrim, strStartsWith, strSplitChar}
+use std.str.{intToStr, strTrim, strSplitChar}
 use std.path.{pathJoin}
 use sys.fs.{mkdirAll, removeFile}
 use sys.proc.{command, runTimeout, Exited}
@@ -19,10 +20,10 @@ use verify.solver.session.{SolverSession, solverSession, closeSolverSession, ses
 use verify.solver.pool.{PoolOk, PoolTimeout, PoolFallbackOneShot, PoolExecError, poolRunZ3}
 use verify.solver.cas_kernel.{SpZ3, SpCvc, SpBitwuzla}
 use backend.roast.types.{TvMode, TvModeOff, TvModeStrict, TvModeFallback}
-use backend.roast.tv.encode.{TvEncodedQuery}
+use backend.roast.tv.encode.{TvEncodedQuery, TvDivMagicProof}
 
 // ============================================================================
-// 1. Closed TV Verdict & Counterexample ADTs
+// 1. Closed TV Verdict, Counterexample & Verified Enforcement Kernels
 // ============================================================================
 
 pub data TvCounterexample {
@@ -35,10 +36,26 @@ pub data TvCounterexample {
 pub data TvVerdict {
   TvValid,
   TvInvalid(TvCounterexample),
+  TvBoundedUnknown(String),
   TvUnsupported(String),
   TvTimeout,
   TvSolverError(String),
 } : Eq
+
+pub data TvVerdictClass {
+  TvcProvedValid,
+  TvcRefutedInvalid,
+  TvcUnproved,
+} : Eq
+
+pub def tvClassifyVerdict(v: TvVerdict): TvVerdictClass = match v {
+  TvValid -> TvcProvedValid,
+  TvInvalid(_) -> TvcRefutedInvalid,
+  TvBoundedUnknown(_) -> TvcUnproved,
+  TvUnsupported(_) -> TvcUnproved,
+  TvTimeout -> TvcUnproved,
+  TvSolverError(_) -> TvcUnproved,
+}
 
 pub data TvSolverCfg {
   tscSolverBin: String,
@@ -50,28 +67,56 @@ pub def defaultTvSolverCfg(): TvSolverCfg = TvSolverCfg {
   tscTimeoutMs: 5000,
 }
 
-/// Verified verdict disposition decision for Roast pass translation validation:
-/// - `TvModeOff`: never blocks compilation (`TpaAcceptAfter`).
-/// - `TvModeStrict`: `TvInvalid` aborts with error (`TpaFailError`); all other verdicts accept `after`.
-/// - `TvModeFallback`: `TvInvalid` safely reverts to `before` (`TpaRevertBefore`).
 pub data TvPassAction {
   TpaAcceptAfter,
   TpaRevertBefore,
   TpaFailError,
 } : Eq
 
-pub verified def tvDecidePassAction(mode: TvMode, isInvalid: Bool): TvPassAction
+/// Verified fail-closed verdict disposition for Roast pass translation validation:
+/// - `TvModeOff`: never blocks compilation (`TpaAcceptAfter`).
+/// - `TvModeStrict`: ONLY `TvcProvedValid` accepts `after`; BOTH `TvcRefutedInvalid` and
+///   `TvcUnproved` (`TvBoundedUnknown`/`TvUnsupported`/`TvTimeout`/`TvSolverError`) fail closed (`TpaFailError`).
+/// - `TvModeFallback`: ONLY `TvcProvedValid` accepts `after`; any refuted or unproved result
+///   safely reverts to `before` (`TpaRevertBefore`).
+pub verified def tvDecidePassAction(mode: TvMode, vClass: TvVerdictClass): TvPassAction
   ensures act ->
   ((mode == TvModeOff) ==> (act == TpaAcceptAfter))
-  && ((!isInvalid) ==> (act == TpaAcceptAfter))
-  && ((mode == TvModeStrict && isInvalid) <==> (act == TpaFailError))
-  && ((mode == TvModeFallback && isInvalid) <==> (act == TpaRevertBefore))
-  = if (!isInvalid) TpaAcceptAfter
-  else match mode {
+  && ((vClass == TvcProvedValid) ==> (act == TpaAcceptAfter))
+  && ((mode == TvModeStrict && vClass != TvcProvedValid) <==> (act == TpaFailError))
+  && ((mode == TvModeFallback && vClass != TvcProvedValid) <==> (act == TpaRevertBefore))
+  = match mode {
     TvModeOff -> TpaAcceptAfter,
-    TvModeStrict -> TpaFailError,
-    TvModeFallback -> TpaRevertBefore,
+    TvModeStrict -> match vClass {
+      TvcProvedValid -> TpaAcceptAfter,
+      TvcRefutedInvalid -> TpaFailError,
+      TvcUnproved -> TpaFailError,
+    },
+    TvModeFallback -> match vClass {
+      TvcProvedValid -> TpaAcceptAfter,
+      TvcRefutedInvalid -> TpaRevertBefore,
+      TvcUnproved -> TpaRevertBefore,
+    },
   }
+
+/// Verified combination of equivalence check outcome and loop-bound reachability:
+/// - Any counterexample within the bound (`equivSat`) immediately yields `TvcRefutedInvalid`.
+/// - `equivUnsat` yields `TvcProvedValid` ONLY when no execution can exceed the unroll bound
+///   (`!boundReachable`); when `boundReachable` is true, returns `TvcUnproved` (`TvBoundedUnknown`)
+///   so fixed/dynamic loops exceeding the unroll bound can NEVER vacuously claim `TvValid`.
+pub verified def tvCombineBoundAndEquiv(
+  boundReachable: Bool,
+  equivSat: Bool,
+  equivUnsat: Bool
+): TvVerdictClass
+  ensures vc ->
+  (equivSat ==> (vc == TvcRefutedInvalid))
+  && ((!equivSat && equivUnsat && !boundReachable) <==> (vc == TvcProvedValid))
+  && ((!equivSat && equivUnsat && boundReachable) ==> (vc == TvcUnproved))
+  && ((!equivSat && !equivUnsat) ==> (vc == TvcUnproved))
+  = if (equivSat) TvcRefutedInvalid
+  else if (equivUnsat && !boundReachable) TvcProvedValid
+  else TvcUnproved
 
 // ============================================================================
 // 2. Built-in Z3 Execution & Concrete Counterexample Extraction
@@ -87,14 +132,17 @@ def buildGetValueCmd(q: TvEncodedQuery): String = {
   b.toStr()
 }
 
-def buildSmtScript(bin: String, timeoutMs: Int, q: TvEncodedQuery, withModel: Bool): String = {
+def buildSmtScript(bin: String, timeoutMs: Int, prefixBody: String, assertBody: String, q: TvEncodedQuery, withModel: Bool): String = {
   let proto = solverProtocol(bin);
-  let b = bytesWithCap(strLen(q.teqSmtBody) + 512);
+  let b = bytesWithCap(strLen(prefixBody) + strLen(assertBody) + 512);
   b.pushStr("(set-logic QF_AUFBV)\n");
   if (proto == SpZ3) {
-    b.pushStr("(set-option :timeout " + intToStr(if (timeoutMs < 100) 100 else timeoutMs) + ")\n")
+    b.pushStr("(set-option :timeout " + intToStr(if (timeoutMs < 100) 100 else timeoutMs) + ")\n");
+    b.pushStr("(set-option :smt.bv.delay true)\n");
+    b.pushStr("(set-option :smt.dack 2)\n")
   };
-  b.pushStr(q.teqSmtBody);
+  b.pushStr(prefixBody);
+  b.pushStr(assertBody);
   b.pushStr("(check-sat)\n");
   if (withModel) b.pushStr(buildGetValueCmd(q));
   b.toStr()
@@ -152,41 +200,151 @@ def firstNonEmptyLine(s: String): String = {
   }
 }
 
+def smtIntLit(v: Int): String =
+  if (v >= 0) intToStr(v)
+  else if (v == -9223372036854775807 - 1) "(- 9223372036854775808)"
+  else "(- " + intToStr(0 - v) + ")"
+
+def buildDivMagicLiaScript(bin: String, timeoutMs: Int, p: TvDivMagicProof, withModel: Bool): String = {
+  let proto = solverProtocol(bin);
+  let b = bytesWithCap(1024);
+  b.pushStr("(set-logic QF_LIA)\n");
+  if (proto == SpZ3) {
+    b.pushStr("(set-option :timeout " + intToStr(if (timeoutMs < 100) 100 else timeoutMs) + ")\n");
+    b.pushStr("(set-option :smt.bv.delay true)\n");
+    b.pushStr("(set-option :smt.dack 2)\n")
+  };
+  b.pushStr("(declare-const x Int)\n");
+  b.pushStr("(assert (and (<= (- 9223372036854775808) x) (<= x 9223372036854775807)))\n");
+  b.pushStr("(define-fun wrap64 ((v Int)) Int (- (mod (+ v 9223372036854775808) 18446744073709551616) 9223372036854775808))\n");
+  b.pushStr("(define-fun q_b () Int (ite (>= x 0) (div x " + intToStr(p.tdmpDivisor) + ") (- (div (- x) " + intToStr(p.tdmpDivisor) + "))))\n");
+  b.pushStr("(define-fun hi () Int (div (* x " + smtIntLit(p.tdmpMagicM) + ") 18446744073709551616))\n");
+  b.pushStr("(define-fun t () Int " + (if (p.tdmpAddInput) "(wrap64 (+ hi x))" else "hi") + ")\n");
+  b.pushStr("(define-fun q_a () Int (wrap64 (+ (div t " + intToStr(1 << p.tdmpShift) + ") (ite (< x 0) 1 0))))\n");
+  b.pushStr("(assert (not (= q_b q_a)))\n");
+  b.pushStr("(check-sat)\n");
+  if (withModel) b.pushStr("(get-value (x q_b q_a))\n");
+  b.toStr()
+}
+
+/// Stage-1 Z3 `QF_LIA` verifier discharging exact 64-bit two's-complement Granlund-Montgomery
+/// signed constant-division identities over all 2^64 integers before running Stage-2 `QF_AUFBV`.
+def verifyDivMagicProofs(
+  session: SolverSession,
+  cfg: TvSolverCfg,
+  fnName: String,
+  passName: String,
+  proofs: List TvDivMagicProof
+): Option TvVerdict =
+  for (cur = proofs) {
+    match cur {
+      Nil -> None,
+      Cons(p, rest) -> {
+        let script = buildDivMagicLiaScript(cfg.tscSolverBin, cfg.tscTimeoutMs, p, false);
+        match runWithSession(session, cfg, script) {
+          Err(e) -> Some(TvSolverError(e)),
+          Ok(out) -> {
+            let status = firstNonEmptyLine(out);
+            if (status == "unsat") continue(rest)
+            else if (status == "sat") {
+              let mScript = buildDivMagicLiaScript(cfg.tscSolverBin, cfg.tscTimeoutMs, p, true);
+              let rawModel = match runWithSession(session, cfg, mScript) {
+                Ok(mout) -> strTrim(mout),
+                Err(_) -> "sat (div-magic model unavailable)",
+              };
+              let summary = "TV INVALID [" + passName + "] fn=" + fnName + " (div-magic d=" + intToStr(p.tdmpDivisor) + "): " + rawModel;
+              Some(TvInvalid(TvCounterexample {
+                tcxFnName: fnName,
+                tcxPassName: passName,
+                tcxRawModel: rawModel,
+                tcxSummary: summary,
+              }))
+            } else if (status == "timeout" || status == "unknown" || status == "") {
+              Some(TvTimeout)
+            } else {
+              Some(TvSolverError("unexpected div-magic LIA solver output: " + status))
+            }
+          },
+        }
+      },
+    }
+  }
+
 /// Solve an encoded Roast TV query using a reusable `SolverSession` (persistent Z3 pool).
+/// First discharges any `QF_LIA` signed constant-division magic proofs, then solves the
+/// `QF_AUFBV` equivalence query. When loops are present, runs a dedicated reachability check
+/// for `(or tv_b_bound tv_a_bound)` and combines outcomes through `tvCombineBoundAndEquiv` so
+/// reachable bounds return `TvBoundedUnknown` instead of vacuous `TvValid`.
 pub def solveTvQueryWithSession(
   session: SolverSession,
   cfg: TvSolverCfg,
   fnName: String,
   passName: String,
   q: TvEncodedQuery
-): TvVerdict = {
-  let checkScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q, false);
-  match runWithSession(session, cfg, checkScript) {
-    Err(e) -> TvSolverError(e),
-    Ok(out) -> {
-      let status = firstNonEmptyLine(out);
-      if (status == "unsat") TvValid
-      else if (status == "sat") {
-        let modelScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q, true);
-        let rawModel = match runWithSession(session, cfg, modelScript) {
-          Ok(mout) -> strTrim(mout),
-          Err(_) -> "sat (model unavailable)",
-        };
-        let summary = "TV INVALID [" + passName + "] fn=" + fnName + ": " + rawModel;
-        TvInvalid(TvCounterexample {
-          tcxFnName: fnName,
-          tcxPassName: passName,
-          tcxRawModel: rawModel,
-          tcxSummary: summary,
-        })
-      } else if (status == "timeout" || status == "unknown" || status == "") {
-        TvTimeout
-      } else {
-        TvSolverError("unexpected solver output: " + status)
+): TvVerdict =
+  match verifyDivMagicProofs(session, cfg, fnName, passName, q.teqDivMagicProofs) {
+    Some(v) -> v,
+    None -> {
+      let checkScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q.teqPrefixBody, q.teqEquivAssert, q, false);
+      match runWithSession(session, cfg, checkScript) {
+        Err(e) -> TvSolverError(e),
+        Ok(out) -> {
+          let status = firstNonEmptyLine(out);
+          if (status == "sat") {
+            let modelScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q.teqPrefixBody, q.teqEquivAssert, q, true);
+            let rawModel = match runWithSession(session, cfg, modelScript) {
+              Ok(mout) -> strTrim(mout),
+              Err(_) -> "sat (model unavailable)",
+            };
+            let summary = "TV INVALID [" + passName + "] fn=" + fnName + ": " + rawModel;
+            TvInvalid(TvCounterexample {
+              tcxFnName: fnName,
+              tcxPassName: passName,
+              tcxRawModel: rawModel,
+              tcxSummary: summary,
+            })
+          } else if (status == "unsat") {
+            if (!q.teqHasLoops) {
+              match tvCombineBoundAndEquiv(false, false, true) {
+                TvcProvedValid -> TvValid,
+                TvcRefutedInvalid -> TvSolverError("unreachable invalid state"),
+                TvcUnproved -> TvBoundedUnknown("unexpected unproved acyclic check"),
+              }
+            } else {
+              let boundScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q.teqPrefixBody, q.teqBoundReachAssert, q, false);
+              match runWithSession(session, cfg, boundScript) {
+                Err(e) -> TvSolverError(e),
+                Ok(bout) -> {
+                  let bStatus = firstNonEmptyLine(bout);
+                  if (bStatus == "unsat") {
+                    match tvCombineBoundAndEquiv(false, false, true) {
+                      TvcProvedValid -> TvValid,
+                      TvcRefutedInvalid -> TvSolverError("unreachable invalid state"),
+                      TvcUnproved -> TvBoundedUnknown("unexpected unproved state"),
+                    }
+                  } else if (bStatus == "sat") {
+                    match tvCombineBoundAndEquiv(true, false, true) {
+                      TvcProvedValid -> TvValid,
+                      TvcRefutedInvalid -> TvSolverError("unreachable invalid state"),
+                      TvcUnproved -> TvBoundedUnknown("loop unroll bound reachable in fn '" + fnName + "' pass '" + passName + "'"),
+                    }
+                  } else if (bStatus == "timeout" || bStatus == "unknown" || bStatus == "") {
+                    TvTimeout
+                  } else {
+                    TvSolverError("unexpected bound-check solver output: " + bStatus)
+                  }
+                },
+              }
+            }
+          } else if (status == "timeout" || status == "unknown" || status == "") {
+            TvTimeout
+          } else {
+            TvSolverError("unexpected solver output: " + status)
+          }
+        },
       }
     },
   }
-}
 
 /// One-shot convenience wrapper managing a local `SolverSession`.
 pub def solveTvQuery(

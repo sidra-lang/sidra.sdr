@@ -1,9 +1,9 @@
 // Roast Pass-Level SMT Translation Validation Facade (`backend.roast.tv`)
 //
-// Provides production pass-level equivalence checking over `(before, after)`
+// Provides fail-closed pass-level equivalence checking over `(before, after)`
 // Roast LIR functions using the compiler's built-in Z3 solver (`verify.solver`),
-// supporting strict error-reporting and safe fallback modes, deterministic CFG
-// shape fuzzing, and the 5-class PR #535 R2 fault-injection validation suite.
+// supporting strict fail-closed error reporting and safe fallback modes,
+// deterministic CFG shape fuzzing, and the 5-class PR #535 R2 fault-injection suite.
 
 use std.control.{forEach, len}
 use std.option.{Option, Some, None}
@@ -17,16 +17,19 @@ use verify.solver.session.{SolverSession, solverSession, closeSolverSession}
 use backend.roast.types.{Block, Fn, Inst, ConstI64, RegClass, RcGp, Unreachable}
 use backend.roast.verify_ir.{CheckOpts, defaultVerifyIrOpts, verifyFnIr, formatIrViolation}
 
+pub use backend.roast.types.{TvMode, TvModeOff, TvModeStrict, TvModeFallback}
 pub use backend.roast.tv.encode.{
-  tvCanEncodeFnSize, tvEffectiveUnrollBound, tvLoadWidthBytes, tvMemKindRegionTag, tvShiftMaskForWidth,
+  tvCanEncodeFnSize, tvEffectiveUnrollBound, tvLoadWidthBytes, tvMemKindRegionTag,
+  tvShiftMaskForWidth, tvBitCountWidth, tvSignedDivMinNegOneTraps, tvRetTermMatchesKind,
+  tvCanDischargeDivMagicLia, TvDivMagicProof,
   TvEncodeOpts, defaultTvEncodeOpts, TvEncodedQuery, bvHex64, encodeFnEquivQuery
 }
-pub use backend.roast.types.{TvMode, TvModeOff, TvModeStrict, TvModeFallback}
 pub use backend.roast.tv.solver.{
-  TvCounterexample, TvVerdict, TvValid, TvInvalid, TvUnsupported, TvTimeout, TvSolverError,
+  TvCounterexample, TvVerdict, TvValid, TvInvalid, TvBoundedUnknown, TvUnsupported, TvTimeout, TvSolverError,
+  TvVerdictClass, TvcProvedValid, TvcRefutedInvalid, TvcUnproved, tvClassifyVerdict,
   TvSolverCfg, defaultTvSolverCfg,
   TvPassAction, TpaAcceptAfter, TpaRevertBefore, TpaFailError,
-  tvDecidePassAction, solveTvQueryWithSession, solveTvQuery
+  tvDecidePassAction, tvCombineBoundAndEquiv, solveTvQueryWithSession, solveTvQuery
 }
 pub use backend.roast.tv.gen.{
   TvCfgShape, TcsDiamondInt64Boundary, TcsBitwiseXorBool, TcsDualArmStepLoop,
@@ -102,6 +105,15 @@ pub def defaultTvCfg(mode: TvMode): Cfg = Cfg {
   tvcSolver: defaultTvSolverCfg(),
 }
 
+pub def formatTvVerdict(passName: String, fnName: String, v: TvVerdict): String = match v {
+  TvValid -> "TV VALID [" + passName + "] fn=" + fnName,
+  TvInvalid(cx) -> cx.tcxSummary,
+  TvBoundedUnknown(msg) -> "TV BOUNDED_UNKNOWN [" + passName + "] fn=" + fnName + ": " + msg,
+  TvUnsupported(reason) -> "TV UNSUPPORTED [" + passName + "] fn=" + fnName + ": " + reason,
+  TvTimeout -> "TV TIMEOUT [" + passName + "] fn=" + fnName,
+  TvSolverError(e) -> "TV SOLVER_ERROR [" + passName + "] fn=" + fnName + ": " + e,
+}
+
 /// Verify semantic equivalence of `(beforeFn, afterFn)` using a shared `SolverSession`.
 pub def tvVerifyFnPairWithSession(
   session: SolverSession,
@@ -129,9 +141,10 @@ pub def tvVerifyFnPair(
 }
 
 /// Enforce `Cfg.tvcMode` on a pass transition `(beforeFn, afterFn)` using verified `tvDecidePassAction`:
-/// - `TvModeOff`: returns `Ok(afterFn)` with zero solver overhead.
-/// - `TvModeStrict`: returns `Err(counterexampleSummary)` on `TvInvalid`, else `Ok(afterFn)`.
-/// - `TvModeFallback`: reverts safely to `beforeFn` on `TvInvalid`, else `Ok(afterFn)`.
+/// - `TvModeOff`: returns `Ok((afterFn, TvValid))` with zero solver overhead.
+/// - `TvModeStrict`: fails closed (`Err`) on `TvInvalid`, `TvBoundedUnknown`, `TvUnsupported`,
+///   `TvTimeout`, and `TvSolverError`; accepts `afterFn` ONLY on proved `TvValid`.
+/// - `TvModeFallback`: safely reverts to `beforeFn` on ANY non-`TvValid` verdict.
 pub def tvEnforcePassTransition(
   session: SolverSession,
   cfg: Cfg,
@@ -142,14 +155,11 @@ pub def tvEnforcePassTransition(
   if (cfg.tvcMode == TvModeOff) Ok((afterFn, TvValid))
   else {
     let verdict = tvVerifyFnPairWithSession(session, cfg, passName, beforeFn, afterFn);
-    let isInvalid = match verdict { TvInvalid(_) -> true, _ -> false };
-    match tvDecidePassAction(cfg.tvcMode, isInvalid) {
+    let vClass = tvClassifyVerdict(verdict);
+    match tvDecidePassAction(cfg.tvcMode, vClass) {
       TpaAcceptAfter -> Ok((afterFn, verdict)),
       TpaRevertBefore -> Ok((beforeFn, verdict)),
-      TpaFailError -> match verdict {
-        TvInvalid(cx) -> Err(cx.tcxSummary),
-        _ -> Err("TV strict error in pass '" + passName + "' on fn '" + beforeFn.lfName + "'"),
-      },
+      TpaFailError -> Err(formatTvVerdict(passName, beforeFn.lfName, verdict)),
     }
   }
 
@@ -167,6 +177,7 @@ pub data BatchReport {
   tbrTotal: Int,
   tbrValid: Int,
   tbrInvalid: Int,
+  tbrBoundedUnknown: Int,
   tbrUnsupported: Int,
   tbrTimeout: Int,
   tbrSolverErr: Int,
@@ -203,6 +214,7 @@ pub def tvRunShapeGeneratorSuite(
   let nTotal = cell 0;
   let nValid = cell 0;
   let nInvalid = cell 0;
+  let nBounded = cell 0;
   let nUnsup = cell 0;
   let nTimeout = cell 0;
   let nErr = cell 0;
@@ -229,6 +241,10 @@ pub def tvRunShapeGeneratorSuite(
         nInvalid <- @nInvalid + 1;
         failsRev <- Cons(cx.tcxSummary, @failsRev)
       },
+      TvBoundedUnknown(r) -> {
+        nBounded <- @nBounded + 1;
+        failsRev <- Cons("BOUNDED_UNKNOWN " + fn0.lfName + ": " + r, @failsRev)
+      },
       TvUnsupported(r) -> {
         nUnsup <- @nUnsup + 1;
         failsRev <- Cons("UNSUPPORTED " + fn0.lfName + ": " + r, @failsRev)
@@ -250,6 +266,7 @@ pub def tvRunShapeGeneratorSuite(
     tbrTotal: @nTotal,
     tbrValid: @nValid,
     tbrInvalid: @nInvalid,
+    tbrBoundedUnknown: @nBounded,
     tbrUnsupported: @nUnsup,
     tbrTimeout: @nTimeout,
     tbrSolverErr: @nErr,

@@ -22632,6 +22632,8 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
 
     # Cold Z3 negative mutants directly targeting Wave N7 production kernels
     verify_ir_src = (repo_root / "src/backend/roast/verify_ir.sdr").read_text(encoding="utf-8")
+    rc_layout_src = (repo_root / "src/codegen/rc_layout.sdr").read_text(encoding="utf-8")
+    roast_rc_src = (repo_root / "src/backend/roast/rc.sdr").read_text(encoding="utf-8")
     tv_encode_src = (repo_root / "src/backend/roast/tv/encode.sdr").read_text(encoding="utf-8")
     tv_solver_src = (repo_root / "src/backend/roast/tv/solver.sdr").read_text(encoding="utf-8")
     opt_src = (repo_root / "src/backend/roast/opt.sdr").read_text(encoding="utf-8")
@@ -22641,28 +22643,30 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
         for fn in fn_names:
             idx = src.find(f"pub verified def {fn}(")
             assert idx != -1, f"missing verified def {fn}"
-            # Include any preceding `pub data` needed by scanning up to next section or 50 lines
             parts.append(src[idx:src.find("\n\n", idx) if "\n\n" in src[idx:] else len(src)])
         return "\n\n".join(parts)
 
+    # R1-19: Slice `planNativeRcSiteAction` and `planNativeRcTlsHoist` directly from production
+    # sources (`src/codegen/rc_layout.sdr`, `src/backend/roast/rc.sdr`) — zero hand-copied kernels!
     n7_ir_kernel_src = (
         "pub data SsaDiscipline { SsaJoinPhi, SsaStrictSingleDef } : Eq\n"
         "pub data SuspendCallClass { SccSafe, SccFollowCallee, SccMaySuspend } : Eq\n"
         "pub data NativeRcSiteAction { NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop } : Eq\n"
+        "pub data IntBinOp { IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr } : Eq\n"
         "pub data UseCheckDecision { UcdOk, UcdUndefined, UcdNonDominating, UcdUnremappedExit } : Eq\n"
-        "pub data RcSiteCheckDecision { RscdOk, RscdIllegalFastOp, RscdInvalidTlsSource, RscdTlsStaleAfterSuspend } : Eq\n"
-        "pub verified def planNativeRcSiteAction(mayCycle: Bool, isDrop: Bool, isChildDrop: Bool): NativeRcSiteAction\n"
-        "  ensures act -> ((!isDrop && !mayCycle) <==> (act == NrsaFastDup)) && ((!isDrop && mayCycle) <==> (act == NrsaRuntimeDup)) && ((isDrop && isChildDrop) <==> (act == NrsaFastDropChild)) && ((isDrop && !isChildDrop && !mayCycle) <==> (act == NrsaFastDrop)) && ((isDrop && !isChildDrop && mayCycle) <==> (act == NrsaRuntimeDrop))\n"
-        "  = if (!isDrop) { if (mayCycle) NrsaRuntimeDup else NrsaFastDup } else if (isChildDrop) NrsaFastDropChild else if (mayCycle) NrsaRuntimeDrop else NrsaFastDrop\n"
-        "pub verified def planNativeRcTlsHoist(loopDepth: Int, isSelfRec: Bool, fixedAllocCount: Int, hasTlsAlready: Bool, fnMaySuspend: Bool): Bool\n"
-        "  requires loopDepth >= 0 && fixedAllocCount >= 0\n"
-        "  ensures hoist -> (hoist <==> (!fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)))\n"
-        "  = !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)\n\n"
+        "pub data RcSiteCheckDecision { RscdOk, RscdIllegalFastOp, RscdInvalidTlsSource, RscdTlsStaleAfterSuspend } : Eq\n\n"
+        + _slice_fns(rc_layout_src, ["planNativeRcSiteAction"])
+        + "\n\n"
+        + _slice_fns(roast_rc_src, ["planNativeRcTlsHoist"])
+        + "\n\n"
         + _slice_fns(verify_ir_src, [
             "verifyBlockTargetValid",
             "verifyVRegValid",
             "verifyUseDefDecision",
+            "verifyUnrollExitRemap",
             "verifySsaMultiDefAllowed",
+            "verifyKnownOnesTransfer",
+            "verifyHeaderMayCycleKnown",
             "verifySuspendCallContract",
             "verifyRcDropFastContract",
             "verifyRcAllocFastContract",
@@ -22671,9 +22675,11 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
         ])
     )
     n7_tv_kernel_src = (
+        "pub data TargetArch { TaArm64, TaX86_64 } : Eq\n"
         "pub data TvMode { TvModeOff, TvModeStrict, TvModeFallback } : Eq\n"
         "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
         "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n"
+        "pub data TvVerdictClass { TvcProvedValid, TvcRefutedInvalid, TvcUnproved } : Eq\n"
         "pub data TvPassAction { TpaAcceptAfter, TpaRevertBefore, TpaFailError } : Eq\n\n"
         + _slice_fns(tv_encode_src, [
             "tvCanEncodeFnSize",
@@ -22681,9 +22687,13 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             "tvLoadWidthBytes",
             "tvMemKindRegionTag",
             "tvShiftMaskForWidth",
+            "tvBitCountWidth",
+            "tvSignedDivMinNegOneTraps",
+            "tvRetTermMatchesKind",
+            "tvCanDischargeDivMagicLia",
         ])
         + "\n\n"
-        + _slice_fns(tv_solver_src, ["tvDecidePassAction"])
+        + _slice_fns(tv_solver_src, ["tvDecidePassAction", "tvCombineBoundAndEquiv"])
         + "\n\n"
         + _slice_fns(opt_src, ["planRoastPipelineChecks"])
     )
@@ -22693,8 +22703,11 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             ("blk_allow_oob", "verifyBlockTargetValid", "= 0 <= targetBid && targetBid < nBlocks && slotBid == targetBid", "= 0 <= targetBid && targetBid <= nBlocks && slotBid == targetBid"),
             ("vreg_ignore_classes", "verifyVRegValid", "= 0 <= vreg && vreg < nextVReg && vreg < classesLen", "= 0 <= vreg && vreg < nextVReg"),
             ("use_ignore_single_dom", "verifyUseDefDecision", "  } else if (totalDefs == 1 && !isSingleDefDominated) UcdNonDominating", "  } else if (false) UcdNonDominating"),
+            ("unroll_remap_accept_stale", "verifyUnrollExitRemap", "= actualExitVReg == expectedIterVReg || edgeHasRemapCopy", "= actualExitVReg == expectedIterVReg || actualExitVReg == origVReg || edgeHasRemapCopy"),
             ("ssa_allow_strict_multidef", "verifySsaMultiDefAllowed", "    SsaStrictSingleDef -> false,", "    SsaStrictSingleDef -> true,"),
-            ("ssa_allow_same_blk_redef", "verifySsaMultiDefAllowed", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && hasJoinOrLoopMerge,", "    SsaJoinPhi -> hasJoinOrLoopMerge,"),
+            ("ssa_ignore_dom_loop", "verifySsaMultiDefAllowed", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && allDomDefPairsInLoop && defsReachOwnMerge,", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && defsReachOwnMerge,"),
+            ("known_ones_drop_or", "verifyKnownOnesTransfer", "    IbOr -> lhsOnes | rhsOnes,", "    IbOr -> 0,"),
+            ("hdr_maycycle_always_false", "verifyHeaderMayCycleKnown", "= (knownOnes & mayCycleBitMask) != 0", "= false"),
             ("suspend_ignore_maysusp", "verifySuspendCallContract", "    SccMaySuspend -> fnMaySuspend,", "    SccMaySuspend -> true,"),
             ("rc_drop_allow_child_outside_desc", "verifyRcDropFastContract", "    if (!isDropDescFn || !hasTlsArg) RscdIllegalFastOp", "    if (!hasTlsArg) RscdIllegalFastOp"),
             ("rc_alloc_allow_class31", "verifyRcAllocFastContract", "  = if (sizeClass < 0 || sizeClass > 30) RscdIllegalFastOp", "  = if (sizeClass < 0 || sizeClass > 31) RscdIllegalFastOp"),
@@ -22703,11 +22716,16 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
         ]),
         ("n7_tv_kernels", n7_tv_kernel_src, [
             ("tv_allow_zero_blocks", "tvCanEncodeFnSize", "= nBlocks >= 1 && nBlocks <= maxBlocks && totalInsts <= maxInsts", "= nBlocks >= 0 && nBlocks <= maxBlocks && totalInsts <= maxInsts"),
-            ("tv_unroll_unclamped", "tvEffectiveUnrollBound", "  else if (requestedBound > 12) 12", "  else if (requestedBound > 12) 16"),
+            ("tv_unroll_unclamped", "tvEffectiveUnrollBound", "  else if (requestedBound > 16) 16", "  else if (requestedBound > 16) 24"),
             ("tv_width_lw32_wrong", "tvLoadWidthBytes", "    Lw32S -> 4,", "    Lw32S -> 8,"),
             ("tv_memkind_any_zero", "tvMemKindRegionTag", "    MemAny -> -1,", "    MemAny -> 0,"),
             ("tv_shift_mask_32_63", "tvShiftMaskForWidth", "  = if (is32) 31 else 63", "  = 63"),
-            ("tv_strict_accept_invalid", "tvDecidePassAction", "    TvModeStrict -> TpaFailError,", "    TvModeStrict -> TpaAcceptAfter,"),
+            ("tv_bitcount_32_64", "tvBitCountWidth", "  = if (is32) 32 else 64", "  = 64"),
+            ("tv_divmin_arm64_trap", "tvSignedDivMinNegOneTraps", "    TaArm64 -> false,", "    TaArm64 -> true,"),
+            ("tv_ret_contract_ignore_void", "tvRetTermMatchesKind", "= retIsVoid == !termHasVal", "= true"),
+            ("tv_lia_allow_shift63", "tvCanDischargeDivMagicLia", "= divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 62", "= divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 63"),
+            ("tv_strict_accept_unproved", "tvDecidePassAction", "      TvcUnproved -> TpaFailError,", "      TvcUnproved -> TpaAcceptAfter,"),
+            ("tv_bound_vacuous_valid", "tvCombineBoundAndEquiv", "  else if (equivUnsat && !boundReachable) TvcProvedValid", "  else if (equivUnsat) TvcProvedValid"),
             ("pipe_ignore_env_verify", "planRoastPipelineChecks", "= (cliVerifyIr || envVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)", "= (cliVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)"),
         ]),
     ]
@@ -22765,13 +22783,17 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
     assert r_tv.returncode == 0, f"tests/suites/roast_tv.sdr failed:\nstdout:\n{r_tv.stdout}\nstderr:\n{r_tv.stderr}"
     print(f"PASS [roast_tv_suite]: 5/5 PR #535 R2 fault-injection + 24 CFG shapes + Arena/prod slices verified")
 
-    # End-to-end CLI smoke: compile & run a native program with `--backend=native --roast-verify-ir --roast-tv=strict --no-cache`
+    # End-to-end CLI smoke:
+    #   (a) Bounded loop compiles & runs under `--backend=native --roast-verify-ir --roast-tv=strict`
+    #   (b) Unbounded dynamic loop fails closed under `--roast-tv=strict` (`TV BOUNDED-UNKNOWN`),
+    #       and safely falls back & runs under `--roast-tv=fallback`.
     with tempfile.TemporaryDirectory(prefix="sidra_roast_tv_cli_") as td:
         src_p = Path(td) / "tv_cli_smoke.sdr"
         bin_p = Path(td) / ("tv_cli_smoke.exe" if os.name == "nt" else "tv_cli_smoke")
         src_p.write_text(
             "def compute(n: Int): Int = {\n"
-            "  for (i = 0, acc = 0) {\n"
+            "  if (n > 8) 0\n"
+            "  else for (i = 0, acc = 0) {\n"
             "    if (i < n) continue(i + 1, acc + (i * 3) + (i / 2))\n"
             "    else acc\n"
             "  }\n"
@@ -22794,7 +22816,47 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
         assert r_cli.returncode == 0, f"CLI --roast-verify-ir --roast-tv=strict failed:\nstdout:\n{r_cli.stdout}\nstderr:\n{r_cli.stderr}"
         r_exec = run([str(bin_p)], cwd=td)
         assert r_exec.returncode == 0, f"Compiled binary failed:\nstdout:\n{r_exec.stdout}\nstderr:\n{r_exec.stderr}"
-    print("PASS [roast_tv_cli_e2e]: --backend=native --roast-verify-ir --roast-tv=strict compiled & ran cleanly")
+
+        src_unb = Path(td) / "tv_cli_unbounded.sdr"
+        bin_unb = Path(td) / ("tv_cli_unbounded.exe" if os.name == "nt" else "tv_cli_unbounded")
+        src_unb.write_text(
+            "def sumTo(n: Int): Int = {\n"
+            "  for (i = 0, acc = 0) {\n"
+            "    if (i < n) continue(i + 1, acc + i)\n"
+            "    else acc\n"
+            "  }\n"
+            "}\n"
+            "def main(): Void = {\n"
+            "  if (sumTo(12) != 66) panic(\"unexpected sum\")\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_strict_unb = run(
+            [
+                sidra, "build", "--backend=native", "--roast-verify-ir", "--roast-tv=strict",
+                "--solver", z3_bin, "--no-cache", "--no-project",
+                "--runtime", runtime, "-o", str(bin_unb), str(src_unb),
+            ],
+            cwd=str(repo_root),
+            env=tv_env,
+        )
+        assert r_strict_unb.returncode != 0 and "TV BOUNDED_UNKNOWN" in (r_strict_unb.stdout + r_strict_unb.stderr), (
+            f"CLI --roast-tv=strict MUST fail closed with TV BOUNDED_UNKNOWN on unbounded loop:\n"
+            f"rc={r_strict_unb.returncode}\nstdout:\n{r_strict_unb.stdout}\nstderr:\n{r_strict_unb.stderr}"
+        )
+        r_fb_unb = run(
+            [
+                sidra, "build", "--backend=native", "--roast-verify-ir", "--roast-tv=fallback",
+                "--solver", z3_bin, "--no-cache", "--no-project",
+                "--runtime", runtime, "-o", str(bin_unb), str(src_unb),
+            ],
+            cwd=str(repo_root),
+            env=tv_env,
+        )
+        assert r_fb_unb.returncode == 0, f"CLI --roast-tv=fallback failed:\nstdout:\n{r_fb_unb.stdout}\nstderr:\n{r_fb_unb.stderr}"
+        r_exec_unb = run([str(bin_unb)], cwd=td)
+        assert r_exec_unb.returncode == 0, f"Fallback binary failed:\nstdout:\n{r_exec_unb.stdout}\nstderr:\n{r_exec_unb.stderr}"
+    print("PASS [roast_tv_cli_e2e]: strict bounded + strict fail-closed unbounded + fallback unbounded E2E passed")
 
 
 if __name__ == "__main__":

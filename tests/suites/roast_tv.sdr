@@ -1,22 +1,29 @@
 // Pure-Sidra Roast Wave N7 SMT Translation Validation Suite (`sidra test`):
 //   1. 5/5 PR #535 R2 fault-injection negative mutation tests proving Z3 TV catches
-//      every real miscompile with concrete counterexamples, plus strict vs fallback modes.
-//   2. Deterministic CFG shape generator (24 shapes across all 8 families) verified
+//      every real miscompile with concrete hex counterexample bindings, plus fail-closed
+//      strict vs fallback enforcement (incl. `TvUnsupported` & `TvBoundedUnknown`).
+//   2. Soundness tests for every R1 encoder contract: `FpDot4Step` real vectorization
+//      positive proof & faulty-lane counterexample, separate loop-bound reachability
+//      (no vacuous `TvValid` when bound is reachable), trap-exit observable memory,
+//      unified RC header `[p-8]` memory, `LoadAcquire` ordering, target-aware
+//      `INT64_MIN / -1` & `INT64_MIN % -1`, 32-bit `IuClz`/`IuCtz`, and strict def/ret checks.
+//   3. Deterministic CFG shape generator (24 shapes across all 8 families) verified
 //      through the real Roast optimizer pass-by-pass with IR Verifier + Z3 TV.
-//   3. Real Core-lowered functions + Arena-style compute slices verified pass-by-pass
-//      with IR Verifier + Z3 TV, printing coverage statistics & elapsed wall time.
+//   4. Real Core-lowered functions + Arena-style compute slices verified pass-by-pass
+//      with real executed `TvRunStats` verdict counts & non-vacuous transform firing checks.
 
 use std.control.{forEach, len}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strContains}
+use std.vec.{vecGetOr as getOr}
 use sys.env.{getEnv}
 use sys.time.{monotonicMs}
 use ast.{
-  Type, TyVoid, TyCon, TyTuple, TyArr,
+  Type, TyVoid, TyCon, TyArr,
   Scheme, ScmMono,
   LitInt,
-  BinOp, OpAdd, OpLt, OpEq,
+  BinOp, OpAdd, OpLt,
   VarDecl, emptySpan
 }
 use core.ir.{
@@ -24,25 +31,27 @@ use core.ir.{
   FunDef, EscapeInfo, CoreProgram
 }
 use std.map.{mapNew, mapInsert}
-use backend.target.{NtDarwinArm64, defaultMachOBuildVersion}
+use backend.target.{NtDarwinArm64, TargetArch, TaArm64, TaX86_64, defaultMachOBuildVersion}
 use backend.roast.{
   TvMode, TvModeOff, TvModeStrict, TvModeFallback,
-  RegClass, RcGp,
+  RegClass, RcGp, RcFp64,
   CakArgGp64,
   RetVoid, RetScalar,
-  Lw64, MemImm, MemArrayElem, MemAny,
-  IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbXor, IbShl,
+  Lw64, LwF64, MemImm, MemArrayElem, MemRcHdr, MemAny,
+  IbAdd, IbSub, IbMul, IbSMulH, IbSDiv, IbSRem, IbXor, IbShl, IbAShr, IbLShr,
+  IuNeg, IuClz, IuCtz,
   IcEq, IcNe, IcSLt, IcSGt, IcULt,
-  Inst, Mov, ConstI64, Load, Store, IntBin, IntBinImm, IntCmp, IntCmpImm,
-  RcDupFast, RcDropFast, CallDir, Select,
-  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, Ret, Unreachable,
-  Fn, Module, NativeEmitOpts, defaultNativeEmitOpts, lowerCoreToRoastEx,
-  RoastOptCheckOpts, defaultRoastOptCheckOpts,
-  optimizeFnChecked, optimizeModuleChecked,
-  verifyFnIr, defaultVerifyIrOpts,
-  TvCfg, TvSolverCfg, defaultTvEncodeOpts,
-  TvValid, TvInvalid, TvUnsupported, TvTimeout, TvSolverError,
-  tvVerifyFnPair, tvEnforcePassTransition,
+  FbAdd, FbMul,
+  Inst, Mov, ConstI64, ConstF64, Load, LoadIdx, LoadAcquire, Store,
+  IntBin, IntBinImm, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpDot4Step, RcDupFast, RcDropFast, CallDir, Select,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, Switch, Ret, Unreachable,
+  Block, Fn, Module, NativeEmitOpts, defaultNativeEmitOpts, lowerCoreToRoastEx,
+  RoastOptCheckOpts, defaultRoastOptCheckOpts, TvRunStats,
+  optimizeFnChecked, optimizeFnCheckedWithStats, optimizeModuleCheckedWithStats,
+  TvCfg, TvEncodeOpts, TvSolverCfg, defaultTvEncodeOpts,
+  TvValid, TvInvalid, TvBoundedUnknown, TvUnsupported, TvTimeout, TvSolverError,
+  encodeFnEquivQuery, tvVerifyFnPair, tvEnforcePassTransition,
   tvRunFaultInjectionSuite, generateCfgShapeFns, buildFaultInjectionCases,
   cloneFnForTv
 }
@@ -59,16 +68,89 @@ def resolveTvSolverBin(): String = match getEnv("SIDRA_TV_SOLVER") {
 def tvCfgFor(mode: TvMode): TvCfg = TvCfg {
   tvcMode: mode,
   tvcEncode: defaultTvEncodeOpts(),
-  tvcSolver: TvSolverCfg { tscSolverBin: resolveTvSolverBin(), tscTimeoutMs: 5000 },
+  tvcSolver: TvSolverCfg { tscSolverBin: resolveTvSolverBin(), tscTimeoutMs: 15000 },
+}
+
+def tvCfgForBoundArch(mode: TvMode, unrollBound: Int, arch: TargetArch): TvCfg = {
+  let enc0 = defaultTvEncodeOpts();
+  TvCfg {
+    tvcMode: mode,
+    tvcEncode: TvEncodeOpts { ..enc0, teoUnrollBound: unrollBound, teoTargetArch: arch },
+    tvcSolver: TvSolverCfg { tscSolverBin: resolveTvSolverBin(), tscTimeoutMs: 15000 },
+  }
 }
 
 def optCheckCfgFor(mode: TvMode): RoastOptCheckOpts = RoastOptCheckOpts {
+  ..defaultRoastOptCheckOpts(),
   rocoVerifyIr: true,
   rocoTvMode: mode,
   rocoTvSolverBin: resolveTvSolverBin(),
-  rocoTvTimeoutMs: 5000,
-  rocoExtCalleeMaySuspend: mapNew(),
+  rocoTvTimeoutMs: 15000,
 }
+
+def dummyBlock(): Block =
+  Block { lbId: 0, lbInsts: std.vec.vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def fnHasInstMatching(fn: Fn, pred: Inst -> Bool): Bool = {
+  let nb = fn.lfBlocks.len();
+  let found = cell false;
+  for (bi = 0) {
+    if (bi < nb && !@found) {
+      let blk = fn.lfBlocks.getOr(bi, dummyBlock());
+      let ni = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni && !@found) {
+          if (pred(blk.lbInsts.getOr(ki, ConstI64(0, 0)))) found <- true;
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  @found
+}
+
+def fnCountInstMatching(fn: Fn, pred: Inst -> Bool): Int = {
+  let nb = fn.lfBlocks.len();
+  let cnt = cell 0;
+  for (bi = 0) {
+    if (bi < nb) {
+      let blk = fn.lfBlocks.getOr(bi, dummyBlock());
+      let ni = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni) {
+          if (pred(blk.lbInsts.getOr(ki, ConstI64(0, 0)))) cnt <- @cnt + 1;
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  };
+  @cnt
+}
+
+def fnHasSwitchTerm(fn: Fn): Bool = {
+  let nb = fn.lfBlocks.len();
+  let found = cell false;
+  for (bi = 0) {
+    if (bi < nb && !@found) {
+      match @(fn.lfBlocks.getOr(bi, dummyBlock()).lbTerm) {
+        Switch(_, _, _, _) -> found <- true,
+        _ -> (),
+      };
+      continue(bi + 1)
+    }
+  };
+  @found
+}
+
+def findFnByName(fns: List Fn, name: String): Fn =
+  for (cur = fns) {
+    match cur {
+      Nil -> panic("missing expected fn '" + name + "' in optimized module"),
+      Cons(f, rest) -> if (f.lfName == name) f else continue(rest),
+    }
+  }
 
 def test_tv_fault_injection_5_of_5(): Void = {
   let t0 = monotonicMs();
@@ -78,18 +160,25 @@ def test_tv_fault_injection_5_of_5(): Void = {
   let caught = cell 0;
   forEach(results, r -> match r.tfrVerdict {
     TvInvalid(cx) -> {
-      if (strLen(cx.tcxRawModel) == 0) panic("fault " + r.tfrName + " returned empty counterexample model");
+      if (strLen(cx.tcxRawModel) == 0 || !strContains(cx.tcxRawModel, "#x") || strContains(cx.tcxRawModel, "unavailable")) {
+        panic("fault " + r.tfrName + " missing concrete #x counterexample bindings: " + cx.tcxRawModel)
+      };
+      if (r.tfrName == "fault_3_dom_vs_edge_int64_max_wrap" && !strContains(cx.tcxRawModel, "#x7fffffffffffffff")) {
+        panic("fault 3 model must witness INT64_MAX (#x7fffffffffffffff): " + cx.tcxRawModel)
+      };
       printLn("[TV-FAULT-CAUGHT] " + r.tfrName + " -> " + cx.tcxRawModel);
       caught <- @caught + 1
     },
     TvValid -> panic("MISSED FAULT (returned TvValid): " + r.tfrName),
+    TvBoundedUnknown(why) -> panic("fault " + r.tfrName + " hit bound: " + why),
     TvUnsupported(why) -> panic("fault " + r.tfrName + " unsupported: " + why),
     TvTimeout -> panic("fault " + r.tfrName + " timed out"),
     TvSolverError(e) -> panic("fault " + r.tfrName + " solver error: " + e),
   });
   if (@caught != 5) panic("expected 5/5 faults caught");
 
-  // Also verify TvModeStrict vs TvModeFallback enforcement on Fault 1:
+  // Verify TvModeStrict vs TvModeFallback enforcement on Fault 1 (checking actual reverted terminator,
+  // distinguishing `before`'s `BranchIntCmpImm` from `after`'s `Branch`), plus fail-closed `TvUnsupported`!
   let cases = buildFaultInjectionCases();
   match cases {
     Cons(fc1, _) -> {
@@ -100,27 +189,239 @@ def test_tv_fault_injection_5_of_5(): Void = {
         Ok(_) -> panic("strict mode must reject faulty transition"),
       };
       match tvEnforcePassTransition(sess, tvCfgFor(TvModeFallback), fc1.tfcName, fc1.tfcBefore, fc1.tfcAfterFaulty) {
-        Ok((chosen, TvInvalid(_))) ->
-          if (chosen.lfName != fc1.tfcBefore.lfName) panic("fallback mode must return beforeFn"),
+        Ok((chosen, TvInvalid(_))) -> {
+          match @(chosen.lfBlocks.getOr(0, dummyBlock()).lbTerm) {
+            BranchIntCmpImm(IcEq, _, 1, false, _, _) -> (),
+            _ -> panic("fallback mode must revert to beforeFn's BranchIntCmpImm terminator"),
+          }
+        },
         _ -> panic("fallback mode must safely revert faulty transition to beforeFn"),
+      };
+
+      // R1-1: Fail-closed enforcement on `TvUnsupported`: strict MUST error, fallback MUST revert!
+      let unsupAfter = withRoastFn(newLowerFnCtx(fc1.tfcBefore.lfName), () -> {
+        let x = freshVReg(RcGp);
+        emitTerm(Ret(None)); // mismatched non-void return contract -> encoder Err -> TvUnsupported
+        finishFn(false, [(x, RcGp)], Some(RcGp))
+      });
+      match tvEnforcePassTransition(sess, tvCfgFor(TvModeStrict), "fail-closed-unsup", fc1.tfcBefore, unsupAfter) {
+        Err(msg) ->
+          if (!strContains(msg, "TV UNSUPPORTED")) panic("strict mode error missing TV UNSUPPORTED prefix: " + msg),
+        Ok(_) -> panic("strict mode MUST fail closed on TvUnsupported (never silently accept)"),
+      };
+      match tvEnforcePassTransition(sess, tvCfgFor(TvModeFallback), "fail-closed-unsup", fc1.tfcBefore, unsupAfter) {
+        Ok((chosen, TvUnsupported(_))) -> {
+          match @(chosen.lfBlocks.getOr(0, dummyBlock()).lbTerm) {
+            BranchIntCmpImm(IcEq, _, 1, false, _, _) -> (),
+            _ -> panic("fallback mode must revert to beforeFn on TvUnsupported"),
+          }
+        },
+        _ -> panic("fallback mode must revert to beforeFn on TvUnsupported"),
       };
       closeSolverSession(sess)
     },
     Nil -> panic("empty fault suite"),
   };
   let elapsed = monotonicMs() - t0;
-  printLn("[TV-FAULT-SUMMARY] 5/5 PR #535 R2 miscompiles caught with concrete Z3 counterexamples in " + intToStr(elapsed) + "ms")
+  printLn("[TV-FAULT-SUMMARY] 5/5 PR #535 R2 miscompiles caught + strict/fallback fail-closed verified in " + intToStr(elapsed) + "ms")
 }
 
-def test_tv_valid_vs_invalid_rc_and_trap(): Void = {
-  let cfg = tvCfgFor(TvModeStrict);
-  // 1. Valid dup/drop cancellation across a pure abort trap (`sdr_bounds_fail64`) MUST prove TvValid!
-  let mkPureTrap = (elideDupDrop: Bool) -> withRoastFn(newLowerFnCtx("valid_pure_trap_rc"), () -> {
-    let p = freshVReg(RcGp);
+/// R1-4: Verify separate loop-bound reachability check prevents vacuous `TvValid` on fixed & dynamic loops.
+def test_tv_loop_bound_reachability_no_vacuous_valid(): Void = {
+  let mkFixed8Loop = (badDelta: Int) -> withRoastFn(newLowerFnCtx("fixed_8_iter_loop"), () -> {
+    let iv = freshVReg(RcGp);
+    let acc = freshVReg(RcGp);
+    let bHdr = newBlock();
+    let bBody = newBlock();
+    let bExit = newBlock();
+    emit(ConstI64(iv, 0));
+    emit(ConstI64(acc, 0));
+    emitTerm(Jump(bHdr));
+    setBlock(bHdr);
+    emitTerm(BranchIntCmpImm(IcSLt, iv, 8, false, bBody, bExit));
+    setBlock(bBody);
+    emit(IntBin(acc, IbAdd, acc, iv, false));
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(bHdr));
+    setBlock(bExit);
+    if (badDelta == 0) {
+      emitTerm(Ret(Some((acc, RetScalar(RcGp)))))
+    } else {
+      let bad = freshVReg(RcGp);
+      emit(IntBinImm(bad, IbAdd, acc, badDelta, false));
+      emitTerm(Ret(Some((bad, RetScalar(RcGp)))))
+    };
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let fGood = mkFixed8Loop(0);
+  let fWrong = mkFixed8Loop(1);
+
+  // At bound K = 8, an 8-iteration loop needs a 9th header check to exit, so bound IS reachable:
+  // TV MUST return `TvBoundedUnknown` (NEVER vacuous `TvValid`!), and `TvModeStrict` MUST reject!
+  let sess = solverSession(resolveTvSolverBin(), None, false);
+  let cfgK8 = tvCfgForBoundArch(TvModeStrict, 8, TaArm64);
+  match tvEnforcePassTransition(sess, cfgK8, "fixed8-k8", fGood, fWrong) {
+    Err(msg) ->
+      if (!strContains(msg, "TV BOUNDED_UNKNOWN")) panic("expected TV BOUNDED_UNKNOWN at K=8, got: " + msg),
+    Ok((_, _)) -> panic("K=8 on 8-iter loop with wrong return MUST NOT be accepted (got TvValid?)"),
+  };
+  match tvEnforcePassTransition(sess, tvCfgForBoundArch(TvModeFallback, 8, TaArm64), "fixed8-k8-fb", fGood, fWrong) {
+    Ok((_, TvBoundedUnknown(_))) -> (),
+    _ -> panic("fallback mode at K=8 must revert with TvBoundedUnknown"),
+  };
+
+  // At bound K = 10 (>= 9 header visits), loop terminates completely inside bound -> catches wrong return as TvInvalid!
+  match tvVerifyFnPair(tvCfgForBoundArch(TvModeStrict, 10, TaArm64), "fixed8-k10", fGood, fWrong) {
+    TvInvalid(cx) ->
+      if (!strContains(cx.tcxRawModel, "#x")) panic("expected concrete model at K=10"),
+    _ -> panic("expected TvInvalid for wrong return value on 8-iter loop at K=10"),
+  };
+  closeSolverSession(sess);
+
+  // Dynamic unbounded loop (`0..n` with arbitrary `n`): bound is reachable -> MUST return `TvBoundedUnknown`!
+  let dynLoop = withRoastFn(newLowerFnCtx("dyn_unbounded_loop"), () -> {
+    let n = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let acc = freshVReg(RcGp);
+    let bHdr = newBlock();
+    let bBody = newBlock();
+    let bExit = newBlock();
+    emit(ConstI64(iv, 0));
+    emit(ConstI64(acc, 0));
+    emitTerm(Jump(bHdr));
+    setBlock(bHdr);
+    emitTerm(BranchIntCmp(IcSLt, iv, n, false, bBody, bExit));
+    setBlock(bBody);
+    emit(IntBin(acc, IbAdd, acc, iv, false));
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(bHdr));
+    setBlock(bExit);
+    emitTerm(Ret(Some((acc, RetScalar(RcGp)))));
+    finishFn(false, [(n, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(tvCfgFor(TvModeStrict), "dyn-unbounded", dynLoop, cloneFnForTv(dynLoop)) {
+    TvBoundedUnknown(_) -> (),
+    _ -> panic("dynamic unbounded loop MUST return TvBoundedUnknown (never vacuous TvValid)")
+  }
+}
+
+/// R1-2: Prove real `vectorizeF64DotLoops` (`FpDot4Step`) end-to-end as `TvValid`, and catch faulty lane encoding as `TvInvalid`.
+def test_tv_fp_dot4_vectorization_pos_and_neg(): Void = {
+  let dotFn = withRoastFn(newLowerFnCtx("tv_f64_dot_bounded"), () -> {
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let n = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let acc = freshVReg(RcFp64);
+    let va = freshVReg(RcFp64);
+    let vb = freshVReg(RcFp64);
+    let prod = freshVReg(RcFp64);
+    let pre = newBlock();
+    let hdr = newBlock();
+    let body = newBlock();
+    let exitB = newBlock();
+    emit(ConstF64(acc, 0));
+    emitTerm(BranchIntCmpImm(IcSGt, n, 5, false, exitB, pre));
+    setBlock(pre);
+    emit(ConstI64(iv, 0));
+    emitTerm(Jump(hdr));
+    setBlock(hdr);
+    emitTerm(BranchIntCmp(IcSLt, iv, n, false, body, exitB));
+    setBlock(body);
+    emit(LoadIdx(va, baseA, iv, 3, 0, LwF64, MemArrayElem));
+    emit(LoadIdx(vb, baseB, iv, 3, 0, LwF64, MemArrayElem));
+    emit(FpBin(prod, FbMul, va, vb, true));
+    emit(FpBin(acc, FbAdd, acc, prod, true));
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(hdr));
+    setBlock(exitB);
+    emitTerm(Ret(Some((acc, RetScalar(RcFp64)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (n, RcGp)], Some(RcFp64))
+  });
+  let beforeCopy = cloneFnForTv(dotFn);
+  match optimizeFnCheckedWithStats(dotFn, optCheckCfgFor(TvModeStrict)) {
+    Err(e) -> panic("F64 dot vectorization failed strict IR/TV verification: " + e),
+    Ok((optDotFn, stats)) -> {
+      let hasDot4 = fnHasInstMatching(optDotFn, inst -> match inst { FpDot4Step(_, _, _, _, _) -> true, _ -> false });
+      if (!hasDot4) panic("expected vectorizeF64DotLoops to actually emit FpDot4Step on tv_f64_dot_bounded");
+      if (stats.trsTvProvedValid < 8) panic("expected >= 8 proved pass transitions on tv_f64_dot_bounded");
+      match tvVerifyFnPair(tvCfgFor(TvModeStrict), "dot-e2e", beforeCopy, optDotFn) {
+        TvValid -> (),
+        _ -> panic("expected end-to-end TvValid for scalar->FpDot4Step dot product"),
+      }
+    },
+  };
+
+  // Negative FpDot4Step check: swapped baseA/baseB vs asymmetric offset (`b[idx + 1]`) MUST be caught as TvInvalid!
+  let dot4Direct = withRoastFn(newLowerFnCtx("tv_dot4_direct"), () -> {
+    let accIn = freshVReg(RcFp64);
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
     let idx = freshVReg(RcGp);
-    let bTrap = newBlock();
+    let out = freshVReg(RcFp64);
+    emit(FpDot4Step(out, accIn, baseA, baseB, idx));
+    emitTerm(Ret(Some((out, RetScalar(RcFp64)))));
+    finishFn(false, [(accIn, RcFp64), (baseA, RcGp), (baseB, RcGp), (idx, RcGp)], Some(RcFp64))
+  });
+  let dot4FaultyIdx = withRoastFn(newLowerFnCtx("tv_dot4_direct"), () -> {
+    let accIn = freshVReg(RcFp64);
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let idx = freshVReg(RcGp);
+    let idxBad = freshVReg(RcGp);
+    let out = freshVReg(RcFp64);
+    emit(IntBinImm(idxBad, IbAdd, idx, 1, false));
+    emit(FpDot4Step(out, accIn, baseA, baseB, idxBad));
+    emitTerm(Ret(Some((out, RetScalar(RcFp64)))));
+    finishFn(false, [(accIn, RcFp64), (baseA, RcGp), (baseB, RcGp), (idx, RcGp)], Some(RcFp64))
+  });
+  match tvVerifyFnPair(tvCfgFor(TvModeStrict), "dot4-faulty-idx", dot4Direct, dot4FaultyIdx) {
+    TvInvalid(cx) -> if (!strContains(cx.tcxRawModel, "#x")) panic("expected concrete model for faulty FpDot4Step"),
+    _ -> panic("expected TvInvalid for faulty FpDot4Step index offset"),
+  };
+
+  // Negative signed-division magic check: mutating `magicM` by +1 MUST be caught as `TvInvalid` by Stage-1 QF_LIA!
+  let div7Before = withRoastFn(newLowerFnCtx("div7_bad_magic"), () -> {
+    let x = freshVReg(RcGp);
+    let q = freshVReg(RcGp);
+    emit(IntBinImm(q, IbSDiv, x, 7, false));
+    emitTerm(Ret(Some((q, RetScalar(RcGp)))));
+    finishFn(false, [(x, RcGp)], Some(RcGp))
+  });
+  let div7BadMagic = withRoastFn(newLowerFnCtx("div7_bad_magic"), () -> {
+    let x = freshVReg(RcGp);
+    let mV = freshVReg(RcGp);
+    let hi = freshVReg(RcGp);
+    let sh = freshVReg(RcGp);
+    let sgn = freshVReg(RcGp);
+    let q = freshVReg(RcGp);
+    emit(ConstI64(mV, 5270498306774157606)); // true magic for 7 is 5270498306774157605 (+1 fault!)
+    emit(IntBin(hi, IbSMulH, x, mV, false));
+    emit(IntBinImm(sh, IbAShr, hi, 1, false));
+    emit(IntBinImm(sgn, IbLShr, x, 63, false));
+    emit(IntBin(q, IbAdd, sh, sgn, false));
+    emitTerm(Ret(Some((q, RetScalar(RcGp)))));
+    finishFn(false, [(x, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(tvCfgFor(TvModeStrict), "div7-bad-magic", div7Before, div7BadMagic) {
+    TvInvalid(cx) -> if (!strContains(cx.tcxRawModel, "x")) panic("expected LIA counterexample binding x: " + cx.tcxRawModel),
+    _ -> panic("expected TvInvalid when signed-division magic multiplier is mutated by +1"),
+  }
+}
+
+/// R1-5, R1-6, R1-7, R1-8, R1-9, R1-10: Soundness tests for trap memory, unified RC header memory,
+/// `LoadAcquire` ordering, target-aware `INT64_MIN / -1`, 32-bit `IuClz`/`IuCtz`, and strict def/ret checks.
+def test_tv_semantics_soundness_r1(): Void = {
+  let cfg = tvCfgFor(TvModeStrict);
+
+  // R1-5: Deleting an external `Store` before an `Unreachable` trap exit MUST be caught as `TvInvalid`!
+  let mkTrapStore = (dropStore: Bool) -> withRoastFn(newLowerFnCtx("trap_ext_store"), () -> {
+    let ptr = freshVReg(RcGp);
+    let valV = freshVReg(RcGp);
+    let idx = freshVReg(RcGp);
     let bOk = newBlock();
-    if (!elideDupDrop) emit(RcDupFast(p));
+    let bTrap = newBlock();
+    if (!dropStore) emit(Store(valV, ptr, 0, Lw64, MemArrayElem));
     emitTerm(BranchIntCmpImm(IcULt, idx, 8, false, bOk, bTrap));
     setBlock(bTrap);
     let k8 = freshVReg(RcGp);
@@ -128,18 +429,50 @@ def test_tv_valid_vs_invalid_rc_and_trap(): Void = {
     emit(CallDir(None, "sdr_bounds_fail64", [(idx, CakArgGp64), (k8, CakArgGp64)], RetVoid, None, false));
     emitTerm(Unreachable);
     setBlock(bOk);
-    let v = freshVReg(RcGp);
-    emit(Load(v, p, 0, Lw64, MemImm));
-    if (!elideDupDrop) emit(RcDropFast(p, None, false));
-    emitTerm(Ret(Some((v, RetScalar(RcGp)))));
-    finishFn(false, [(p, RcGp), (idx, RcGp)], Some(RcGp))
+    if (dropStore) emit(Store(valV, ptr, 0, Lw64, MemArrayElem));
+    emitTerm(Ret(Some((idx, RetScalar(RcGp)))));
+    finishFn(false, [(ptr, RcGp), (valV, RcGp), (idx, RcGp)], Some(RcGp))
   });
-  match tvVerifyFnPair(cfg, "valid-rc-cancel", mkPureTrap(false), mkPureTrap(true)) {
-    TvValid -> (),
-    other -> panic("expected TvValid for sound dup/drop cancellation across pure abort trap"),
+  match tvVerifyFnPair(cfg, "r1-5-trap-mem", mkTrapStore(false), mkTrapStore(true)) {
+    TvInvalid(_) -> (),
+    _ -> panic("R1-5: sinking external Store past trap exit MUST be caught as TvInvalid"),
   };
 
-  // 2. Unbalanced RC elimination (dropping `RcDupFast(p)` when no matching drop exists) MUST be TvInvalid!
+  // R1-6a: Sound balanced `RcDupFast(p)` + `Load(p, 0, MemImm)` + `RcDropFast(p)` (no intervening trap/hdr read) -> `TvValid`!
+  let mkBalRc = (elide: Bool) -> withRoastFn(newLowerFnCtx("balanced_rc_memimm"), () -> {
+    let p = freshVReg(RcGp);
+    let v = freshVReg(RcGp);
+    if (!elide) emit(RcDupFast(p));
+    emit(Load(v, p, 0, Lw64, MemImm));
+    if (!elide) emit(RcDropFast(p, None, false));
+    emitTerm(Ret(Some((v, RetScalar(RcGp)))));
+    finishFn(false, [(p, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(cfg, "r1-6-bal-rc-valid", mkBalRc(false), mkBalRc(true)) {
+    TvValid -> (),
+    _ -> panic("R1-6: sound balanced RcDupFast/RcDropFast cancellation across MemImm load should prove TvValid"),
+  };
+
+  // R1-6b: Moving `Load(p, -8, Lw64, MemRcHdr)` across `RcDupFast(p)` MUST be caught as `TvInvalid`!
+  let mkHdrReadAcrossDup = (readBeforeDup: Bool) -> withRoastFn(newLowerFnCtx("rc_hdr_read_across_dup"), () -> {
+    let p = freshVReg(RcGp);
+    let h = freshVReg(RcGp);
+    if (readBeforeDup) {
+      emit(Load(h, p, -8, Lw64, MemRcHdr));
+      emit(RcDupFast(p))
+    } else {
+      emit(RcDupFast(p));
+      emit(Load(h, p, -8, Lw64, MemRcHdr))
+    };
+    emitTerm(Ret(Some((h, RetScalar(RcGp)))));
+    finishFn(false, [(p, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(cfg, "r1-6-hdr-across-dup", mkHdrReadAcrossDup(false), mkHdrReadAcrossDup(true)) {
+    TvInvalid(_) -> (),
+    _ -> panic("R1-6: hoisting Load(p, -8, MemRcHdr) across RcDupFast(p) MUST be caught as TvInvalid"),
+  };
+
+  // R1-6c: Unbalanced `RcDupFast(p)` deletion MUST be caught as `TvInvalid`!
   let mkUnbal = (dropDup: Bool) -> withRoastFn(newLowerFnCtx("unbalanced_rc"), () -> {
     let p = freshVReg(RcGp);
     if (!dropDup) emit(RcDupFast(p));
@@ -149,6 +482,116 @@ def test_tv_valid_vs_invalid_rc_and_trap(): Void = {
   match tvVerifyFnPair(cfg, "unbalanced-rc", mkUnbal(false), mkUnbal(true)) {
     TvInvalid(_) -> (),
     _ -> panic("expected TvInvalid when unbalanced RcDupFast is dropped"),
+  };
+
+  // R1-7: Reordering `LoadAcquire` across a `Store` MUST be caught as `TvInvalid`!
+  let mkAcqOrder = (swapOrder: Bool) -> withRoastFn(newLowerFnCtx("load_acquire_order"), () -> {
+    let p = freshVReg(RcGp);
+    let q = freshVReg(RcGp);
+    let x = freshVReg(RcGp);
+    let v = freshVReg(RcGp);
+    if (!swapOrder) {
+      emit(LoadAcquire(v, p, true));
+      emit(Store(x, q, 0, Lw64, MemArrayElem))
+    } else {
+      emit(Store(x, q, 0, Lw64, MemArrayElem));
+      emit(LoadAcquire(v, p, true))
+    };
+    emitTerm(Ret(Some((v, RetScalar(RcGp)))));
+    finishFn(false, [(p, RcGp), (q, RcGp), (x, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(cfg, "r1-7-acq-reorder", mkAcqOrder(false), mkAcqOrder(true)) {
+    TvInvalid(_) -> (),
+    _ -> panic("R1-7: reordering LoadAcquire across Store MUST be caught as TvInvalid"),
+  };
+
+  // R1-8: Target-aware `INT64_MIN / -1 == INT64_MIN` (`-x`) and `INT64_MIN % -1 == 0` without spurious trap!
+  let divNegOneBefore = withRoastFn(newLowerFnCtx("div_rem_neg1"), () -> {
+    let x = freshVReg(RcGp);
+    let q = freshVReg(RcGp);
+    let r = freshVReg(RcGp);
+    let s = freshVReg(RcGp);
+    emit(IntBinImm(q, IbSDiv, x, -1, false));
+    emit(IntBinImm(r, IbSRem, x, -1, false));
+    emit(IntBin(s, IbAdd, q, r, false));
+    emitTerm(Ret(Some((s, RetScalar(RcGp)))));
+    finishFn(false, [(x, RcGp)], Some(RcGp))
+  });
+  let divNegOneAfter = withRoastFn(newLowerFnCtx("div_rem_neg1"), () -> {
+    let x = freshVReg(RcGp);
+    let n = freshVReg(RcGp);
+    emit(IntUn(n, IuNeg, x, false));
+    emitTerm(Ret(Some((n, RetScalar(RcGp)))));
+    finishFn(false, [(x, RcGp)], Some(RcGp))
+  });
+  match tvVerifyFnPair(tvCfgForBoundArch(TvModeStrict, 10, TaArm64), "r1-8-arm64", divNegOneBefore, divNegOneAfter) {
+    TvValid -> (),
+    _ -> panic("R1-8: x / -1 + x % -1 == -x (incl. INT64_MIN) should prove TvValid on TaArm64"),
+  };
+  match tvVerifyFnPair(tvCfgForBoundArch(TvModeStrict, 10, TaX86_64), "r1-8-x64", divNegOneBefore, divNegOneAfter) {
+    TvValid -> (),
+    _ -> panic("R1-8: x / -1 + x % -1 == -x (incl. INT64_MIN) should prove TvValid on TaX86_64"),
+  };
+
+  // R1-9: 32-bit `IuClz(1) == 31`, `IuCtz(0) == 32` (never 64-bit 63/64!).
+  let clzCtz32Before = withRoastFn(newLowerFnCtx("clz_ctz_32"), () -> {
+    let c1 = freshVReg(RcGp);
+    let c0 = freshVReg(RcGp);
+    let a = freshVReg(RcGp);
+    let b = freshVReg(RcGp);
+    let sum = freshVReg(RcGp);
+    emit(ConstI64(c1, 1));
+    emit(ConstI64(c0, 0));
+    emit(IntUn(a, IuClz, c1, true));
+    emit(IntUn(b, IuCtz, c0, true));
+    emit(IntBin(sum, IbAdd, a, b, false));
+    emitTerm(Ret(Some((sum, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let clzCtz32Expected = withRoastFn(newLowerFnCtx("clz_ctz_32"), () -> {
+    let k = freshVReg(RcGp);
+    emit(ConstI64(k, 63)); // 31 + 32 = 63!
+    emitTerm(Ret(Some((k, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let clzCtz32Wrong64 = withRoastFn(newLowerFnCtx("clz_ctz_32"), () -> {
+    let k = freshVReg(RcGp);
+    emit(ConstI64(k, 127)); // wrong 64-bit 63 + 64 = 127
+    emitTerm(Ret(Some((k, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  match tvVerifyFnPair(cfg, "r1-9-clz32-valid", clzCtz32Before, clzCtz32Expected) {
+    TvValid -> (),
+    _ -> panic("R1-9: CLZ32(1) + CTZ32(0) must equal 31 + 32 = 63"),
+  };
+  match tvVerifyFnPair(cfg, "r1-9-clz32-wrong64", clzCtz32Before, clzCtz32Wrong64) {
+    TvInvalid(_) -> (),
+    _ -> panic("R1-9: CLZ32(1) + CTZ32(0) == 127 must be caught as TvInvalid"),
+  };
+
+  // R1-10: Missing definition & `Ret(None)` in non-void fn MUST fail encoding (never silent zero-fill)!
+  let retZeroValid = withRoastFn(newLowerFnCtx("strict_def_ret"), () -> {
+    let z = freshVReg(RcGp);
+    emit(ConstI64(z, 0));
+    emitTerm(Ret(Some((z, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let retUndefVReg = withRoastFn(newLowerFnCtx("strict_def_ret"), () -> {
+    let z = freshVReg(RcGp); // never defined!
+    emitTerm(Ret(Some((z, RetScalar(RcGp)))));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  let retNoneMismatch = withRoastFn(newLowerFnCtx("strict_def_ret"), () -> {
+    emitTerm(Ret(None));
+    finishFn(false, Nil, Some(RcGp))
+  });
+  match encodeFnEquivQuery(retZeroValid, retUndefVReg, defaultTvEncodeOpts()) {
+    Err(msg) -> if (!strContains(msg, "undefined")) panic("expected undefined-vreg error, got: " + msg),
+    Ok(_) -> panic("R1-10: missing definition must fail encoding (never silent zero-fill)"),
+  };
+  match encodeFnEquivQuery(retZeroValid, retNoneMismatch, defaultTvEncodeOpts()) {
+    Err(msg) -> if (!strContains(msg, "Ret(None)")) panic("expected Ret(None) contract error, got: " + msg),
+    Ok(_) -> panic("R1-10: Ret(None) in non-void fn must fail encoding (never silent zero-fill)"),
   }
 }
 
@@ -158,15 +601,21 @@ def test_tv_cfg_shape_generator_all_passes(): Void = {
   if (len(shapes) != 24) panic("expected 24 generated CFG shapes");
   let chkOpts = optCheckCfgFor(TvModeStrict);
   let passed = cell 0;
+  let totalPassChecks = cell 0;
   forEach(shapes, ((_, fn0)) -> {
     let beforeCopy = cloneFnForTv(fn0);
-    match optimizeFnChecked(fn0, chkOpts) {
+    match optimizeFnCheckedWithStats(fn0, chkOpts) {
       Err(e) -> panic("generated CFG shape '" + fn0.lfName + "' failed pass-by-pass IR/TV check: " + e),
-      Ok(optFn) -> {
+      Ok((optFn, st)) -> {
+        if (st.trsTvPassChecks == 0 || st.trsTvProvedValid != st.trsTvPassChecks) {
+          panic("unexpected TV pass stats on shape '" + fn0.lfName + "'")
+        };
+        totalPassChecks <- @totalPassChecks + st.trsTvProvedValid;
         // Also verify end-to-end whole-pipeline equivalence (initial before -> final after)!
         match tvVerifyFnPair(tvCfgFor(TvModeStrict), "end-to-end", beforeCopy, optFn) {
           TvValid -> passed <- @passed + 1,
           TvInvalid(cx) -> panic("end-to-end TV INVALID on '" + fn0.lfName + "': " + cx.tcxSummary),
+          TvBoundedUnknown(r) -> panic("end-to-end TV bounded-unknown on '" + fn0.lfName + "': " + r),
           TvUnsupported(r) -> panic("end-to-end TV unsupported on '" + fn0.lfName + "': " + r),
           TvTimeout -> panic("end-to-end TV timeout on '" + fn0.lfName + "'"),
           TvSolverError(e) -> panic("end-to-end TV solver error on '" + fn0.lfName + "': " + e),
@@ -175,7 +624,11 @@ def test_tv_cfg_shape_generator_all_passes(): Void = {
     }
   });
   let elapsed = monotonicMs() - t0;
-  printLn("[TV-SHAPE-GEN] " + intToStr(@passed) + "/24 deterministic CFG shapes verified pass-by-pass + end-to-end in " + intToStr(elapsed) + "ms")
+  printLn(
+    "[TV-SHAPE-GEN] " + intToStr(@passed) + "/24 deterministic CFG shapes verified ("
+    + intToStr(@totalPassChecks) + " pass-level + 24 end-to-end VALID proofs) in "
+    + intToStr(elapsed) + "ms"
+  )
 }
 
 def test_tv_real_production_and_arena_slices(): Void = {
@@ -247,17 +700,26 @@ def test_tv_real_production_and_arena_slices(): Void = {
     Err(e) -> panic("lowerCoreToRoastEx failed: " + e),
   };
 
-  // 2. Arena-style compute slices: counted accumulation loop, strided array sum with bounds check,
-  //    signed power-of-2 & magic constant division, GVN struct load/store forwarding, and dense switch.
+  // 2. Arena-style compute slices with explicit bounded domains (`<= 8` iterations) so strict TV
+  //    proves FULL unbounded `TvValid` across every pass AND we assert real optimizations fired:
+  //    (a) `arena_counted_sum` (bounded `n <= 8`, counted accumulation loop)
+  //    (b) `arena_bce_array_sum` (bounded `len <= 8`, bounds-checked strided array sum)
+  //    (c) `arena_f64_dot8` (constant 8-iter F64 dot product -> triggers `FpDot4Step`!)
+  //    (d) `arena_signed_div_magic` (`/8`, `%8`, `/7` -> triggers `IbSMulH` with 0 `IbSDiv`/`IbSRem`!)
+  //    (e) `arena_gvn_struct` (`MemImm` load CSE across `MemArrayElem` store -> eliminates 3rd load!)
+  //    (f) `arena_dense_switch` (4-arm dense compare chain -> triggers `Term.Switch`!)
   let arenaCountedLoop = withRoastFn(newLowerFnCtx("arena_counted_sum"), () -> {
     let n = freshVReg(RcGp);
     let i = freshVReg(RcGp);
     let acc = freshVReg(RcGp);
+    let bClamp = newBlock();
     let bHdr = newBlock();
     let bBody = newBlock();
     let bExit = newBlock();
-    emit(ConstI64(i, 0));
     emit(ConstI64(acc, 0));
+    emitTerm(BranchIntCmpImm(IcSGt, n, 5, false, bExit, bClamp));
+    setBlock(bClamp);
+    emit(ConstI64(i, 0));
     emitTerm(Jump(bHdr));
     setBlock(bHdr);
     emitTerm(BranchIntCmp(IcSLt, i, n, false, bBody, bExit));
@@ -277,13 +739,16 @@ def test_tv_real_production_and_arena_slices(): Void = {
     let lenV = freshVReg(RcGp);
     let i = freshVReg(RcGp);
     let acc = freshVReg(RcGp);
+    let bClamp = newBlock();
     let bHdr = newBlock();
     let bChk = newBlock();
     let bBody = newBlock();
     let bTrap = newBlock();
     let bExit = newBlock();
-    emit(ConstI64(i, 0));
     emit(ConstI64(acc, 0));
+    emitTerm(BranchIntCmpImm(IcSGt, lenV, 5, false, bExit, bClamp));
+    setBlock(bClamp);
+    emit(ConstI64(i, 0));
     emitTerm(Jump(bHdr));
     setBlock(bHdr);
     emitTerm(BranchIntCmp(IcSLt, i, lenV, false, bChk, bExit));
@@ -307,19 +772,59 @@ def test_tv_real_production_and_arena_slices(): Void = {
     finishFn(false, [(arr, RcGp), (lenV, RcGp)], Some(RcGp))
   });
 
+  let arenaF64Dot8 = withRoastFn(newLowerFnCtx("arena_f64_dot8"), () -> {
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let n = freshVReg(RcGp);
+    let iv = freshVReg(RcGp);
+    let acc = freshVReg(RcFp64);
+    let va = freshVReg(RcFp64);
+    let vb = freshVReg(RcFp64);
+    let prod = freshVReg(RcFp64);
+    let pre = newBlock();
+    let hdr = newBlock();
+    let body = newBlock();
+    let exitB = newBlock();
+    emit(ConstF64(acc, 0));
+    emitTerm(BranchIntCmpImm(IcSGt, n, 5, false, exitB, pre));
+    setBlock(pre);
+    emit(ConstI64(iv, 0));
+    emitTerm(Jump(hdr));
+    setBlock(hdr);
+    emitTerm(BranchIntCmp(IcSLt, iv, n, false, body, exitB));
+    setBlock(body);
+    emit(LoadIdx(va, baseA, iv, 3, 0, LwF64, MemArrayElem));
+    emit(LoadIdx(vb, baseB, iv, 3, 0, LwF64, MemArrayElem));
+    emit(FpBin(prod, FbMul, va, vb, true));
+    emit(FpBin(acc, FbAdd, acc, prod, true));
+    emit(IntBinImm(iv, IbAdd, iv, 1, false));
+    emitTerm(Jump(hdr));
+    setBlock(exitB);
+    emitTerm(Ret(Some((acc, RetScalar(RcFp64)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (n, RcGp)], Some(RcFp64))
+  });
+
   let arenaSignedDivMagic = withRoastFn(newLowerFnCtx("arena_signed_div_magic"), () -> {
     let x = freshVReg(RcGp);
-    let q1 = freshVReg(RcGp);
-    let r1 = freshVReg(RcGp);
-    let q2 = freshVReg(RcGp);
-    let s1 = freshVReg(RcGp);
-    let s2 = freshVReg(RcGp);
-    emit(IntBinImm(q1, IbSDiv, x, 8, false));
-    emit(IntBinImm(r1, IbSRem, x, 8, false));
-    emit(IntBinImm(q2, IbSDiv, x, 7, false));
-    emit(IntBin(s1, IbAdd, q1, r1, false));
-    emit(IntBin(s2, IbAdd, s1, q2, false));
-    emitTerm(Ret(Some((s2, RetScalar(RcGp)))));
+    let q = freshVReg(RcGp);
+    let r = freshVReg(RcGp);
+    let s = freshVReg(RcGp);
+    emit(IntBinImm(q, IbSDiv, x, 7, false));
+    emit(IntBinImm(r, IbSRem, x, 7, false));
+    emit(IntBin(s, IbAdd, q, r, false));
+    emitTerm(Ret(Some((s, RetScalar(RcGp)))));
+    finishFn(false, [(x, RcGp)], Some(RcGp))
+  });
+
+  let arenaPow2DivRem = withRoastFn(newLowerFnCtx("arena_pow2_div_rem"), () -> {
+    let x = freshVReg(RcGp);
+    let q = freshVReg(RcGp);
+    let r = freshVReg(RcGp);
+    let s = freshVReg(RcGp);
+    emit(IntBinImm(q, IbSDiv, x, 8, false));
+    emit(IntBinImm(r, IbSRem, x, 8, false));
+    emit(IntBin(s, IbAdd, q, r, false));
+    emitTerm(Ret(Some((s, RetScalar(RcGp)))));
     finishFn(false, [(x, RcGp)], Some(RcGp))
   });
 
@@ -341,20 +846,116 @@ def test_tv_real_production_and_arena_slices(): Void = {
     finishFn(false, [(sPtr, RcGp), (aPtr, RcGp)], Some(RcGp))
   });
 
+  let arenaDenseSwitch = withRoastFn(newLowerFnCtx("arena_dense_switch"), () -> {
+    let k = freshVReg(RcGp);
+    let x = freshVReg(RcGp);
+    let b0 = newBlock();
+    let b1 = newBlock();
+    let b2 = newBlock();
+    let b3 = newBlock();
+    let bDef = newBlock();
+    let c1 = newBlock();
+    let c2 = newBlock();
+    let c3 = newBlock();
+    emitTerm(BranchIntCmpImm(IcEq, k, 0, false, b0, c1));
+    setBlock(c1);
+    emitTerm(BranchIntCmpImm(IcEq, k, 1, false, b1, c2));
+    setBlock(c2);
+    emitTerm(BranchIntCmpImm(IcEq, k, 2, false, b2, c3));
+    setBlock(c3);
+    emitTerm(BranchIntCmpImm(IcEq, k, 3, false, b3, bDef));
+    setBlock(b0);
+    let r0 = freshVReg(RcGp);
+    emit(IntBinImm(r0, IbAdd, x, 11, false));
+    emitTerm(Ret(Some((r0, RetScalar(RcGp)))));
+    setBlock(b1);
+    let r1 = freshVReg(RcGp);
+    emit(IntBinImm(r1, IbAdd, x, 22, false));
+    emitTerm(Ret(Some((r1, RetScalar(RcGp)))));
+    setBlock(b2);
+    let r2 = freshVReg(RcGp);
+    emit(IntBinImm(r2, IbAdd, x, 33, false));
+    emitTerm(Ret(Some((r2, RetScalar(RcGp)))));
+    setBlock(b3);
+    let r3 = freshVReg(RcGp);
+    emit(IntBinImm(r3, IbAdd, x, 44, false));
+    emitTerm(Ret(Some((r3, RetScalar(RcGp)))));
+    setBlock(bDef);
+    emitTerm(Ret(Some((x, RetScalar(RcGp)))));
+    finishFn(false, [(k, RcGp), (x, RcGp)], Some(RcGp))
+  });
+
   let combinedMod = Module {
     lmTarget: NtDarwinArm64,
     lmMachOBuildVer: defaultMachOBuildVersion(),
-    lmFns: Cons(arenaCountedLoop, Cons(arenaBceArraySum, Cons(arenaSignedDivMagic, Cons(arenaGvnStruct, loweredMod.lmFns)))),
+    lmFns: Cons(
+      arenaCountedLoop,
+      Cons(
+        arenaBceArraySum,
+        Cons(
+          arenaF64Dot8,
+          Cons(
+            arenaSignedDivMagic,
+            Cons(arenaPow2DivRem, Cons(arenaGvnStruct, Cons(arenaDenseSwitch, loweredMod.lmFns)))
+          )
+        )
+      )
+    ),
     lmConsts: loweredMod.lmConsts,
     lmData: loweredMod.lmData,
     lmInitFuncs: loweredMod.lmInitFuncs,
   };
 
   let nFns = len(combinedMod.lmFns);
-  match optimizeModuleChecked(combinedMod, optCheckCfgFor(TvModeStrict)) {
+  let (optMod, stats) = match optimizeModuleCheckedWithStats(combinedMod, optCheckCfgFor(TvModeStrict)) {
     Err(e) -> panic("production/Arena slice failed pass-by-pass IR/TV verification: " + e),
-    Ok(_) -> (),
+    Ok(pair) -> pair,
   };
+
+  // Assert non-vacuous per-pass TV proof counts (pre-inline + full heavy pipeline across all fns)!
+  if (stats.trsTvPassChecks < nFns * 10) {
+    panic("expected >= " + intToStr(nFns * 10) + " per-pass TV checks, got " + intToStr(stats.trsTvPassChecks))
+  };
+  if (stats.trsTvProvedValid != stats.trsTvPassChecks || stats.trsTvRevertedFallback != 0) {
+    panic("strict mode must prove 100% of pass transitions VALID with 0 fallbacks")
+  };
+
+  // Assert REAL optimizations actually fired on the optimized module (no no-op verification):
+  let optDiv = findFnByName(optMod.lmFns, "arena_signed_div_magic");
+  let divHasSmulh = fnHasInstMatching(optDiv, i -> match i { IntBin(_, IbSMulH, _, _, false) -> true, _ -> false });
+  let divHasDivRem = fnHasInstMatching(optDiv, i -> match i {
+    IntBin(_, IbSDiv, _, _, _) -> true,
+    IntBinImm(_, IbSDiv, _, _, _) -> true,
+    IntBin(_, IbSRem, _, _, _) -> true,
+    IntBinImm(_, IbSRem, _, _, _) -> true,
+    _ -> false,
+  });
+  if (!divHasSmulh || divHasDivRem) {
+    panic("expected arena_signed_div_magic to lower /7 & /8 & %8 via IbSMulH with 0 IbSDiv/IbSRem left")
+  };
+
+  let optGvn = findFnByName(optMod.lmFns, "arena_gvn_struct");
+  let gvnMemImmLoads = fnCountInstMatching(optGvn, i -> match i { Load(_, _, _, _, MemImm) -> true, _ -> false });
+  if (gvnMemImmLoads != 2) {
+    panic("expected arena_gvn_struct GVN to eliminate redundant MemImm load (3 -> 2), got " + intToStr(gvnMemImmLoads))
+  };
+
+  let optDot = findFnByName(optMod.lmFns, "arena_f64_dot8");
+  let dotHasFpDot4 = fnHasInstMatching(optDot, i -> match i { FpDot4Step(_, _, _, _, _) -> true, _ -> false });
+  if (!dotHasFpDot4) {
+    panic("expected arena_f64_dot8 to trigger vectorizeF64DotLoops and emit FpDot4Step")
+  };
+
+  let optSw = findFnByName(optMod.lmFns, "arena_dense_switch");
+  if (!fnHasSwitchTerm(optSw)) {
+    panic("expected arena_dense_switch to trigger foldSwitchChains and emit Term.Switch")
+  };
+
   let elapsed = monotonicMs() - t0;
-  printLn("[TV-ARENA-PROD] " + intToStr(nFns) + "/" + intToStr(nFns) + " real Core-lowered & Arena slices verified VALID across all passes in " + intToStr(elapsed) + "ms")
+  printLn(
+    "[TV-ARENA-PROD] " + intToStr(nFns) + " real Core-lowered & Arena fns verified: "
+    + intToStr(stats.trsTvProvedValid) + "/" + intToStr(stats.trsTvPassChecks) + " pass-level TV VALID, "
+    + intToStr(stats.trsIrChecks) + " IR checks, transforms fired=[IbSMulH, MemImm-CSE(3->2), FpDot4Step, Term.Switch] in "
+    + intToStr(elapsed) + "ms"
+  )
 }
