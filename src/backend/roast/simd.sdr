@@ -51,13 +51,45 @@ use backend.roast.emit.{
   emitStackSlotAddr, emitConstI64, emitConstF64, emitConstF32, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitCopyWords, emitZeroWords
 }
-use backend.roast.abi.{unwrapTy}
+use backend.roast.abi.{unwrapTy, ArrayElemLayout, arrayElemLayoutOf}
 use backend.roast.pat.{emitBoundsCheck}
 use backend.roast.ffi.{emitDivZeroGuard}
 
 // ============================================================================
 // 1. Verified NEON Layout & Instruction Selection Kernels
 // ============================================================================
+
+/// Verified SIMD container element access plan consuming the exact same `ArrayElemLayout`
+/// as scalar `arrayGet`/`arraySet` (`planRoastArrayElemLayout`).
+/// Proves that lane `i in [0, lanes)` addresses exact byte interval
+/// `[8 + (idx + i) * saapElemStride, 8 + (idx + i) * saapElemStride + saapElemStride)`,
+/// strictly bounded by `[8 + idx * saapElemStride, 8 + (idx + lanes) * saapElemStride)`
+/// and bit-exact with scalar element access for packed narrow (`Char`/`Bool`/`Int32`/`Float32`)
+/// and wide (`Int`/`Float`) arrays alike.
+pub data SimdArrayAccessPlan {
+  saapElemStride: Int,
+  saapMemWidth: LoadWidth,
+  saapSpanBytes: Int,
+} : Eq
+
+pub verified def planSimdArrayElemAccess(
+  lay: ArrayElemLayout,
+  lanes: Int
+): SimdArrayAccessPlan
+  requires lay.aelBytes == 1 || lay.aelBytes == 4 || lay.aelBytes == 8
+  requires lanes >= 1 && lanes <= 32
+  ensures p ->
+  p.saapElemStride == lay.aelBytes
+  && p.saapMemWidth == lay.aelLoadWidth
+  && p.saapSpanBytes == lanes * lay.aelBytes
+  && p.saapSpanBytes >= lay.aelBytes
+  && (lanes * p.saapElemStride == p.saapSpanBytes)
+  && (((lanes - 1) * p.saapElemStride + p.saapElemStride) == p.saapSpanBytes)
+  = SimdArrayAccessPlan {
+    saapElemStride: lay.aelBytes,
+    saapMemWidth: lay.aelLoadWidth,
+    saapSpanBytes: lanes * lay.aelBytes,
+  }
 
 /// Verified mapping from SIMD element byte width (`1|2|4|8`) to ARM64 NEON `size` field (`0..3`).
 pub verified def neonElemSizeCode(elemBytes: Int): Int
@@ -1778,34 +1810,57 @@ pub def tryLowerSimdBuiltin(
         let baseTy = unwrapTy(argTy(0));
         let base = ea(0);
         let idx = ea(1);
-        let srcAddr = match baseTy {
-          TyCon("Ptr") -> emitIntBin(IbAdd, base, idx, false),
-          TyCon("String") -> {
+        let arrPlanOpt: Option SimdArrayAccessPlan = match baseTy {
+          TyComp(TyCon(cn), elemTy) if (cn == "MutArray" || cn == "ImmArray") -> {
+            let lay = arrayElemLayoutOf(elemTy);
+            if (lay.aelBytes == 1 || lay.aelBytes == 4 || lay.aelBytes == 8)
+              Some(planSimdArrayElemAccess(lay, sh.ssLanes))
+            else None
+          },
+          _ -> None,
+        };
+        let srcAddr = match (baseTy, arrPlanOpt) {
+          (TyCon("Ptr"), _) -> emitIntBin(IbAdd, base, idx, false),
+          (TyCon("String"), _) -> {
             emitSimdContainerRangeTrapNative(base, idx, emitConstI64(sh.ssTotalBytes));
             emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
           },
-          TyComp(TyCon(cn), _) if (cn == "MutArray" || cn == "ImmArray") -> {
+          (_, Some(ap)) -> {
             emitSimdContainerRangeTrapNative(base, idx, emitConstI64(sh.ssLanes));
-            emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
+            let byteOff =
+              if (ap.saapElemStride == 1) idx
+              else emitIntBin(IbMul, idx, emitConstI64(ap.saapElemStride), false);
+            emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), byteOff, false)
           },
           _ -> emitIntBin(IbAdd, base, idx, false),
         };
         let dst = emitStackSlotAddr(sh.ssTotalBytes);
-        match baseTy {
-          TyComp(TyCon(cn), _) if (cn == "MutArray" || cn == "ImmArray") -> {
-            // Array elements in native backend use 8-byte slots; pack into dense SIMD lanes.
+        match arrPlanOpt {
+          Some(ap) -> {
+            let memRc = match ap.saapMemWidth { LwF32 -> RcFp32, LwF64 -> RcFp64, _ -> RcGp };
+            let laneRc = simdLaneRegClass(sh);
             for (i = 0) {
               if (i < sh.ssLanes) {
-                let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-                let v = freshVReg(simdLaneRegClass(sh));
-                emit(Load(v, srcAddr, i * 8, lw, MemAny));
+                let rawV = freshVReg(memRc);
+                emit(Load(rawV, srcAddr, i * ap.saapElemStride, ap.saapMemWidth, MemAny));
+                let v =
+                  if (memRc == laneRc) rawV
+                  else if (memRc == RcFp64 && laneRc == RcFp32) {
+                    let cv = freshVReg(RcFp32);
+                    emit(Conv(cv, CvF64ToF32, rawV));
+                    cv
+                  } else if (memRc == RcFp32 && laneRc == RcFp64) {
+                    let cv = freshVReg(RcFp64);
+                    emit(Conv(cv, CvF32ToF64, rawV));
+                    cv
+                  } else rawV;
                 storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh);
                 continue(i + 1)
               }
             };
             Some(dst)
           },
-          _ -> {
+          None -> {
             let _ = emitCall("memcpy", [(dst, RcGp), (srcAddr, RcGp), (emitConstI64(sh.ssTotalBytes), RcGp)], RcGp);
             Some(dst)
           },
@@ -1819,21 +1874,45 @@ pub def tryLowerSimdBuiltin(
         let base = ea(0);
         let idx = ea(1);
         let vecPtr = ea(2);
-        match baseTy {
-          TyComp(TyCon("MutArray"), _) -> {
+        let arrPlanOpt: Option SimdArrayAccessPlan = match baseTy {
+          TyComp(TyCon("MutArray"), elemTy) -> {
+            let lay = arrayElemLayoutOf(elemTy);
+            if (lay.aelBytes == 1 || lay.aelBytes == 4 || lay.aelBytes == 8)
+              Some(planSimdArrayElemAccess(lay, sh.ssLanes))
+            else None
+          },
+          _ -> None,
+        };
+        match arrPlanOpt {
+          Some(ap) -> {
             emitSimdContainerRangeTrapNative(base, idx, emitConstI64(sh.ssLanes));
-            let dstAddr = emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false);
+            let byteOff =
+              if (ap.saapElemStride == 1) idx
+              else emitIntBin(IbMul, idx, emitConstI64(ap.saapElemStride), false);
+            let dstAddr = emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), byteOff, false);
+            let memRc = match ap.saapMemWidth { LwF32 -> RcFp32, LwF64 -> RcFp64, _ -> RcGp };
+            let laneRc = simdLaneRegClass(sh);
             for (i = 0) {
               if (i < sh.ssLanes) {
-                let v = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
-                let sw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-                emit(Store(v, dstAddr, i * 8, sw, MemAny));
+                let lv = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
+                let sv =
+                  if (memRc == laneRc) lv
+                  else if (laneRc == RcFp32 && memRc == RcFp64) {
+                    let cv = freshVReg(RcFp64);
+                    emit(Conv(cv, CvF32ToF64, lv));
+                    cv
+                  } else if (laneRc == RcFp64 && memRc == RcFp32) {
+                    let cv = freshVReg(RcFp32);
+                    emit(Conv(cv, CvF64ToF32, lv));
+                    cv
+                  } else lv;
+                emit(Store(sv, dstAddr, i * ap.saapElemStride, ap.saapMemWidth, MemAny));
                 continue(i + 1)
               }
             };
             Some(emitConstI64(0))
           },
-          _ -> {
+          None -> {
             let dstAddr = emitIntBin(IbAdd, base, idx, false);
             let _ = emitCall("memcpy", [(dstAddr, RcGp), (vecPtr, RcGp), (emitConstI64(sh.ssTotalBytes), RcGp)], RcGp);
             Some(emitConstI64(0))
@@ -1850,9 +1929,18 @@ pub def tryLowerSimdBuiltin(
         let mTy = unwrapTy(argTy(2));
         let dst = emitStackSlotAddr(sh.ssTotalBytes);
         let isTailCount = match mTy { TyCon("Int") -> true, TyCon("Int64") -> true, _ -> false };
-        let containerKind = match baseTy {
-          TyCon("String") -> 1,
-          TyComp(TyCon(cn), _) if (cn == "MutArray" || cn == "ImmArray") -> 2,
+        let arrPlanOpt: Option SimdArrayAccessPlan = match baseTy {
+          TyComp(TyCon(cn), elemTy) if (cn == "MutArray" || cn == "ImmArray") -> {
+            let lay = arrayElemLayoutOf(elemTy);
+            if (lay.aelBytes == 1 || lay.aelBytes == 4 || lay.aelBytes == 8)
+              Some(planSimdArrayElemAccess(lay, sh.ssLanes))
+            else None
+          },
+          _ -> None,
+        };
+        let containerKind = match (baseTy, arrPlanOpt) {
+          (TyCon("String"), _) -> 1,
+          (_, Some(_)) -> 2,
           _ -> 0,
         };
         match planSimdMaskedLoad(isTailCount) {
@@ -1904,11 +1992,18 @@ pub def tryLowerSimdBuiltin(
 
             emitSimdActiveRangeCheckNative(base, idx, maskBits, containerKind, sh);
 
-            let isArr = containerKind == 2;
-            let srcBase =
-              if (containerKind == 1) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
-              else if (containerKind == 2) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
-              else emitIntBin(IbAdd, base, idx, false);
+            let srcBase = match arrPlanOpt {
+              Some(ap) -> {
+                let byteOff =
+                  if (ap.saapElemStride == 1) idx
+                  else emitIntBin(IbMul, idx, emitConstI64(ap.saapElemStride), false);
+                emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), byteOff, false)
+              },
+              None ->
+                if (containerKind == 1) emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), idx, false)
+                else emitIntBin(IbAdd, base, idx, false),
+            };
+            let laneRc = simdLaneRegClass(sh);
 
             for (i = 0) {
               if (i < sh.ssLanes) {
@@ -1917,14 +2012,28 @@ pub def tryLowerSimdBuiltin(
                 let skipBlk = newBlock();
                 emitTerm(Branch(laneBit, loadBlk, skipBlk));
                 setBlock(loadBlk);
-                if (isArr) {
-                  let lw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-                  let v = freshVReg(simdLaneRegClass(sh));
-                  emit(Load(v, srcBase, i * 8, lw, MemAny));
-                  storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
-                } else {
-                  let v = loadLaneConstOff(srcBase, i * sh.ssElemBytes, sh);
-                  storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
+                match arrPlanOpt {
+                  Some(ap) -> {
+                    let memRc = match ap.saapMemWidth { LwF32 -> RcFp32, LwF64 -> RcFp64, _ -> RcGp };
+                    let rawV = freshVReg(memRc);
+                    emit(Load(rawV, srcBase, i * ap.saapElemStride, ap.saapMemWidth, MemAny));
+                    let v =
+                      if (memRc == laneRc) rawV
+                      else if (memRc == RcFp64 && laneRc == RcFp32) {
+                        let cv = freshVReg(RcFp32);
+                        emit(Conv(cv, CvF64ToF32, rawV));
+                        cv
+                      } else if (memRc == RcFp32 && laneRc == RcFp64) {
+                        let cv = freshVReg(RcFp64);
+                        emit(Conv(cv, CvF32ToF64, rawV));
+                        cv
+                      } else rawV;
+                    storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
+                  },
+                  None -> {
+                    let v = loadLaneConstOff(srcBase, i * sh.ssElemBytes, sh);
+                    storeLaneConstOff(v, dst, i * sh.ssElemBytes, sh)
+                  },
                 };
                 emitTerm(Jump(skipBlk));
                 setBlock(skipBlk);
@@ -1946,7 +2055,16 @@ pub def tryLowerSimdBuiltin(
         let idx = ea(1);
         let maskPtr = ea(2);
         let vecPtr = ea(3);
-        let isArr = match baseTy { TyComp(TyCon("MutArray"), _) -> true, _ -> false };
+        let arrPlanOpt: Option SimdArrayAccessPlan = match baseTy {
+          TyComp(TyCon("MutArray"), elemTy) -> {
+            let lay = arrayElemLayoutOf(elemTy);
+            if (lay.aelBytes == 1 || lay.aelBytes == 4 || lay.aelBytes == 8)
+              Some(planSimdArrayElemAccess(lay, sh.ssLanes))
+            else None
+          },
+          _ -> None,
+        };
+        let isArr = match arrPlanOpt { Some(_) -> true, None -> false };
         let msbShift = sh.ssElemBytes * 8 - 1;
         let mlw = if (sh.ssElemBytes == 1) Lw8U else if (sh.ssElemBytes == 2) Lw16U else if (sh.ssElemBytes == 4) Lw32U else Lw64;
         let mbits = cell emitConstI64(0);
@@ -1967,11 +2085,16 @@ pub def tryLowerSimdBuiltin(
         emitTerm(Branch(anyActive, actBlk, doneBlk));
         setBlock(actBlk);
         emitSimdActiveRangeCheckNative(base, idx, maskBits, if (isArr) 2 else 0, sh);
-        let dstBase = if (isArr) {
-          emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), emitIntBin(IbMul, idx, emitConstI64(8), false), false)
-        } else {
-          emitIntBin(IbAdd, base, idx, false)
+        let dstBase = match arrPlanOpt {
+          Some(ap) -> {
+            let byteOff =
+              if (ap.saapElemStride == 1) idx
+              else emitIntBin(IbMul, idx, emitConstI64(ap.saapElemStride), false);
+            emitIntBin(IbAdd, emitIntBin(IbAdd, base, emitConstI64(8), false), byteOff, false)
+          },
+          None -> emitIntBin(IbAdd, base, idx, false),
         };
+        let laneRc = simdLaneRegClass(sh);
         for (i = 0) {
           if (i < sh.ssLanes) {
             let laneBit = emitIntBin(IbAnd, emitIntBin(IbLShr, maskBits, emitConstI64(i), false), emitConstI64(1), false);
@@ -1979,12 +2102,24 @@ pub def tryLowerSimdBuiltin(
             let skipBlk = newBlock();
             emitTerm(Branch(laneBit, stBlk, skipBlk));
             setBlock(stBlk);
-            let v = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
-            if (isArr) {
-              let sw = if (sh.ssFloat) (if (sh.ssElemBytes == 4) LwF32 else LwF64) else Lw64;
-              emit(Store(v, dstBase, i * 8, sw, MemAny))
-            } else {
-              storeLaneConstOff(v, dstBase, i * sh.ssElemBytes, sh)
+            let lv = loadLaneConstOff(vecPtr, i * sh.ssElemBytes, sh);
+            match arrPlanOpt {
+              Some(ap) -> {
+                let memRc = match ap.saapMemWidth { LwF32 -> RcFp32, LwF64 -> RcFp64, _ -> RcGp };
+                let sv =
+                  if (memRc == laneRc) lv
+                  else if (laneRc == RcFp32 && memRc == RcFp64) {
+                    let cv = freshVReg(RcFp64);
+                    emit(Conv(cv, CvF32ToF64, lv));
+                    cv
+                  } else if (laneRc == RcFp64 && memRc == RcFp32) {
+                    let cv = freshVReg(RcFp32);
+                    emit(Conv(cv, CvF64ToF32, lv));
+                    cv
+                  } else lv;
+                emit(Store(sv, dstBase, i * ap.saapElemStride, ap.saapMemWidth, MemAny))
+              },
+              None -> storeLaneConstOff(lv, dstBase, i * sh.ssElemBytes, sh),
             };
             emitTerm(Jump(skipBlk));
             setBlock(skipBlk);

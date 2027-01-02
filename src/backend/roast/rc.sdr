@@ -16,19 +16,22 @@ use core.layout.{unboxedAdtSpecIn, findNullNicheSentinel, adtInstKey}
 use core.rc.classify.{RtkNone, RtkHeapPtr, RtkAggregate}
 use core.rc.kernel.{rcLocalDataUsesStack}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
+pub use codegen.rc_layout.{
+  NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
+  planNativeRcSiteAction
+}
 use codegen.rc_layout.{
   rcImmortalHeaderWord, rcDescNoscan, rcDescPtrArray, rcDescPtrCell, rcDescFirstUser,
-  rcCodegenPackHeader, rcCodegenPayloadClass,
-  RcCallInline, RcCallOutline,
-  rcDefaultPtrLoopInlineBudget, rcDefaultPtrRecInlineBudget, rcPtrSiteInlineStep
+  rcCodegenPackHeader, rcCodegenPayloadClass
 }
 use codegen.shared.{eachZippedIndexed, substTypeList}
 use backend.roast.types.{
-  RcGp, Lw32S, Lw32U, Lw64, MemRcHdr, MemAny,
+  RcGp, Lw64, MemAny,
   IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
   CakArgGp64, RetVoid,
-  Inst, Mov, Load, LoadAcquire, Store, IntBinImm, IntCmpImm, CallInd,
+  Inst, Mov, Load, LoadAcquire, Store, CallInd,
+  RcAllocFast, RcDupFast, RcDropFast,
   Jump, Branch,
   ZeroData,
   NativeDescEntry, NativeJoinCleanup, NjcDropCell, NjcDropStackAdt, NjcRegion,
@@ -37,6 +40,7 @@ use backend.roast.types.{
 use backend.roast.emit.{
   Emit, RoastMod, RoastFn, withRoastFn, curMod, curFn,
   setLowerErr, emitNullaryTagAddr, newLowerFnCtx,
+  bindFnRcTlsParam, ensureFnRcTlsVReg, peekFnRcTlsVReg,
   freshVReg, newBlock, setBlock, emit, emitTerm,
   emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitSymAddr, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitZeroWords, finishFn,
@@ -196,65 +200,58 @@ pub verified def planNativeFixedAlloc(byteSz: Int, zeroInit: Bool): NativeFixedA
   else NfaGeneric(zeroInit)
 }
 
+/// Verified hoisting policy for function-entry `rc_tls_get()` caching (`RcAllocFast` / `RcDropFast`).
+/// Strictly forbids function-entry TLS hoisting whenever `fnMaySuspend` is true (a fiber may
+/// yield and resume on a different OS worker thread, invalidating any cached TLS pointer).
+/// Otherwise hoists TLS once at entry when already bound, inside a loop, inside a self-recursive
+/// function, or on the 2nd+ fixed small allocation site in the function.
+pub verified def planNativeRcTlsHoist(
+  loopDepth: Int,
+  isSelfRec: Bool,
+  fixedAllocCount: Int,
+  hasTlsAlready: Bool,
+  fnMaySuspend: Bool
+): Bool
+  requires loopDepth >= 0 && fixedAllocCount >= 0
+  ensures hoist ->
+  (hoist <==> (!fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)))
+  && (fnMaySuspend ==> !hoist)
+  && ((!fnMaySuspend && hasTlsAlready) ==> hoist)
+  && ((!fnMaySuspend && loopDepth > 0) ==> hoist)
+  && ((!fnMaySuspend && isSelfRec) ==> hoist)
+  && ((!fnMaySuspend && fixedAllocCount >= 2) ==> hoist)
+  && ((!hasTlsAlready && loopDepth == 0 && !isSelfRec && fixedAllocCount < 2) ==> !hoist)
+  = !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)
+
 def emitRcPtrDupOrDrop(valReg: Int, mayCycle: Bool, isDrop: Bool): Void / { RoastMod, RoastFn, Emit Inst } = {
   let fc = curFn();
-  let loopDepth = @fc.lfcLoopDepth;
-  let usedInFn = @fc.lfcRcInlineUsed;
-  let (pol, nextUsed) = rcPtrSiteInlineStep(
-    if (loopDepth < 0) 0 else loopDepth,
-    fc.lfcIsSelfRec,
-    mayCycle,
-    if (usedInFn < 0) 0 else usedInFn,
-    rcDefaultPtrLoopInlineBudget(),
-    rcDefaultPtrRecInlineBudget()
-  );
-  match pol {
-    RcCallOutline -> emitVoidCall(if (isDrop) "rc_drop" else "rc_dup", [(valReg, RcGp)]),
-    RcCallInline -> {
-      fc.lfcRcInlineUsed <- nextUsed;
-      let fp = planNativeRcFastPath(isDrop);
-      let validPtr = freshVReg(RcGp);
-      emit(IntCmpImm(validPtr, IcUGt, valReg, fp.nrfpMinPtr, false));
-      let nnBlk = newBlock();
-      let fastBlk = newBlock();
-      let slowChkBlk = newBlock();
-      let slowBlk = newBlock();
-      let doneBlk = newBlock();
-      emitTerm(Branch(validPtr, nnBlk, doneBlk));
-
-      setBlock(nnBlk);
-      let rcReg = freshVReg(RcGp);
-      emit(Load(rcReg, valReg, -8, Lw32S, MemRcHdr));
-      let limReg = emitConstI64(fp.nrfpRangeLimit);
-      let tReg = freshVReg(RcGp);
-      emit(IntBinImm(tReg, IbSub, rcReg, fp.nrfpSubBias, true));
-      let isFast = emitIntCmp(IcULt, tReg, limReg, true);
-      emitTerm(Branch(isFast, fastBlk, slowChkBlk));
-
-      setBlock(fastBlk);
-      let nxtRc = freshVReg(RcGp);
-      emit(IntBinImm(nxtRc, fp.nrfpFastOp, rcReg, fp.nrfpFastDelta, true));
-      emit(Store(nxtRc, valReg, -8, Lw32U, MemRcHdr));
-      emitTerm(Jump(doneBlk));
-
-      setBlock(slowChkBlk);
-      if (fp.nrfpSkipZeroOnSlow) {
-        let isZero = freshVReg(RcGp);
-        emit(IntCmpImm(isZero, IcEq, rcReg, 0, true));
-        let nonZeroBlk = newBlock();
-        emitTerm(Branch(isZero, doneBlk, nonZeroBlk));
-        setBlock(nonZeroBlk)
-      };
-      let needSlow = freshVReg(RcGp);
-      emit(IntCmpImm(needSlow, fp.nrfpSlowCmpCond, rcReg, fp.nrfpSlowCmpImm, true));
-      emitTerm(Branch(needSlow, slowBlk, doneBlk));
-
-      setBlock(slowBlk);
-      emitVoidCall(if (isDrop) "rc_drop" else "rc_dup", [(valReg, RcGp)]);
-      emitTerm(Jump(doneBlk));
-
-      setBlock(doneBlk)
+  let dropDescTlsOpt = match @fc.lfcRcTlsVReg {
+    Some((tv, false)) -> Some(tv),
+    _ -> None,
+  };
+  let isChildDrop = match dropDescTlsOpt { Some(_) -> true, None -> false };
+  match planNativeRcSiteAction(mayCycle, isDrop, isChildDrop) {
+    NrsaFastDup -> emit(RcDupFast(valReg)),
+    NrsaRuntimeDup -> emitVoidCall("rc_dup", [(valReg, RcGp)]),
+    NrsaFastDropChild -> match dropDescTlsOpt {
+      Some(dtls) -> emit(RcDropFast(valReg, Some(dtls), true)),
+      None -> emitVoidCall("rc_drop", [(valReg, RcGp)]),
     },
+    NrsaFastDrop -> {
+      let loopDepth = @fc.lfcLoopDepth;
+      let maySusp = @fc.lfcMaySuspend;
+      let tlsOpt =
+        if (maySusp) None
+        else match peekFnRcTlsVReg() {
+          Some(tv) -> Some(tv),
+          None ->
+            if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, 0, false, maySusp))
+              Some(ensureFnRcTlsVReg())
+            else None,
+        };
+      emit(RcDropFast(valReg, tlsOpt, false))
+    },
+    NrsaRuntimeDrop -> emitVoidCall("rc_drop", [(valReg, RcGp)]),
   }
 }
 
@@ -570,6 +567,7 @@ pub def registerCustomRcDesc(
       let dropFn = withRoastFn(dfc, () -> {
         let dp = freshVReg(RcGp);
         let dtls = freshVReg(RcGp);
+        bindFnRcTlsParam(dtls);
         emitDropBody(dp, dtls);
         finishFn(false, [(dp, RcGp), (dtls, RcGp)], None)
       });
@@ -688,11 +686,11 @@ def pushIntListCsv(kb: std.bytes.Bytes, offs: List Int): Void = {
   })
 }
 
-def emitFlatPtrDropOffsets(p: Int, offs: List Int): Void / { RoastFn, Emit Inst } =
+def emitFlatPtrDropOffsets(p: Int, dtls: Int, offs: List Int): Void / { RoastFn, Emit Inst } =
   offs.forEach((off: Int) -> {
     let fv = freshVReg(RcGp);
     emit(Load(fv, p, off, Lw64, MemAny));
-    emitVoidCall("rc_drop", [(fv, RcGp)])
+    emit(RcDropFast(fv, Some(dtls), true))
   })
 
 def emitFlatPtrVisitOffsets(p: Int, offs: List Int, cb: Int, ctx: Int): Void / { RoastFn, Emit Inst } =
@@ -715,7 +713,7 @@ def registerFlatPtrDesc(ptrOffsets: List Int): Int / RoastMod = {
       let key = bytesToString(kb);
       registerCustomRcDesc(
         key, 0,
-        (p, _tls) -> emitFlatPtrDropOffsets(p, ptrOffsets),
+        (p, dtls) -> emitFlatPtrDropOffsets(p, dtls, ptrOffsets),
         (p, cb, ctx) -> emitFlatPtrVisitOffsets(p, ptrOffsets, cb, ctx)
       )
     },
@@ -739,7 +737,7 @@ def registerTaggedFlatDesc(variantOffs: List (Int, List Int)): Int / RoastMod =
       let key = bytesToString(kb);
       registerCustomRcDesc(
         key, 0,
-        (p, _tls) -> {
+        (p, dtls) -> {
           let tagReg = freshVReg(RcGp);
           emit(Load(tagReg, p, 0, Lw64, MemAny));
           let doneBlk = newBlock();
@@ -749,7 +747,7 @@ def registerTaggedFlatDesc(variantOffs: List (Int, List Int)): Int / RoastMod =
             let nextBlk = newBlock();
             emitTerm(Branch(eq, hitBlk, nextBlk));
             setBlock(hitBlk);
-            emitFlatPtrDropOffsets(p, offs);
+            emitFlatPtrDropOffsets(p, dtls, offs);
             emitTerm(Jump(doneBlk));
             setBlock(nextBlk)
           });
@@ -1100,9 +1098,22 @@ pub def emitRcAllocFixed(byteSz: Int, descId: Int, mayCycle: Bool, zeroInit: Boo
   let effBytes = if (byteSz < 8) 8 else byteSz;
   match planNativeFixedAlloc(effBytes, zeroInit) {
     NfaSmallDirect(cls) -> {
-      let clsReg = emitConstI64(cls);
+      let fc = curFn();
+      let cnt = @fc.lfcRcAllocCount + 1;
+      fc.lfcRcAllocCount <- cnt;
+      let loopDepth = @fc.lfcLoopDepth;
+      let maySusp = @fc.lfcMaySuspend;
+      let hasTls = !maySusp && match peekFnRcTlsVReg() { Some(_) -> true, None -> false };
       let hdrReg = emitRcHeaderWord(descId, cls, mayCycle);
-      emitCall("rc_alloc_small", [(clsReg, RcGp), (hdrReg, RcGp)], RcGp)
+      let tlsV =
+        if (planNativeRcTlsHoist(if (loopDepth < 0) 0 else loopDepth, fc.lfcIsSelfRec, cnt, hasTls, maySusp)) {
+          ensureFnRcTlsVReg()
+        } else {
+          emitCall("rc_tls_get", Nil, RcGp)
+        };
+      let dst = freshVReg(RcGp);
+      emit(RcAllocFast(dst, tlsV, cls, hdrReg));
+      dst
     },
     NfaGeneric(isZero) -> {
       let szReg = emitConstI64(effBytes);

@@ -97,7 +97,17 @@ pub verified def rcCodegenPayloadClass(payloadBytes: Int): Int
 //                           `drop_head`, `drop_free_chunks`, `purple_items`, `purple_len`, `purple_cap`)
 //     120..127: 2 x Int32 (`handle_cache_len`, `pad_hc`)
 //     128..191: `handle_cache: CArray N16 Int32` (64 B)
+//     0:      `tid: Int32`
+//     8:      `drop_draining: Int32`
 //     192:    `direct_pages: CArray N31 (Option (Cell RcPage))`
+pub verified def rcTlsOffTid(): Int
+  ensures r -> r == 0 && (r & 3) == 0
+= 0
+
+pub verified def rcTlsOffDropDraining(): Int
+  ensures r -> r == 8 && (r & 3) == 0 && r == rcTlsOffTid() + 2 * 4
+= rcTlsOffTid() + 2 * 4
+
 pub verified def rcTlsOffAllocBytesLocal(): Int
   ensures r -> r == 24 && (r & 7) == 0
 = 6 * 4
@@ -125,9 +135,24 @@ pub verified def rcTlsOffDirectPages(): Int
 //     52: `bump_rem: Int32` (4)
 //     56: `used_count: UInt16` (2)
 //     58: `slot_size: UInt16` (2)
+//     60: `capacity: UInt16` (2)
+//     62: `size_class: Char` (1)
+//     63: `page_flags: Char` (1)
+pub verified def rcPageOffFreeHead(): Int
+  ensures r -> r == 0 && (r & 7) == 0
+= 0
+
+pub verified def rcPageOffRemoteFree(): Int
+  ensures r -> r == 16 && (r & 7) == 0 && r == rcPageOffFreeHead() + 2 * 8
+= rcPageOffFreeHead() + 2 * 8
+
 pub verified def rcPageOffBumpCur(): Int
   ensures r -> r == 40 && (r & 7) == 0
 = 5 * 8
+
+pub verified def rcPageOffOwnerTid(): Int
+  ensures r -> r == 48 && (r & 3) == 0 && r == rcPageOffBumpCur() + 8
+= rcPageOffBumpCur() + 8
 
 pub verified def rcPageOffBumpRem(): Int
   ensures r -> r == 52 && (r & 3) == 0 && r == rcPageOffBumpCur() + 8 + 4
@@ -140,6 +165,263 @@ pub verified def rcPageOffUsedCount(): Int
 pub verified def rcPageOffSlotSize(): Int
   ensures r -> r == 58 && (r & 1) == 0 && r == rcPageOffUsedCount() + 2
 = rcPageOffUsedCount() + 2
+
+pub verified def rcPageOffFlags(): Int
+  ensures r -> r == 63 && r == rcPageOffSlotSize() + 2 + 2 + 1
+= rcPageOffSlotSize() + 2 + 2 + 1
+
+/// Upper-32-bit `meta32` (`payload - 4`) bit mask for `may_cycle` (bit 41 of 64-bit header -> bit 9 of `meta32`).
+pub verified def rcHeaderMayCycleMetaBit(): Int
+  ensures r -> r == 512 && r == (1 << (41 - 32))
+= 1 << 9
+
+/// Closed ADT specifying the unsigned range-check slow-path branch condition
+/// consumed directly by ARM64 (`arm64RcFastBranchCc`) and x86_64 (`x64RcFastBranchCc`)
+/// small-object allocation and small-leaf local free fast paths (single source of truth).
+pub data RcFastBranchCond {
+  RfbcUge, // branch to slow path when `(nextLocal + bias) >=u span` (outside `[-65535, 65535]`)
+  RfbcUlt, // inverted unsigned `<`
+} : Eq
+
+/// Closed ADT specifying the local byte-accounting arithmetic direction (`+slotSize` vs `-slotSize`)
+/// carried directly inside `RcFastAccountStep` so ARM64 & x86_64 check and commit steps always
+/// emit the exact same verified arithmetic operation (never chosen independently by caller callbacks).
+pub data RcFastDeltaOp {
+  RfdoAdd, // alloc: `nextLocal = alloc_bytes_local + slot_size`
+  RfdoSub, // free:  `nextLocal = alloc_bytes_local - slot_size`
+} : Eq
+
+/// Closed ADT representing the exact ordered steps interpreted by every ARM64 and x86_64
+/// small-object allocation and small-leaf local-free fast path (single source of truth).
+/// Backends execute `rfapStep0 -> rfapStep1 -> rfapStep2` via exhaustive `match`, ensuring
+/// the 64 KiB threshold check always precedes page mutation, uses the same `RcFastDeltaOp`
+/// as commit, and writes `alloc_bytes_local` strictly once on fast-path success.
+pub data RcFastAccountStep {
+  RfasCheckWindow(RcFastDeltaOp, RcFastBranchCond), // compute `cand = local +/- slotSize`, check `(cand + bias) <u span`, branch on `cond`
+  RfasMutatePage, // pop/bump slot (alloc) or push slot onto `pg->free_head` (free) + update `used_count`
+  RfasCommitLocalCounter(RcFastDeltaOp), // store `local +/- slotSize` once into `tls->alloc_bytes_local`
+} : Eq
+
+/// Complete SSOT accounting plan shared by ARM64 inline alloc, ARM64 alloc/free stubs,
+/// and x86_64 alloc/free stubs: encodes delta op & sign (`+1` alloc / `-1` free), unsigned
+/// range-check bias & span, slow-path branch direction, and the exact ordered 3-step
+/// execution sequence interpreted directly by codegen emitters.
+pub data RcFastAccountPlan {
+  rfapDeltaOp: RcFastDeltaOp,
+  rfapDeltaSign: Int,
+  rfapWindowBias: Int,
+  rfapWindowSpan: Int,
+  rfapSlowCond: RcFastBranchCond,
+  rfapStep0: RcFastAccountStep,
+  rfapStep1: RcFastAccountStep,
+  rfapStep2: RcFastAccountStep,
+} : Eq
+
+pub verified def planRoastFastAccount(isFree: Bool): RcFastAccountPlan
+  ensures p ->
+  (isFree ==> (p.rfapDeltaOp == RfdoSub && p.rfapDeltaSign == -1))
+  && (!isFree ==> (p.rfapDeltaOp == RfdoAdd && p.rfapDeltaSign == 1))
+  && p.rfapWindowBias == 65535
+  && p.rfapWindowSpan == 131071
+  && p.rfapSlowCond == RfbcUge
+  && p.rfapStep0 == RfasCheckWindow(p.rfapDeltaOp, p.rfapSlowCond)
+  && p.rfapStep1 == RfasMutatePage
+  && p.rfapStep2 == RfasCommitLocalCounter(p.rfapDeltaOp)
+  && ((-65535 + p.rfapWindowBias) >= 0 && (-65535 + p.rfapWindowBias) < p.rfapWindowSpan)
+  && ((65535 + p.rfapWindowBias) >= 0 && (65535 + p.rfapWindowBias) < p.rfapWindowSpan)
+  && ((65536 + p.rfapWindowBias) >= p.rfapWindowSpan)
+  && ((-65536 + p.rfapWindowBias) < 0)
+  = {
+    let dop = if (isFree) RfdoSub else RfdoAdd;
+    RcFastAccountPlan {
+      rfapDeltaOp: dop,
+      rfapDeltaSign: if (isFree) -1 else 1,
+      rfapWindowBias: 65535,
+      rfapWindowSpan: 131071,
+      rfapSlowCond: RfbcUge,
+      rfapStep0: RfasCheckWindow(dop, RfbcUge),
+      rfapStep1: RfasMutatePage,
+      rfapStep2: RfasCommitLocalCounter(dop),
+    }
+  }
+
+/// Complete SSOT compile-time geometry plan for zero-frame inline small-leaf local free in Roast
+/// `RcDropFast` stubs (`arm64_codegen` & `x86_64_codegen` consume ONLY these fields).
+pub data RcFastLeafFreePlan {
+  rlfpMaxFastMeta: Int, // `meta <u 31` <=> noscan small leaf, color=BLACK, no flags
+  rlfpFullPageFlag: Int, // `PF_FULL == 8`
+  rlfpMinKeepUsedCount: Int, // `used_count >u 1` => `rem = used_count - 1 >= 1` (non-empty)
+  rlfpSegShift: Int, // 4 MiB segment shift (`22`)
+  rlfpPageShift: Int, // 16 KiB page shift (`14`)
+  rlfpPageIdxMaskBits: Int, // 8-bit page index mask (`255`)
+  rlfpPageMetaBaseOff: Int, // Segment Page 1 offset (`16384`)
+  rlfpPageMetaStrideShift: Int, // 64 B `RcPage` shift (`6`)
+} : Eq
+
+/// Verified single-source-of-truth planner for zero-frame small-leaf local free segment/page
+/// geometry and metadata/flag thresholds in Roast RC stubs.
+pub verified def planRoastFastLeafFree(): RcFastLeafFreePlan
+  ensures p ->
+  p.rlfpMaxFastMeta == 31
+  && p.rlfpFullPageFlag == 8
+  && p.rlfpMinKeepUsedCount == 1
+  && p.rlfpSegShift == 22
+  && p.rlfpPageShift == 14
+  && p.rlfpPageIdxMaskBits == 8
+  && p.rlfpPageMetaBaseOff == 16384
+  && p.rlfpPageMetaStrideShift == 6
+  && ((1 << p.rlfpPageShift) == p.rlfpPageMetaBaseOff)
+  && ((1 << p.rlfpPageIdxMaskBits) * (1 << p.rlfpPageMetaStrideShift) == p.rlfpPageMetaBaseOff)
+  && ((1 << p.rlfpSegShift) == (1 << p.rlfpPageIdxMaskBits) * p.rlfpPageMetaBaseOff)
+  = RcFastLeafFreePlan {
+    rlfpMaxFastMeta: 31,
+    rlfpFullPageFlag: 8,
+    rlfpMinKeepUsedCount: 1,
+    rlfpSegShift: 22,
+    rlfpPageShift: 14,
+    rlfpPageIdxMaskBits: 8,
+    rlfpPageMetaBaseOff: 16384,
+    rlfpPageMetaStrideShift: 6,
+  }
+
+/// Verified RC site dispatch action unifying dup, non-child drop, and descriptor child drop
+/// across acyclic and potentially cyclic (`mayCycle`) objects:
+/// - Any `mayCycle` non-child dup/drop MUST route to the runtime (`rc_dup` / `rc_drop`) so
+///   PURPLE color clearing on dup and `rc_possible_root` candidate registration on 2->1 drop
+///   always execute faithfully.
+/// - Descriptor child drops (`isChildDrop`) route to `NrsaFastDropChild`, whose stub dynamically
+///   checks `(meta32 & rcHeaderMayCycleMetaBit()) != 0` before any non-unique fast decrement.
+/// - Acyclic (`!mayCycle`) non-child dups/drops safely use fast-path `RcDupFast`/`RcDropFast`.
+pub data NativeRcSiteAction {
+  NrsaFastDup,
+  NrsaRuntimeDup,
+  NrsaFastDrop,
+  NrsaFastDropChild,
+  NrsaRuntimeDrop,
+} : Eq
+
+pub verified def planNativeRcSiteAction(
+  mayCycle: Bool,
+  isDrop: Bool,
+  isChildDrop: Bool
+): NativeRcSiteAction
+  ensures act ->
+  ((!isDrop && !mayCycle) <==> (act == NrsaFastDup))
+  && ((!isDrop && mayCycle) <==> (act == NrsaRuntimeDup))
+  && ((isDrop && isChildDrop) <==> (act == NrsaFastDropChild))
+  && ((isDrop && !isChildDrop && !mayCycle) <==> (act == NrsaFastDrop))
+  && ((isDrop && !isChildDrop && mayCycle) <==> (act == NrsaRuntimeDrop))
+  = if (!isDrop) {
+    if (mayCycle) NrsaRuntimeDup else NrsaFastDup
+  } else if (isChildDrop) {
+    NrsaFastDropChild
+  } else if (mayCycle) {
+    NrsaRuntimeDrop
+  } else {
+    NrsaFastDrop
+  }
+
+/// Verified cross-target ABI contract for Roast preserve-regs RC stubs shared by
+/// `regalloc.sdr`, `arm64_codegen.sdr`, and `x86_64_codegen.sdr`.
+/// Proves that every register class left live across a fast RC site is either ABI callee-saved
+/// or explicitly saved by the cold slow-path wrapper, and that Win64 callers always reserve
+/// the mandatory 32-byte home space for tail-jumping RC stubs.
+pub data RcStubAbiContract {
+  rsacDropIsFullCall: Bool, // true on x86_64 where RcDropFast tail-jumps runtime
+  rsacExtraGpLo: Int, // ARM64: X9..X15 (9..15); x86_64: none (0..-1)
+  rsacExtraGpHi: Int,
+  rsacExtraFpLo: Int, // ARM64: D18..D31 (18..31); SysV x64: XMM8..XMM13 (8..13); Win64: none (0..-1)
+  rsacExtraFpHi: Int,
+  rsacSaveGpCount: Int, // count of extra caller-saved GP regs saved on slow path
+  rsacSaveFpCount: Int, // count of extra caller-saved FP regs saved on slow path
+  rsacCallerMinOutBytes: Int, // Win64: 32B home space; ARM64/SysV: 0
+} : Eq
+
+pub verified def planRcStubAbiContract(isArm64: Bool, isWin64: Bool): RcStubAbiContract
+  requires !(isArm64 && isWin64)
+  ensures c ->
+  (isArm64 ==> (
+    !c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 9 && c.rsacExtraGpHi == 15 && c.rsacSaveGpCount == 7
+    && c.rsacExtraFpLo == 18 && c.rsacExtraFpHi == 31 && c.rsacSaveFpCount == 14
+    && c.rsacCallerMinOutBytes == 0
+  ))
+  && ((!isArm64 && isWin64) ==> (
+    c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 0 && c.rsacExtraGpHi == -1 && c.rsacSaveGpCount == 0
+    && c.rsacExtraFpLo == 0 && c.rsacExtraFpHi == -1 && c.rsacSaveFpCount == 0
+    && c.rsacCallerMinOutBytes == 32
+  ))
+  && ((!isArm64 && !isWin64) ==> (
+    c.rsacDropIsFullCall
+    && c.rsacExtraGpLo == 0 && c.rsacExtraGpHi == -1 && c.rsacSaveGpCount == 0
+    && c.rsacExtraFpLo == 8 && c.rsacExtraFpHi == 13 && c.rsacSaveFpCount == 6
+    && c.rsacCallerMinOutBytes == 0
+  ))
+  && (c.rsacSaveGpCount == (if (c.rsacExtraGpHi >= c.rsacExtraGpLo) (c.rsacExtraGpHi - c.rsacExtraGpLo + 1) else 0))
+  && (c.rsacSaveFpCount == (if (c.rsacExtraFpHi >= c.rsacExtraFpLo) (c.rsacExtraFpHi - c.rsacExtraFpLo + 1) else 0))
+  = if (isArm64) {
+    RcStubAbiContract {
+      rsacDropIsFullCall: false,
+      rsacExtraGpLo: 9,
+      rsacExtraGpHi: 15,
+      rsacExtraFpLo: 18,
+      rsacExtraFpHi: 31,
+      rsacSaveGpCount: 7,
+      rsacSaveFpCount: 14,
+      rsacCallerMinOutBytes: 0,
+    }
+  } else if (isWin64) {
+    RcStubAbiContract {
+      rsacDropIsFullCall: true,
+      rsacExtraGpLo: 0,
+      rsacExtraGpHi: -1,
+      rsacExtraFpLo: 0,
+      rsacExtraFpHi: -1,
+      rsacSaveGpCount: 0,
+      rsacSaveFpCount: 0,
+      rsacCallerMinOutBytes: 32,
+    }
+  } else {
+    RcStubAbiContract {
+      rsacDropIsFullCall: true,
+      rsacExtraGpLo: 0,
+      rsacExtraGpHi: -1,
+      rsacExtraFpLo: 8,
+      rsacExtraFpHi: 13,
+      rsacSaveGpCount: 0,
+      rsacSaveFpCount: 6,
+      rsacCallerMinOutBytes: 0,
+    }
+  }
+
+/// Verified 16-byte aligned cold slow-path save-area frame size for preserve-regs Roast RC stubs.
+/// Given `nGp` caller-saved GP registers (8 bytes each), `nFp` caller-saved FP registers
+/// (`fpBytesEach` in {8, 16}), and `extraBytes` (e.g. Win64 32B shadow space or 8B ret-align pad),
+/// computes exact 16-byte-aligned body allocation size (`>= nGp*8 + nFp*fpBytesEach + extraBytes`).
+pub verified def rcRoastStubSaveFrameBytes(
+  nGp: Int,
+  nFp: Int,
+  fpBytesEach: Int,
+  extraBytes: Int,
+  needsOdd8Align: Bool
+): Int
+  requires 0 <= nGp && nGp <= 16
+  requires 0 <= nFp && nFp <= 16
+  requires fpBytesEach == 8 || fpBytesEach == 16
+  requires 0 <= extraBytes && extraBytes <= 64 && (extraBytes & 7) == 0
+  ensures sz -> {
+    let raw = ((nGp + 1) >>> 1) * 16 + nFp * fpBytesEach + extraBytes;
+    let aligned16 = (raw + 15) & (-16);
+    sz >= raw
+      && ((needsOdd8Align ==> ((sz & 15) == 8 && sz == aligned16 + 8))
+        && (!needsOdd8Align ==> ((sz & 15) == 0 && sz == aligned16)))
+  }
+= {
+  let raw = ((nGp + 1) >>> 1) * 16 + nFp * fpBytesEach + extraBytes;
+  let aligned16 = (raw + 15) & (-16);
+  if (needsOdd8Align) aligned16 + 8 else aligned16
+}
 
 // ============================================================================
 // Wave P4 Verified Codegen Emission & Layout Kernels (Single Source of Truth)

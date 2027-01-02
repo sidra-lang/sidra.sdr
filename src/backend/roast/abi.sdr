@@ -19,15 +19,17 @@ use codegen.shared.{eachZippedIndexed, isVoidTy, tyConName, substTypeList, extra
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
-  LoadWidth, Lw64, MemKind, MemAny, LwF32, LwF64,
+  LoadWidth, Lw8U, Lw32S, Lw64, MemKind, MemAny, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub,
   IntCmpCond, IcNe, IcUGe,
-  Inst, Load, Store,
+  ConvOp, CvBitsToF32, CvBitsToF64,
+  Inst, Load, Store, Conv,
   NativeAdtRepr, NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
 }
 use backend.roast.emit.{
   Emit, RoastMod, RoastFn, curMod,
-  freshVReg, emit, emitStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp, emitCopyWords, emitCopyWordsKind
+  freshVReg, emit, emitStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp,
+  emitCopyWords, emitCopyWordsKind, emitZeroWordsKind
 }
 
 // ============================================================================
@@ -640,6 +642,121 @@ pub def retClassOfTy(ty: Type): Option RegClass / RoastMod =
     Some(spec) if (spec.uaKind == UaZst) -> None,
     _ -> Some(regClassOfTy(ty)),
   }
+
+/// Verified packed `MutArray`/`ImmArray` element layout (bytes + scalar load/store width).
+pub data ArrayElemLayout {
+  aelBytes: Int, // 1 | 4 | 8*words
+  aelLoadWidth: LoadWidth,
+  aelIsPackedNarrow: Bool,
+} : Eq
+
+/// Closed scalar element kind ADT for packed `MutArray`/`ImmArray` layout planning
+/// (replacing raw integer tags with exhaustive pattern matching).
+pub data ArrayScalarKind {
+  AskWord64,
+  AskBool,
+  AskChar,
+  AskInt32,
+  AskFloat32,
+  AskFloat64,
+} : Eq
+
+/// Verified packed `MutArray`/`ImmArray` element layout planner:
+/// packs `Bool`/`Char` at 1 byte (`Lw8U`, 8x denser than 8B slots) and `Int32`/`Float32`
+/// at 4 bytes (`Lw32S`/`LwF32`), while preserving exact `aggWords * 8` bytes for 64-bit
+/// scalars and multi-word aggregates (single source of truth shared by scalar and SIMD array ops).
+pub verified def planRoastArrayElemLayout(
+  isStackAgg: Bool,
+  scalarKind: ArrayScalarKind,
+  aggWords: Int
+): ArrayElemLayout
+  requires 1 <= aggWords && aggWords <= 1048576
+  ensures l ->
+  l.aelBytes >= 1
+  && (isStackAgg ==> (l.aelBytes == aggWords * 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == Lw64))
+  && ((!isStackAgg && (scalarKind == AskBool || scalarKind == AskChar)) ==> (l.aelBytes == 1 && l.aelIsPackedNarrow && l.aelLoadWidth == Lw8U))
+  && ((!isStackAgg && scalarKind == AskInt32) ==> (l.aelBytes == 4 && l.aelIsPackedNarrow && l.aelLoadWidth == Lw32S))
+  && ((!isStackAgg && scalarKind == AskFloat32) ==> (l.aelBytes == 4 && l.aelIsPackedNarrow && l.aelLoadWidth == LwF32))
+  && ((!isStackAgg && scalarKind == AskFloat64) ==> (l.aelBytes == 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == LwF64))
+  && ((!isStackAgg && scalarKind == AskWord64) ==> (l.aelBytes == 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == Lw64))
+  = if (isStackAgg) {
+    ArrayElemLayout { aelBytes: aggWords * 8, aelLoadWidth: Lw64, aelIsPackedNarrow: false }
+  } else match scalarKind {
+    AskBool -> ArrayElemLayout { aelBytes: 1, aelLoadWidth: Lw8U, aelIsPackedNarrow: true },
+    AskChar -> ArrayElemLayout { aelBytes: 1, aelLoadWidth: Lw8U, aelIsPackedNarrow: true },
+    AskInt32 -> ArrayElemLayout { aelBytes: 4, aelLoadWidth: Lw32S, aelIsPackedNarrow: true },
+    AskFloat32 -> ArrayElemLayout { aelBytes: 4, aelLoadWidth: LwF32, aelIsPackedNarrow: true },
+    AskFloat64 -> ArrayElemLayout { aelBytes: 8, aelLoadWidth: LwF64, aelIsPackedNarrow: false },
+    AskWord64 -> ArrayElemLayout { aelBytes: 8, aelLoadWidth: Lw64, aelIsPackedNarrow: false },
+  }
+
+pub def arrayElemLayoutOf(ty: Type): ArrayElemLayout / RoastMod = {
+  let isAgg = isStackAggTy(ty);
+  let w = if (isAgg) aggWordCount(ty) else 1;
+  let sk = if (isAgg) AskWord64 else match unwrapTy(ty) {
+    TyCon(nm) ->
+      if (nm == "Bool") AskBool
+      else if (nm == "Char") AskChar
+      else if (nm == "Int32") AskInt32
+      else if (nm == "Float32") AskFloat32
+      else if (nm == "Float") AskFloat64
+      else AskWord64,
+    TyVoid -> AskWord64,
+    TyVar(_) -> AskWord64,
+    TyFresh(_) -> AskWord64,
+    TyArr(_, _, _, _) -> AskWord64,
+    TyTuple(_) -> AskWord64,
+    TyComp(_, _) -> AskWord64,
+  };
+  let clampedW = if (w < 1) 1 else if (w > 1048576) 1048576 else w;
+  planRoastArrayElemLayout(isAgg, sk, clampedW)
+}
+
+pub def emitStoreArrayElem(valReg: Int, elemTy: Type, slotPtr: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    emitCopyWordsKind(slotPtr, valReg, aggWordCount(elemTy), mk, MemAny)
+  } else {
+    emit(Store(valReg, slotPtr, 0, lay.aelLoadWidth, mk))
+  }
+}
+
+pub def emitLoadArrayElem(elemTy: Type, slotPtr: Int, mk: MemKind): Int / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    let words = aggWordCount(elemTy);
+    let dst = emitStackSlotAddr(words * 8);
+    emitCopyWordsKind(dst, slotPtr, words, MemAny, mk);
+    dst
+  } else {
+    let r = freshVReg(regClassOfTy(elemTy));
+    emit(Load(r, slotPtr, 0, lay.aelLoadWidth, mk));
+    r
+  }
+}
+
+pub def emitZeroArrayElem(elemTy: Type, slotPtr: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    emitZeroWordsKind(slotPtr, aggWordCount(elemTy), mk)
+  } else {
+    let z = emitConstI64(0);
+    let v = match lay.aelLoadWidth {
+      LwF32 -> {
+        let fv = freshVReg(RcFp32);
+        emit(Conv(fv, CvBitsToF32, z));
+        fv
+      },
+      LwF64 -> {
+        let fv = freshVReg(RcFp64);
+        emit(Conv(fv, CvBitsToF64, z));
+        fv
+      },
+      _ -> z,
+    };
+    emit(Store(v, slotPtr, 0, lay.aelLoadWidth, mk))
+  }
+}
 
 pub def emitStoreFieldInlineKind(valReg: Int, fieldTy: Type, basePtr: Int, byteOff: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } =
   if (isStackAggTy(fieldTy)) {

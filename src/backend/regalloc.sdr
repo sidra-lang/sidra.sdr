@@ -12,6 +12,7 @@ use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapInsert as insert, mapContains as has}
 use std.str.{strContains}
 use backend.arm64_enc.{arm64Align16}
+use codegen.rc_layout.{RcStubAbiContract, planRcStubAbiContract}
 use backend.roast.opt.passes.{computeDomTree, dtDominates}
 use backend.x86_64_enc.{x64Win64GpArgReg}
 use backend.target.{
@@ -28,6 +29,7 @@ use backend.roast.{
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
   FpBin, FpUn, FpCmp, FpDot4Step,
+  RcAllocFast, RcDupFast, RcDropFast,
   Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
@@ -365,6 +367,66 @@ pub verified def raBlockSpillWeight(loopDepth: Int, isColdBlock: Bool): Int
     };
     base * scale
   }
+
+/// Verified ARM64 unused argument-register caller-saved pool start (Wave N6):
+/// returns `start in [minReserved, 8]` such that every register `r in [start, 7]` is
+/// strictly above all incoming parameter registers (`inRegs`), all outgoing call argument
+/// registers (`maxOutRegs`), and all ABI/RC-stub/return reserved registers (`minReserved`).
+pub verified def raArm64ExtraCallerStart(
+  inRegs: Int,
+  maxOutRegs: Int,
+  minReserved: Int
+): Int
+  requires 0 <= inRegs && 0 <= maxOutRegs && 0 <= minReserved && minReserved <= 8
+  ensures start ->
+  minReserved <= start && start <= 8
+  && ((inRegs <= 8) ==> (start >= inRegs))
+  && ((maxOutRegs <= 8) ==> (start >= maxOutRegs))
+  && ((inRegs >= 8 || maxOutRegs >= 8) ==> (start == 8))
+  = {
+    let m1 = if (inRegs > maxOutRegs) inRegs else maxOutRegs;
+    let m2 = if (m1 > minReserved) m1 else minReserved;
+    if (m2 > 8) 8 else m2
+  }
+
+/// Verified sublinear damped effective live-interval length for spill-density comparison (Wave N6):
+/// floors short spans at `8` (so 2-instruction temporaries do not evict hot medium-range parameters)
+/// while letting huge-function squatters (`rawLen > 32`) grow sublinearly up to `256` (so a cold
+/// 1500-instruction interval yields its callee-saved register to active local clusters).
+pub verified def raEffectiveSpillLen(rawLen: Int): Int
+  ensures eff ->
+  8 <= eff && eff <= 256
+  && ((rawLen <= 8) ==> (eff == 8))
+  && ((8 <= rawLen && rawLen <= 32) ==> (eff == rawLen))
+  && ((rawLen >= 1600) ==> (eff == 256))
+  = if (rawLen <= 8) 8
+  else if (rawLen <= 32) rawLen
+  else if (rawLen <= 256) 32 + ((rawLen - 32) >>> 2)
+  else {
+    let grown = 88 + ((rawLen - 256) >>> 3);
+    if (grown > 256) 256 else grown
+  }
+
+/// Verified block-liveness bitmask word interference kernel (Wave N6):
+/// two virtual registers cannot simultaneously be live in any CFG block covered by a
+/// 64-block bitmask word iff `(aWord & bWord) == 0`, allowing exact lifetime-hole register
+/// sharing across mutually exclusive branches and separated loop epilogues.
+pub verified def raBlockMaskWordInterferes(aWord: Int, bWord: Int): Bool
+  ensures hit ->
+  (hit <==> ((aWord & bWord) != 0))
+  && ((aWord == 0 || bWord == 0) ==> !hit)
+  = (aWord & bWord) != 0
+
+/// Verified single-victim eviction gate under hole-aware register sharing (Wave N6):
+/// when multiple non-interfering intervals share a physical register across disjoint lifetime
+/// holes, evicting a single active interval frees that register for `cur` iff `cur` interferes
+/// with strictly `1` active interval currently assigned to that register.
+pub verified def raCanEvictRegisterForHoleAware(interferingCount: Int): Bool
+  requires interferingCount >= 0
+  ensures ok ->
+  (ok <==> (interferingCount == 1))
+  && ((interferingCount == 0 || interferingCount >= 2) ==> !ok)
+  = interferingCount == 1
 
 /// Verified loop-weighted spill-density victim comparator:
 /// returns true iff active interval `vic` has strictly lower spill density (`weight / len`)
@@ -795,6 +857,23 @@ pub def callArgDarwinAlign(k: CallArgKind): Int = match k {
   _ -> 8,
 }
 
+/// Verified minimum outgoing stack bytes reserved by a caller containing any fast RC site
+/// (`RcAllocFast`, `RcDupFast`, `RcDropFast`):
+/// on Win64 (`isWin64 == true`), tail-jumping RC stubs forward directly to Win64 runtime calls
+/// that may legally store into the caller's mandatory 32-byte home space (`[RSP+0..RSP+31]`),
+/// so callers MUST reserve `win64PlanCallInit(false).wcipShadowSpaceBytes == 32` bytes via
+/// `planRcStubAbiContract(false, isWin64)`, keeping all saved registers, spills, and locals
+/// strictly disjoint from `[0, 32)`.
+pub verified def raWin64RcSiteOutStackBytes(isWin64: Bool): Int
+  ensures b -> {
+    let abi = planRcStubAbiContract(false, isWin64);
+    let init = win64PlanCallInit(false);
+    b == abi.rsacCallerMinOutBytes
+      && (isWin64 ==> (b == init.wcipShadowSpaceBytes && b == 32))
+      && (!isWin64 ==> b == 0)
+  }
+= planRcStubAbiContract(false, isWin64).rsacCallerMinOutBytes
+
 pub verified def raPlanFrameLayout(
   localBytes: Int,
   spillSlots: Int,
@@ -972,6 +1051,61 @@ pub verified def raCallClobbersWordMask(
 /// a function may elide prologue/epilogue frame setup (`stp x29, x30` / `push rbp`) iff it
 /// makes zero calls, allocates zero frame bytes (locals + spills + saved regs + out-args),
 /// saves zero callee-saved registers, and receives zero incoming stack arguments.
+/// Closed ADT classifying each Roast `Inst` by its register-clobbering call effect
+/// for call-crossing liveness analysis (exhaustive match over all `Inst` variants, zero `_`).
+pub data RaInstCallEffect {
+  RiceNone,
+  RiceFullCall,
+  RiceFastRcGpOnly,
+  RiceFastRcAll,
+} : Eq
+
+/// Verified dual-mask call-crossing word transition kernel (Wave N6-Base):
+/// updates `(crossFullWord, crossFastRcWord)` for one 64-vreg liveness word at an instruction
+/// with call effect `eff`, excluding `callDefWord` (defined by the instruction itself):
+///   - `RiceNone`: preserves both masks identically.
+///   - `RiceFullCall`: promotes all surviving live bits `(liveWord & ~callDefWord)` into `crossFullWord`.
+///   - `RiceFastRcGpOnly`: routes surviving FP bits (`& fpMaskWord`) into `crossFullWord` and
+///     surviving GP bits (`& ~fpMaskWord`) into `crossFastRcWord`.
+///   - `RiceFastRcAll`: routes all surviving live bits into `crossFastRcWord`.
+/// Proves prior bits in both masks are preserved, `callDefWord` is never marked clobbered,
+/// and full-call bits (`crossFullWord`) strictly take precedence.
+pub verified def raUpdateCallCrossMasks(
+  eff: RaInstCallEffect,
+  liveWord: Int,
+  callDefWord: Int,
+  fpMaskWord: Int,
+  prevFullWord: Int,
+  prevFastWord: Int
+): (Int, Int)
+  ensures res -> match res {
+    (nextFull, nextFast) -> {
+      let surv = liveWord & (-1 ^ callDefWord);
+      let survFp = surv & fpMaskWord;
+      let survGp = surv & (-1 ^ fpMaskWord);
+      ((nextFull & prevFullWord) == prevFullWord)
+        && ((nextFast & prevFastWord) == prevFastWord)
+        && (((nextFull ^ prevFullWord) & callDefWord) == 0)
+        && (((nextFast ^ prevFastWord) & callDefWord) == 0)
+        && ((eff == RiceNone) ==> (nextFull == prevFullWord && nextFast == prevFastWord))
+        && ((eff == RiceFullCall) ==> (nextFull == (prevFullWord | surv) && nextFast == prevFastWord))
+        && ((eff == RiceFastRcGpOnly) ==> (nextFull == (prevFullWord | survFp) && nextFast == (prevFastWord | survGp)))
+        && ((eff == RiceFastRcAll) ==> (nextFull == prevFullWord && nextFast == (prevFastWord | surv)))
+    },
+  }
+= match eff {
+  RiceNone -> (prevFullWord, prevFastWord),
+  RiceFullCall -> (raCallClobbersWordMask(liveWord, callDefWord, prevFullWord), prevFastWord),
+  RiceFastRcGpOnly -> {
+    let fpW = liveWord & fpMaskWord;
+    let gpW = liveWord & (-1 ^ fpMaskWord);
+    let nf = if (fpW != 0) raCallClobbersWordMask(fpW, callDefWord, prevFullWord) else prevFullWord;
+    let ns = if (gpW != 0) raCallClobbersWordMask(gpW, callDefWord, prevFastWord) else prevFastWord;
+    (nf, ns)
+  },
+  RiceFastRcAll -> (prevFullWord, raCallClobbersWordMask(liveWord, callDefWord, prevFastWord)),
+}
+
 pub verified def raCanOmitFrame(
   hasAnyCall: Bool,
   frameTotalBytes: Int,
@@ -1170,6 +1304,12 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
   FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  RcAllocFast(_, tls, _, hdr) -> { f(tls); f(hdr) },
+  RcDupFast(p) -> f(p),
+  RcDropFast(p, tlsOpt, _) -> {
+    f(p);
+    match tlsOpt { Some(t) -> f(t), None -> () }
+  },
   Conv(_, _, s) -> f(s),
   CallDir(_, _, args, _, retBufOpt, _) -> {
     args.forEach(((v, _)) -> f(v));
@@ -1213,6 +1353,9 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
   FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
   Conv(d, _, _) -> Some(d),
   CallDir(dOpt, _, _, _, _, _) -> dOpt,
   CallInd(dOpt, _, _, _, _, _) -> dOpt,
@@ -1227,10 +1370,13 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   SimdReduce128(d, _, _, _, _) -> Some(d),
 }
 
-def instIsCall(inst: Inst): Bool = match inst {
-  CallDir(_, _, _, _, _, _) -> true,
-  CallInd(_, _, _, _, _, _) -> true,
-  _ -> false,
+/// True iff `inst` executes a `bl`/`call` instruction that modifies the link register / stack
+/// alignment (preventing frame omission), derived directly from exhaustive `raClassifyInstCallEffect`.
+def instTouchesCallLink(inst: Inst): Bool = match raClassifyInstCallEffect(inst, true) {
+  RiceNone -> false,
+  RiceFullCall -> true,
+  RiceFastRcGpOnly -> true,
+  RiceFastRcAll -> true,
 }
 
 def termForEachUse(term: Term, f: Int -> Void): Void = match term {
@@ -1300,6 +1446,7 @@ data LiveInterval {
   liEnd: Int,
   liIsFp: Bool,
   liCrossesCall: Bool,
+  liCrossesFastRc: Bool,
   liWeight: Int,
 }
 
@@ -1350,7 +1497,7 @@ def bitsetOrInto(dst: Vec Int, src: Vec Int, words: Int): Bool = {
 
 def sortIntervalsByStart(xs: Vec LiveInterval): Vec LiveInterval = {
   let n = xs.len();
-  let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: false, liCrossesCall: false, liWeight: 1 };
+  let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: false, liCrossesCall: false, liCrossesFastRc: false, liWeight: 1 };
   for (i = 1) {
     if (i < n) {
       let key = xs.getOr(i, dummy);
@@ -1370,6 +1517,45 @@ def sortIntervalsByStart(xs: Vec LiveInterval): Vec LiveInterval = {
     }
   };
   xs
+}
+
+def raClassifyInstCallEffect(inst: Inst, rcDropIsFullCall: Bool): RaInstCallEffect = match inst {
+  CallDir(_, _, _, _, _, _) -> RiceFullCall,
+  CallInd(_, _, _, _, _, _) -> RiceFullCall,
+  RcAllocFast(_, _, _, _) -> RiceFastRcAll,
+  RcDupFast(_) -> RiceFastRcAll,
+  RcDropFast(_, _, _) -> if (rcDropIsFullCall) RiceFullCall else RiceFastRcGpOnly,
+  Mov(_, _, _) -> RiceNone,
+  ConstI64(_, _) -> RiceNone,
+  ConstF64(_, _) -> RiceNone,
+  ConstF32(_, _) -> RiceNone,
+  SymAddr(_, _) -> RiceNone,
+  StackAddr(_, _) -> RiceNone,
+  Load(_, _, _, _, _) -> RiceNone,
+  LoadIdx(_, _, _, _, _, _, _) -> RiceNone,
+  LoadAcquire(_, _, _) -> RiceNone,
+  Store(_, _, _, _, _) -> RiceNone,
+  StoreIdx(_, _, _, _, _, _, _) -> RiceNone,
+  IntBin(_, _, _, _, _) -> RiceNone,
+  IntBinImm(_, _, _, _, _) -> RiceNone,
+  IntMadd(_, _, _, _, _, _) -> RiceNone,
+  IntUn(_, _, _, _) -> RiceNone,
+  IntCmp(_, _, _, _, _) -> RiceNone,
+  IntCmpImm(_, _, _, _, _) -> RiceNone,
+  FpBin(_, _, _, _, _) -> RiceNone,
+  FpUn(_, _, _, _) -> RiceNone,
+  FpCmp(_, _, _, _, _) -> RiceNone,
+  FpDot4Step(_, _, _, _, _) -> RiceNone,
+  Conv(_, _, _) -> RiceNone,
+  Select(_, _, _, _, _) -> RiceNone,
+  SimdBin128(_, _, _, _, _, _, _, _) -> RiceNone,
+  SimdUn128(_, _, _, _, _, _) -> RiceNone,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> RiceNone,
+  SimdShift128(_, _, _, _, _, _) -> RiceNone,
+  SimdTer128(_, _, _, _, _, _, _) -> RiceNone,
+  SimdDupGp128(_, _, _, _) -> RiceNone,
+  SimdTbl128(_, _, _, _) -> RiceNone,
+  SimdReduce128(_, _, _, _, _) -> RiceNone,
 }
 
 pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult = {
@@ -1400,11 +1586,14 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     for (k = 0) {
       if (k < nInsts) {
         let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
-        if (instIsCall(inst)) {
+        if (instTouchesCallLink(inst)) {
           hasAnyCall <- true;
           let ob = match inst {
             CallDir(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
             CallInd(_, _, args, retKind, _, isCAbi) -> countOutStackBytesForTarget(args, retKind, isCAbi, spec),
+            RcAllocFast(_, _, _, _) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
+            RcDupFast(_) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
+            RcDropFast(_, _, _) -> raWin64RcSiteOutStackBytes(spec.tsAbi == TabiWin64),
             _ -> 0,
           };
           if (ob > @maxOutBytes) maxOutBytes <- ob
@@ -1741,20 +1930,40 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   // so only virtual registers genuinely live across a call (and not defined by it) are marked
   // call-crossing. Calls inside `Unreachable`-terminated trap stubs have empty `blkOut` and
   // therefore never force hot-loop variables out of caller-saved registers.
+  let isArm64Arch = match spec.tsArch { TaArm64 -> true, TaX86_64 -> false };
+  let rcStubAbi = planRcStubAbiContract(isArm64Arch, !isArm64Arch && spec.tsAbi == TabiWin64);
+  let fpVRegMask = newBitset(words);
+  for (v = 0) {
+    if (v < nVRegs) {
+      match fn.lfVRegClasses.getOr(v, RcGp) {
+        RcGp -> (),
+        RcFp64 -> bitsetSet(fpVRegMask, v),
+        RcFp32 -> bitsetSet(fpVRegMask, v),
+      };
+      continue(v + 1)
+    }
+  };
   let crossBs = newBitset(words);
+  let crossFastRcBs = newBitset(words);
   for (ri = 0) {
     if (ri < nRpo) {
       let bid = rpoIds.getOr(ri, 0);
       let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
       let nInsts = blk.lbInsts.len();
-      let blkHasCall = cell false;
+      let blkHasCallOrRc = cell false;
       for (k = 0) {
-        if (k < nInsts && !@blkHasCall) {
-          if (instIsCall(blk.lbInsts.getOr(k, ConstI64(0, 0)))) blkHasCall <- true;
+        if (k < nInsts && !@blkHasCallOrRc) {
+          let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+          match raClassifyInstCallEffect(inst, rcStubAbi.rsacDropIsFullCall) {
+            RiceNone -> (),
+            RiceFullCall -> blkHasCallOrRc <- true,
+            RiceFastRcGpOnly -> blkHasCallOrRc <- true,
+            RiceFastRcAll -> blkHasCallOrRc <- true,
+          };
           continue(k + 1)
         }
       };
-      if (@blkHasCall) {
+      if (@blkHasCallOrRc) {
         let liveBs = newBitset(words);
         let outBs = blkOut.getOr(ri, newBitset(0));
         for (w = 0) {
@@ -1767,13 +1976,19 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             let defV = match instDefOpt(inst) { Some(dv) -> dv, None -> -1 };
             let defWIdx = if (defV >= 0 && defV < nVRegs) raBitWordIdx(defV) else -1;
             let defBitMask = if (defWIdx >= 0) raWordSetBit(0, raBitInWord(defV)) else 0;
-            if (instIsCall(inst)) {
+            let eff = raClassifyInstCallEffect(inst, rcStubAbi.rsacDropIsFullCall);
+            if (eff != RiceNone) {
               for (w = 0) {
                 if (w < words) {
                   let liveW = liveBs.getOr(w, 0);
                   if (liveW != 0) {
                     let callDefW = if (w == defWIdx) defBitMask else 0;
-                    crossBs.set(w, raCallClobbersWordMask(liveW, callDefW, crossBs.getOr(w, 0)))
+                    let (nextFull, nextFast) = raUpdateCallCrossMasks(
+                      eff, liveW, callDefW, fpVRegMask.getOr(w, 0),
+                      crossBs.getOr(w, 0), crossFastRcBs.getOr(w, 0)
+                    );
+                    crossBs.set(w, nextFull);
+                    crossFastRcBs.set(w, nextFast)
                   };
                   continue(w + 1)
                 }
@@ -1787,6 +2002,80 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       };
       continue(ri + 1)
     }
+  };
+
+  // Wave N6: Per-vreg touched-block bitmask (`blkIn | blkOut | blkDef | blkUse` + entry block 0
+  // for params/sret) and touched-instruction span for exact lifetime-hole interference checking.
+  let useExactBlkMask = nRpo > 0 && nRpo <= 1024 && nVRegs <= 4096;
+  let blkWords = if (useExactBlkMask) bitsetWords(nRpo) else 0;
+  let vBlkFlat: Vec Int = vecNew();
+  let vLiveSpan: Vec Int = vecNew();
+  if (useExactBlkMask) {
+    let totalBlkWords = nVRegs * blkWords;
+    for (i = 0) { if (i < totalBlkWords) { vBlkFlat.push(0); continue(i + 1) } };
+    for (v = 0) { if (v < nVRegs) { vLiveSpan.push(0); continue(v + 1) } };
+    let markVBlk = (v: Int, ri: Int, spanAdd: Int) -> {
+      let idx = v * blkWords + raBitWordIdx(ri);
+      let prev = vBlkFlat.getOr(idx, 0);
+      let nxt = raWordSetBit(prev, raBitInWord(ri));
+      if (nxt != prev) {
+        vBlkFlat.set(idx, nxt);
+        vLiveSpan.set(v, vLiveSpan.getOr(v, 0) + spanAdd)
+      }
+    };
+    fn.lfParams.forEach(((pv, _, _)) -> if (pv >= 0 && pv < nVRegs) markVBlk(pv, 0, 1));
+    match fn.lfSretVReg { Some(sv) if (sv >= 0 && sv < nVRegs) -> markVBlk(sv, 0, 1), _ -> () };
+    for (ri = 0) {
+      if (ri < nRpo) {
+        let inBs = blkIn.getOr(ri, newBitset(0));
+        let outBs = blkOut.getOr(ri, newBitset(0));
+        let defBs = blkDef.getOr(ri, newBitset(0));
+        let useBs = blkUse.getOr(ri, newBitset(0));
+        let bSpan = rpoEndPos.getOr(ri, 1) - rpoStartPos.getOr(ri, 1) + 1;
+        for (w = 0) {
+          if (w < words) {
+            let touchW = inBs.getOr(w, 0) | outBs.getOr(w, 0) | defBs.getOr(w, 0) | useBs.getOr(w, 0);
+            if (touchW != 0) {
+              let baseV = w * 64;
+              for (b = 0) {
+                if (b < 64) {
+                  if (((touchW >>> b) & 1) != 0) {
+                    let v = baseV + b;
+                    if (v < nVRegs) markVBlk(v, ri, bSpan)
+                  };
+                  continue(b + 1)
+                }
+              }
+            };
+            continue(w + 1)
+          }
+        };
+        continue(ri + 1)
+      }
+    }
+  };
+  let vregsInterfere = (aV: Int, bV: Int) ->
+    if (!useExactBlkMask || aV == bV) true
+    else {
+      let aOff = aV * blkWords;
+      let bOff = bV * blkWords;
+      let hit = cell false;
+      for (w = 0) {
+        if (w < blkWords && !@hit) {
+          if (raBlockMaskWordInterferes(vBlkFlat.getOr(aOff + w, 0), vBlkFlat.getOr(bOff + w, 0))) hit <- true;
+          continue(w + 1)
+        }
+      };
+      @hit
+    };
+  let effectiveSpanLen = (iv: LiveInterval) -> {
+    let rawSpan = iv.liEnd - iv.liStart + 1;
+    let tightSpan =
+      if (useExactBlkMask) {
+        let sp = vLiveSpan.getOr(iv.liVReg, rawSpan);
+        if (sp > 0 && sp < rawSpan) sp else rawSpan
+      } else rawSpan;
+    raEffectiveSpillLen(tightSpan)
   };
 
   let locs: Vec VRegLoc = vecNew();
@@ -1809,7 +2098,9 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
         } else {
           let w = ivWeight.getOr(v, 1);
           let iv = LiveInterval {
-            liVReg: v, liStart: s, liEnd: e, liIsFp: isFp, liCrossesCall: bitsetTest(crossBs, v),
+            liVReg: v, liStart: s, liEnd: e, liIsFp: isFp,
+            liCrossesCall: bitsetTest(crossBs, v),
+            liCrossesFastRc: bitsetTest(crossFastRcBs, v),
             liWeight: if (w < 1) 1 else if (w > 100000000) 100000000 else w,
           };
           if (isFp) fpIvs.push(iv) else gpIvs.push(iv)
@@ -1822,14 +2113,86 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
   let usedCalleeGpMap: Map Int Bool = mapNew();
   let usedCalleeFpMap: Map Int Bool = mapNew();
 
+  let (arm64ExtraGp, arm64ExtraFp) = match spec.tsArch {
+    TaArm64 -> {
+      let inGp = cell 0;
+      let inFp = cell 0;
+      let inOff = cell 0;
+      let packIn = fn.lfIsCAbi && spec.tsPackNarrowStackArgs;
+      fn.lfParams.forEach(((_, cak, _)) -> {
+        let pl = placeCallArgKind(@inGp, @inFp, @inOff, cak, packIn);
+        inGp <- pl.apNextGp;
+        inFp <- pl.apNextFp;
+        inOff <- pl.apNextStackOff
+      });
+      let maxOutGp = cell 0;
+      let maxOutFp = cell 0;
+      let scanCallArgs = (args: List (Int, CallArgKind), isCAbi: Bool) -> {
+        let oGp = cell 0;
+        let oFp = cell 0;
+        let oOff = cell 0;
+        let packOut = isCAbi && spec.tsPackNarrowStackArgs;
+        args.forEach(((_, cak)) -> {
+          let pl = placeCallArgKind(@oGp, @oFp, @oOff, cak, packOut);
+          oGp <- pl.apNextGp;
+          oFp <- pl.apNextFp;
+          oOff <- pl.apNextStackOff
+        });
+        if (@oGp > @maxOutGp) maxOutGp <- @oGp;
+        if (@oFp > @maxOutFp) maxOutFp <- @oFp
+      };
+      for (ri = 0) {
+        if (ri < nRpo) {
+          let bid = rpoIds.getOr(ri, 0);
+          let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+          let nI = blk.lbInsts.len();
+          for (k = 0) {
+            if (k < nI) {
+              match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                CallDir(_, _, args, _, _, isCAbi) -> scanCallArgs(args, isCAbi),
+                CallInd(_, _, args, _, _, isCAbi) -> scanCallArgs(args, isCAbi),
+                _ -> (),
+              };
+              continue(k + 1)
+            }
+          };
+          continue(ri + 1)
+        }
+      };
+      let gpStart = raArm64ExtraCallerStart(@inGp, @maxOutGp, 4);
+      let fpStart = raArm64ExtraCallerStart(@inFp, @maxOutFp, 1);
+      let mkRange = (s: Int) -> {
+        let rev: Cell (List Int) = cell Nil;
+        for (r = s) { if (r < 8) { rev <- Cons(r, @rev); continue(r + 1) } };
+        (@rev).listRev()
+      };
+      (mkRange(gpStart), mkRange(fpStart))
+    },
+    TaX86_64 -> (Nil, Nil),
+  };
+
   let calleeGpPool = match spec.tsArch {
     TaArm64 -> [19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
     TaX86_64 ->
       if (spec.tsAbi == TabiWin64) [3, 6, 7, 12, 13, 14, 15]
       else [3, 12, 13, 14, 15],
   };
+  let appendIntLists = (a: List Int, b: List Int) -> {
+    let rev: Cell (List Int) = cell Nil;
+    a.forEach(x -> rev <- Cons(x, @rev));
+    b.forEach(x -> rev <- Cons(x, @rev));
+    (@rev).listRev()
+  };
+  let mkClosedRange = (lo: Int, hi: Int) -> {
+    let rev: Cell (List Int) = cell Nil;
+    for (r = lo) {
+      if (r <= hi) { rev <- Cons(r, @rev); continue(r + 1) }
+    };
+    (@rev).listRev()
+  };
+  let rcSafeGpPool = appendIntLists(mkClosedRange(rcStubAbi.rsacExtraGpLo, rcStubAbi.rsacExtraGpHi), calleeGpPool);
   let fullGpPool = match spec.tsArch {
-    TaArm64 -> [9, 10, 11, 12, 13, 14, 15, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+    TaArm64 -> appendIntLists(arm64ExtraGp, rcSafeGpPool),
     TaX86_64 -> calleeGpPool,
   };
   let calleeFpPool = match spec.tsArch {
@@ -1838,25 +2201,30 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
       if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
       else Nil,
   };
+  let rcSafeFpPool = appendIntLists(mkClosedRange(rcStubAbi.rsacExtraFpLo, rcStubAbi.rsacExtraFpHi), calleeFpPool);
   let fullFpPool = match spec.tsArch {
-    TaArm64 -> [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15],
-    TaX86_64 ->
-      if (spec.tsAbi == TabiWin64) [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
-      else [8, 9, 10, 11, 12, 13],
+    TaArm64 -> appendIntLists(arm64ExtraFp, rcSafeFpPool),
+    TaX86_64 -> rcSafeFpPool,
   };
   let calleeGpSet: Map Int Bool = mapNew();
   calleeGpPool.forEach(r -> calleeGpSet.insert(r, true));
   let calleeFpSet: Map Int Bool = mapNew();
   calleeFpPool.forEach(r -> calleeFpSet.insert(r, true));
+  let rcSafeGpSet: Map Int Bool = mapNew();
+  rcSafeGpPool.forEach(r -> rcSafeGpSet.insert(r, true));
+  let rcSafeFpSet: Map Int Bool = mapNew();
+  rcSafeFpPool.forEach(r -> rcSafeFpSet.insert(r, true));
 
   let runLinearScan = (ivsRaw: Vec LiveInterval, isFp: Bool) -> {
     let ivs = sortIntervalsByStart(ivsRaw);
     let n = ivs.len();
-    let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: isFp, liCrossesCall: false, liWeight: 1 };
+    let dummy = LiveInterval { liVReg: -1, liStart: 0, liEnd: 0, liIsFp: isFp, liCrossesCall: false, liCrossesFastRc: false, liWeight: 1 };
     let calleePool = if (isFp) calleeFpPool else calleeGpPool;
+    let rcSafePool = if (isFp) rcSafeFpPool else rcSafeGpPool;
     let fullPool = if (isFp) fullFpPool else fullGpPool;
     let fullSet: Map Int Bool = mapNew();
     fullPool.forEach(r -> fullSet.insert(r, true));
+    let isRcSafeReg = (r: Int) -> if (isFp) rcSafeFpSet.has(r) else rcSafeGpSet.has(r);
 
     let active: Cell (List (LiveInterval, Int)) = cell Nil;
     let activeSpills: Cell (List (Int, Int)) = cell Nil;
@@ -1885,7 +2253,9 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
     let isRegInUse = (r: Int, cur: LiveInterval) -> {
       let busy = cell false;
       (@active).forEach(((aIv, aReg)) ->
-        if (aReg == r && raIntervalsOverlap(aIv.liStart, aIv.liEnd, cur.liStart, cur.liEnd)) busy <- true
+        if (aReg == r
+          && raIntervalsOverlap(aIv.liStart, aIv.liEnd, cur.liStart, cur.liEnd)
+          && vregsInterfere(aIv.liVReg, cur.liVReg)) busy <- true
       );
       @busy
     };
@@ -1925,7 +2295,14 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
         });
         activeSpills <- (@keptSpillsRev).listRev();
 
-        let pool = if (cur.liCrossesCall) calleePool else fullPool;
+        let pool =
+          if (cur.liCrossesCall) calleePool
+          else if (cur.liCrossesFastRc) rcSafePool
+          else fullPool;
+        let regFitsCur = (r: Int) ->
+          if (cur.liCrossesCall) isCalleeSavedReg(r)
+          else if (cur.liCrossesFastRc) isRcSafeReg(r)
+          else fullSet.has(r);
         let chosen: Cell (Option Int) = cell None;
         // First try the move-coalescing preferred peer register if free and ABI-compatible.
         let peerV = movHintPeer.getOr(cur.liVReg, -1);
@@ -1936,7 +2313,7 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             _ -> None,
           };
           match prefRegOpt {
-            Some(pr) if (fullSet.has(pr) && (!cur.liCrossesCall || isCalleeSavedReg(pr)) && !isRegInUse(pr, cur)) ->
+            Some(pr) if (regFitsCur(pr) && !isRegInUse(pr, cur)) ->
               chosen <- Some(pr),
             _ -> (),
           }
@@ -1954,24 +2331,31 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             active <- Cons((cur, reg), @active)
           },
           None -> {
-            let curLenRaw = cur.liEnd - cur.liStart + 1;
-            let curLen = if (curLenRaw < 1) 1 else if (curLenRaw > 10000000) 10000000 else curLenRaw;
+            let curLen = effectiveSpanLen(cur);
             let bestVictim: Cell (Option (LiveInterval, Int)) = cell None;
             (@active).forEach(entry -> {
               let (aIv, aReg) = entry;
-              let regAllowed = !cur.liCrossesCall || isCalleeSavedReg(aReg);
-              let aLenRaw = aIv.liEnd - aIv.liStart + 1;
-              let aLen = if (aLenRaw < 1) 1 else if (aLenRaw > 10000000) 10000000 else aLenRaw;
-              if (regAllowed && raShouldEvictVictim(cur.liWeight, curLen, aIv.liWeight, aLen, cur.liEnd, aIv.liEnd)) {
-                match @bestVictim {
-                  None -> bestVictim <- Some(entry),
-                  Some((bIv, _)) -> {
-                    let bLenRaw = bIv.liEnd - bIv.liStart + 1;
-                    let bLen = if (bLenRaw < 1) 1 else if (bLenRaw > 10000000) 10000000 else bLenRaw;
-                    if (raShouldEvictVictim(bIv.liWeight, bLen, aIv.liWeight, aLen, bIv.liEnd, aIv.liEnd)) {
-                      bestVictim <- Some(entry)
+              let regAllowed = regFitsCur(aReg);
+              if (regAllowed && raIntervalsOverlap(aIv.liStart, aIv.liEnd, cur.liStart, cur.liEnd) && vregsInterfere(aIv.liVReg, cur.liVReg)) {
+                let intfCnt = cell 0;
+                (@active).forEach(((oIv, oReg)) ->
+                  if (oReg == aReg && raIntervalsOverlap(oIv.liStart, oIv.liEnd, cur.liStart, cur.liEnd) && vregsInterfere(oIv.liVReg, cur.liVReg)) {
+                    intfCnt <- @intfCnt + 1
+                  }
+                );
+                if (raCanEvictRegisterForHoleAware(@intfCnt)) {
+                  let aLen = effectiveSpanLen(aIv);
+                  if (raShouldEvictVictim(cur.liWeight, curLen, aIv.liWeight, aLen, cur.liEnd, aIv.liEnd)) {
+                    match @bestVictim {
+                      None -> bestVictim <- Some(entry),
+                      Some((bIv, _)) -> {
+                        let bLen = effectiveSpanLen(bIv);
+                        if (raShouldEvictVictim(bIv.liWeight, bLen, aIv.liWeight, aLen, bIv.liEnd, aIv.liEnd)) {
+                          bestVictim <- Some(entry)
+                        }
+                      },
                     }
-                  },
+                  }
                 }
               }
             });

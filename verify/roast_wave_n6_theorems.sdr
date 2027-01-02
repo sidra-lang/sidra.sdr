@@ -1,0 +1,403 @@
+// Production-Wired Wave N6-Base Universal Soundness Theorems (`verify/roast_wave_n6_theorems.sdr`)
+//
+// Directly imports and proves universal RC fast-path accounting & branch-condition equivalence,
+// cycle dispatch, suspend classification & TLS isolation, Win64 32 B home-space disjointness,
+// SIMD/scalar array element layout consistency, basic-block scheduling, hole-aware regalloc,
+// and ARM64 encoding/fusion soundness over production Wave N6-Base kernels — zero shadow models.
+
+use codegen.rc_layout.{
+  rcTlsOffTid, rcTlsOffDropDraining, rcTlsOffAllocBytesLocal,
+  rcTlsOffAllocSmallPending, rcTlsOffAllocCountTotal, rcTlsOffDirectPages,
+  rcPageOffFreeHead, rcPageOffRemoteFree, rcPageOffBumpCur, rcPageOffOwnerTid,
+  rcPageOffBumpRem, rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
+  rcHeaderMayCycleMetaBit,
+  RcFastBranchCond, RfbcUge, RfbcUlt,
+  RcFastDeltaOp, RfdoAdd, RfdoSub,
+  RcFastAccountStep, RfasCheckWindow, RfasMutatePage, RfasCommitLocalCounter,
+  RcFastAccountPlan, planRoastFastAccount,
+  RcFastLeafFreePlan, planRoastFastLeafFree,
+  NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
+  planNativeRcSiteAction,
+  RcStubAbiContract, planRcStubAbiContract,
+  rcRoastStubSaveFrameBytes
+}
+use backend.roast.types.{
+  LoadWidth, Lw8U, Lw32S, Lw64, LwF32, LwF64,
+  MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny
+}
+use backend.roast.abi.{
+  ArrayScalarKind, AskWord64, AskBool, AskChar, AskInt32, AskFloat32, AskFloat64,
+  ArrayElemLayout, planRoastArrayElemLayout
+}
+use backend.roast.simd.{
+  SimdArrayAccessPlan, planSimdArrayElemAccess
+}
+use backend.roast.rc.{
+  planNativeRcTlsHoist
+}
+use backend.roast.lower.{
+  SuspendCallClass, SccSafe, SccFollowCallee, SccMaySuspend, optClassifySuspendCall
+}
+use backend.cgu.{
+  cguBootGlobalInitSuspendByte
+}
+use backend.roast.opt.sched.{
+  optSchedCanSwap, optSchedMemHazard
+}
+use backend.regalloc.{
+  RaInstCallEffect, RiceNone, RiceFullCall, RiceFastRcGpOnly, RiceFastRcAll,
+  raUpdateCallCrossMasks,
+  raArm64ExtraCallerStart, raEffectiveSpillLen,
+  raBlockMaskWordInterferes, raCanEvictRegisterForHoleAware,
+  raWin64RcSiteOutStackBytes, raPlanFrameLayout
+}
+use backend.arm64_enc.{
+  arm64RcFastBranchCc,
+  Arm64ShiftKind, AskLsl, AskLsr, AskAsr, arm64ShiftKindCode,
+  arm64LowOnesWidth64, arm64Pow2ShiftBits,
+  arm64EncLogicalShiftedReg, ShiftAluFuseMode, SafNone, SafRhs, SafLhsSwap,
+  arm64PlanShiftAluFuse, arm64PlanAluZext32Fuse,
+  arm64PlanCmpSelectFuse, arm64PlanFpPair2x64, arm64EncNeonInsD1FromD0,
+  arm64EncAddsImm32, arm64PlanInlineRcFastPath
+}
+use backend.x86_64_enc.{
+  x64RcFastBranchCc
+}
+
+/// Abstract interpreter step executing one `RcFastAccountStep` against state
+/// `(abortedToSlow, pageMutated, localWrites, curLocalVal)` using the step's own
+/// `RcFastDeltaOp` (`RfdoAdd`/`RfdoSub`) and the target's verified branch condition
+/// encoder (`arm64RcFastBranchCc` or `x64RcFastBranchCc`).
+def evalRoastFastAccountStep(
+  isArm64: Bool,
+  st: RcFastAccountStep,
+  slotSize: Int,
+  bias: Int,
+  span: Int,
+  state: (Bool, Bool, Int, Int)
+): (Bool, Bool, Int, Int) =
+  match state {
+    (aborted, pageMut, writes, curVal) ->
+      if (aborted) (aborted, pageMut, writes, curVal)
+      else match st {
+        RfasCheckWindow(dop, cond) -> {
+          let cand = match dop {
+            RfdoAdd -> curVal + slotSize,
+            RfdoSub -> curVal - slotSize,
+          };
+          let uVal = cand + bias;
+          let slow =
+            if (isArm64) {
+              let cc = arm64RcFastBranchCc(cond);
+              if (cc == 2) (uVal < 0 || uVal >= span)
+              else (0 <= uVal && uVal < span)
+            } else {
+              let cc = x64RcFastBranchCc(cond);
+              if (cc == 3) (uVal < 0 || uVal >= span)
+              else (0 <= uVal && uVal < span)
+            };
+          (slow, pageMut, writes, curVal)
+        },
+        RfasMutatePage -> (false, true, writes, curVal),
+        RfasCommitLocalCounter(dop) -> {
+          let committed = match dop {
+            RfdoAdd -> curVal + slotSize,
+            RfdoSub -> curVal - slotSize,
+          };
+          (false, pageMut, writes + 1, committed)
+        },
+      },
+  }
+
+/// Theorem 1 (R3 P1-6 & PR #536 R1 P1-3 & R2 P1-1): Universal fast-path 64 KiB local-byte
+/// accounting ordered-step interpreter & cross-backend slow-branch direction soundness directly
+/// executing `acc.rfapStep0 -> acc.rfapStep1 -> acc.rfapStep2` with each step's own `RcFastDeltaOp`
+/// from `planRoastFastAccount(isFree)`, `arm64RcFastBranchCc`, and `x64RcFastBranchCc`.
+pub verified def rcFastAccountPlanAndBranchUniversal(
+  isFree: Bool,
+  curLocal: Int,
+  slotSize: Int
+): Bool
+  requires -65535 <= curLocal && curLocal <= 65535
+  requires 16 <= slotSize && slotSize <= 4096
+  ensures ok -> ok
+= {
+  let acc = planRoastFastAccount(isFree);
+  let rawNext = curLocal + acc.rfapDeltaSign * slotSize;
+  let bias = acc.rfapWindowBias;
+  let span = acc.rfapWindowSpan;
+  let s0 = (false, false, 0, curLocal);
+  let arm1 = evalRoastFastAccountStep(true, acc.rfapStep0, slotSize, bias, span, s0);
+  let arm2 = evalRoastFastAccountStep(true, acc.rfapStep1, slotSize, bias, span, arm1);
+  let armRes = evalRoastFastAccountStep(true, acc.rfapStep2, slotSize, bias, span, arm2);
+  let x64_1 = evalRoastFastAccountStep(false, acc.rfapStep0, slotSize, bias, span, s0);
+  let x64_2 = evalRoastFastAccountStep(false, acc.rfapStep1, slotSize, bias, span, x64_1);
+  let x64Res = evalRoastFastAccountStep(false, acc.rfapStep2, slotSize, bias, span, x64_2);
+  let outOfWin = rawNext <= -65536 || rawNext >= 65536;
+  match (armRes, x64Res) {
+    ((armSlow, armMut, armWrites, armVal), (x64Slow, x64Mut, x64Writes, x64Val)) -> {
+      let nextLocal = if (armSlow) 0 else armVal;
+      let globalDelta = if (armSlow) rawNext else 0;
+      (armSlow == x64Slow && armMut == x64Mut && armWrites == x64Writes && armVal == x64Val)
+        && (armSlow == outOfWin)
+        && (outOfWin ==> (!armMut && armWrites == 0 && nextLocal == 0 && globalDelta == rawNext))
+        && (!outOfWin ==> (armMut && armWrites == 1 && nextLocal == rawNext && globalDelta == 0))
+        && (nextLocal + globalDelta == rawNext)
+        && (-65535 <= nextLocal && nextLocal <= 65535)
+    },
+  }
+}
+
+/// Theorem 2: Universal Perceus RC TLS/Page layout geometry, cyclic site dispatch,
+/// conservative suspend classification & TLS non-hoisting, and Win64 32 B home-space disjointness.
+pub verified def rcLayoutCycleSuspendAndWin64Universal(
+  nGpSave: Int,
+  nFpSave: Int,
+  loopDepth: Int,
+  fixedAllocs: Int,
+  mayCycle: Bool,
+  isDrop: Bool,
+  isChildDrop: Bool,
+  fnMaySuspend: Bool,
+  localBytes: Int,
+  spillSlots: Int
+): Bool
+  requires 0 <= nGpSave && nGpSave <= 10
+  requires 0 <= nFpSave && nFpSave <= 10
+  requires loopDepth >= 0 && fixedAllocs >= 0
+  requires 0 <= localBytes && localBytes <= 16384
+  requires 0 <= spillSlots && spillSlots <= 64
+  ensures ok -> ok
+= {
+  let lf = planRoastFastLeafFree();
+  let offsetsOk =
+    rcTlsOffTid() == 0
+    && rcTlsOffDropDraining() == 8
+    && rcTlsOffAllocBytesLocal() == 24
+    && rcTlsOffAllocSmallPending() == 32
+    && rcTlsOffAllocCountTotal() == 40
+    && rcTlsOffDirectPages() == 192
+    && rcPageOffFreeHead() == 0
+    && rcPageOffRemoteFree() == 16
+    && rcPageOffBumpCur() == 40
+    && rcPageOffOwnerTid() == 48
+    && rcPageOffBumpRem() == 52
+    && rcPageOffUsedCount() == 56
+    && rcPageOffSlotSize() == 58
+    && rcPageOffFlags() == 63
+    && rcHeaderMayCycleMetaBit() == 512
+    && lf.rlfpMaxFastMeta == 31
+    && lf.rlfpFullPageFlag == 8
+    && lf.rlfpMinKeepUsedCount == 1;
+  let siteAct = planNativeRcSiteAction(mayCycle, isDrop, isChildDrop);
+  let cycOk =
+    ((mayCycle && !isDrop) ==> (siteAct == NrsaRuntimeDup))
+    && ((mayCycle && isDrop && !isChildDrop) ==> (siteAct == NrsaRuntimeDrop))
+    && ((isDrop && isChildDrop) ==> (siteAct == NrsaFastDropChild))
+    && ((!mayCycle && !isDrop) ==> (siteAct == NrsaFastDup))
+    && ((!mayCycle && isDrop && !isChildDrop) ==> (siteAct == NrsaFastDrop));
+  let suspOk =
+    (fnMaySuspend ==> !planNativeRcTlsHoist(loopDepth, false, fixedAllocs, true, fnMaySuspend))
+    && (fnMaySuspend ==> !planNativeRcTlsHoist(loopDepth, true, fixedAllocs, false, fnMaySuspend))
+    && (optClassifySuspendCall(false, false, false, true) == SccMaySuspend)
+    && (optClassifySuspendCall(false, true, false, false) == SccMaySuspend)
+    && (optClassifySuspendCall(false, false, false, false) == SccMaySuspend)
+    && (optClassifySuspendCall(true, false, false, false) == SccFollowCallee)
+    && (optClassifySuspendCall(false, false, true, false) == SccSafe)
+    && ((!fnMaySuspend && (loopDepth > 0 || fixedAllocs >= 2)) ==> planNativeRcTlsHoist(loopDepth, false, fixedAllocs, false, false));
+  let win64MinOut = raWin64RcSiteOutStackBytes(true);
+  let win64Frame = raPlanFrameLayout(localBytes, spillSlots, nGpSave, nFpSave, 16, win64MinOut);
+  let win64Abi = planRcStubAbiContract(false, true);
+  let arm64Abi = planRcStubAbiContract(true, false);
+  let sysvAbi = planRcStubAbiContract(false, false);
+  let frameOk =
+    win64MinOut == 32
+    && win64Abi.rsacCallerMinOutBytes == 32
+    && win64Frame.flLocalsOff >= 32
+    && win64Frame.flSpillsOff >= 32
+    && win64Frame.flSavedGpOff >= 32
+    && win64Frame.flSavedFpOff >= 32
+    && (win64Frame.flTotalBytes & 15) == 0
+    && arm64Abi.rsacSaveGpCount == 7 && arm64Abi.rsacSaveFpCount == 14
+    && sysvAbi.rsacSaveGpCount == 0 && sysvAbi.rsacSaveFpCount == 6
+    && (rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 8, 0, false) & 15) == 0
+    && (rcRoastStubSaveFrameBytes(nGpSave, nFpSave, 16, 32, true) & 15) == 8;
+  offsetsOk && cycOk && suspOk && frameOk
+}
+
+/// Theorem 3: Universal scalar & SIMD array element layout SSOT soundness:
+/// proves that for every scalar kind (`Bool`/`Char`/`Int32`/`Float32`/`Float64`/`Word64`),
+/// lane count `lanes in [1, 16]`, index `idx`, and active lane `lane in [0, lanes)`, the SIMD
+/// element byte interval matches scalar `planRoastArrayElemLayout` byte-for-byte.
+pub verified def narrowArrayAndSimdLayoutUniversal(
+  sk: ArrayScalarKind,
+  aggWords: Int,
+  lanes: Int,
+  idx: Int,
+  lane: Int
+): Bool
+  requires 1 <= aggWords && aggWords <= 1024
+  requires 1 <= lanes && lanes <= 16
+  requires 0 <= idx && idx <= 1000000
+  requires 0 <= lane && lane < lanes
+  ensures ok -> ok
+= {
+  let lay = planRoastArrayElemLayout(false, sk, 1);
+  let simdPlan = planSimdArrayElemAccess(lay, lanes);
+  let aggLay = planRoastArrayElemLayout(true, AskWord64, aggWords);
+  let scalarLaneStart = 8 + (idx + lane) * lay.aelBytes;
+  let simdLaneStart = 8 + idx * simdPlan.saapElemStride + lane * simdPlan.saapElemStride;
+  let simdSpanEnd = 8 + idx * simdPlan.saapElemStride + simdPlan.saapSpanBytes;
+  simdPlan.saapElemStride == lay.aelBytes
+    && simdPlan.saapMemWidth == lay.aelLoadWidth
+    && scalarLaneStart == simdLaneStart
+    && simdLaneStart + simdPlan.saapElemStride <= simdSpanEnd
+    && aggLay.aelBytes == aggWords * 8
+    && !aggLay.aelIsPackedNarrow
+    && aggLay.aelLoadWidth == Lw64
+}
+
+/// Theorem 4: Universal basic-block scheduler swap safety & hole-aware regalloc soundness.
+pub verified def schedAndRegallocUniversal(
+  aWord: Int,
+  bWord: Int,
+  interferingCount: Int
+): Bool
+  requires interferingCount >= 0
+  ensures ok -> ok
+= {
+  let schedOk =
+    !optSchedCanSwap(true, false, false, false, false, false)
+    && !optSchedCanSwap(false, true, false, false, false, false)
+    && !optSchedCanSwap(false, false, true, false, false, false)
+    && !optSchedCanSwap(false, false, false, true, false, false)
+    && !optSchedCanSwap(false, false, false, false, true, false)
+    && !optSchedCanSwap(false, false, false, false, false, true)
+    && optSchedCanSwap(false, false, false, false, false, false);
+  let raOk =
+    (raBlockMaskWordInterferes(aWord, bWord) == ((aWord & bWord) != 0))
+    && (raCanEvictRegisterForHoleAware(interferingCount) == (interferingCount == 1))
+    && raArm64ExtraCallerStart(2, 3, 4) == 4
+    && raArm64ExtraCallerStart(6, 3, 4) == 6
+    && raArm64ExtraCallerStart(9, 1, 4) == 8
+    && raEffectiveSpillLen(0) == 8
+    && raEffectiveSpillLen(24) == 24
+    && raEffectiveSpillLen(2000) == 256;
+  schedOk && raOk
+}
+
+/// Theorem 5 (PR #536 R1 P1-2 & P1-4): Universal intra-block memory-aliasing hazard soundness
+/// (`optSchedMemHazard`) and boot CGU global-init suspend summary injectivity (`cguBootGlobalInitSuspendByte`).
+pub verified def schedMemHazardAndBootKeyUniversal(
+  offA: Int,
+  szA: Int,
+  offB: Int,
+  szB: Int
+): Bool
+  requires 0 <= offA && offA <= 1073741824 && 1 <= szA && szA <= 64
+  requires 0 <= offB && offB <= 1073741824 && 1 <= szB && szB <= 64
+  ensures ok -> ok
+= {
+  let overlaps = !(offA + szA <= offB || offB + szB <= offA);
+  let schedMemOk =
+    // Load-load never hazards even on unknown base
+    !optSchedMemHazard(true, false, true, false, true, MemAny, MemAny, false, offA, szA, offB, szB)
+    // Unknown base (`sameKnownBase == false`) with any aliasing write MUST report hazard
+    && optSchedMemHazard(false, true, true, false, true, MemArrayElem, MemArrayElem, false, offA, szA, offB, szB)
+    && optSchedMemHazard(true, false, false, true, true, MemAny, MemCell, false, offA, szA, offB, szB)
+    && optSchedMemHazard(false, true, false, true, true, MemCell, MemCell, false, offA, szA, offB, szB)
+    // Missing memory metadata with a write MUST conservatively report hazard
+    && optSchedMemHazard(false, true, true, false, false, MemImm, MemArrayElem, true, offA, szA, offB, szB)
+    // Same known base with aliasing write hazards iff intervals overlap
+    && (optSchedMemHazard(false, true, true, false, true, MemArrayElem, MemArrayElem, true, offA, szA, offB, szB) == overlaps)
+    // Disjoint typed regions (MemImm vs MemCell) do not hazard
+    && !optSchedMemHazard(true, false, false, true, true, MemImm, MemCell, false, offA, szA, offB, szB);
+  let bootKeyOk =
+    cguBootGlobalInitSuspendByte(false) == 0
+    && cguBootGlobalInitSuspendByte(true) == 1
+    && cguBootGlobalInitSuspendByte(false) != cguBootGlobalInitSuspendByte(true);
+  schedMemOk && bootKeyOk
+}
+
+/// Theorem 6 (PR #536 R2 P1-2): Universal dual-mask call-crossing transition soundness
+/// (`raUpdateCallCrossMasks`) proving def-exclusion, prior-mask monotonicity, FP->full /
+/// GP->fast partition under `RiceFastRcGpOnly`, and full-call precedence across all 64-bit masks.
+pub verified def raDualMaskCallCrossUniversal(
+  liveW: Int,
+  defW: Int,
+  fpMaskW: Int,
+  prevFull: Int,
+  prevFast: Int
+): Bool
+  ensures ok -> ok
+= {
+  let surv = liveW & (-1 ^ defW);
+  let survFp = surv & fpMaskW;
+  let survGp = surv & (-1 ^ fpMaskW);
+  let (nNoneFull, nNoneFast) = raUpdateCallCrossMasks(RiceNone, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nFullFull, nFullFast) = raUpdateCallCrossMasks(RiceFullCall, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nGpFull, nGpFast) = raUpdateCallCrossMasks(RiceFastRcGpOnly, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nAllFull, nAllFast) = raUpdateCallCrossMasks(RiceFastRcAll, liveW, defW, fpMaskW, prevFull, prevFast);
+  (nNoneFull == prevFull && nNoneFast == prevFast)
+    && (nFullFull == (prevFull | surv) && nFullFast == prevFast)
+    && (nGpFull == (prevFull | survFp) && nGpFast == (prevFast | survGp))
+    && (((nGpFull ^ prevFull) & defW) == 0 && ((nGpFast ^ prevFast) & defW) == 0)
+    && ((nGpFull & survFp) == survFp)
+    && (nAllFull == prevFull && nAllFast == (prevFast | surv))
+}
+
+/// Theorem 5: Universal ARM64 bitmask/pow2/shift-ALU/zext32/cmp-select/2-wide FP pair/ADDS/inline-RC soundness.
+pub verified def arm64WaveN6EncAndFusionUniversal(
+  imm: Int,
+  sh: Int,
+  rn: Int,
+  rd: Int,
+  imm12: Int,
+  fnInsts: Int
+): Bool
+  requires 0 <= rn && rn <= 31 && 0 <= rd && rd <= 31
+  requires 0 <= imm12 && imm12 <= 4095
+  requires 1 <= sh && sh <= 63
+  requires fnInsts >= 0
+  ensures ok -> ok
+= {
+  let loW = arm64LowOnesWidth64(imm);
+  let loWOk = (loW >= 1) ==> (1 <= loW && loW <= 62 && ((1 << loW) - 1) == imm);
+  let pow2 = arm64Pow2ShiftBits(imm);
+  let pow2Ok = (pow2 >= 0) ==> (0 <= pow2 && pow2 <= 62 && (1 << pow2) == imm);
+  let addsW = arm64EncAddsImm32(imm12, rn, rd);
+  let addsOk =
+    ((addsW >>> 32) == 0)
+    && (((addsW >>> 29) & 7) == 1)
+    && (((addsW >>> 10) & 4095) == imm12)
+    && (((addsW >>> 5) & 31) == rn)
+    && ((addsW & 31) == rd);
+  let insW = arm64EncNeonInsD1FromD0(rn, rd);
+  let insOk = ((insW >>> 32) == 0) && (((insW >>> 5) & 31) == rn) && ((insW & 31) == rd);
+  let logW = arm64EncLogicalShiftedReg(true, 1, false, arm64ShiftKindCode(AskLsl), sh, rn, rn, rd);
+  let logOk = ((logW >>> 32) == 0) && (((logW >>> 10) & 63) == sh) && ((logW & 31) == rd);
+  let shiftCodeOk =
+    arm64ShiftKindCode(AskLsl) == 0
+    && arm64ShiftKindCode(AskLsr) == 1
+    && arm64ShiftKindCode(AskAsr) == 2;
+  let fuseOk =
+    arm64PlanShiftAluFuse(1, 1, true, sh, true, true, true, false) == SafRhs
+    && arm64PlanShiftAluFuse(1, 1, true, sh, true, true, false, true) == SafLhsSwap
+    && arm64PlanShiftAluFuse(1, 2, true, sh, true, true, true, false) == SafNone
+    && arm64PlanShiftAluFuse(1, 1, false, sh, true, true, true, false) == SafNone
+    && arm64PlanAluZext32Fuse(1, 1, true, true)
+    && !arm64PlanAluZext32Fuse(1, 2, true, true)
+    && arm64PlanCmpSelectFuse(1, 1, true)
+    && !arm64PlanCmpSelectFuse(1, 2, true)
+    && !arm64PlanCmpSelectFuse(1, 1, false)
+    && arm64PlanFpPair2x64(true, true, 1, 2, 3, 4)
+    && !arm64PlanFpPair2x64(true, true, 1, 2, 1, 4)
+    && !arm64PlanFpPair2x64(true, true, 1, 1, 3, 4)
+    && !arm64PlanInlineRcFastPath(true, true, 1, 600)
+    && !arm64PlanInlineRcFastPath(false, true, 1, 100)
+    && !arm64PlanInlineRcFastPath(true, false, 1, 1100)
+    && !arm64PlanInlineRcFastPath(false, false, 2, 100)
+    && ((fnInsts <= 512) ==> arm64PlanInlineRcFastPath(true, true, 16, fnInsts))
+    && ((fnInsts <= 140) ==> arm64PlanInlineRcFastPath(false, false, 10, fnInsts));
+  loWOk && pow2Ok && addsOk && insOk && logOk && shiftCodeOk && fuseOk
+}

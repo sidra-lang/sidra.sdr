@@ -36,7 +36,7 @@ use backend.roast.types.{
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
-  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  FpBin, FpUn, FpCmp, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast, Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
@@ -68,6 +68,10 @@ pub use backend.roast.opt.gvn.{
   optCanFuseLoadBitsToF64, optCanDropFusedGpLoad, optChainMaddEntrySurvivesDef,
   optCanElideRedundantStoreBack, optStridedFieldDisjoint, optCanInheritDomLoad,
   runDomTreeGvn
+}
+pub use backend.roast.opt.sched.{
+  optSchedCanSwap,
+  scheduleBlocksForPairingAndLatency
 }
 pub use backend.roast.opt.inline.{
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
@@ -723,6 +727,9 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
   FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
   Conv(d, _, _) -> Some(d),
   CallDir(dOpt, _, _, _, _, _) -> dOpt,
   CallInd(dOpt, _, _, _, _, _) -> dOpt,
@@ -759,6 +766,12 @@ def instForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
   FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  RcAllocFast(_, tls, _, hdr) -> { f(tls); f(hdr) },
+  RcDupFast(p) -> f(p),
+  RcDropFast(p, tlsOpt, _) -> {
+    f(p);
+    match tlsOpt { Some(t) -> f(t), None -> () }
+  },
   Conv(_, _, s) -> f(s),
   CallDir(_, _, args, _, retBufOpt, _) -> {
     args.forEach(((v, _)) -> f(v));
@@ -819,6 +832,9 @@ def instChecksReadsPair(inst: Inst, vA: Int, vB: Int): (Bool, Bool) = {
     FpUn(_, _, s, _) -> u1(s),
     FpCmp(_, _, l, r, _) -> u2(l, r),
     FpDot4Step(_, acc, bA, bB, idx) -> u4(acc, bA, bB, idx),
+    RcAllocFast(_, tls, _, hdr) -> u2(tls, hdr),
+    RcDupFast(p) -> u1(p),
+    RcDropFast(p, tlsOpt, _) -> match tlsOpt { Some(t) -> u2(p, t), None -> u1(p) },
     Conv(_, _, s) -> u1(s),
     CallDir(_, _, args, _, retBufOpt, _) -> argsHit(args, false, false, retBufOpt),
     CallInd(_, fp, args, _, retBufOpt, _) -> argsHit(args, fp == vA, fp == vB, retBufOpt),
@@ -903,6 +919,9 @@ def instIsEliminablePure(inst: Inst): Bool = match inst {
   FpUn(_, _, _, _) -> true,
   FpCmp(_, _, _, _, _) -> true,
   FpDot4Step(_, _, _, _, _) -> false,
+  RcAllocFast(_, _, _, _) -> false,
+  RcDupFast(_) -> false,
+  RcDropFast(_, _, _) -> false,
   Conv(_, _, _) -> true,
   CallDir(_, _, _, _, _, _) -> false,
   CallInd(_, _, _, _, _, _) -> false,
@@ -941,6 +960,9 @@ def instWithDef(inst: Inst, newDst: Int): Option Inst = match inst {
   FpUn(_, op, s, isF64) -> Some(FpUn(newDst, op, s, isF64)),
   FpCmp(_, cond, l, r, isF64) -> Some(FpCmp(newDst, cond, l, r, isF64)),
   FpDot4Step(_, acc, bA, bB, idx) -> Some(FpDot4Step(newDst, acc, bA, bB, idx)),
+  RcAllocFast(_, tls, cls, hdr) -> Some(RcAllocFast(newDst, tls, cls, hdr)),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
   Conv(_, op, s) -> Some(Conv(newDst, op, s)),
   CallDir(Some(_), sym, args, rk, rb, isC) -> Some(CallDir(Some(newDst), sym, args, rk, rb, isC)),
   CallDir(None, _, _, _, _, _) -> None,
@@ -2272,6 +2294,22 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
                   recordDefReset(d);
                   emitOpt(FpDot4Step(d, accR, bAR, bBR, idxR))
                 },
+                RcAllocFast(d, tls0, cls, hdr0) -> {
+                  let tlsR = resolveVReg(tls0);
+                  let hdrR = resolveVReg(hdr0);
+                  recordDefReset(d);
+                  emitOpt(RcAllocFast(d, tlsR, cls, hdrR))
+                },
+                RcDupFast(p0) -> {
+                  let pR = resolveVReg(p0);
+                  emitOpt(RcDupFast(pR))
+                },
+                RcDropFast(p0, tlsOpt, isChild) -> {
+                  let pR = resolveVReg(p0);
+                  let tOptR = match tlsOpt { Some(tv) -> Some(resolveVReg(tv)), None -> None };
+                  clearAllMem();
+                  emitOpt(RcDropFast(pR, tOptR, isChild))
+                },
 
                 Conv(d, op, s0) -> {
                   let sr = resolveVReg(s0);
@@ -2827,7 +2865,10 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
         foldSwitchChains(workBlocks, info.ofiDefCount, useCount);
 
         // Pass 6 (Wave N5.3): Split call-free inner-loop invariant vregs into caller-saved loop copies.
-        splitHotLoopLiveRanges(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses)
+        splitHotLoopLiveRanges(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+
+        // Pass 7 (Wave N6-Base): Basic-block LDP/STP pairing & load-use latency hiding scheduler.
+        scheduleBlocksForPairingAndLatency(workBlocks)
       } else {
         redirectEmptyJumps(workBlocks)
       };
