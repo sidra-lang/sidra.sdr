@@ -84,7 +84,7 @@ use compiletest.kernel.{
   classifyFlagPathKind, directiveErrLabel,
   stepDirectiveLine, finalizeDirectiveScan, applyDirective, finishDirectiveParse,
   MatrixLineKind, MlkShared, MlkMatrixHeader, MlkMatrixChild,
-  classifyHeaderDirectiveRole, isTopLevelFileDirective,
+  stepMatrixDirectiveLine,
   MatrixHeaderSyntax, MhsPipeVariants, MhsSingleInline, MhsConflictPipeInline, classifyMatrixHeaderSyntax,
   isAllowedInMatrixOverride, stepMatrixVariantCount,
   LabelAllocStep, LasAccept, LasRetry, LasExhausted, stepUniqueLabelAlloc,
@@ -935,10 +935,12 @@ def parseDeterministicSpec(raw: String): Option (Int, Int) =
 
 data RawDirective {
   rdLineNo: Int,
+  rdColOrder: Int,
   rdKey: String,
   rdVal: String,
   rdHasColon: Bool,
   rdRawLineVal: String,
+  rdInMatrixOverride: Bool,
 }
 
 data MatrixVariantSpec {
@@ -955,6 +957,7 @@ data MatrixGroup {
 data SpecAccum {
   saFlags: DirectiveFlags,
   saExtraFlagsRev: List String,
+  saVariantFlagsRev: List String,
   saEnvRev: List (String, String),
   saVariantEnvLabelsRev: List String,
   saStdoutLinesRev: List String,
@@ -979,6 +982,7 @@ data SpecAccum {
 def emptySpecAccum(): SpecAccum = SpecAccum {
   saFlags: emptyDirectiveFlags(),
   saExtraFlagsRev: Nil,
+  saVariantFlagsRev: Nil,
   saEnvRev: Nil,
   saVariantEnvLabelsRev: Nil,
   saStdoutLinesRev: Nil,
@@ -1042,12 +1046,19 @@ def isInlineDirSepAt(s: String, n: Int, i: Int): Bool =
     j < n && strByteAt(s, j) == 64
   }
 
+def isQuoteStartBoundary(s: String, i: Int): Bool =
+  if (i <= 0) true
+  else {
+    let prev = strByteAt(s, i - 1);
+    prev == 32 || prev == 9 || prev == 61 || prev == 58 || prev == 124 || prev == 59
+  }
+
 def stepScanQuote(s: String, n: Int, i: Int, q: ScanQuote): (Int, ScanQuote) = {
   let b = strByteAt(s, i);
   match q {
     SqNone ->
-      if (b == 34) (i + 1, SqDouble)
-      else if (b == 39) (i + 1, SqSingle)
+      if (b == 34 && isQuoteStartBoundary(s, i)) (i + 1, SqDouble)
+      else if (b == 39 && isQuoteStartBoundary(s, i)) (i + 1, SqSingle)
       else if (b == 92 && i + 1 < n) (i + 2, SqNone)
       else (i + 1, SqNone),
     SqSingle ->
@@ -1059,11 +1070,13 @@ def stepScanQuote(s: String, n: Int, i: Int, q: ScanQuote): (Int, ScanQuote) = {
   }
 }
 
-def findInlineDirSep(s: String, from: Int): Int = {
+def findInlineDirSep(s: String, from: Int): Result Int String = {
   let n = strLen(s);
   for (i = from, q = SqNone) {
-    if (i >= n) -1
-    else if (q == SqNone && isInlineDirSepAt(s, n, i)) i
+    if (i >= n) {
+      if (q != SqNone) Err("unterminated quote in @matrix directive")
+      else Ok(-1)
+    } else if (q == SqNone && isInlineDirSepAt(s, n, i)) Ok(i)
     else {
       let (nextI, nextQ) = stepScanQuote(s, n, i, q);
       continue(nextI, nextQ)
@@ -1071,11 +1084,13 @@ def findInlineDirSep(s: String, from: Int): Int = {
   }
 }
 
-def hasUnquotedPipe(s: String): Bool = {
+def hasUnquotedPipe(s: String): Result Bool String = {
   let n = strLen(s);
   for (i = 0, q = SqNone) {
-    if (i >= n) false
-    else if (q == SqNone && strByteAt(s, i) == 124) true
+    if (i >= n) {
+      if (q != SqNone) Err("unterminated quote in @matrix directive")
+      else Ok(false)
+    } else if (q == SqNone && strByteAt(s, i) == 124) Ok(true)
     else {
       let (nextI, nextQ) = stepScanQuote(s, n, i, q);
       continue(nextI, nextQ)
@@ -1083,18 +1098,19 @@ def hasUnquotedPipe(s: String): Bool = {
   }
 }
 
-def splitPipeVariants(raw: String): List String = {
+def splitPipeVariants(raw: String): Result (List String) String = {
   let n = strLen(raw);
-  let rev = for (i = 0, start = 0, q = SqNone, acc: (List String) = Nil) {
-    if (i >= n) Cons(strTrim(strSlice(raw, start, n)), acc)
-    else if (q == SqNone && strByteAt(raw, i) == 124) {
+  for (i = 0, start = 0, q = SqNone, acc: (List String) = Nil) {
+    if (i >= n) {
+      if (q != SqNone) Err("unterminated quote in @matrix directive")
+      else Ok(listRev(Cons(strTrim(strSlice(raw, start, n)), acc)))
+    } else if (q == SqNone && strByteAt(raw, i) == 124) {
       continue(i + 1, i + 1, SqNone, Cons(strTrim(strSlice(raw, start, i)), acc))
     } else {
       let (nextI, nextQ) = stepScanQuote(raw, n, i, q);
       continue(nextI, start, nextQ, acc)
     }
-  };
-  listRev(rev)
+  }
 }
 
 def allocateUniqueLabel(occupied: Map String Bool, baseLabel: String): Result String String = {
@@ -1113,28 +1129,49 @@ def allocateUniqueLabel(occupied: Map String Bool, baseLabel: String): Result St
   }
 }
 
-def parseRawDirectiveBody(lineNo: Int, dirBody: String): Result RawDirective String = {
+def parseRawDirectiveBody(
+  lineNo: Int,
+  colOrder: Int,
+  dirBody: String,
+  inMatrixOverride: Bool
+): Result RawDirective String = {
   let dirColon = findByte(dirBody, 58);
   if (dirColon == 0) {
     Err("malformed directive (expected '@key: value')")
   } else if (dirColon < 0) {
     Ok(RawDirective {
       rdLineNo: lineNo,
+      rdColOrder: colOrder,
       rdKey: strTrim(dirBody),
       rdVal: "",
       rdHasColon: false,
       rdRawLineVal: "",
+      rdInMatrixOverride: inMatrixOverride,
     })
   } else {
     Ok(RawDirective {
       rdLineNo: lineNo,
+      rdColOrder: colOrder,
       rdKey: strTrim(strSlice(dirBody, 0, dirColon)),
       rdVal: strTrim(strSlice(dirBody, dirColon + 1, strLen(dirBody))),
       rdHasColon: true,
       rdRawLineVal: extractStdoutLineValue(dirBody, dirColon),
+      rdInMatrixOverride: inMatrixOverride,
     })
   }
 }
+
+def rawDirBefore(a: RawDirective, b: RawDirective): Bool =
+  a.rdLineNo < b.rdLineNo || (a.rdLineNo == b.rdLineNo && a.rdColOrder <= b.rdColOrder)
+
+def mergeSortedRawDirs(xs: List RawDirective, ys: List RawDirective): List RawDirective =
+  match (xs, ys) {
+    (Nil, _) -> ys,
+    (_, Nil) -> xs,
+    (Cons(x, xr), Cons(y, yr)) ->
+      if (rawDirBefore(x, y)) Cons(x, mergeSortedRawDirs(xr, ys))
+      else Cons(y, mergeSortedRawDirs(xs, yr)),
+  }
 
 def parseVariantSpecHead(relPath: String, lineNo: Int, seg: String): Result (TestMode, List String) String =
   if (seg == "") Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeInvalidMatrixVariant)} (empty segment)")
@@ -1153,10 +1190,10 @@ def parseVariantSpecHead(relPath: String, lineNo: Int, seg: String): Result (Tes
 def parseMatrixHeaderLine(relPath: String, lineNo: Int, val: String): Result (List MatrixVariantSpec) String = {
   if (val == "") {
     Err(f"{relPath}:{lineNo}: empty @matrix directive")
-  } else {
-    let firstSep = findInlineDirSep(val, 0);
-    let hasPipe = hasUnquotedPipe(val);
-    match classifyMatrixHeaderSyntax(firstSep >= 0, hasPipe) {
+  } else match (findInlineDirSep(val, 0), hasUnquotedPipe(val)) {
+    (Err(qe), _) -> Err(f"{relPath}:{lineNo}: {qe}"),
+    (_, Err(qe)) -> Err(f"{relPath}:{lineNo}: {qe}"),
+    (Ok(firstSep), Ok(hasPipe)) -> match classifyMatrixHeaderSyntax(firstSep >= 0, hasPipe) {
       MhsConflictPipeInline ->
         Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeMixedMatrixPipeInline)}"),
       MhsSingleInline -> {
@@ -1166,27 +1203,31 @@ def parseMatrixHeaderLine(relPath: String, lineNo: Int, val: String): Result (Li
           Ok((m, flagToks)) -> {
             let n = strLen(val);
             let dirsRes: Result (List RawDirective) String =
-              for (pos = firstSep, rev: (List RawDirective) = Nil) {
+              for (pos = firstSep, colOrd = 1, rev: (List RawDirective) = Nil) {
                 if (pos < 0 || pos >= n) Ok(listRev(rev))
                 else {
                   let atPos = for (k = pos + 1) {
                     if (k < n && (strByteAt(val, k) == 32 || strByteAt(val, k) == 9)) continue(k + 1) else k
                   };
-                  let nextSep = findInlineDirSep(val, atPos + 1);
-                  let endPos = if (nextSep >= 0) nextSep else n;
-                  let body = trimLeftAsciiWs(strSlice(val, atPos + 1, endPos));
-                  match parseRawDirectiveBody(lineNo, body) {
-                    Err(pe) -> Err(f"{relPath}:{lineNo}: {pe}"),
-                    Ok(rd) -> {
-                      let kind = classifyDirectiveKey(rd.rdKey);
-                      if (kind == DkMatrix) {
-                        Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeNestedMatrixDirective)}")
-                      } else if (kind == DkUnknown) {
-                        Err(f"{relPath}:{lineNo}: unknown directive '@{rd.rdKey}' in @matrix variant")
-                      } else if (!isAllowedInMatrixOverride(kind)) {
-                        Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeMatrixDirectiveNotAllowed)} ('@{rd.rdKey}')")
-                      } else {
-                        continue(nextSep, Cons(rd, rev))
+                  match findInlineDirSep(val, atPos + 1) {
+                    Err(qe) -> Err(f"{relPath}:{lineNo}: {qe}"),
+                    Ok(nextSep) -> {
+                      let endPos = if (nextSep >= 0) nextSep else n;
+                      let body = trimLeftAsciiWs(strSlice(val, atPos + 1, endPos));
+                      match parseRawDirectiveBody(lineNo, colOrd, body, true) {
+                        Err(pe) -> Err(f"{relPath}:{lineNo}: {pe}"),
+                        Ok(rd) -> {
+                          let kind = classifyDirectiveKey(rd.rdKey);
+                          if (kind == DkMatrix) {
+                            Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeNestedMatrixDirective)}")
+                          } else if (kind == DkUnknown) {
+                            Err(f"{relPath}:{lineNo}: unknown directive '@{rd.rdKey}' in @matrix variant")
+                          } else if (!isAllowedInMatrixOverride(kind)) {
+                            Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeMatrixDirectiveNotAllowed)} ('@{rd.rdKey}')")
+                          } else {
+                            continue(nextSep, colOrd + 1, Cons(rd, rev))
+                          }
+                        },
                       }
                     },
                   }
@@ -1199,22 +1240,24 @@ def parseMatrixHeaderLine(relPath: String, lineNo: Int, val: String): Result (Li
           },
         }
       },
-      MhsPipeVariants -> {
-        let segs = splitPipeVariants(val);
-        let outRev: Cell (List MatrixVariantSpec) = cell Nil;
-        let errMsg = cell "";
-        for seg in segs {
-          if (@errMsg == "") {
-            match parseVariantSpecHead(relPath, lineNo, seg) {
-              Err(e) -> errMsg <- e,
-              Ok((m, flagToks)) -> outRev <- Cons(MatrixVariantSpec { mvMode: m, mvFlags: flagToks, mvInlineDirs: Nil }, @outRev),
+      MhsPipeVariants -> match splitPipeVariants(val) {
+        Err(qe) -> Err(f"{relPath}:{lineNo}: {qe}"),
+        Ok(segs) -> {
+          let outRev: Cell (List MatrixVariantSpec) = cell Nil;
+          let errMsg = cell "";
+          for seg in segs {
+            if (@errMsg == "") {
+              match parseVariantSpecHead(relPath, lineNo, seg) {
+                Err(e) -> errMsg <- e,
+                Ok((m, flagToks)) -> outRev <- Cons(MatrixVariantSpec { mvMode: m, mvFlags: flagToks, mvInlineDirs: Nil }, @outRev),
+              }
             }
-          }
-        };
-        if (@errMsg != "") Err(@errMsg)
-        else Ok(listRev(@outRev))
+          };
+          if (@errMsg != "") Err(@errMsg)
+          else Ok(listRev(@outRev))
+        },
       },
-    }
+    },
   }
 }
 
@@ -1257,7 +1300,16 @@ def applyRawDirective(
             Err(fe) -> Err(f"{relPath}:{lineNo}: {fe}"),
             Ok(toks) -> match checkDisallowedFlags(toks) {
               Some(bad) -> Err(f"{relPath}:{lineNo}: {directiveErrLabel(DeDisallowedFlag)}: '{bad}'"),
-              None -> Ok(SpecAccum { ..base, saExtraFlagsRev: listAppend(listRev(toks), base.saExtraFlagsRev) }),
+              None -> {
+                let nextVarFlags =
+                  if (inMatrixOverride) listAppend(listRev(toks), base.saVariantFlagsRev)
+                  else base.saVariantFlagsRev;
+                Ok(SpecAccum {
+                  ..base,
+                  saExtraFlagsRev: listAppend(listRev(toks), base.saExtraFlagsRev),
+                  saVariantFlagsRev: nextVarFlags,
+                })
+              },
             },
           },
         DkEnv ->
@@ -1466,11 +1518,11 @@ def linesHaveMatrixHeader(lines: List String): Bool = {
         if (!isDirective) ""
         else if (dirColon < 0) strTrim(dirBody)
         else strTrim(strSlice(dirBody, 0, dirColon));
-      let indentCols = countSlashIndentSpaces(rawAfterSlash);
-      let role = classifyHeaderDirectiveRole(false, isDirective && key == "matrix", indentCols);
-      let isFileDirective = isTopLevelFileDirective(role, isDirective && key == "file", dirColon > 0);
-      let (nextPhase, act) =
-        stepDirectiveLine(@phase, isBlank || isComment, isDirective, isFileDirective);
+      let isIndented = countSlashIndentSpaces(rawAfterSlash) >= 2;
+      let isMatrixKey = isDirective && key == "matrix";
+      let isFileDirective = isDirective && key == "file" && dirColon > 0;
+      let (nextPhase, act, role) =
+        stepMatrixDirectiveLine(@phase, false, isBlank || isComment, isDirective, isIndented, isMatrixKey, isFileDirective);
       phase <- nextPhase;
       match act {
         LaParseHeaderDirective -> match role {
@@ -1479,7 +1531,11 @@ def linesHaveMatrixHeader(lines: List String): Bool = {
           MlkShared -> (),
         },
         LaIgnore ->
-          if (match @phase { DpBody -> true, _ -> false }) stop <- true,
+          if (match @phase {
+            DpHeader -> false,
+            DpBody -> true,
+            DpFiles -> true,
+          }) stop <- true,
         LaStartFixtureFile -> stop <- true,
         LaSwitchFixtureFile -> stop <- true,
         LaAppendFixtureLine -> stop <- true,
@@ -1502,7 +1558,9 @@ def parseTestFileVariants(fixtureRootCanon: String, absPath: String, relPath: St
       let lines = splitLines(src);
       let hasMatrixMode = linesHaveMatrixHeader(lines);
       let phase: Cell ParsePhase = cell DpHeader;
-      let sharedAcc: Cell SpecAccum = cell emptySpecAccum();
+      let sharedDirsRev: Cell (List RawDirective) = cell Nil;
+      let sharedHasMode = cell false;
+      let sharedHasMatrix = cell false;
       let filesRev: Cell (List (String, String)) = cell Nil;
       let seenFiles: Map String String = mapNew();
       let activeFilePath: Cell (Option String) = cell None;
@@ -1557,18 +1615,16 @@ def parseTestFileVariants(fixtureRootCanon: String, absPath: String, relPath: St
             if (!isDirective) ""
             else if (dirColon < 0) strTrim(dirBody)
             else strTrim(strSlice(dirBody, 0, dirColon));
-          let indentCols = countSlashIndentSpaces(rawAfterSlash);
-          let role = classifyHeaderDirectiveRole(hasMatrixMode, isDirective && key == "matrix", indentCols);
-          let isFileDirective = isTopLevelFileDirective(role, isDirective && key == "file", dirColon > 0);
-          let (nextPhase, act) =
-            stepDirectiveLine(@phase, isBlank || isComment, isDirective, isFileDirective);
+          let isIndented = countSlashIndentSpaces(rawAfterSlash) >= 2;
+          let isMatrixKey = isDirective && key == "matrix";
+          let isFileDirective = isDirective && key == "file" && dirColon > 0;
+          let (nextPhase, act, role) =
+            stepMatrixDirectiveLine(@phase, hasMatrixMode, isBlank || isComment, isDirective, isIndented, isMatrixKey, isFileDirective);
           phase <- nextPhase;
           let startFixtureSection = () -> {
             let fval = strTrim(strSlice(dirBody, dirColon + 1, strLen(dirBody)));
-            let sa = @sharedAcc;
-            let (nextFlags, derr) = applyDirective(sa.saFlags, DkFile, fval != "", None);
-            if (derr != DeOk) {
-              errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@file')"
+            if (fval == "") {
+              errMsg <- f"{relPath}:{@lineNo}: directive value must not be empty ('@file')"
             } else if (!isValidFixtureRelPath(fval)) {
               errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeInvalidFixturePath)}: '{fval}'"
             } else {
@@ -1576,7 +1632,6 @@ def parseTestFileVariants(fixtureRootCanon: String, absPath: String, relPath: St
               match mapGet(seenFiles, foldKey) {
                 Some(prevPath) -> errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeDuplicateFixturePath)}: '{fval}' conflicts with '{prevPath}'",
                 None -> {
-                  sharedAcc <- SpecAccum { ..sa, saFlags: nextFlags };
                   mapInsert(seenFiles, foldKey, fval);
                   activeFilePath <- Some(fval);
                   activeFileLinesRev <- Nil
@@ -1592,42 +1647,54 @@ def parseTestFileVariants(fixtureRootCanon: String, absPath: String, relPath: St
               flushActiveFile();
               startFixtureSection()
             },
-            LaParseHeaderDirective -> match parseRawDirectiveBody(@lineNo, dirBody) {
-              Err(pe) -> errMsg <- f"{relPath}:{@lineNo}: {pe}",
-              Ok(rd) -> match role {
-                MlkShared -> match applyRawDirective(relPath, @sharedAcc, rd, false) {
-                  Err(ae) -> errMsg <- ae,
-                  Ok(nextSa) -> sharedAcc <- nextSa,
+            LaParseHeaderDirective -> match role {
+              MlkShared -> match parseRawDirectiveBody(@lineNo, 0, dirBody, false) {
+                Err(pe) -> errMsg <- f"{relPath}:{@lineNo}: {pe}",
+                Ok(rd) -> {
+                  if (rd.rdKey == "mode") {
+                    if (@sharedHasMatrix) {
+                      errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeConflictModeMatrix)} ('@mode')"
+                    } else {
+                      sharedHasMode <- true;
+                      sharedDirsRev <- Cons(rd, @sharedDirsRev)
+                    }
+                  } else {
+                    sharedDirsRev <- Cons(rd, @sharedDirsRev)
+                  }
                 },
-                MlkMatrixHeader -> {
+              },
+              MlkMatrixHeader -> match parseRawDirectiveBody(@lineNo, 0, dirBody, false) {
+                Err(pe) -> errMsg <- f"{relPath}:{@lineNo}: {pe}",
+                Ok(rd) -> {
                   flushActiveGroup();
                   if (!rd.rdHasColon) {
                     errMsg <- f"{relPath}:{@lineNo}: malformed directive (expected '// @matrix: value')"
+                  } else if (@sharedHasMode) {
+                    errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeConflictModeMatrix)} ('@matrix')"
+                  } else if (rd.rdVal == "") {
+                    errMsg <- f"{relPath}:{@lineNo}: directive value must not be empty ('@matrix')"
                   } else {
-                    let sa = @sharedAcc;
-                    let (nextFlags, derr) = applyDirective(sa.saFlags, DkMatrix, rd.rdVal != "", None);
-                    if (derr != DeOk) {
-                      errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(derr)} ('@matrix')"
-                    } else {
-                      match parseMatrixHeaderLine(relPath, @lineNo, rd.rdRawLineVal) {
-                        Err(me) -> errMsg <- me,
-                        Ok(variants) -> {
-                          let nextCount = stepMatrixVariantCount(@totalMatrixVariants, len(variants), 256);
-                          if (nextCount < 0) {
-                            errMsg <- f"{relPath}:{@lineNo}: @matrix variant count invalid or exceeds limit (256)"
-                          } else {
-                            sharedAcc <- SpecAccum { ..sa, saFlags: nextFlags };
-                            totalMatrixVariants <- nextCount;
-                            hasActiveGroup <- true;
-                            activeGroupVariants <- variants;
-                            activeGroupChildRev <- Nil
-                          }
-                        },
-                      }
+                    match parseMatrixHeaderLine(relPath, @lineNo, rd.rdRawLineVal) {
+                      Err(me) -> errMsg <- me,
+                      Ok(variants) -> {
+                        let nextCount = stepMatrixVariantCount(@totalMatrixVariants, len(variants), 256);
+                        if (nextCount < 0) {
+                          errMsg <- f"{relPath}:{@lineNo}: @matrix variant count invalid or exceeds limit (256)"
+                        } else {
+                          sharedHasMatrix <- true;
+                          totalMatrixVariants <- nextCount;
+                          hasActiveGroup <- true;
+                          activeGroupVariants <- variants;
+                          activeGroupChildRev <- Nil
+                        }
+                      },
                     }
                   }
                 },
-                MlkMatrixChild ->
+              },
+              MlkMatrixChild -> match parseRawDirectiveBody(@lineNo, 0, dirBody, true) {
+                Err(pe) -> errMsg <- f"{relPath}:{@lineNo}: {pe}",
+                Ok(rd) ->
                   if (!@hasActiveGroup) {
                     errMsg <- f"{relPath}:{@lineNo}: {directiveErrLabel(DeOrphanMatrixDirective)}"
                   } else {
@@ -1652,76 +1719,86 @@ def parseTestFileVariants(fixtureRootCanon: String, absPath: String, relPath: St
 
       if (@errMsg != "") Err(@errMsg)
       else {
-        let sa = @sharedAcc;
+        let sharedDirs = listRev(@sharedDirsRev);
         let filesList = listRev(@filesRev);
+        let hasFiles = match filesList { Nil -> false, _ -> true };
         let groups = listRev(@matrixGroupsRev);
+        let seedFlags = DirectiveFlags { ..emptyDirectiveFlags(), dfHasFiles: hasFiles };
         match groups {
-          Nil -> match finalizeSpecAccum(sa, fixtureRootCanon, absPath, relPath, relPath, filesList) {
-            Err(e) -> Err(e),
-            Ok(sp) -> Ok([sp]),
+          Nil -> {
+            let acc: Cell SpecAccum = cell SpecAccum { ..emptySpecAccum(), saFlags: seedFlags };
+            let applyErr = cell "";
+            for rd in sharedDirs {
+              if (@applyErr == "") {
+                match applyRawDirective(relPath, @acc, rd, rd.rdInMatrixOverride) {
+                  Err(ae) -> applyErr <- ae,
+                  Ok(nextAcc) -> acc <- nextAcc,
+                }
+              }
+            };
+            if (@applyErr != "") Err(@applyErr)
+            else match finalizeSpecAccum(@acc, fixtureRootCanon, absPath, relPath, relPath, filesList) {
+              Err(e) -> Err(e),
+              Ok(sp) -> Ok([sp]),
+            }
           },
           _ -> {
-            let hdrErr = finishDirectiveParse(sa.saFlags);
-            if (hdrErr != DeOk) {
-              Err(f"{relPath}: {directiveErrLabel(hdrErr)}")
-            } else {
-              let occupiedLabels: Map String Bool = mapNew();
-              let specsRev: Cell (List TestSpec) = cell Nil;
-              let expErr = cell "";
-              for grp in groups {
-                for vs in grp.mgVariants {
-                  if (@expErr == "") {
-                    let baseFlags = DirectiveFlags { ..sa.saFlags, dfHasMatrix: false };
-                    let (modeFlags, modeErr) = applyDirective(baseFlags, DkMode, true, Some(vs.mvMode));
-                    if (modeErr != DeOk) {
-                      expErr <- f"{relPath}: {directiveErrLabel(modeErr)}"
-                    } else {
-                      let varAcc: Cell SpecAccum = cell SpecAccum {
-                        ..sa,
-                        saFlags: modeFlags,
-                        saExtraFlagsRev: listAppend(listRev(vs.mvFlags), sa.saExtraFlagsRev),
-                      };
-                      let applyList = (ds: List RawDirective) -> {
-                        for rd in ds {
-                          if (@expErr == "") {
-                            match applyRawDirective(relPath, @varAcc, rd, true) {
-                              Err(ae) -> expErr <- ae,
-                              Ok(nextVa) -> varAcc <- nextVa,
-                            }
-                          }
-                        }
-                      };
-                      // Preserve exact source order: inline directives appear before indented child directives.
-                      applyList(vs.mvInlineDirs);
-                      if (@expErr == "") applyList(grp.mgChildDirs);
+            let occupiedLabels: Map String Bool = mapNew();
+            let specsRev: Cell (List TestSpec) = cell Nil;
+            let expErr = cell "";
+            for grp in groups {
+              for vs in grp.mgVariants {
+                if (@expErr == "") {
+                  let (modeFlags, modeErr) = applyDirective(seedFlags, DkMode, true, Some(vs.mvMode));
+                  if (modeErr != DeOk) {
+                    expErr <- f"{relPath}: {directiveErrLabel(modeErr)}"
+                  } else {
+                    let varAcc: Cell SpecAccum = cell SpecAccum {
+                      ..emptySpecAccum(),
+                      saFlags: modeFlags,
+                      saExtraFlagsRev: listRev(vs.mvFlags),
+                    };
+                    // Merge shared, inline, and indented child directives strictly by (lineNo, colOrder).
+                    let mergedDirs = mergeSortedRawDirs(
+                      sharedDirs,
+                      mergeSortedRawDirs(vs.mvInlineDirs, grp.mgChildDirs)
+                    );
+                    for rd in mergedDirs {
                       if (@expErr == "") {
-                        let va = @varAcc;
-                        let headLabel = match vs.mvFlags {
-                          Nil -> modeName(vs.mvMode),
-                          _ -> modeName(vs.mvMode) + " " + strJoin(vs.mvFlags, " "),
-                        };
-                        let varEnvLabels = listRev(va.saVariantEnvLabelsRev);
-                        let baseLabel = match varEnvLabels {
-                          Nil -> headLabel,
-                          _ -> headLabel + ";" + strJoin(varEnvLabels, ";"),
-                        };
-                        match allocateUniqueLabel(occupiedLabels, baseLabel) {
-                          Err(ue) -> expErr <- f"{relPath}: {ue}",
-                          Ok(finalLabel) -> {
-                            let caseId = f"{relPath}[{finalLabel}]";
-                            match finalizeSpecAccum(va, fixtureRootCanon, absPath, relPath, caseId, filesList) {
-                              Err(fe) -> expErr <- fe,
-                              Ok(sp) -> specsRev <- Cons(sp, @specsRev),
-                            }
-                          },
+                        match applyRawDirective(relPath, @varAcc, rd, rd.rdInMatrixOverride) {
+                          Err(ae) -> expErr <- ae,
+                          Ok(nextVa) -> varAcc <- nextVa,
                         }
+                      }
+                    };
+                    if (@expErr == "") {
+                      let va = @varAcc;
+                      let allVarFlags = listAppend(vs.mvFlags, listRev(va.saVariantFlagsRev));
+                      let headLabel = match allVarFlags {
+                        Nil -> modeName(vs.mvMode),
+                        _ -> modeName(vs.mvMode) + " " + strJoin(allVarFlags, " "),
+                      };
+                      let varEnvLabels = listRev(va.saVariantEnvLabelsRev);
+                      let baseLabel = match varEnvLabels {
+                        Nil -> headLabel,
+                        _ -> headLabel + ";" + strJoin(varEnvLabels, ";"),
+                      };
+                      match allocateUniqueLabel(occupiedLabels, baseLabel) {
+                        Err(ue) -> expErr <- f"{relPath}: {ue}",
+                        Ok(finalLabel) -> {
+                          let caseId = f"{relPath}[{finalLabel}]";
+                          match finalizeSpecAccum(va, fixtureRootCanon, absPath, relPath, caseId, filesList) {
+                            Err(fe) -> expErr <- fe,
+                            Ok(sp) -> specsRev <- Cons(sp, @specsRev),
+                          }
+                        },
                       }
                     }
                   }
                 }
-              };
-              if (@expErr != "") Err(@expErr) else Ok(listRev(@specsRev))
-            }
+              }
+            };
+            if (@expErr != "") Err(@expErr) else Ok(listRev(@specsRev))
           },
         }
       }
