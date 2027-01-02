@@ -22267,7 +22267,9 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
         + "\n"
         + slice_between("src/codegen/rc_layout.sdr", "pub verified def rcTlsOffTid(", "// ============================================================================")
         + "\n"
-        + slice_between("src/backend/roast/rc.sdr", "pub data NativeRcSiteAction {", "\ndef emitRcPtrDupOrDrop(")
+        + slice_between("src/backend/roast/rc.sdr", "pub verified def planNativeRcTlsHoist(", "\ndef emitRcPtrDupOrDrop(")
+        + "\n"
+        + slice_between("src/backend/roast/lower.sdr", "pub data SuspendCallClass {", "\n/// Compute the conservative program-wide set")
         + "\n"
         + slice_between("src/backend/roast/abi.sdr", "pub data ArrayElemLayout {", "\npub def sidraRetModeOfTy(")
         + "\n"
@@ -22288,7 +22290,7 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
         + "\n"
         + slice_between("src/backend/roast/opt/sched.sdr", "pub verified def optSchedCanSwap(", "// ============================================================================\n// 2. Instruction Classification")
         + "\n"
-        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFuseBoolBranch(", "\n/// Verified dead same-object load elimination gate:")
+        + slice_between("src/backend/roast/opt.sdr", "pub data BoolBranchFuse {", "\n/// Verified dead same-object load elimination gate:")
         + "\n"
         + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFoldBranchDiamondToSelect(", "\ndata DiamondCmpSrc {")
         + "\n"
@@ -22315,13 +22317,15 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("range_fold_vreg_uge_drop_nonneg", "optFoldCmpVRegByRange", "    IcUGe ->\n      if (loA >= 0 && loB >= 0) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)", "    IcUGe ->\n      if (true) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)"),
             ("range_iv_unit_allow_bot_wrap", "optLoopIvUnitStepNonNeg", "= {\n  let i64Max = 9223372036854775807;\n  let firstUpdateSafe = isTopTested || initHi <= i64Max - 1;", "= {\n  let i64Max = 9223372036854775807;\n  let firstUpdateSafe = true;"),
             ("range_iv_pos_allow_zero_step", "optLoopIvPosStepNonNeg", "    && stepLo >= 1\n    && stepHi <= 1073741824", "    && stepLo >= 0\n    && stepHi <= 1073741824"),
+            ("range_edge_dom_ignore_diamond_pred", "optGuardEdgeDominatesTarget", "= branchTargetsDistinct && allPredsAreSrcOrBackEdge", "= branchTargetsDistinct"),
             ("range_fuse_uge_allow_neg_len", "optCanFuseSignedBoundsToUge", "= lenLo >= 0 && sameTrap", "= sameTrap"),
             ("range_fuse_gt_allow_i64max", "optCanFuseSignedGtToUge", "= 0 <= hi && hi < 9223372036854775807 && sameTrap", "= 0 <= hi && sameTrap"),
         ]),
         ("rc_abi_n6", rc_abi_n6_src, [
             ("rc_small_payload_wrong_cls4", "rcSmallClassMaxPayloadBytes", "\n  = rcReuseSlotBytes(cls) - 8", "\n  = rcReuseSlotBytes(cls)"),
-            ("rc_account_skip_flush", "rcAccountLocalFastStep", "  if (-65535 <= next && next <= 65535) {", "  if (true) {"),
+            ("rc_fast_leaf_wrong_win_span", "planRoastFastLeafFree", "    rlfpLocalWindowSpan: 131071,", "    rlfpLocalWindowSpan: 131072,"),
             ("rc_site_drop_may_cycle", "planNativeRcSiteAction", "  } else if (mayCycle) {\n    NrsaRuntimeDrop", "  } else if (false) {\n    NrsaRuntimeDrop"),
+            ("rc_suspend_classify_unknown_safe", "optClassifySuspendCall", "  else if (isKnownNonSuspBuiltin) SccSafe\n  else SccMaySuspend", "  else if (isKnownNonSuspBuiltin) SccSafe\n  else SccSafe"),
             ("rc_tls_hoist_allow_suspend", "planNativeRcTlsHoist", "= !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2"),
             ("rc_stub_frame_unaligned", "rcRoastStubSaveFrameBytes", "    if (needsOdd8Align) aligned16 + 8 else aligned16", "    raw"),
             ("rc_win64_out_bytes_zero", "raWin64RcSiteOutStackBytes", "= planRcStubAbiContract(false, isWin64).rsacCallerMinOutBytes", "= 0"),
@@ -22337,11 +22341,15 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
             ("gvn_prov_disj_allow_unknown", "optPtrProvenanceDisjoint", "\n  = (loadProv == PpNonStack && storeProv == PpStack) || (loadProv == PpStack && storeProv == PpNonStack)", "\n  = (loadProv != PpStack && storeProv == PpStack)"),
             ("gvn_tls_reuse_allow_suspend", "optCanReuseRcTlsAcrossCall", "\n  = !fnMaySuspend || calleeKnownNoSuspend", "\n  = true"),
             ("sroa_allow_escaping", "optCanSroaHeapAlloc", "    && !escapes\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n", "    && true\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n"),
-            ("inter_cancel_allow_escape", "optCanCancelInterBlockDupDrop", "    && !pEscapesInRegion\n    && (regionFreeFree || hasOuterDominatingDup)\n\n", "    && true\n    && (regionFreeFree || hasOuterDominatingDup)\n\n"),
+            ("inter_cancel_allow_escape", "optCanCancelInterBlockDupDrop", "    && !pEscapesInRegion\n    && !trapPrefixUnsafe\n    && (regionFreeFree || hasOuterDominatingDup)\n\n", "    && true\n    && !trapPrefixUnsafe\n    && (regionFreeFree || hasOuterDominatingDup)\n\n"),
+            ("inter_cancel_ignore_trap_prefix", "optCanCancelInterBlockDupDrop", "    && !trapPrefixUnsafe\n    && (regionFreeFree || hasOuterDominatingDup)\n\n", "    && true\n    && (regionFreeFree || hasOuterDominatingDup)\n\n"),
             ("sched_swap_ignore_raw", "optSchedCanSwap", "= !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard", "= !aHasBarrier && !bHasBarrier && !warHazard && !wawHazard && !memHazard"),
+            ("bool_fuse_allow_nonbool_eq1", "optCanFuseBoolBranch", "else if (srcIsBool01 && cond == IcEq && imm == 1) BbfKeep", "else if (cond == IcEq && imm == 1) BbfKeep"),
             ("memcpy_wrong_12_off", "optPlanConstMemcpy", "  else CmpPair(Lw64, Lw64, nBytes - 8)", "  else CmpPair(Lw64, Lw64, nBytes - 6)"),
             ("small_unroll_drop_exit_hdr", "optPlanSmallConstFullUnroll", "  SmallConstUnrollPlan {\n    scupCanUnroll: canU,\n    scupTripCount: if (canU) trip else 0,\n    scupHeaderExecs: if (canU) hdrExecs else 0,\n    scupEmitExitHeader: canU && emitExitHdr,", "  SmallConstUnrollPlan {\n    scupCanUnroll: canU,\n    scupTripCount: if (canU) trip else 0,\n    scupHeaderExecs: if (canU) hdrExecs else 0,\n    scupEmitExitHeader: false,"),
             ("small_unroll_allow_call", "optPlanSmallConstFullUnroll", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && !hasCall", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && true"),
+            ("unroll_step_copy_allow_multidef", "optIsUniqueIvPlusOneCopy", "= inLatch && notYetUpdated && srcTotalDefs == 1 && srcIsIvPlusOne && srcDomLatch", "= inLatch && notYetUpdated && srcTotalDefs >= 1 && srcIsIvPlusOne && srcDomLatch"),
+            ("unroll_trap_exit_share_loop_val", "optPlanUnrollTrapExit", "  else if (!usesLoopVal) UteShareAsIs\n  else if (trapInstCount <= 8) UteClonePerIter", "  else if (true) UteShareAsIs\n  else if (trapInstCount <= 8) UteClonePerIter"),
             ("ra_hole_evict_allow_two", "raCanEvictRegisterForHoleAware", "= interferingCount == 1", "= interferingCount <= 2"),
         ]),
         ("arm64_n6", arm64_n6_src, [

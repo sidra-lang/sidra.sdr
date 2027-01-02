@@ -2123,6 +2123,53 @@ pub verified def optPlanSmallConstFullUnroll(
   }
 }
 
+/// Verified unit-step induction copy gate for `unrollSmallConstLoops` (R2 P1-6):
+/// a latch update `Mov(iv, s)` represents an unconditional `+1` step iff it executes once in
+/// `latchBid`, `s` has a single definition across the entire function (`srcTotalDefs == 1`),
+/// that unique definition is `IntBinImm(s, IbAdd, iv, 1, false)` (`srcIsIvPlusOne`), and it
+/// dominates the `Mov` (`srcDomLatch`, i.e., in `hBid` or earlier in `latchBid`).
+pub verified def optIsUniqueIvPlusOneCopy(
+  inLatch: Bool,
+  notYetUpdated: Bool,
+  srcTotalDefs: Int,
+  srcIsIvPlusOne: Bool,
+  srcDomLatch: Bool
+): Bool
+  requires srcTotalDefs >= 0
+  ensures ok ->
+  (ok <==> (inLatch && notYetUpdated && srcTotalDefs == 1 && srcIsIvPlusOne && srcDomLatch))
+  && ((srcTotalDefs != 1 || !srcIsIvPlusOne || !srcDomLatch || !inLatch || !notYetUpdated) ==> !ok)
+  = inLatch && notYetUpdated && srcTotalDefs == 1 && srcIsIvPlusOne && srcDomLatch
+
+/// Closed ADT planning external `Unreachable` trap-exit handling in `unrollSmallConstLoops` (R2 P1-7).
+pub data UnrollTrapExitPlan {
+  UteReject,
+  UteShareAsIs,
+  UteClonePerIter,
+} : Eq
+
+/// Verified external trap-exit planner for `unrollSmallConstLoops` (R2 P1-7):
+///   - Non-`Unreachable` external exits are rejected (`UteReject`).
+///   - `Unreachable` exits referencing neither `iv` nor any loop-defined vreg may be shared (`UteShareAsIs`).
+///   - `Unreachable` exits referencing `iv` or a loop-defined vreg MUST be cloned per iteration
+///     with `vmap` remapping (`UteClonePerIter`) when small (`trapInstCount <= 8`), or rejected (`UteReject`).
+pub verified def optPlanUnrollTrapExit(
+  isUnreachable: Bool,
+  usesLoopVal: Bool,
+  trapInstCount: Int
+): UnrollTrapExitPlan
+  requires trapInstCount >= 0
+  ensures p ->
+  (!isUnreachable ==> (p == UteReject))
+  && ((isUnreachable && !usesLoopVal) ==> (p == UteShareAsIs))
+  && ((isUnreachable && usesLoopVal && trapInstCount <= 8) ==> (p == UteClonePerIter))
+  && ((isUnreachable && usesLoopVal && trapInstCount > 8) ==> (p == UteReject))
+  && (!(usesLoopVal && p == UteShareAsIs))
+  = if (!isUnreachable) UteReject
+  else if (!usesLoopVal) UteShareAsIs
+  else if (trapInstCount <= 8) UteClonePerIter
+  else UteReject
+
 def remapInstVRegs(inst: Inst, vmap: Map Int Int): Inst = {
   let rv = (v: Int) -> vmap.get(v) ?? v;
   match inst {
@@ -2226,6 +2273,23 @@ pub def unrollSmallConstLoops(
     let rpoVec = dt.dtRpoVec;
     let nRpo = rpoVec.len();
     let anyUnrolled = cell false;
+
+    // Compute exact instruction-level definition counts across all reachable blocks for P1-6
+    // reaching-definition verification (`optIsUniqueIvPlusOneCopy`).
+    let exactDefCount: Map Int Int = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match loopInstDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+            Some(d) -> exactDefCount.insert(d, (exactDefCount.get(d) ?? 0) + 1),
+            None -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
 
     // Collect single-def constants and `v = c + imm` constants across the function.
     let constMap: Map Int Int = mapNew();
@@ -2394,9 +2458,12 @@ pub def unrollSmallConstLoops(
                     let loopDefs: Map Int Bool = mapNew();
                     let hdrDefs: Map Int Bool = mapNew();
                     let loopUsesBeforeDef: Map Int Bool = mapNew();
-                    // Track per-block local `t = iv + 1` defs in `hBid` / `latchBid`.
+                    // Track `t = iv + 1` defs (and whether defined in a latch-dominating block `hBid`/`latchBid`).
                     let ivPlusOneVRegs: Map Int Bool = mapNew();
+                    let ivPlusOneDomVRegs: Map Int Bool = mapNew();
                     let ivUpdatedInLatch = cell false;
+                    let extTrapList: Vec Int = vecNew();
+                    let seenExtTrap: Map Int Bool = mapNew();
 
                     // Scan loop blocks in RPO order so `hBid` always precedes body/latch for `loopUsesBeforeDef`.
                     rpo.forEach(b ->
@@ -2404,12 +2471,11 @@ pub def unrollSmallConstLoops(
                         let blk = blocks.getOr(b, dummy);
                         let nI = blk.lbInsts.len();
                         bodyInsts <- @bodyInsts + nI;
-                        // Check exits: any successor outside `inLoop` must be `exitBid` OR an `Unreachable`-terminated trap block!
+                        // Record external successors (other than `exitBid`) for verified trap-exit planning.
                         loopTermForEachSucc(@blk.lbTerm, s ->
-                          if (!inLoop.has(s) && s != exitBid) {
-                            let sBlk = blocks.getOr(s, dummy);
-                            let isTrap = match @sBlk.lbTerm { Unreachable -> true, _ -> false };
-                            if (!isTrap) singleExit <- false
+                          if (!inLoop.has(s) && s != exitBid && !seenExtTrap.has(s)) {
+                            seenExtTrap.insert(s, true);
+                            extTrapList.push(s)
                           }
                         );
                         // Also forbid non-header/latch exits to `exitBid` (so every iteration runs full body).
@@ -2436,11 +2502,20 @@ pub def unrollSmallConstLoops(
                                   if (b == latchBid && !@sawIvStep) { sawIvStep <- true; ivUpdatedInLatch <- true }
                                   else ivStepOk <- false
                                 } else {
-                                  ivPlusOneVRegs.insert(d, true)
+                                  ivPlusOneVRegs.insert(d, true);
+                                  if (dtDominates(dt, b, latchBid)) ivPlusOneDomVRegs.insert(d, true)
                                 },
                               Mov(d, s, RcGp) if (d == iv) ->
-                                if (b == latchBid && ivPlusOneVRegs.has(s) && !@sawIvStep) { sawIvStep <- true; ivUpdatedInLatch <- true }
-                                else ivStepOk <- false,
+                                if (optIsUniqueIvPlusOneCopy(
+                                  b == latchBid,
+                                  !@sawIvStep,
+                                  exactDefCount.get(s) ?? 0,
+                                  ivPlusOneVRegs.has(s),
+                                  ivPlusOneDomVRegs.has(s)
+                                )) {
+                                  sawIvStep <- true;
+                                  ivUpdatedInLatch <- true
+                                } else ivStepOk <- false,
                               _ -> match loopInstDefOpt(inst) {
                                 Some(d) if (d == iv) -> ivStepOk <- false,
                                 _ -> (),
@@ -2460,6 +2535,35 @@ pub def unrollSmallConstLoops(
                         loopTermForEachUse(@blk.lbTerm, u -> if (!loopDefs.has(u)) loopUsesBeforeDef.insert(u, true))
                       }
                     );
+                    // Plan every external trap exit via verified `optPlanUnrollTrapExit` (R2 P1-7).
+                    let cloneTrapList: Vec Int = vecNew();
+                    let nExtTraps = extTrapList.len();
+                    for (ti = 0) {
+                      if (ti < nExtTraps) {
+                        let s = extTrapList.getOr(ti, 0);
+                        let sBlk = blocks.getOr(s, dummy);
+                        let isTrap = match @sBlk.lbTerm { Unreachable -> true, _ -> false };
+                        let nSI = sBlk.lbInsts.len();
+                        let usesLoopVal = cell false;
+                        for (sk = 0) {
+                          if (sk < nSI) {
+                            loopInstForEachUse(sBlk.lbInsts.getOr(sk, ConstI64(0, 0)), u ->
+                              if (u == iv || loopDefs.has(u)) usesLoopVal <- true
+                            );
+                            continue(sk + 1)
+                          }
+                        };
+                        loopTermForEachUse(@sBlk.lbTerm, u ->
+                          if (u == iv || loopDefs.has(u)) usesLoopVal <- true
+                        );
+                        match optPlanUnrollTrapExit(isTrap, @usesLoopVal, nSI) {
+                          UteReject -> singleExit <- false,
+                          UteShareAsIs -> (),
+                          UteClonePerIter -> cloneTrapList.push(s),
+                        };
+                        continue(ti + 1)
+                      }
+                    };
                     // Require latch jumps back to `hBid` cleanly when top-tested.
                     if (!isBottomTested) {
                       match @lBlk.lbTerm {
@@ -2565,7 +2669,9 @@ pub def unrollSmallConstLoops(
                         };
                         anyUnrolled <- true
                       } else {
-                        // Allocate cloned block IDs for each iteration `it in 0..trip-1`.
+                        // Allocate cloned block IDs for each iteration `it in 0..trip-1`
+                        // (including per-iteration cloned external trap exits that reference `iv` or `loopDefs`).
+                        let nCloneTraps = cloneTrapList.len();
                         let iterBlockMaps: Vec (Map Int Int) = vecNew();
                         for (it = 0) {
                           if (it < trip) {
@@ -2576,6 +2682,14 @@ pub def unrollSmallConstLoops(
                                 let nb = pushNewBlock(blocks, vecNew(), Unreachable);
                                 bm.insert(origB, nb);
                                 continue(li + 1)
+                              }
+                            };
+                            for (ti = 0) {
+                              if (ti < nCloneTraps) {
+                                let trapB = cloneTrapList.getOr(ti, 0);
+                                let nb = pushNewBlock(blocks, vecNew(), Unreachable);
+                                bm.insert(trapB, nb);
+                                continue(ti + 1)
                               }
                             };
                             iterBlockMaps.push(bm);
@@ -2664,6 +2778,52 @@ pub def unrollSmallConstLoops(
                                   };
                                 dstBlk.lbTerm <- newTerm;
                                 continue(li + 1)
+                              }
+                            };
+                            // Emit per-iteration clones of external `Unreachable` trap exits with exact `vmap` remapping.
+                            for (ti = 0) {
+                              if (ti < nCloneTraps) {
+                                let trapB = cloneTrapList.getOr(ti, 0);
+                                let newTrapB = curBM.get(trapB) ?? trapB;
+                                let origTrapBlk = blocks.getOr(trapB, dummy);
+                                let dstTrapBlk = blocks.getOr(newTrapB, dummy);
+                                let trapVMap: Map Int Int = mapNew();
+                                trapVMap.insert(iv, ivItV);
+                                for (di = 0) {
+                                  if (di < nLoopDefs) {
+                                    let d = loopDefList.getOr(di, 0);
+                                    match vmap.get(d) {
+                                      Some(fv) -> trapVMap.insert(d, fv),
+                                      None -> (),
+                                    };
+                                    continue(di + 1)
+                                  }
+                                };
+                                let nTI = origTrapBlk.lbInsts.len();
+                                for (tk = 0) {
+                                  if (tk < nTI) {
+                                    let tInst = origTrapBlk.lbInsts.getOr(tk, ConstI64(0, 0));
+                                    match loopInstDefOpt(tInst) {
+                                      Some(td) if (!trapVMap.has(td)) -> {
+                                        let trc = vregClasses.getOr(td, RcGp);
+                                        let ftv = allocFreshLoopVReg(nextVRegCell, vregClasses, defCount, trc);
+                                        if (ftv >= 0 && ftv < defCount.len()) defCount.set(ftv, 0);
+                                        trapVMap.insert(td, ftv)
+                                      },
+                                      _ -> (),
+                                    };
+                                    let riTrap = remapInstVRegs(tInst, trapVMap);
+                                    dstTrapBlk.lbInsts.push(riTrap);
+                                    match loopInstDefOpt(riTrap) {
+                                      Some(rd) if (rd >= 0 && rd < defCount.len()) ->
+                                        defCount.set(rd, defCount.getOr(rd, 0) + 1),
+                                      _ -> (),
+                                    };
+                                    continue(tk + 1)
+                                  }
+                                };
+                                dstTrapBlk.lbTerm <- Unreachable;
+                                continue(ti + 1)
                               }
                             };
                             continue(it + 1)

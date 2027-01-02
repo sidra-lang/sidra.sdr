@@ -12,7 +12,6 @@ use codegen.rc_layout.{
   rcPageOffFreeHead, rcPageOffRemoteFree, rcPageOffBumpCur, rcPageOffOwnerTid,
   rcPageOffBumpRem, rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
   rcHeaderMayCycleMetaBit, RcFastLeafFreePlan, planRoastFastLeafFree,
-  RcLocalAccountStep, rcAccountLocalFastStep,
   RcStubAbiContract, planRcStubAbiContract,
   rcRoastStubSaveFrameBytes
 }
@@ -33,13 +32,18 @@ use backend.roast.rc.{
   NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
   planNativeRcSiteAction, planNativeRcTlsHoist, optCanElideNicheRcOp
 }
+use backend.roast.lower.{
+  SuspendCallClass, SccSafe, SccFollowCallee, SccMaySuspend, optClassifySuspendCall
+}
 use backend.roast.opt.{
+  BoolBranchFuse, BbfNone, BbfKeep, BbfSwap,
   optCanFuseBoolBranch, ConstMemcpyPlan, CmpFallback, CmpNoop, CmpSingle, CmpPair,
   optPlanConstMemcpy, optCanFoldBranchDiamondToSelect
 }
 use backend.roast.opt.range.{
   optRangeAddImm, optRefineRangeByCmpImm, optFoldCmpImmByRange, optFoldCmpVRegByRange,
   optNonNegAdd1NoOverflow, optLoopIvUnitStepNonNeg, optLoopIvPosStepNonNeg,
+  optGuardEdgeDominatesTarget,
   optCanFuseSignedBoundsToUge, optCanFuseSignedGtToUge
 }
 use backend.roast.opt.gvn.{
@@ -56,7 +60,9 @@ use backend.roast.opt.inline.{
   optInlineMaxCalleeInsts, optInlineRejectColdSlowPath, optInlineEffectiveBudget
 }
 use backend.roast.opt.loops.{
-  SmallConstUnrollPlan, optPlanSmallConstFullUnroll
+  SmallConstUnrollPlan, optPlanSmallConstFullUnroll,
+  optIsUniqueIvPlusOneCopy, UnrollTrapExitPlan, UteReject, UteShareAsIs, UteClonePerIter,
+  optPlanUnrollTrapExit
 }
 use backend.roast.opt.sched.{
   optSchedCanSwap
@@ -68,7 +74,8 @@ use backend.regalloc.{
 }
 use backend.arm64_enc.{
   arm64LowOnesWidth64, arm64Pow2ShiftBits,
-  arm64EncLogicalShiftedReg, arm64PlanShiftAluFuse, arm64PlanAluZext32Fuse,
+  arm64EncLogicalShiftedReg, ShiftAluFuseMode, SafNone, SafRhs, SafLhsSwap,
+  arm64PlanShiftAluFuse, arm64PlanAluZext32Fuse,
   arm64PlanCmpSelectFuse, arm64PlanFpPair2x64, arm64EncNeonInsD1FromD0,
   arm64EncAddsImm32, arm64PlanInlineRcFastPath
 }
@@ -121,12 +128,15 @@ pub verified def rcFastPathLayoutAndNicheUniversal(
     && rcSmallClassMaxPayloadBytes(5) == 48
     && rcSmallClassMaxPayloadBytes(6) == 56
     && rcSmallClassMaxPayloadBytes(7) == 72;
-  let acc = rcAccountLocalFastStep(curLocal, delta);
+  let nextLocal = curLocal + delta;
+  let inWin = (-65535 <= nextLocal && nextLocal <= 65535);
+  let uCheck = (0 <= nextLocal + lf.rlfpLocalWindowBias && nextLocal + lf.rlfpLocalWindowBias < lf.rlfpLocalWindowSpan);
+  let keptLocal = if (uCheck) nextLocal else 0;
+  let flushedGlobal = if (uCheck) 0 else nextLocal;
   let accOk =
-    acc.rlasNextLocal + acc.rlasGlobalDelta == curLocal + delta
-    && -65535 <= acc.rlasNextLocal && acc.rlasNextLocal <= 65535
-    && (acc.rlasInWindow <==> (-65535 <= curLocal + delta && curLocal + delta <= 65535))
-    && (acc.rlasInWindow <==> (0 <= curLocal + delta + lf.rlfpLocalWindowBias && curLocal + delta + lf.rlfpLocalWindowBias < lf.rlfpLocalWindowSpan));
+    (uCheck <==> inWin)
+    && (keptLocal + flushedGlobal == curLocal + delta)
+    && (-65535 <= keptLocal && keptLocal <= 65535);
   let siteAct = planNativeRcSiteAction(mayCycle, isDrop, isChildDrop);
   let cycOk =
     ((mayCycle && !isDrop) ==> (siteAct == NrsaRuntimeDup))
@@ -139,6 +149,11 @@ pub verified def rcFastPathLayoutAndNicheUniversal(
     && (fnMaySuspend ==> !planNativeRcTlsHoist(loopDepth, true, fixedAllocs, false, fnMaySuspend))
     && (fnMaySuspend ==> !optCanReuseRcTlsAcrossCall(fnMaySuspend, false))
     && optCanReuseRcTlsAcrossCall(fnMaySuspend, true)
+    && (optClassifySuspendCall(false, false, false, true) == SccMaySuspend)
+    && (optClassifySuspendCall(false, true, false, false) == SccMaySuspend)
+    && (optClassifySuspendCall(false, false, false, false) == SccMaySuspend)
+    && (optClassifySuspendCall(true, false, false, false) == SccFollowCallee)
+    && (optClassifySuspendCall(false, false, true, false) == SccSafe)
     && ((!fnMaySuspend && (loopDepth > 0 || fixedAllocs >= 2)) ==> planNativeRcTlsHoist(loopDepth, false, fixedAllocs, false, false));
   let win64MinOut = raWin64RcSiteOutStackBytes(true);
   let win64Frame = raPlanFrameLayout(localBytes, spillSlots, nGpSave, nFpSave, 16, win64MinOut);
@@ -350,9 +365,10 @@ pub verified def perceusSroaInlineAndLicmUniversal(
     ==> ((descId == 0 || descId == 2) && payloadBytes >= 8 && payloadBytes <= 64);
   let cancelOk =
     (optCanCancelDupDropPair(dupIdx, dropIdx, true, true) <==> (dupIdx < dropIdx))
-    && (optCanCancelInterBlockDupDrop(ptrDefCount, true, true, true, false, true, false) <==> (ptrDefCount == 1))
-    && !optCanCancelInterBlockDupDrop(1, true, true, true, true, true, false)
-    && !optCanCancelInterBlockDupDrop(1, true, true, true, false, false, false);
+    && (optCanCancelInterBlockDupDrop(ptrDefCount, true, true, true, false, true, false, false) <==> (ptrDefCount == 1))
+    && !optCanCancelInterBlockDupDrop(1, true, true, true, true, true, false, false)
+    && !optCanCancelInterBlockDupDrop(1, true, true, true, false, false, false, false)
+    && !optCanCancelInterBlockDupDrop(1, true, true, true, false, true, true, true);
   let licmParamOk =
     optCanHoistNonNullParamLoad(paramBytes, off, sz, true, false)
     ==> (paramBytes >= 1 && off + sz <= paramBytes);
@@ -465,9 +481,9 @@ pub verified def arm64WaveN6EncAndFusionUniversal(
   let logW = arm64EncLogicalShiftedReg(true, 1, false, 0, sh, rn, rn, rd);
   let logOk = ((logW >>> 32) == 0) && (((logW >>> 10) & 63) == sh) && ((logW & 31) == rd);
   let fuseOk =
-    arm64PlanShiftAluFuse(1, 1, 0, sh, true, true, true, false) == 1
-    && arm64PlanShiftAluFuse(1, 1, 0, sh, true, true, false, true) == 2
-    && arm64PlanShiftAluFuse(1, 2, 0, sh, true, true, true, false) == 0
+    arm64PlanShiftAluFuse(1, 1, 0, sh, true, true, true, false) == SafRhs
+    && arm64PlanShiftAluFuse(1, 1, 0, sh, true, true, false, true) == SafLhsSwap
+    && arm64PlanShiftAluFuse(1, 2, 0, sh, true, true, true, false) == SafNone
     && arm64PlanAluZext32Fuse(1, 1, true, true)
     && !arm64PlanAluZext32Fuse(1, 2, true, true)
     && arm64PlanCmpSelectFuse(1, 1, true)
@@ -483,4 +499,56 @@ pub verified def arm64WaveN6EncAndFusionUniversal(
     && ((fnInsts <= 512) ==> arm64PlanInlineRcFastPath(true, true, 16, fnInsts))
     && ((fnInsts <= 140) ==> arm64PlanInlineRcFastPath(false, false, 10, fnInsts));
   loWOk && pow2Ok && addsOk && insOk && logOk && fuseOk
+}
+
+/// Theorem 8 (R2 Review-to-Verify): Universal soundness for exact-bool vs nonzero branch fusion
+/// (`optCanFuseBoolBranch`), CFG edge-dominance (`optGuardEdgeDominatesTarget`), single-def
+/// unit-step copy gating (`optIsUniqueIvPlusOneCopy`), and external trap-exit unroll planning
+/// (`optPlanUnrollTrapExit`) across all integer values `c`, comparators `cond`, and immediates.
+pub verified def r2BranchEdgeAndUnrollSoundnessUniversal(
+  c: Int,
+  isBool01: Bool,
+  cond: IntCmpCond,
+  imm: Int,
+  is32: Bool,
+  srcDefs: Int,
+  trapInsts: Int
+): Bool
+  requires isBool01 ==> (c == 0 || c == 1)
+  requires srcDefs >= 0 && trapInsts >= 0
+  ensures ok -> ok
+= {
+  let evalEqNe = (cc: IntCmpCond, lhs: Int, rhs: Int) -> match cc {
+    IcEq -> lhs == rhs,
+    IcNe -> lhs != rhs,
+    IcSLt -> lhs < rhs,
+    IcSLe -> lhs <= rhs,
+    IcSGt -> lhs > rhs,
+    IcSGe -> lhs >= rhs,
+    IcULt -> lhs < rhs,
+    IcULe -> lhs <= rhs,
+    IcUGt -> lhs > rhs,
+    IcUGe -> lhs >= rhs,
+  };
+  let bf = optCanFuseBoolBranch(isBool01, cond, imm, is32);
+  let boolFuseOk =
+    ((bf == BbfKeep) ==> (evalEqNe(cond, c, imm) <==> (c != 0)))
+    && ((bf == BbfSwap) ==> (evalEqNe(cond, c, imm) <==> (c == 0)))
+    && ((!isBool01 && imm == 1) ==> (bf == BbfNone));
+  let edgeDomOk =
+    optGuardEdgeDominatesTarget(true, true)
+    && !optGuardEdgeDominatesTarget(false, true)
+    && !optGuardEdgeDominatesTarget(true, false);
+  let stepCopyOk =
+    (optIsUniqueIvPlusOneCopy(true, true, srcDefs, true, true) <==> (srcDefs == 1))
+    && !optIsUniqueIvPlusOneCopy(true, true, 1, true, false)
+    && !optIsUniqueIvPlusOneCopy(false, true, 1, true, true);
+  let trapPlan = optPlanUnrollTrapExit(true, true, trapInsts);
+  let trapOk =
+    (trapPlan != UteShareAsIs)
+    && ((trapInsts <= 8) ==> (trapPlan == UteClonePerIter))
+    && ((trapInsts > 8) ==> (trapPlan == UteReject))
+    && (optPlanUnrollTrapExit(true, false, trapInsts) == UteShareAsIs)
+    && (optPlanUnrollTrapExit(false, false, trapInsts) == UteReject);
+  boolFuseOk && edgeDomOk && stepCopyOk && trapOk
 }

@@ -12,11 +12,15 @@ use std.option.{Option, Some, None}
 use std.list.{listRev}
 use std.str.{intToStr}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
-use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
-use codegen.rc_layout.{rcSmallClassMaxPayloadBytes}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove, mapKeys}
+use codegen.rc_layout.{
+  rcSmallClassMaxPayloadBytes,
+  NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
+  planNativeRcSiteAction
+}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
-  CallArgKind,
+  CallArgKind, CakArgGp64, RetVoid,
   LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, MemKind, MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
@@ -588,9 +592,10 @@ pub verified def optCanReuseRcTlsAcrossCall(
 /// a single-def pointer `p` (`ptrDefCount == 1`) with `RcDupFast(p)` in `dupBid` and `RcDropFast(p)`
 /// in `dropBid` may have both RC operations cancelled iff `dupBid` dominates `dropBid`, `dropBid`
 /// post-dominates `dupBid` on all non-`Unreachable` paths, both blocks share the same loop
-/// depth, `p` has zero consuming/capturing uses in the spanned region, and either the spanned
-/// region is free-free (`regionFreeFree`) or an outer dominating `RcDupFast(p)` already holds
-/// an extra reference across the entire region (`hasOuterDominatingDup`).
+/// depth, `p` has zero consuming/capturing uses in the spanned region, every reachable
+/// `Unreachable` trap-block executable prefix neither escapes `p` nor invokes any freeing/dropping
+/// operation (`!trapPrefixUnsafe`), and either the spanned region is free-free (`regionFreeFree`)
+/// or an outer dominating `RcDupFast(p)` already holds an extra reference across the entire region.
 pub verified def optCanCancelInterBlockDupDrop(
   ptrDefCount: Int,
   dupDomDrop: Bool,
@@ -598,7 +603,8 @@ pub verified def optCanCancelInterBlockDupDrop(
   sameLoopDepth: Bool,
   pEscapesInRegion: Bool,
   regionFreeFree: Bool,
-  hasOuterDominatingDup: Bool
+  hasOuterDominatingDup: Bool,
+  trapPrefixUnsafe: Bool
 ): Bool
   requires ptrDefCount >= 0
   ensures ok ->
@@ -608,15 +614,17 @@ pub verified def optCanCancelInterBlockDupDrop(
     && dropPostDomDup
     && sameLoopDepth
     && !pEscapesInRegion
+    && !trapPrefixUnsafe
     && (regionFreeFree || hasOuterDominatingDup)
   ))
-  && ((ptrDefCount != 1 || !dupDomDrop || !dropPostDomDup || !sameLoopDepth || pEscapesInRegion) ==> !ok)
+  && ((ptrDefCount != 1 || !dupDomDrop || !dropPostDomDup || !sameLoopDepth || pEscapesInRegion || trapPrefixUnsafe) ==> !ok)
   && ((!regionFreeFree && !hasOuterDominatingDup) ==> !ok)
   = ptrDefCount == 1
   && dupDomDrop
   && dropPostDomDup
   && sameLoopDepth
   && !pEscapesInRegion
+  && !trapPrefixUnsafe
   && (regionFreeFree || hasOuterDominatingDup)
 
 /// Verified semantic alias-aware natural-loop load hoisting gate:
@@ -1581,22 +1589,33 @@ pub def cancelInterBlockDupDropPairs(
                     let postDomOk = cell true;
                     let escHit = cell false;
                     let freeHit = cell false;
+                    let trapUnsafe = cell false;
+                    let isPureAbortTrap = (inst: Inst) -> match inst {
+                      CallDir(_, sym, _, _, _, false) -> sym == "sdr_bounds_fail64" || sym == "sdr_div_zero_fail",
+                      _ -> false,
+                    };
                     for (qi = 0) {
-                      if (qi < q.len() && @postDomOk && !@escHit) {
+                      if (qi < q.len() && @postDomOk && !@escHit && !@trapUnsafe) {
                         let curB = q.getOr(qi, 0);
                         let cBlk = blocks.getOr(curB, dummy);
                         let isTrapBlk = match @cBlk.lbTerm { Unreachable -> true, _ -> false };
-                        if (!isTrapBlk) {
-                          let nCI = cBlk.lbInsts.len();
-                          let startK = if (curB == dupB) dupK + 1 else 0;
-                          let endK = if (curB == dropB) dropK else nCI;
-                          for (ik = startK) {
-                            if (ik < endK && !@escHit) {
-                              let inst = cBlk.lbInsts.getOr(ik, ConstI64(0, 0));
+                        let nCI = cBlk.lbInsts.len();
+                        let startK = if (curB == dupB) dupK + 1 else 0;
+                        let endK = if (curB == dropB) dropK else nCI;
+                        for (ik = startK) {
+                          if (ik < endK && !@escHit && !@trapUnsafe) {
+                            let inst = cBlk.lbInsts.getOr(ik, ConstI64(0, 0));
+                            if (isTrapBlk) {
+                              // Executable prefix before `Unreachable` never reaches `dropB`:
+                              // any consuming/escaping use of `p` or any non-abort freeing/dropping
+                              // instruction makes cancelling the dominating `dup(p)` unsound.
+                              if (instEscapesPtr(inst, p)) trapUnsafe <- true;
+                              if (!isPureAbortTrap(inst) && instMayFree(inst)) trapUnsafe <- true
+                            } else {
                               if (instEscapesPtr(inst, p)) escHit <- true;
-                              if (instMayFree(inst)) freeHit <- true;
-                              continue(ik + 1)
-                            }
+                              if (instMayFree(inst)) freeHit <- true
+                            };
+                            continue(ik + 1)
                           }
                         };
                         if (curB != dropB) {
@@ -1617,7 +1636,7 @@ pub def cancelInterBlockDupDropPairs(
                       }
                     };
                     // Also check `dropB` prefix `0..dropK-1`!
-                    if (@postDomOk && !@escHit) {
+                    if (@postDomOk && !@escHit && !@trapUnsafe) {
                       let dBlk = blocks.getOr(dropB, dummy);
                       for (ik = 0) {
                         if (ik < dropK && !@escHit) {
@@ -1631,7 +1650,7 @@ pub def cancelInterBlockDupDropPairs(
                     // Check if an outer non-cancelled `RcDupFast(p)` precedes `(dupB, dupK)` in `dupB`
                     // AND a non-cancelled `RcDropFast(p)` follows `(dropB, dropK)` in `dropB` (nested dup/drop!).
                     let hasOuterDup = cell false;
-                    if (@freeHit && @postDomOk && !@escHit) {
+                    if (@freeHit && @postDomOk && !@escHit && !@trapUnsafe) {
                       let hasPriorDup = cell false;
                       dups.forEach(((ob, ok)) ->
                         if (ob == dupB && ok < dupK && !cancelledInst.has(siteKey(ob, ok))) hasPriorDup <- true
@@ -1644,7 +1663,7 @@ pub def cancelInterBlockDupDropPairs(
                     };
                     let pDefs = if (p >= 0 && p < defCount.len()) defCount.getOr(p, 0) else 0;
                     if (optCanCancelInterBlockDupDrop(
-                      pDefs, dupDom, @postDomOk, sameD, @escHit, !@freeHit, @hasOuterDup
+                      pDefs, dupDom, @postDomOk, sameD, @escHit, !@freeHit, @hasOuterDup, @trapUnsafe
                     )) {
                       let dupBlk = blocks.getOr(dupB, dummy);
                       let drpBlk = blocks.getOr(dropB, dummy);
@@ -1919,7 +1938,20 @@ pub def promoteNonEscapingHeapAllocs(
                     if ((promotedDesc.get(r) ?? 0) == 2) {
                       let cV = allocTmpGp();
                       out.push(Load(cV, p, 0, Lw64, MemAny));
-                      out.push(RcDropFast(cV, tlsOpt, true))
+                      // `desc == 2` does not carry the child's `mayCycle` bit and runs outside
+                      // a runtime descriptor drain: consult `planNativeRcSiteAction` SSOT
+                      // conservatively (`mayCycle = true, isDrop = true, isChildDrop = false`)
+                      // so cyclic children always route through `rc_drop` (`NrsaRuntimeDrop`).
+                      match planNativeRcSiteAction(true, true, false) {
+                        NrsaRuntimeDrop ->
+                          out.push(CallDir(None, "rc_drop", [(cV, CakArgGp64)], RetVoid, None, false)),
+                        NrsaFastDrop ->
+                          out.push(RcDropFast(cV, tlsOpt, false)),
+                        NrsaFastDropChild ->
+                          out.push(RcDropFast(cV, tlsOpt, true)),
+                        NrsaFastDup -> (),
+                        NrsaRuntimeDup -> (),
+                      }
                     };
                     changed <- true
                   },
@@ -2987,7 +3019,8 @@ pub def isKnownNoFreeCallSym(sym: String): Bool =
   || sym == "rc_foreign_ptr_alloc"
   || sym == "rc_foreign_ptr_new"
 
-/// Known non-suspending direct runtime calls (never call `sdr_fiber_yield` or migrate workers).
+/// Known non-suspending direct runtime calls (never call `sdr_fiber_yield`, foreign
+/// destructors, or migrate workers).
 pub def isKnownNoSuspendCallSym(sym: String): Bool =
   isKnownNoFreeCallSym(sym)
   || sym == "memcpy"
@@ -2997,11 +3030,6 @@ pub def isKnownNoSuspendCallSym(sym: String): Bool =
   || sym == "strlen"
   || sym == "sdr_bounds_fail64"
   || sym == "sdr_div_zero_fail"
-  || sym == "rc_drop"
-  || sym == "rc_drop_tls"
-  || sym == "rc_drop_child_tls"
-  || sym == "rc_destroy_obj"
-  || sym == "rc_destroy_obj_tls"
 
 def isFreshNonStackAllocSym(sym: String): Bool =
   sym == "rc_alloc"
@@ -3025,20 +3053,25 @@ pub def computePtrProvenance(
 ): Map Int PtrProvenance = {
   let dummy = dummyBlock();
   let prov: Map Int PtrProvenance = mapNew();
+  let paramRedefined: Map Int Bool = mapNew();
   let isSingle = (v: Int) -> v >= 0 && v < nVRegs && defCount.getOr(v, 0) == 1;
-  let getP = (v: Int) ->
-    if (paramNonStack.has(v) && (v < 0 || v >= defCount.len() || defCount.getOr(v, 0) == 0)) PpNonStack
-    else match prov.get(v) {
-      Some(p) -> p,
-      None -> PpUnknown,
-    };
-  // Pass 1: seed direct provenance sources (`StackAddr`, `RcAllocFast`, `SymAddr`, fresh alloc calls).
+  let getP = (v: Int) -> match prov.get(v) {
+    Some(p) -> p,
+    None -> PpUnknown,
+  };
+  // Pass 1: track instruction-level redefinitions of parameter vregs (distinguishing the
+  // initial parameter entry from in-body redefinitions) and seed direct provenance sources.
   rpo.forEach(bid -> {
     let blk = blocks.getOr(bid, dummy);
     let nI = blk.lbInsts.len();
     for (k = 0) {
       if (k < nI) {
-        match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+        let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+        match instDefLocal(inst) {
+          Some(d) if (paramNonStack.has(d)) -> paramRedefined.insert(d, true),
+          _ -> (),
+        };
+        match inst {
           StackAddr(d, _) if (isSingle(d)) -> prov.insert(d, PpStack),
           RcAllocFast(d, _, _, _) if (isSingle(d)) -> prov.insert(d, PpNonStack),
           SymAddr(d, _) if (isSingle(d)) -> prov.insert(d, PpNonStack),
@@ -3050,6 +3083,10 @@ pub def computePtrProvenance(
       }
     }
   });
+  // Seed every unmodified incoming non-stack parameter directly into `prov`.
+  mapKeys(paramNonStack).forEach(pv ->
+    if (!paramRedefined.has(pv)) prov.insert(pv, PpNonStack)
+  );
   // Pass 2: propagate through single-def `Mov`, base+offset `IntBinImm(IbAdd)` / `IntMadd`, and `Select`.
   for (iter = 0) {
     if (iter < 3) {
@@ -3228,12 +3265,7 @@ pub def hoistLoopInvariantsEx(
       let allocDefBlock: Map Int Int = mapNew();
       let droppedVRegs: Map Int Bool = mapNew();
       let ptrProv = computePtrProvenance(blocks, rpo, defCount, nVRegs, paramNonStack);
-      let provOf = (v: Int) ->
-        if (paramNonStack.has(v) && (v < 0 || v >= defCount.len() || defCount.getOr(v, 0) == 0)) PpNonStack
-        else match ptrProv.get(v) {
-          Some(p) -> p,
-          None -> PpUnknown,
-        };
+      let provOf = (v: Int) -> ptrProv.get(v) ?? PpUnknown;
       rpo.forEach(bid -> {
         let blk = blocks.getOr(bid, dummy);
         let nI = blk.lbInsts.len();

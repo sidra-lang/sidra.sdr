@@ -49,7 +49,7 @@ use core.rc.kernel.{RcNone, rcLocalBindingStorageClass}
 use core.rc.cycle_kernel.{CdNone, CdStLocal, rcHeaderMayCycleBit}
 use codegen.rc_layout.{rcDescNoscan}
 use codegen.shared.{eachListIndexed, eachZippedIndexed, substTypeList, findVariantByTag}
-use builtins.{lookupBuiltinId, BiCFnPtrTyped, BiPanic, BiGsContractFail}
+use builtins.{lookupBuiltinId, isKnownNonSuspendingBuiltinName, BiCFnPtrTyped, BiPanic, BiGsContractFail}
 use backend.target.{TargetSpec}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32, Lw64, MemImm, MemAny,
@@ -266,67 +266,45 @@ pub def computeNativeNoreturnFns(prog: CoreProgram): Map String Bool = {
   out
 }
 
-def isNativeFiberPrimName(prog: CoreProgram, name: String): Bool =
-  name == "__concFiberSpawn"
-  || name == "__concFiberSpawnScoped"
-  || name == "__concFiberYield"
-  || name == "__effRun"
-  || name == "__effSuspend"
-  || name == "__effResume"
-  || name == "__effTryDiscontinue"
-  || name == "sdr_fiber_spawn"
-  || name == "sdr_fiber_spawn_scoped"
-  || name == "sdr_fiber_yield"
-  || name == "sdr_eff_run"
-  || name == "sdr_eff_suspend"
-  || name == "sdr_eff_resume"
-  || name == "sdr_eff_try_discontinue"
-  || match prog.coreExterns.get(name) {
-    Some(ed) ->
-      ed.extLink == "sdr_fiber_spawn"
-      || ed.extLink == "sdr_fiber_spawn_scoped"
-      || ed.extLink == "sdr_fiber_yield"
-      || ed.extLink == "sdr_eff_run"
-      || ed.extLink == "sdr_eff_suspend"
-      || ed.extLink == "sdr_eff_resume"
-      || ed.extLink == "sdr_eff_try_discontinue",
-    None -> false,
-  }
+/// Closed ADT classifying call sites for conservative Fiber-suspension analysis (Wave N6 / R2 P1-2).
+pub data SuspendCallClass {
+  SccSafe,
+  SccFollowCallee,
+  SccMaySuspend,
+} : Eq
 
-def isNativeDirectSuspendCall(prog: CoreProgram, name: String): Bool =
-  isNativeFiberPrimName(prog, name)
-  || name == "__concFiberAwait"
-  || name == "__concFiberAwaitCancel"
-  || name == "__concFiberSleepMs"
-  || name == "__concMVarTake"
-  || name == "__concMVarPut"
-  || name == "__concMVarRead"
-  || name == "__concMVarReadCancel"
-  || name == "__concChanRecv"
-  || name == "__concChanSend"
-  || name == "__concTaskAwait"
-  || name == "__concTaskAwaitCancel"
-  || name == "__concActorCall"
-  || name == "__concSelect"
-  || match prog.coreExterns.get(name) {
-    Some(ed) ->
-      ed.extLink == "sdr_fiber_await" || ed.extLink == "sdr_fiber_sleep_ms"
-      || ed.extLink == "sdr_mvar_take" || ed.extLink == "sdr_mvar_put" || ed.extLink == "sdr_mvar_read"
-      || ed.extLink == "sdr_chan_recv" || ed.extLink == "sdr_chan_send"
-      || ed.extLink == "sdr_task_await" || ed.extLink == "sdr_actor_call",
-    None -> false,
-  }
+/// Verified conservative call-site classifier for Fiber-suspension reachability:
+///   - Any indirect closure call (`isIndirect`) or C `extern` call (`isExtern`) is conservatively
+///     `SccMaySuspend` (never relies on an incomplete manual list of suspending primitives).
+///   - Direct calls to Sidra user functions (`isUserFn`) follow the call graph (`SccFollowCallee`).
+///   - Builtins/intrinsics are `SccSafe` ONLY when certified by the exhaustive `BuiltinId` SSOT
+///     (`builtins.isKnownNonSuspendingBuiltinName`); unknown names default to `SccMaySuspend`.
+pub verified def optClassifySuspendCall(
+  isUserFn: Bool,
+  isExtern: Bool,
+  isKnownNonSuspBuiltin: Bool,
+  isIndirect: Bool
+): SuspendCallClass
+  ensures c ->
+  (isIndirect ==> (c == SccMaySuspend))
+  && ((!isIndirect && isExtern) ==> (c == SccMaySuspend))
+  && ((!isIndirect && !isExtern && isUserFn) ==> (c == SccFollowCallee))
+  && ((!isIndirect && !isExtern && !isUserFn && isKnownNonSuspBuiltin) ==> (c == SccSafe))
+  && ((!isIndirect && !isExtern && !isUserFn && !isKnownNonSuspBuiltin) ==> (c == SccMaySuspend))
+  = if (isIndirect) SccMaySuspend
+  else if (isExtern) SccMaySuspend
+  else if (isUserFn) SccFollowCallee
+  else if (isKnownNonSuspBuiltin) SccSafe
+  else SccMaySuspend
 
 /// Compute the conservative program-wide set of functions that may suspend a Fiber
-/// (directly via fiber/blocking primitives, indirectly via closure/extern calls when
-/// the program uses fibers, or transitively through any callee in the call graph).
+/// (directly via any builtin not proven non-suspending by `builtins.isKnownNonSuspendingBuiltinName`,
+/// via any `extern` or indirect closure call, or transitively through any callee in the call graph).
 /// Used by Roast RC TLS hoisting, GVN CSE, LICM, and inlining so cached `rc_tls_get()`
 /// pointers are never reused across a potential worker-thread migration.
 pub def computeNativeMaySuspendFns(prog: CoreProgram): Map String Bool = {
-  let usesFibers = cell false;
   let revAdj: Map String (List String) = mapNew();
   let directSusp: Map String Bool = mapNew();
-  let hasIndirectCall: Map String Bool = mapNew();
   let scanTerm = (owner: String, tm: TaggedTerm) -> {
     let rec = (t: TaggedTerm) -> match t.tnode {
       TmLit(_) -> (),
@@ -335,18 +313,23 @@ pub def computeNativeMaySuspendFns(prog: CoreProgram): Map String Bool = {
       TmTuple(es) -> es.forEach(rec),
       TmMakeCls(_, _, capTm) -> rec(capTm),
       TmApplyCls(f, args) -> {
-        hasIndirectCall.insert(owner, true);
+        match optClassifySuspendCall(false, false, false, true) {
+          SccMaySuspend -> directSusp.insert(owner, true),
+          SccFollowCallee -> (),
+          SccSafe -> (),
+        };
         rec(f);
         args.forEach(rec)
       },
       TmApplyDir(vd, args) -> {
-        if (isNativeFiberPrimName(prog, vd.vname)) usesFibers <- true;
-        if (isNativeDirectSuspendCall(prog, vd.vname)) directSusp.insert(owner, true);
-        if (prog.coreFns.has(vd.vname)) {
-          revAdj.insert(vd.vname, Cons(owner, revAdj.get(vd.vname) ?? Nil))
-        } else if (prog.coreExterns.has(vd.vname)) {
-          // Unknown C extern could invoke a Sidra callback that suspends when fibers are active.
-          hasIndirectCall.insert(owner, true)
+        let isExt = prog.coreExterns.has(vd.vname);
+        let isReserved = strStartsWith(vd.vname, "__sdr_") || strStartsWith(vd.vname, "$gs$");
+        let isUser = !isExt && !isReserved && prog.coreFns.has(vd.vname);
+        let isKnownSafeBi = !isExt && !isUser && isKnownNonSuspendingBuiltinName(vd.vname);
+        match optClassifySuspendCall(isUser, isExt, isKnownSafeBi, false) {
+          SccMaySuspend -> directSusp.insert(owner, true),
+          SccFollowCallee -> revAdj.insert(vd.vname, Cons(owner, revAdj.get(vd.vname) ?? Nil)),
+          SccSafe -> (),
         };
         args.forEach(rec)
       },
@@ -392,7 +375,7 @@ pub def computeNativeMaySuspendFns(prog: CoreProgram): Map String Bool = {
       q.push(fnm)
     };
   prog.coreFnNames.forEach((fnm: String) ->
-    if (directSusp.has(fnm) || (@usesFibers && hasIndirectCall.has(fnm))) enqueue(fnm)
+    if (directSusp.has(fnm)) enqueue(fnm)
   );
   for (qi = 0) {
     if (qi < q.len()) {
