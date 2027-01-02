@@ -1,0 +1,232 @@
+// @mode: run
+// @flags: --backend=native --no-cache -O2
+// @expect-stdout: NATIVE_WAVE_N6_OK
+//
+// End-to-End Native Backend Wave N6 Optimization Correctness Fixture:
+// Exercises packed narrow MutArray (Char / Int32 / Bool / Float32), 2-word RetPairGp,
+// inline TLS freelist + bump-pointer RC alloc/dup/drop fast paths & leaf-free,
+// inter-block Perceus dup/drop cancellation, non-escaping heap-to-stack SROA,
+// dominator-tree range-fact & multi-pred branch-diamond -> Select fusion,
+// 0..16B const memcpy inline expansion, native hashString, small-const loop full unroll
+// with relational `j > i` disjointness, 2-wide bit-exact F64 sqrt/div NEON/SSE2 SLP,
+// basic-block ldp/stp + load-use scheduling, and ARM64 bitmask/shift-ALU/zext32 fusion.
+
+use std.str.{intToStr}
+use std.hash.{hash}
+use std.math.{sqrt}
+use std.bytes.{Bytes, bytesNew, bytesPushStr, bytesPushByte, bytesToString}
+use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecLen}
+
+data Pair2 {
+  pFirst: Int,
+  pSecond: Int,
+}
+
+data Body6 {
+  x: Float,
+  y: Float,
+  z: Float,
+  vx: Float,
+  vy: Float,
+  vz: Float,
+  mass: Float,
+}
+
+data Tree6 {
+  Leaf6(Int),
+  Node6(Int, Tree6, Tree6),
+}
+
+// 1. Packed narrow MutArray Char / Bool / Int32 / Float32 (1B and 4B strides)
+def testNarrowArrays(): Int = {
+  let bytes = arrayNew(64, intToChar(0));
+  let flags = arrayNew(64, false);
+  let i32s = arrayNew(32, 0i32);
+  for (i = 0) {
+    if (i < 64) {
+      arraySet(bytes, i, intToChar((i * 7 + 3) & 255));
+      arraySet(flags, i, (i & 3) == 1);
+      continue(i + 1)
+    }
+  };
+  for (i = 0) {
+    if (i < 32) {
+      arraySet(i32s, i, intToI32(i * 11 - 50));
+      continue(i + 1)
+    }
+  };
+  let acc = cell 0;
+  for (i = 0) {
+    if (i < 64) {
+      acc <- @acc + charToInt(arrayGet(bytes, i)) + (if (arrayGet(flags, i)) 1 else 0);
+      continue(i + 1)
+    }
+  };
+  for (i = 0) {
+    if (i < 32) {
+      acc <- @acc + i32ToInt(arrayGet(i32s, i));
+      continue(i + 1)
+    }
+  };
+  @acc
+}
+
+// 2. 2-word internal RetPairGp + branchless Select diamond + range-fact BCE
+def makePairStep(a: Int, b: Int): Pair2 =
+  if (a < b) Pair2 { pFirst: a * 3 + 1, pSecond: b - a }
+  else Pair2 { pFirst: b * 3 + 2, pSecond: a - b }
+
+def testRetPairAndSelect(): Int = {
+  let sum = cell 0;
+  let arr = arrayNew(16, 0);
+  for (i = 0) {
+    if (i < 16) {
+      arraySet(arr, i, (i * 17 + 5) & 31);
+      continue(i + 1)
+    }
+  };
+  for (i = 0) {
+    if (i < 16) {
+      let j = (i + 5) & 15;
+      let a = arrayGet(arr, i);
+      let b = arrayGet(arr, j);
+      let best = if (a < b) i else j;
+      let p = makePairStep(arrayGet(arr, best), b);
+      sum <- @sum + p.pFirst + p.pSecond;
+      continue(i + 1)
+    }
+  };
+  @sum
+}
+
+// 3. Inline TLS bump-pointer + freelist RC alloc, leaf-free drop, and tree recursion
+def buildTree6(depth: Int, seed: Int): Tree6 =
+  if (depth <= 0) Leaf6(seed)
+  else Node6(seed, buildTree6(depth - 1, seed * 2 + 1), buildTree6(depth - 1, seed * 2 + 2))
+
+def sumTree6(t: Tree6): Int = match t {
+  Leaf6(v) -> v,
+  Node6(v, l, r) -> v + sumTree6(l) + sumTree6(r),
+}
+
+def testRcAllocBumpAndFree(): Int = {
+  let total = cell 0;
+  for (k = 0) {
+    if (k < 40) {
+      let t = buildTree6(5, k + 1);
+      total <- @total + sumTree6(t);
+      continue(k + 1)
+    }
+  };
+  @total
+}
+
+// 4. Small-const loop full unroll (0..5 with `j > i` relational disjointness) + 2-wide bit-exact F64 sqrt/div SLP
+def testNbodySlp2x64(): Int = {
+  let bs = arrayNew(5, Body6 { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, mass: 1.0 });
+  for (i = 0) {
+    if (i < 5) {
+      let fi = intToFloat(i + 1);
+      arraySet(bs, i, Body6 { x: fi * 1.25, y: fi * -0.5, z: fi * 0.75, vx: 0.125, vy: -0.25, vz: 0.0625, mass: fi * 0.5 });
+      continue(i + 1)
+    }
+  };
+  for (step = 0) {
+    if (step < 6) {
+      for (i = 0) {
+        if (i < 5) {
+          for (j = i + 1) {
+            if (j < 5) {
+              let bi = arrayGet(bs, i);
+              let bj = arrayGet(bs, j);
+              let dx = bi.x - bj.x;
+              let dy = bi.y - bj.y;
+              let dz = bi.z - bj.z;
+              let d2 = dx * dx + dy * dy + dz * dz + 0.25;
+              let mag = 0.01 / (d2 * sqrt(d2));
+              arraySet(bs, i, Body6 { ..bi, vx: bi.vx - dx * bj.mass * mag, vy: bi.vy - dy * bj.mass * mag, vz: bi.vz - dz * bj.mass * mag });
+              arraySet(bs, j, Body6 { ..bj, vx: bj.vx + dx * bi.mass * mag, vy: bj.vy + dy * bi.mass * mag, vz: bj.vz + dz * bi.mass * mag });
+              continue(j + 1)
+            }
+          };
+          continue(i + 1)
+        }
+      };
+      for (i = 0) {
+        if (i < 5) {
+          let b = arrayGet(bs, i);
+          arraySet(bs, i, Body6 { ..b, x: b.x + 0.01 * b.vx, y: b.y + 0.01 * b.vy, z: b.z + 0.01 * b.vz });
+          continue(i + 1)
+        }
+      };
+      continue(step + 1)
+    }
+  };
+  let e = cell 0.0;
+  for (i = 0) {
+    if (i < 5) {
+      let b = arrayGet(bs, i);
+      e <- @e + b.x * b.x + b.y * b.y + b.z * b.z + b.vx * b.vx + b.vy * b.vy + b.vz * b.vz;
+      continue(i + 1)
+    }
+  };
+  floatToInt(@e * 100000.0)
+}
+
+// 5. 0..16B const memcpy inline expansion + Vec.push bounds fusion + native hashString
+def testConstMemcpyVecAndHash(): Int = {
+  let b = bytesNew();
+  let v: Vec Int = vecNew();
+  for (i = 0) {
+    if (i < 16) {
+      bytesPushStr(b, "{\"k\":");
+      bytesPushStr(b, intToStr(i));
+      bytesPushStr(b, ",\"v\":\"ok\"}");
+      bytesPushByte(b, 10);
+      vecPush(v, i * 3 + 1);
+      continue(i + 1)
+    }
+  };
+  let s = bytesToString(b);
+  let h = hash(s) & 1048575;
+  let vs = cell 0;
+  let n = vecLen(v);
+  for (i = 0) {
+    if (i < n) {
+      vs <- @vs + vecGetOr(v, i, 0);
+      continue(i + 1)
+    }
+  };
+  h + @vs
+}
+
+// 6. ARM64 shifted-ALU, zext32 fusion, and 64-bit bitmask imm materialization
+def testBitOpsAndZext32(): Int = {
+  let acc = cell 0;
+  for (i = 0) {
+    if (i < 64) {
+      let a = (i * 2654435761) & 4294967295;
+      let b = ((a << 5) ^ (a >>> 3)) & 4294967295;
+      let c = ((a + b) & 4294967295) & 4611686018427387903;
+      acc <- (@acc + c) & 4294967295;
+      continue(i + 1)
+    }
+  };
+  @acc
+}
+
+def main(): Void = {
+  let r1 = testNarrowArrays();
+  let r2 = testRetPairAndSelect();
+  let r3 = testRcAllocBumpAndFree();
+  let r4 = testNbodySlp2x64();
+  let r5 = testConstMemcpyVecAndHash();
+  let r6 = testBitOpsAndZext32();
+  if (r1 != 11264) panic("narrow arrays mismatch: " + intToStr(r1));
+  if (r2 != 544) panic("retpair/select mismatch: " + intToStr(r2));
+  if (r3 != 1197420) panic("rc bump/free mismatch: " + intToStr(r3));
+  if (r4 != 13166626) panic("nbody slp mismatch: " + intToStr(r4));
+  if (r5 != 305648) panic("const memcpy/hash mismatch: " + intToStr(r5));
+  if (r6 != 2536207872) panic("bitops/zext32 mismatch: " + intToStr(r6));
+  printLn("NATIVE_WAVE_N6_OK")
+}

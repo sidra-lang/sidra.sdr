@@ -19,15 +19,17 @@ use codegen.shared.{eachZippedIndexed, isVoidTy, tyConName, substTypeList, extra
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
-  LoadWidth, Lw64, MemKind, MemAny, LwF32, LwF64,
+  LoadWidth, Lw8U, Lw32S, Lw64, MemKind, MemAny, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub,
   IntCmpCond, IcNe, IcUGe,
-  Inst, Load, Store,
+  ConvOp, CvBitsToF32, CvBitsToF64,
+  Inst, Load, Store, Conv,
   NativeAdtRepr, NarZst, NarTransparent, NarEnum, NarNullNiche, NarNullableBoxed, NarSingleStruct, NarTagged
 }
 use backend.roast.emit.{
   Emit, RoastMod, RoastFn, curMod,
-  freshVReg, emit, emitStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp, emitCopyWords, emitCopyWordsKind
+  freshVReg, emit, emitStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp,
+  emitCopyWords, emitCopyWordsKind, emitZeroWordsKind
 }
 
 // ============================================================================
@@ -640,6 +642,134 @@ pub def retClassOfTy(ty: Type): Option RegClass / RoastMod =
     Some(spec) if (spec.uaKind == UaZst) -> None,
     _ -> Some(regClassOfTy(ty)),
   }
+
+/// Verified packed `MutArray`/`ImmArray` element layout (bytes + scalar load/store width).
+pub data ArrayElemLayout {
+  aelBytes: Int, // 1 | 4 | 8*words
+  aelLoadWidth: LoadWidth,
+  aelIsPackedNarrow: Bool,
+} : Eq
+
+/// Verified packed `MutArray`/`ImmArray` element layout planner (`scalarKind`:
+/// 0=64b-GP, 1=Bool(1B), 2=Char(1B), 3=Int32(4B), 4=Float32(4B), 5=Float64(8B)).
+/// Packs `Bool`/`Char` at 1 byte (`Lw8U`, 8× denser than 8B slots) and `Int32`/`Float32`
+/// at 4 bytes (`Lw32S`/`LwF32`), while preserving exact `aggWords * 8` bytes for 64-bit
+/// scalars and multi-word aggregates.
+pub verified def planRoastArrayElemLayout(
+  isStackAgg: Bool,
+  scalarKind: Int,
+  aggWords: Int
+): ArrayElemLayout
+  requires 0 <= scalarKind && scalarKind <= 5
+  requires 1 <= aggWords && aggWords <= 1024
+  ensures l ->
+  l.aelBytes >= 1
+  && (isStackAgg ==> (l.aelBytes == aggWords * 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == Lw64))
+  && ((!isStackAgg && (scalarKind == 1 || scalarKind == 2)) ==> (l.aelBytes == 1 && l.aelIsPackedNarrow && l.aelLoadWidth == Lw8U))
+  && ((!isStackAgg && scalarKind == 3) ==> (l.aelBytes == 4 && l.aelIsPackedNarrow && l.aelLoadWidth == Lw32S))
+  && ((!isStackAgg && scalarKind == 4) ==> (l.aelBytes == 4 && l.aelIsPackedNarrow && l.aelLoadWidth == LwF32))
+  && ((!isStackAgg && scalarKind == 5) ==> (l.aelBytes == 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == LwF64))
+  && ((!isStackAgg && scalarKind == 0) ==> (l.aelBytes == 8 && !l.aelIsPackedNarrow && l.aelLoadWidth == Lw64))
+  = if (isStackAgg) {
+    ArrayElemLayout { aelBytes: aggWords * 8, aelLoadWidth: Lw64, aelIsPackedNarrow: false }
+  } else if (scalarKind == 1 || scalarKind == 2) {
+    ArrayElemLayout { aelBytes: 1, aelLoadWidth: Lw8U, aelIsPackedNarrow: true }
+  } else if (scalarKind == 3) {
+    ArrayElemLayout { aelBytes: 4, aelLoadWidth: Lw32S, aelIsPackedNarrow: true }
+  } else if (scalarKind == 4) {
+    ArrayElemLayout { aelBytes: 4, aelLoadWidth: LwF32, aelIsPackedNarrow: true }
+  } else if (scalarKind == 5) {
+    ArrayElemLayout { aelBytes: 8, aelLoadWidth: LwF64, aelIsPackedNarrow: false }
+  } else {
+    ArrayElemLayout { aelBytes: 8, aelLoadWidth: Lw64, aelIsPackedNarrow: false }
+  }
+
+/// Internal Sidra return-value ABI mode for non-`extern "C"` functions.
+pub data SidraRetMode {
+  SrmScalarOrVoid, // Void or single scalar in x0/d0/rax/xmm0
+  SrmPairGp, // 2-word aggregate (16B, e.g. `Option Int`, `(A, B)`) returned in `(x0, x1)` / `(rax, rdx)`
+  SrmHiddenSret, // >=3-word (or 1-word stack-agg) returned via hidden first GP pointer param
+} : Eq
+
+/// Verified internal Sidra return-value ABI planner:
+/// routes every 2-word unboxed stack aggregate (`aggWords == 2`) through 2-register `SrmPairGp`
+/// (`RetPairGp`), eliminating hidden `sret` parameter pressure and callee-saved register spills,
+/// while preserving `SrmHiddenSret` for all other aggregate widths.
+pub verified def planSidraInternalRetMode(isStackAgg: Bool, aggWords: Int): SidraRetMode
+  requires 1 <= aggWords && aggWords <= 1024
+  ensures m ->
+  (!isStackAgg ==> (m == SrmScalarOrVoid))
+  && ((isStackAgg && aggWords == 2) ==> (m == SrmPairGp))
+  && ((isStackAgg && aggWords != 2) ==> (m == SrmHiddenSret))
+  = if (!isStackAgg) SrmScalarOrVoid
+  else if (aggWords == 2) SrmPairGp
+  else SrmHiddenSret
+
+pub def sidraRetModeOfTy(ty: Type): SidraRetMode / RoastMod = {
+  let isAgg = isStackAggTy(ty);
+  let w = if (isAgg) aggWordCount(ty) else 1;
+  planSidraInternalRetMode(isAgg, if (w < 1) 1 else if (w > 1024) 1024 else w)
+}
+
+pub def arrayElemLayoutOf(ty: Type): ArrayElemLayout / RoastMod = {
+  let isAgg = isStackAggTy(ty);
+  let w = if (isAgg) aggWordCount(ty) else 1;
+  let sk = if (isAgg) 0 else match unwrapTy(ty) {
+    TyCon("Bool") -> 1,
+    TyCon("Char") -> 2,
+    TyCon("Int32") -> 3,
+    TyCon("Float32") -> 4,
+    TyCon("Float") -> 5,
+    _ -> 0,
+  };
+  planRoastArrayElemLayout(isAgg, sk, if (w < 1) 1 else if (w > 1024) 1024 else w)
+}
+
+pub def emitStoreArrayElem(valReg: Int, elemTy: Type, slotPtr: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    emitCopyWordsKind(slotPtr, valReg, aggWordCount(elemTy), mk, MemAny)
+  } else {
+    emit(Store(valReg, slotPtr, 0, lay.aelLoadWidth, mk))
+  }
+}
+
+pub def emitLoadArrayElem(elemTy: Type, slotPtr: Int, mk: MemKind): Int / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    let words = aggWordCount(elemTy);
+    let dst = emitStackSlotAddr(words * 8);
+    emitCopyWordsKind(dst, slotPtr, words, MemAny, mk);
+    dst
+  } else {
+    let r = freshVReg(regClassOfTy(elemTy));
+    emit(Load(r, slotPtr, 0, lay.aelLoadWidth, mk));
+    r
+  }
+}
+
+pub def emitZeroArrayElem(elemTy: Type, slotPtr: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } = {
+  let lay = arrayElemLayoutOf(elemTy);
+  if (isStackAggTy(elemTy)) {
+    emitZeroWordsKind(slotPtr, aggWordCount(elemTy), mk)
+  } else {
+    let z = emitConstI64(0);
+    let v = match lay.aelLoadWidth {
+      LwF32 -> {
+        let fv = freshVReg(RcFp32);
+        emit(Conv(fv, CvBitsToF32, z));
+        fv
+      },
+      LwF64 -> {
+        let fv = freshVReg(RcFp64);
+        emit(Conv(fv, CvBitsToF64, z));
+        fv
+      },
+      _ -> z,
+    };
+    emit(Store(v, slotPtr, 0, lay.aelLoadWidth, mk))
+  }
+}
 
 pub def emitStoreFieldInlineKind(valReg: Int, fieldTy: Type, basePtr: Int, byteOff: Int, mk: MemKind): Void / { RoastMod, RoastFn, Emit Inst } =
   if (isStackAggTy(fieldTy)) {

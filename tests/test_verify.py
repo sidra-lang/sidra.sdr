@@ -11059,6 +11059,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n3_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n3_kernels", weight=16)
     sched.submit(test_verify_native_wave_n4_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n4_kernels", weight=16)
     sched.submit(test_verify_native_wave_n5_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n5_kernels", weight=16)
+    sched.submit(test_verify_native_wave_n6_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n6_kernels", weight=16)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -22228,6 +22229,158 @@ def test_verify_native_wave_n5_kernels(sidra: str, z3_bin: str, repo_root: Path)
         f"verify/roast_wave_n5_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
     )
     print("PASS [verify_roast_wave_n5_theorems]: 11 universal Wave N5 soundness theorems proved over production kernels")
+
+
+def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path) -> None:
+    """Cold Z3 verification + negative mutation tests for Native Backend Wave N6 kernels:
+      - RC fast-path layout, leaf-free & stub frame alignment kernels (`rc_layout.sdr`, `rc.sdr`)
+      - Narrow array layout & RetPairGp ABI kernels (`abi.sdr`)
+      - Dominator-tree range-fact arithmetic, refinement, folding & bounds fusion (`opt/range.sdr`)
+      - Relational disjointness, dom-store forwarding, dead-store, Perceus cancel & SROA (`opt/gvn.sdr`, `opt/passes.sdr`)
+      - Inliner cold slow-path/budget, const memcpy, small-const full unroll, scheduler & hole-aware regalloc
+      - ARM64 bitmask/pow2/fusion/2-wide NEON SLP/ADDS/inline-RC kernels (`arm64_enc.sdr`)
+      - Universal theorems (`verify/roast_wave_n6_theorems.sdr`)
+    """
+    def slice_between(rel_path: str, start_marker: str, end_marker: str | None = None, prefix: str = "") -> str:
+        txt = (repo_root / rel_path).read_text(encoding="utf-8")
+        i = txt.index(start_marker)
+        j = txt.index(end_marker, i) if end_marker else len(txt)
+        return prefix + txt[i:j]
+
+    types_prefix = (
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
+        "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n"
+        "pub data IntCmpCond { IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe } : Eq\n"
+        "pub data ConvOp { CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvU64ToF64, CvU64ToF32, CvF64ToU64, CvF32ToU64, CvI32ToF64, CvF64ToI32, CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32 } : Eq\n\n"
+    )
+
+    range_n6_src = (
+        types_prefix
+        + slice_between("src/backend/roast/opt/range.sdr", "pub verified def optRangeAddImm(", "// ============================================================================\n// 2. Helpers & Dominator-Tree Range Propagation Pass")
+    )
+
+    rc_abi_n6_src = (
+        types_prefix
+        + slice_between("src/codegen/rc_layout.sdr", "pub verified def rcTlsOffTid(", "// ============================================================================")
+        + "\n"
+        + slice_between("src/backend/roast/rc.sdr", "pub verified def planNativeRcTlsHoist(", "\ndef emitRcPtrDupOrDrop(")
+        + "\n"
+        + slice_between("src/backend/roast/abi.sdr", "pub data ArrayElemLayout {", "\npub def sidraRetModeOfTy(")
+    )
+
+    opt_sched_ra_n6_src = (
+        types_prefix
+        + slice_between("src/backend/roast/opt/passes.sdr", "pub verified def optCanForwardStoreToLoad(", "\npub verified def optCanDeleteDeadStackStore(")
+        + "\n"
+        + slice_between("src/backend/roast/opt/gvn.sdr", "pub verified def optCanForwardDomStore(", "// ============================================================================\n// 2. Helper Value-Numbering Keys")
+        + "\n"
+        + slice_between("src/backend/roast/opt/sched.sdr", "pub verified def optSchedCanSwap(", "// ============================================================================\n// 2. Instruction Classification")
+        + "\n"
+        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFuseBoolBranch(", "\n/// Verified dead same-object load elimination gate:")
+        + "\n"
+        + slice_between("src/backend/roast/opt.sdr", "pub verified def optCanFoldBranchDiamondToSelect(", "\ndef foldBranchDiamondsToSelect(")
+        + "\n"
+        + slice_between("src/backend/roast/opt/loops.sdr", "pub data SmallConstUnrollPlan {", "\ndef remapInstVRegs(")
+        + "\n"
+        + slice_between("src/backend/regalloc.sdr", "pub verified def raArm64ExtraCallerStart(", "\n/// Verified loop-weighted spill-density")
+    )
+
+    arm64_n6_src = (
+        slice_between("src/backend/arm64_enc.sdr", "pub verified def arm64EncLogicalShiftedReg(", "\npub verified def arm64EncLogicalReg(")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "pub verified def arm64PlanCmpSelectFuse(", "\npub def emitNeonInsD1FromD0(")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "pub verified def arm64EncAddsImm32(", "\npub def emitAddsImm32(")
+        + "\n"
+        + slice_between("src/backend/arm64_enc.sdr", "pub verified def arm64PlanInlineRcFastPath(", None)
+    )
+
+    groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("range_n6", range_n6_src, [
+            ("range_add_ignore_overflow", "optRangeAddImm", "  let noOv = if (imm >= 0) (hi <= iMax - imm) else (lo >= iMin - imm);", "  let noOv = true;"),
+            ("range_fold_slt_flip", "optFoldCmpImmByRange", "    IcSLt -> if (hi < imm) 1 else if (lo >= imm) 0 else -1,", "    IcSLt -> if (lo < imm) 1 else if (hi >= imm) 0 else -1,"),
+            ("range_fold_vreg_uge_drop_nonneg", "optFoldCmpVRegByRange", "    IcUGe ->\n      if (loA >= 0 && loB >= 0) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)", "    IcUGe ->\n      if (true) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)"),
+            ("range_iv_pos_allow_zero_step", "optLoopIvPosStepNonNeg", "= initLo >= 0 && stepLo >= 1 && stepHi <= 1073741824 && limHi <= 4611686018427387903", "= initLo >= 0 && stepLo >= 0 && stepHi <= 1073741824 && limHi <= 4611686018427387903"),
+            ("range_fuse_uge_allow_neg_len", "optCanFuseSignedBoundsToUge", "= lenLo >= 0 && sameTrap", "= sameTrap"),
+            ("range_fuse_gt_allow_i64max", "optCanFuseSignedGtToUge", "= 0 <= hi && hi < 9223372036854775807 && sameTrap", "= 0 <= hi && sameTrap"),
+        ]),
+        ("rc_abi_n6", rc_abi_n6_src, [
+            ("rc_stub_frame_unaligned", "rcRoastStubSaveFrameBytes", "    if (needsOdd8Align) aligned16 + 8 else aligned16", "    raw"),
+            ("rc_niche_allow_16", "optCanElideNicheRcOp", "= 0 <= constPtrVal && constPtrVal <= 15", "= 0 <= constPtrVal && constPtrVal <= 16"),
+            ("rc_tls_hoist_drop_loop", "planNativeRcTlsHoist", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2", "= hasTlsAlready || isSelfRec || fixedAllocCount >= 2"),
+            ("abi_retpair_allow_3words", "planSidraInternalRetMode", "else if (aggWords == 2) SrmPairGp", "else if (aggWords <= 3) SrmPairGp"),
+        ]),
+        ("opt_sched_ra_n6", opt_sched_ra_n6_src, [
+            ("gvn_dom_store_allow_redef", "optCanForwardDomStore", "= baseDefCount == 1 && (svSingleDef || svNoDomSubtreeDef) && optCanForwardStoreToLoad(storeW, loadW)", "= baseDefCount == 1 && optCanForwardStoreToLoad(storeW, loadW)"),
+            ("gvn_bounded_disj_drop_distinct", "optBoundedIdxDisjoint", "= idxDistinct && bothBoundedNonNeg && off1 >= 0 && off1 <= stride - sz1 && off2 >= 0 && off2 <= stride - sz2", "= bothBoundedNonNeg && off1 >= 0 && off1 <= stride - sz1 && off2 >= 0 && off2 <= stride - sz2"),
+            ("gvn_dse_allow_multi_def_base", "optCanElideDeadOverwrittenStore", "= sameAddr && sameWidth && baseDefCount == 1 && noInterveningReadOrCall", "= sameAddr && sameWidth && noInterveningReadOrCall"),
+            ("gvn_imm_call_allow_cabi", "optImmLoadSurvivesSidraCall", "= loadKind == MemImm && !isCAbiCall && baseSingleDef", "= loadKind == MemImm && baseSingleDef"),
+            ("gvn_stack_disj_allow_both_stack", "optLocalStackStoreDisjointFromNonStack", "= !loadIsStack && storeIsStack", "= storeIsStack"),
+            ("sroa_allow_escaping", "optCanSroaHeapAlloc", "    && !escapes\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n", "    && true\n    && allAccessesInBounds\n    && slotBytes >= 8 && slotBytes <= 64\n    && callerLocalBytes + slotBytes + 16 <= 16384\n\n"),
+            ("inter_cancel_allow_escape", "optCanCancelInterBlockDupDrop", "    && !pEscapesInRegion\n    && (regionFreeFree || hasOuterDominatingDup)\n\n", "    && true\n    && (regionFreeFree || hasOuterDominatingDup)\n\n"),
+            ("sched_swap_ignore_raw", "optSchedCanSwap", "= !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard", "= !aHasBarrier && !bHasBarrier && !warHazard && !wawHazard && !memHazard"),
+            ("memcpy_wrong_12_off", "optPlanConstMemcpy", "  else CmpPair(Lw64, Lw64, nBytes - 8)", "  else CmpPair(Lw64, Lw64, nBytes - 6)"),
+            ("small_unroll_allow_call", "optPlanSmallConstFullUnroll", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && !hasCall", "  let canU =\n    hasDedicatedPreheader\n    && stepIsConstOne\n    && true"),
+            ("ra_hole_evict_allow_two", "raCanEvictRegisterForHoleAware", "= interferingCount == 1", "= interferingCount <= 2"),
+        ]),
+        ("arm64_n6", arm64_n6_src, [
+            ("arm64_low_ones64_off_by_one", "arm64LowOnesWidth64", "    s0 + s1 + s2 + s3 + s4 + s5", "    s0 + s1 + s2 + s3 + s4 + s5 + 1"),
+            ("arm64_pow2_shift_off_by_one", "arm64Pow2ShiftBits", "  = if (imm == 4611686018427387904) 62", "  = if (imm == 4611686018427387904) 61"),
+            ("arm64_shift_alu_allow_multi_use", "arm64PlanShiftAluFuse", "= if (tDefCount != 1 || tUseCount != 1 || shiftType < 0", "= if (tDefCount != 1 || shiftType < 0"),
+            ("arm64_zext32_allow_multi_use", "arm64PlanAluZext32Fuse", "= tDefCount == 1 && tUseCount == 1 && sameTemp && isModular32Op", "= tDefCount == 1 && sameTemp && isModular32Op"),
+            ("arm64_cmp_select_allow_mismatch", "arm64PlanCmpSelectFuse", "= defCnt == 1 && useCnt == 1 && condMatches", "= defCnt == 1 && useCnt == 1"),
+            ("arm64_fp_pair_allow_dep", "arm64PlanFpPair2x64", "= sameOp && isF64 && d0 != d1 && d0 != a1 && d0 != b1", "= sameOp && isF64 && d0 != d1"),
+            ("arm64_inline_rc_drop_size_cap", "arm64PlanInlineRcFastPath", "= if (isAlloc) {\n    inLoop && fnInsts <= 512 && totalRcSites <= 16", "= if (isAlloc) {\n    inLoop && totalRcSites <= 16"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n6_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = _anchor_count(base_src, old_s)
+                assert cnt == 1, f"Wave N6 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N6 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "requires", "precondition", "assert", "decreases") and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N6 mutant {jid} did not refute contract on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n6_kernels]: {len(groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+    r_univ = run([sidra, "verify", "--no-cache", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n6_theorems.sdr")], cwd=str(repo_root))
+    assert r_univ.returncode == 0 and "VERIFIED:" in r_univ.stdout, (
+        f"verify/roast_wave_n6_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
+    )
+    print("PASS [verify_roast_wave_n6_theorems]: 7 universal Wave N6 soundness theorems proved over production kernels")
 
 
 if __name__ == "__main__":

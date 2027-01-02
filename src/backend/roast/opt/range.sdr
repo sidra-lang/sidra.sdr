@@ -1,0 +1,1110 @@
+// Dominator-Tree Range-Fact & Relational Bounds Propagation (`backend.roast.opt.range`)
+//
+// Exploits Sidra's SSA/CFG structure and Cooper-Harvey-Kennedy dominator tree
+// to prove static integer ranges `[lo, hi]`, loop-IV non-negativity, and
+// relational bounds (`v < bound`, `v <= bound`, `v <u bound`) with Spec-First
+// `verified def` soundness kernels:
+//   1. Interval transfer functions (`ConstI64`, unsigned narrow loads, masks `x & mask`,
+//      logical right shifts `x >>> sh`, non-overflowing `x + imm`, comparisons).
+//   2. Dominating branch-edge refinement (`BranchIntCmpImm` / `BranchIntCmp`)
+//      and static folding of redundant signed/unsigned bounds checks.
+//   3. Relational `0 <= x < bound ==> 1 <= x + 1 <= bound` and `0 < x < bound ==> 0 <= (x - 1) >>> 1 < bound`
+//      propagation (eliminating heap/binary-tree/parser redundant checks).
+//   4. Loop-IV unit-step non-negativity (`init >= 0`, `iv < limit`, `iv' = iv + 1` ==> `iv >= 0`).
+//   5. Two-branch signed bounds-check fusion (`if (idx < 0) trap; if (idx >= len) trap;` ==> `if (idx >=u len) trap;` when `len >= 0`).
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
+use std.str.{intToStr}
+use backend.roast.types.{
+  RegClass, RcGp,
+  LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
+  IntBinOp, IbAdd, IbSub, IbAnd, IbLShr,
+  IntUnOp, IuZext8, IuZext16, IuZext32, IuSext8, IuSext16, IuSext32,
+  IntCmpCond, IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULt, IcULe, IcUGt, IcUGe,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step,
+  RcAllocFast, RcDupFast, RcDropFast, Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128, SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block
+}
+use backend.roast.opt.passes.{
+  DomTree, computeDomTree, dtDominates, optU64Ge, optU64Lt
+}
+
+// ============================================================================
+// 1. Spec-First Verified Range-Fact & Bounds Soundness Kernels
+// ============================================================================
+
+/// Verified safe signed 64-bit interval addition `[lo, hi] + imm`:
+/// computes exact `[lo + imm, hi + imm]` iff neither endpoint overflows signed 64-bit,
+/// otherwise fails closed to full signed 64-bit `TOP` `[INT64_MIN, INT64_MAX]`.
+pub verified def optRangeAddImm(lo: Int, hi: Int, imm: Int): (Int, Int)
+  requires lo <= hi
+  ensures res -> match res {
+    (nlo, nhi) -> {
+      let iMin = -9223372036854775807 - 1;
+      let iMax = 9223372036854775807;
+      let noOv =
+        if (imm >= 0) (hi <= iMax - imm)
+        else (lo >= iMin - imm);
+      nlo <= nhi
+        && (noOv ==> (nlo == lo + imm && nhi == hi + imm))
+        && (!noOv ==> (nlo == iMin && nhi == iMax))
+    },
+  }
+= {
+  let iMin = -9223372036854775807 - 1;
+  let iMax = 9223372036854775807;
+  let noOv = if (imm >= 0) (hi <= iMax - imm) else (lo >= iMin - imm);
+  if (noOv) (lo + imm, hi + imm) else (iMin, iMax)
+}
+
+/// Verified dominator branch-edge interval refinement for `cmp(v, imm) == true` (64-bit):
+/// refines `[lo, hi]` to a sound tighter interval `[nlo, nhi]` containing every `x in [lo, hi]`
+/// that satisfies `cmp(x, imm)`. Returns `nlo > nhi` only if the branch edge is infeasible.
+pub verified def optRefineRangeByCmpImm(
+  lo: Int,
+  hi: Int,
+  cond: IntCmpCond,
+  imm: Int
+): (Int, Int)
+  requires lo <= hi
+  ensures res -> match res {
+    (nlo, nhi) -> {
+      let iMin = -9223372036854775807 - 1;
+      let iMax = 9223372036854775807;
+      ((cond == IcSGe) ==> (nlo == (if (imm > lo) imm else lo) && nhi == hi))
+        && ((cond == IcSLe) ==> (nlo == lo && nhi == (if (imm < hi) imm else hi)))
+        && ((cond == IcEq) ==> (nlo == (if (imm > lo) imm else lo) && nhi == (if (imm < hi) imm else hi)))
+        && ((cond == IcSGt && imm < iMax) ==> (nlo == (if (imm + 1 > lo) imm + 1 else lo) && nhi == hi))
+        && ((cond == IcSLt && imm > iMin) ==> (nlo == lo && nhi == (if (imm - 1 < hi) imm - 1 else hi)))
+        && ((cond == IcULt && imm > 0) ==> (nlo == (if (0 > lo) 0 else lo) && nhi == (if (imm - 1 < hi) imm - 1 else hi)))
+        && ((cond == IcULe && imm >= 0) ==> (nlo == (if (0 > lo) 0 else lo) && nhi == (if (imm < hi) imm else hi)))
+    },
+  }
+= {
+  let iMin = -9223372036854775807 - 1;
+  let iMax = 9223372036854775807;
+  match cond {
+    IcEq -> (if (imm > lo) imm else lo, if (imm < hi) imm else hi),
+    IcNe ->
+      if (lo == imm && hi == imm) (1, 0)
+      else if (lo == imm && imm < iMax) (imm + 1, hi)
+      else if (hi == imm && imm > iMin) (lo, imm - 1)
+      else (lo, hi),
+    IcSGe -> (if (imm > lo) imm else lo, hi),
+    IcSGt ->
+      if (imm < iMax) (if (imm + 1 > lo) imm + 1 else lo, hi)
+      else (1, 0),
+    IcSLe -> (lo, if (imm < hi) imm else hi),
+    IcSLt ->
+      if (imm > iMin) (lo, if (imm - 1 < hi) imm - 1 else hi)
+      else (1, 0),
+    IcULt ->
+      if (imm > 0) (if (0 > lo) 0 else lo, if (imm - 1 < hi) imm - 1 else hi)
+      else if (imm == 0) (1, 0)
+      else (lo, hi),
+    IcULe ->
+      if (imm >= 0) (if (0 > lo) 0 else lo, if (imm < hi) imm else hi)
+      else (lo, hi),
+    IcUGe ->
+      if (lo >= 0 && imm >= 0) (if (imm > lo) imm else lo, hi)
+      else (lo, hi),
+    IcUGt ->
+      if (lo >= 0 && imm >= 0) {
+        if (imm < iMax) (if (imm + 1 > lo) imm + 1 else lo, hi)
+        else (1, 0)
+      } else (lo, hi),
+  }
+}
+
+/// Verified static folding of 64-bit `cmp(v, imm)` from sound interval `v in [lo, hi]`:
+/// returns `1` iff ALWAYS true, `0` iff ALWAYS false, or `-1` if indeterminate.
+pub verified def optFoldCmpImmByRange(
+  lo: Int,
+  hi: Int,
+  cond: IntCmpCond,
+  imm: Int
+): Int
+  requires lo <= hi
+  ensures res ->
+  (res == -1 || res == 0 || res == 1)
+  && ((cond == IcSLt) ==> (((res == 1) <==> (hi < imm)) && ((res == 0) <==> (lo >= imm))))
+  && ((cond == IcSGe) ==> (((res == 1) <==> (lo >= imm)) && ((res == 0) <==> (hi < imm))))
+  && ((cond == IcULt && lo >= 0 && imm >= 0) ==> (((res == 1) <==> (hi < imm)) && ((res == 0) <==> (lo >= imm))))
+  && ((cond == IcUGe && lo >= 0 && imm >= 0) ==> (((res == 1) <==> (lo >= imm)) && ((res == 0) <==> (hi < imm))))
+  && ((cond == IcUGe && lo < 0 && hi >= 0 && imm >= 0) ==> (res == -1))
+  && ((cond == IcULe && lo >= 0 && imm >= 0 && lo > imm) ==> (res == 0))
+  && ((cond == IcUGt && lo >= 0 && imm >= 0 && lo > imm) ==> (res == 1))
+  = match cond {
+    IcEq -> if (lo == imm && hi == imm) 1 else if (imm < lo || imm > hi) 0 else -1,
+    IcNe -> if (lo == imm && hi == imm) 0 else if (imm < lo || imm > hi) 1 else -1,
+    IcSLt -> if (hi < imm) 1 else if (lo >= imm) 0 else -1,
+    IcSLe -> if (hi <= imm) 1 else if (lo > imm) 0 else -1,
+    IcSGt -> if (lo > imm) 1 else if (hi <= imm) 0 else -1,
+    IcSGe -> if (lo >= imm) 1 else if (hi < imm) 0 else -1,
+    IcULt ->
+      if (lo >= 0 && imm >= 0) (if (hi < imm) 1 else if (lo >= imm) 0 else -1)
+      else if (hi < 0 && imm >= 0) 0
+      else if (lo >= 0 && imm < 0) 1
+      else if (hi < 0 && imm < 0) (if (hi < imm) 1 else if (lo >= imm) 0 else -1)
+      else -1,
+    IcULe ->
+      if (lo >= 0 && imm >= 0) (if (hi <= imm) 1 else if (lo > imm) 0 else -1)
+      else if (hi < 0 && imm >= 0) 0
+      else if (lo >= 0 && imm < 0) 1
+      else if (hi < 0 && imm < 0) (if (hi <= imm) 1 else if (lo > imm) 0 else -1)
+      else -1,
+    IcUGt ->
+      if (lo >= 0 && imm >= 0) (if (lo > imm) 1 else if (hi <= imm) 0 else -1)
+      else if (hi < 0 && imm >= 0) 1
+      else if (lo >= 0 && imm < 0) 0
+      else if (hi < 0 && imm < 0) (if (lo > imm) 1 else if (hi <= imm) 0 else -1)
+      else -1,
+    IcUGe ->
+      if (lo >= 0 && imm >= 0) (if (lo >= imm) 1 else if (hi < imm) 0 else -1)
+      else if (hi < 0 && imm >= 0) 1
+      else if (lo >= 0 && imm < 0) 0
+      else if (hi < 0 && imm < 0) (if (lo >= imm) 1 else if (hi < imm) 0 else -1)
+      else -1,
+  }
+
+/// Verified static folding of 64-bit `cmp(a, b)` from intervals `a in [loA, hiA]`, `b in [loB, hiB]`:
+/// returns `1` iff ALWAYS true, `0` iff ALWAYS false, or `-1` if indeterminate.
+pub verified def optFoldCmpVRegByRange(
+  loA: Int,
+  hiA: Int,
+  loB: Int,
+  hiB: Int,
+  cond: IntCmpCond
+): Int
+  requires loA <= hiA && loB <= hiB
+  ensures res ->
+  (res == -1 || res == 0 || res == 1)
+  && ((cond == IcSLt) ==> (((res == 1) <==> (hiA < loB)) && ((res == 0) <==> (loA >= hiB))))
+  && ((cond == IcSGe) ==> (((res == 1) <==> (loA >= hiB)) && ((res == 0) <==> (hiA < loB))))
+  && ((cond == IcULt && loA >= 0 && loB >= 0) ==> (((res == 1) <==> (hiA < loB)) && ((res == 0) <==> (loA >= hiB))))
+  && ((cond == IcUGe && loA >= 0 && loB >= 0) ==> (((res == 1) <==> (loA >= hiB)) && ((res == 0) <==> (hiA < loB))))
+  && ((cond == IcUGe && loA < 0 && loB >= 0 && hiA < loB) ==> (res != 0))
+  && ((cond == IcULe && loA >= 0 && loB >= 0 && loA > hiB) ==> (res == 0))
+  && ((cond == IcUGt && loA >= 0 && loB >= 0 && loA > hiB) ==> (res == 1))
+  = match cond {
+    IcEq -> if (loA == hiA && loB == hiB && loA == loB) 1 else if (hiA < loB || hiB < loA) 0 else -1,
+    IcNe -> if (loA == hiA && loB == hiB && loA == loB) 0 else if (hiA < loB || hiB < loA) 1 else -1,
+    IcSLt -> if (hiA < loB) 1 else if (loA >= hiB) 0 else -1,
+    IcSLe -> if (hiA <= loB) 1 else if (loA > hiB) 0 else -1,
+    IcSGt -> if (loA > hiB) 1 else if (hiA <= loB) 0 else -1,
+    IcSGe -> if (loA >= hiB) 1 else if (hiA < loB) 0 else -1,
+    IcULt ->
+      if (loA >= 0 && loB >= 0) (if (hiA < loB) 1 else if (loA >= hiB) 0 else -1)
+      else if (hiA < 0 && loB >= 0) 0
+      else if (loA >= 0 && hiB < 0) 1
+      else -1,
+    IcULe ->
+      if (loA >= 0 && loB >= 0) (if (hiA <= loB) 1 else if (loA > hiB) 0 else -1)
+      else if (hiA < 0 && loB >= 0) 0
+      else if (loA >= 0 && hiB < 0) 1
+      else -1,
+    IcUGt ->
+      if (loA >= 0 && loB >= 0) (if (loA > hiB) 1 else if (hiA <= loB) 0 else -1)
+      else if (hiA < 0 && loB >= 0) 1
+      else if (loA >= 0 && hiB < 0) 0
+      else -1,
+    IcUGe ->
+      if (loA >= 0 && loB >= 0) (if (loA >= hiB) 1 else if (hiA < loB) 0 else -1)
+      else if (hiA < 0 && loB >= 0) 1
+      else if (loA >= 0 && hiB < 0) 0
+      else -1,
+  }
+
+/// Verified non-overflowing `+1` non-negativity propagation:
+/// for any 64-bit signed `x` and `bound`, `x >= 0 && x < bound` implies `x <= INT64_MAX - 1`,
+/// so `x + 1` cannot overflow signed 64-bit and satisfies `1 <= x + 1 <= bound`.
+pub verified def optNonNegAdd1NoOverflow(xLo: Int, xLtBound: Bool): Bool
+  ensures ok ->
+  (ok <==> (xLo >= 0 && xLtBound))
+  && (xLo < 0 ==> !ok)
+  && (!xLtBound ==> !ok)
+  = xLo >= 0 && xLtBound
+
+/// Verified loop-IV unit-step non-negativity invariant:
+/// a loop induction variable `iv` initialized with `init >= 0` (`initLo >= 0`) and updated
+/// exclusively by `iv' = iv + 1` on paths dominated by signed `iv < limit` (`hasSignedLtGuard`)
+/// can never wrap negative (`iv >= 0` holds at every iteration for ALL 64-bit signed `limit`).
+pub verified def optLoopIvUnitStepNonNeg(initLo: Int, hasSignedLtGuard: Bool): Bool
+  ensures ok ->
+  (ok <==> (initLo >= 0 && hasSignedLtGuard))
+  && (initLo < 0 ==> !ok)
+  && (!hasSignedLtGuard ==> !ok)
+  = initLo >= 0 && hasSignedLtGuard
+
+/// Verified Wave N6 positive-step counted-loop induction variable non-negativity kernel:
+/// when a loop IV starts at `init >= 0`, every in-loop update adds a strictly positive step
+/// `1 <= step <= stepHi` (with `stepHi <= 1073741824`), and the header enforces a signed
+/// upper bound `iv <= limHi` (`limHi <= 4611686018427387903`), `iv + step` cannot overflow
+/// signed 64-bit arithmetic, proving `iv >= 0` across all iterations.
+pub verified def optLoopIvPosStepNonNeg(
+  initLo: Int,
+  stepLo: Int,
+  stepHi: Int,
+  limHi: Int
+): Bool
+  ensures ok ->
+  (ok <==> (initLo >= 0 && stepLo >= 1 && stepHi <= 1073741824 && limHi <= 4611686018427387903))
+  && ((initLo < 0 || stepLo < 1 || stepHi > 1073741824 || limHi > 4611686018427387903) ==> !ok)
+  = initLo >= 0 && stepLo >= 1 && stepHi <= 1073741824 && limHi <= 4611686018427387903
+
+/// Verified two-branch signed bounds-check fusion gate:
+/// when `len >= 0` (`lenLo >= 0`), the pair `if (idx < 0) trap; if (idx >= len) trap;`
+/// targeting the same panic block (`sameTrap`) is bit-for-bit equivalent to `if (idx >=u len) trap;`
+/// for all 64-bit signed integers `idx`.
+pub verified def optCanFuseSignedBoundsToUge(lenLo: Int, sameTrap: Bool): Bool
+  ensures ok ->
+  (ok <==> (lenLo >= 0 && sameTrap))
+  && (lenLo < 0 ==> !ok)
+  && (!sameTrap ==> !ok)
+  = lenLo >= 0 && sameTrap
+
+/// Verified Wave N6 signed-upper-inclusive bounds fusion kernel:
+/// two sequential branches `if (x < 0) goto trap; if (x > hi) goto trap;` with constant
+/// `0 <= hi < 9223372036854775807` (e.g. `MAX_CAP = 0x3fffffffffffffff`) fuse into a single
+/// unsigned branch `if (x >=u (hi + 1)) goto trap;` without signed overflow.
+pub verified def optCanFuseSignedGtToUge(hi: Int, sameTrap: Bool): Bool
+  ensures ok ->
+  (ok <==> (0 <= hi && hi < 9223372036854775807 && sameTrap))
+  && ((hi < 0 || hi >= 9223372036854775807 || !sameTrap) ==> !ok)
+  = 0 <= hi && hi < 9223372036854775807 && sameTrap
+
+// ============================================================================
+// 2. Helpers & Dominator-Tree Range Propagation Pass
+// ============================================================================
+
+def i64MinVal(): Int = -9223372036854775807 - 1
+def i64MaxVal(): Int = 9223372036854775807
+
+def invertCmpCond(c: IntCmpCond): IntCmpCond = match c {
+  IcEq -> IcNe,
+  IcNe -> IcEq,
+  IcSLt -> IcSGe,
+  IcSLe -> IcSGt,
+  IcSGt -> IcSLe,
+  IcSGe -> IcSLt,
+  IcULt -> IcUGe,
+  IcULe -> IcUGt,
+  IcUGt -> IcULe,
+  IcUGe -> IcULt,
+}
+
+def flipCmpCond(c: IntCmpCond): IntCmpCond = match c {
+  IcEq -> IcEq,
+  IcNe -> IcNe,
+  IcSLt -> IcSGt,
+  IcSLe -> IcSGe,
+  IcSGt -> IcSLt,
+  IcSGe -> IcSLe,
+  IcULt -> IcUGt,
+  IcULe -> IcUGe,
+  IcUGt -> IcULt,
+  IcUGe -> IcULe,
+}
+
+def dummyRangeBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def rangeInstDefOpt(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  Conv(d, _, _) -> Some(d),
+  CallDir(Some(d), _, _, _, _, _) -> Some(d),
+  CallInd(Some(d), _, _, _, _, _) -> Some(d),
+  Select(d, _, _, _, _) -> Some(d),
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
+  CallDir(None, _, _, _, _, _) -> None,
+  CallInd(None, _, _, _, _, _) -> None,
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+}
+
+def relPairKey(a: Int, b: Int): String = intToStr(a) + ":" + intToStr(b)
+
+/// Run Dominator-Tree Range-Fact & Relational Bounds Propagation over `blocks`.
+/// Returns `true` iff any branch or comparison was folded or fused.
+pub def runDomRangeProp(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nVRegs: Int
+): Bool = {
+  let nBlocks = blocks.len();
+  if (nBlocks == 0 || nBlocks > 1024 || nVRegs <= 0) false
+  else {
+    let dummy = dummyRangeBlock();
+    let dt = computeDomTree(blocks);
+    let rpo = dt.dtRpo;
+    let changed = cell false;
+
+    let isSingleDef = (v: Int) -> v >= 0 && v < defCount.len() && defCount.getOr(v, 0) == 1;
+
+    // Precompute def blocks for multi-def vregs (`defCount > 1`) so branch range facts
+    // safely propagate across any dominated subtree that never redefines the vreg.
+    let multiDefBlks: Map Int (List Int) = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match rangeInstDefOpt(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
+            Some(d) if (d >= 0 && d < defCount.len() && defCount.getOr(d, 0) > 1) ->
+              multiDefBlks.insert(d, Cons(bid, multiDefBlks.get(d) ?? Nil)),
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+    let isImmutableInSubtree = (bid: Int, v: Int) ->
+      if (isSingleDef(v)) true
+      else match multiDefBlks.get(v) {
+        None -> false,
+        Some(dbs) -> {
+          let ok = cell true;
+          dbs.forEach(db -> if (@ok && dtDominates(dt, bid, db)) ok <- false);
+          @ok
+        },
+      };
+
+    // Pre-scan simple unit-step counted loops to discover multi-def non-negative loop IVs (`iv >= 0`).
+    // Pattern: preheader initializes `iv = init` (with `init >= 0`), header checks `iv < lim` (signed),
+    // and every in-loop definition of `iv` is either `iv = iv + 1` (or `Mov(iv, t)` where `t = iv + 1`)
+    // dominated by the `iv < lim` body entry!
+    let loopNonNegInBlock: Map String Bool = mapNew(); // "bid:vreg" -> true
+    let constDefVal: Map Int Int = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            ConstI64(d, imm) if (isSingleDef(d)) -> constDefVal.insert(d, imm),
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+
+    // Collect natural-loop headers & latches.
+    let headerLatches: Map Int (List Int) = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let addBack = (s: Int) ->
+        if (s >= 0 && s < nBlocks && dtDominates(dt, s, bid)) {
+          headerLatches.insert(s, Cons(bid, headerLatches.get(s) ?? Nil))
+        };
+      match @blk.lbTerm {
+        Jump(t) -> addBack(t),
+        Branch(_, t, f) -> { addBack(t); if (f != t) addBack(f) },
+        BranchIntCmp(_, _, _, _, t, f) -> { addBack(t); if (f != t) addBack(f) },
+        BranchIntCmpImm(_, _, _, _, t, f) -> { addBack(t); if (f != t) addBack(f) },
+        BranchFpCmp(_, _, _, _, t, f) -> { addBack(t); if (f != t) addBack(f) },
+        Switch(_, _, targets, defBid) -> { addBack(defBid); targets.forEach(addBack) },
+        Ret(_) -> (),
+        Unreachable -> (),
+      }
+    });
+
+    rpo.forEach(hBid ->
+      match headerLatches.get(hBid) {
+        None -> (),
+        Some(latches) -> {
+          let hBlk = blocks.getOr(hBid, dummy);
+          // Check top-tested header (`iv < lim` or `iv <= lim` -> bodyBid) OR bottom-tested single-latch `do-while`.
+          let topIvBodyOpt: Option (Int, Int, Bool, Int) = match @hBlk.lbTerm {
+            BranchIntCmp(IcSLt, iv, _, false, bodyBid, _) -> Some((iv, bodyBid, false, i64MaxVal())),
+            BranchIntCmp(IcSGe, iv, _, false, _, bodyBid) -> Some((iv, bodyBid, false, i64MaxVal())),
+            BranchIntCmpImm(IcSLt, iv, limImm, false, bodyBid, _) -> Some((iv, bodyBid, false, limImm)),
+            BranchIntCmpImm(IcSLe, iv, limImm, false, bodyBid, _) -> Some((iv, bodyBid, false, limImm)),
+            BranchIntCmpImm(IcSGe, iv, limImm, false, _, bodyBid) -> Some((iv, bodyBid, false, limImm)),
+            BranchIntCmpImm(IcSGt, iv, limImm, false, _, bodyBid) -> Some((iv, bodyBid, false, limImm)),
+            _ -> None,
+          };
+          let hdrIvBodyOpt: Option (Int, Int, Bool, Int) = match topIvBodyOpt {
+            Some(x) -> Some(x),
+            None -> match latches {
+              Cons(singleLatch, Nil) -> {
+                let lBlk = blocks.getOr(singleLatch, dummy);
+                match @lBlk.lbTerm {
+                  BranchIntCmp(IcSLt, iv, _, false, tB, _) if (tB == hBid) -> Some((iv, hBid, true, i64MaxVal())),
+                  BranchIntCmp(IcSGe, iv, _, false, _, fB) if (fB == hBid) -> Some((iv, hBid, true, i64MaxVal())),
+                  BranchIntCmpImm(IcSLt, iv, limImm, false, tB, _) if (tB == hBid) -> Some((iv, hBid, true, limImm)),
+                  BranchIntCmpImm(IcSGe, iv, limImm, false, _, fB) if (fB == hBid) -> Some((iv, hBid, true, limImm)),
+                  _ -> None,
+                }
+              },
+              _ -> None,
+            },
+          };
+          match hdrIvBodyOpt {
+            Some((iv, bodyBid, isBottomTested, limHi)) if (iv >= 0 && iv < nVRegs && bodyBid >= 0 && bodyBid < nBlocks) -> {
+              // Build natural loop body.
+              let inLoop: Map Int Bool = mapNew();
+              inLoop.insert(hBid, true);
+              let work: Vec Int = vecNew();
+              latches.forEach(lb -> if (!inLoop.has(lb)) { inLoop.insert(lb, true); work.push(lb) });
+              for (wi = 0) {
+                if (wi < work.len()) {
+                  let cb = work.getOr(wi, 0);
+                  dt.dtPreds.getOr(cb, Nil).forEach(pb ->
+                    if (!inLoop.has(pb)) { inLoop.insert(pb, true); work.push(pb) }
+                  );
+                  continue(wi + 1)
+                }
+              };
+              // Require unique outside preheader defining `iv` to a constant >= 0 (or non-neg value).
+              let preOpt: Cell (Option Int) = cell None;
+              let preOk = cell true;
+              dt.dtPreds.getOr(hBid, Nil).forEach(pb ->
+                if (!inLoop.has(pb)) {
+                  match @preOpt {
+                    None -> preOpt <- Some(pb),
+                    Some(prev) if (prev != pb) -> preOk <- false,
+                    _ -> (),
+                  }
+                }
+              );
+              match @preOpt {
+                Some(preBid) if (@preOk && (isBottomTested || !dtDominates(dt, bodyBid, hBid))) -> {
+                  // Find last definition of `iv` in `preBid`.
+                  let initLo = cell -1;
+                  let pBlk = blocks.getOr(preBid, dummy);
+                  let nPI = pBlk.lbInsts.len();
+                  for (k = 0) {
+                    if (k < nPI) {
+                      match pBlk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                        ConstI64(d, imm) if (d == iv) -> initLo <- imm,
+                        Mov(d, s, RcGp) if (d == iv) -> match constDefVal.get(s) {
+                          Some(imm) -> initLo <- imm,
+                          None -> initLo <- -1,
+                        },
+                        inst -> match rangeInstDefOpt(inst) {
+                          Some(d) if (d == iv) -> initLo <- -1,
+                          _ -> (),
+                        },
+                      };
+                      continue(k + 1)
+                    }
+                  };
+                  if (@initLo >= 0) {
+                    // For bottom-tested loops, verify the loop back-edge checks `iv < lim` after `iv + 1` (and `init < lim`).
+                    // For top-tested loops, verify every in-loop def of `iv` is `iv + 1` dominated by `bodyBid`.
+                    let stepOk = cell true;
+                    let sawStep = cell false;
+                    let maxPosStep = cell 1;
+                    rpo.forEach(lb ->
+                      if (inLoop.has(lb) && @stepOk) {
+                        let lblk = blocks.getOr(lb, dummy);
+                        let nLI = lblk.lbInsts.len();
+                        let plusStepOfIv: Map Int Int = mapNew();
+                        for (k = 0) {
+                          if (k < nLI && @stepOk) {
+                            let inst = lblk.lbInsts.getOr(k, ConstI64(0, 0));
+                            match inst {
+                              IntBinImm(d, IbAdd, l, st, false) if (l == iv && st >= 1 && st <= 1024) ->
+                                if (d == iv) {
+                                  if (isBottomTested || dtDominates(dt, bodyBid, lb)) {
+                                    sawStep <- true;
+                                    if (st > @maxPosStep) maxPosStep <- st
+                                  } else stepOk <- false
+                                } else {
+                                  plusStepOfIv.insert(d, st)
+                                },
+                              Mov(d, s, RcGp) if (d == iv) ->
+                                match plusStepOfIv.get(s) {
+                                  Some(st) if (isBottomTested || dtDominates(dt, bodyBid, lb)) -> {
+                                    sawStep <- true;
+                                    if (st > @maxPosStep) maxPosStep <- st
+                                  },
+                                  _ -> stepOk <- false,
+                                },
+                              _ -> match rangeInstDefOpt(inst) {
+                                Some(d) if (d == iv) -> stepOk <- false,
+                                _ -> (),
+                              },
+                            };
+                            continue(k + 1)
+                          }
+                        }
+                      }
+                    );
+                    let ivNonNegOk =
+                      @stepOk && @sawStep
+                      && (if (@maxPosStep == 1) optLoopIvUnitStepNonNeg(@initLo, true)
+                        else optLoopIvPosStepNonNeg(@initLo, 1, @maxPosStep, limHi));
+                    if (ivNonNegOk) {
+                      rpo.forEach(lb ->
+                        if (inLoop.has(lb)) loopNonNegInBlock.insert(relPairKey(lb, iv), true)
+                      )
+                    }
+                  }
+                },
+                _ -> (),
+              }
+            },
+            _ -> (),
+          }
+        },
+      }
+    );
+
+    // Scoped Dominator-Tree DFS state.
+    let vLo: Map Int Int = mapNew();
+    let vHi: Map Int Int = mapNew();
+    let relLt: Map String Bool = mapNew(); // "a:b" -> a < b (signed)
+    let relLe: Map String Bool = mapNew(); // "a:b" -> a <= b (signed)
+    let relULt: Map String Bool = mapNew(); // "a:b" -> a <u b (unsigned)
+    // Track single-def `v = base + k` (`k >= 1`) for offset-checked bounds elimination.
+    let addOffOf: Map Int (Int, Int) = mapNew();
+    // Track single-def `v = x - 1` and `v = y >>> 1` for heap parent `(i - 1) >>> 1` bounds.
+    let sub1Of: Map Int Int = mapNew();
+    let lshr1Of: Map Int Int = mapNew();
+    let aliasOf: Map Int Int = mapNew();
+
+    let resolveV = (v: Int) -> {
+      let cur = cell v;
+      for (steps = 0) {
+        if (steps < 8) {
+          match aliasOf.get(@cur) {
+            Some(nxt) if (nxt != @cur) -> { cur <- nxt; continue(steps + 1) },
+            _ -> (),
+          }
+        }
+      };
+      @cur
+    };
+
+    let getRange = (bid: Int, v0: Int) -> {
+      let v = resolveV(v0);
+      if (isImmutableInSubtree(bid, v)) {
+        let curLo = vLo.get(v) ?? i64MinVal();
+        let curHi = vHi.get(v) ?? i64MaxVal();
+        let effLo = if (curLo < 0 && loopNonNegInBlock.has(relPairKey(bid, v))) 0 else curLo;
+        (effLo, curHi)
+      } else if (loopNonNegInBlock.has(relPairKey(bid, v))) {
+        (0, i64MaxVal())
+      } else {
+        (i64MinVal(), i64MaxVal())
+      }
+    };
+
+    let dfs = (bid: Int, idomBid: Int) -> {
+      let undoRange: Cell (List (Int, Option Int, Option Int)) = cell Nil;
+      let undoLt: Cell (List String) = cell Nil;
+      let undoLe: Cell (List String) = cell Nil;
+      let undoULt: Cell (List String) = cell Nil;
+      let undoAddOff: Cell (List Int) = cell Nil;
+      let undoSub1: Cell (List Int) = cell Nil;
+      let undoLshr1: Cell (List Int) = cell Nil;
+      let undoAlias: Cell (List Int) = cell Nil;
+
+      let setRange = (v: Int, lo: Int, hi: Int) ->
+        if (isImmutableInSubtree(bid, v) && lo <= hi) {
+          let prevLo = vLo.get(v);
+          let prevHi = vHi.get(v);
+          let curLo = prevLo ?? i64MinVal();
+          let curHi = prevHi ?? i64MaxVal();
+          let nLo = if (lo > curLo) lo else curLo;
+          let nHi = if (hi < curHi) hi else curHi;
+          if (nLo <= nHi && (nLo != curLo || nHi != curHi)) {
+            undoRange <- Cons((v, prevLo, prevHi), @undoRange);
+            vLo.insert(v, nLo);
+            vHi.insert(v, nHi)
+          }
+        };
+
+      let addRelLt = (a: Int, b: Int) ->
+        if (isImmutableInSubtree(bid, a) && isImmutableInSubtree(bid, b)) {
+          let k = relPairKey(a, b);
+          if (!relLt.has(k)) {
+            relLt.insert(k, true);
+            undoLt <- Cons(k, @undoLt)
+          }
+        };
+      let addRelLe = (a: Int, b: Int) ->
+        if (isImmutableInSubtree(bid, a) && isImmutableInSubtree(bid, b)) {
+          let k = relPairKey(a, b);
+          if (!relLe.has(k)) {
+            relLe.insert(k, true);
+            undoLe <- Cons(k, @undoLe)
+          }
+        };
+      let addRelULt = (a: Int, b: Int) ->
+        if (isImmutableInSubtree(bid, a) && isImmutableInSubtree(bid, b)) {
+          let k = relPairKey(a, b);
+          if (!relULt.has(k)) {
+            relULt.insert(k, true);
+            undoULt <- Cons(k, @undoULt)
+          }
+        };
+
+      // 1. Refine ranges & relational facts from unique predecessor branch edge `idomBid -> bid`.
+      let preds = dt.dtPreds.getOr(bid, Nil);
+      match preds {
+        Cons(pBid, Nil) if (pBid == idomBid && pBid >= 0) -> {
+          let pBlk = blocks.getOr(pBid, dummy);
+          let applyCmpImmEdge = (cond: IntCmpCond, v0: Int, imm: Int) -> {
+            let v = resolveV(v0);
+            if (isImmutableInSubtree(bid, v)) {
+              let (cLo, cHi) = getRange(bid, v);
+              let (nLo, nHi) = optRefineRangeByCmpImm(cLo, cHi, cond, imm);
+              if (nLo <= nHi) setRange(v, nLo, nHi)
+            }
+          };
+          let applyCmpVRegEdge = (cond: IntCmpCond, l0: Int, r0: Int) -> {
+            let l = resolveV(l0);
+            let r = resolveV(r0);
+            let (lLo, lHi) = getRange(bid, l);
+            let (rLo, rHi) = getRange(bid, r);
+            match cond {
+              IcSLt -> {
+                addRelLt(l, r);
+                if (lLo >= 0) {
+                  addRelULt(l, r);
+                  if (lLo < i64MaxVal()) setRange(r, lLo + 1, i64MaxVal())
+                };
+                if (rHi > i64MinVal()) setRange(l, i64MinVal(), rHi - 1);
+                // If `l = base + k` (`k >= 1`) with `base >= 0` and `l >= 0`: `base + j <u r` for all `0 <= j < k`.
+                match addOffOf.get(l) {
+                  Some((baseV, kOff)) if (kOff >= 1 && kOff <= 64) -> {
+                    let (bLo, _) = getRange(bid, baseV);
+                    if (bLo >= 0 && lLo >= 0) {
+                      addRelLt(baseV, r);
+                      addRelULt(baseV, r)
+                    }
+                  },
+                  _ -> (),
+                }
+              },
+              IcSLe -> {
+                addRelLe(l, r);
+                if (lLo >= 0) setRange(r, lLo, i64MaxVal());
+                setRange(l, i64MinVal(), rHi);
+                match addOffOf.get(l) {
+                  Some((baseV, kOff)) if (kOff >= 1 && kOff <= 64) -> {
+                    let (bLo, _) = getRange(bid, baseV);
+                    if (bLo >= 0 && lLo >= 0) {
+                      addRelLt(baseV, r);
+                      addRelULt(baseV, r)
+                    }
+                  },
+                  _ -> (),
+                }
+              },
+              IcSGt -> {
+                addRelLt(r, l);
+                if (rLo >= 0) {
+                  addRelULt(r, l);
+                  if (rLo < i64MaxVal()) setRange(l, rLo + 1, i64MaxVal())
+                };
+                if (lHi > i64MinVal()) setRange(r, i64MinVal(), lHi - 1)
+              },
+              IcSGe -> {
+                addRelLe(r, l);
+                if (rLo >= 0) setRange(l, rLo, i64MaxVal());
+                setRange(r, i64MinVal(), lHi)
+              },
+              IcULt -> {
+                addRelULt(l, r);
+                if (rLo >= 0) {
+                  setRange(l, 0, if (rHi > 0) rHi - 1 else i64MaxVal());
+                  addRelLt(l, r);
+                  let rMin = if (lLo >= 0 && lLo < i64MaxVal()) lLo + 1 else 1;
+                  setRange(r, rMin, i64MaxVal())
+                }
+              },
+              IcULe ->
+                if (rLo >= 0) {
+                  setRange(l, 0, rHi);
+                  addRelLe(l, r)
+                },
+              IcUGt -> {
+                addRelULt(r, l);
+                if (lLo >= 0) {
+                  setRange(r, 0, if (lHi > 0) lHi - 1 else i64MaxVal());
+                  addRelLt(r, l);
+                  let lMin = if (rLo >= 0 && rLo < i64MaxVal()) rLo + 1 else 1;
+                  setRange(l, lMin, i64MaxVal())
+                }
+              },
+              IcUGe ->
+                if (lLo >= 0) {
+                  setRange(r, 0, lHi);
+                  addRelLe(r, l)
+                },
+              IcEq -> {
+                setRange(l, rLo, rHi);
+                setRange(r, lLo, lHi)
+              },
+              IcNe -> (),
+            }
+          };
+          match @pBlk.lbTerm {
+            BranchIntCmpImm(cond, lv, imm, false, tB, fB) if (tB != fB) ->
+              if (bid == tB) applyCmpImmEdge(cond, lv, imm)
+              else if (bid == fB) applyCmpImmEdge(invertCmpCond(cond), lv, imm),
+            BranchIntCmp(cond, lv, rv, false, tB, fB) if (tB != fB) ->
+              if (bid == tB) applyCmpVRegEdge(cond, lv, rv)
+              else if (bid == fB) applyCmpVRegEdge(invertCmpCond(cond), lv, rv),
+            _ -> (),
+          }
+        },
+        _ -> (),
+      };
+
+      // 2. Process instructions in `bid`: propagate interval/relational facts and fold `IntCmp`/`IntCmpImm`.
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+          match inst {
+            Mov(d, s, RcGp) if (isSingleDef(d) && isImmutableInSubtree(bid, s) && d != s) -> {
+              let sr = resolveV(s);
+              if (sr != d) {
+                aliasOf.insert(d, sr);
+                undoAlias <- Cons(d, @undoAlias)
+              }
+            },
+            ConstI64(d, imm) if (isSingleDef(d)) -> setRange(d, imm, imm),
+            Load(d, _, _, w, _) if (isSingleDef(d)) -> match w {
+              Lw8U -> setRange(d, 0, 255),
+              Lw8S -> setRange(d, -128, 127),
+              Lw16U -> setRange(d, 0, 65535),
+              Lw16S -> setRange(d, -32768, 32767),
+              Lw32U -> setRange(d, 0, 4294967295),
+              Lw32S -> setRange(d, -2147483648, 2147483647),
+              Lw64 -> (),
+              LwF32 -> (),
+              LwF64 -> (),
+            },
+            LoadIdx(d, _, _, _, _, w, _) if (isSingleDef(d)) -> match w {
+              Lw8U -> setRange(d, 0, 255),
+              Lw8S -> setRange(d, -128, 127),
+              Lw16U -> setRange(d, 0, 65535),
+              Lw16S -> setRange(d, -32768, 32767),
+              Lw32U -> setRange(d, 0, 4294967295),
+              Lw32S -> setRange(d, -2147483648, 2147483647),
+              Lw64 -> (),
+              LwF32 -> (),
+              LwF64 -> (),
+            },
+            IntUn(d, op, _, _) if (isSingleDef(d)) -> match op {
+              IuZext8 -> setRange(d, 0, 255),
+              IuZext16 -> setRange(d, 0, 65535),
+              IuZext32 -> setRange(d, 0, 4294967295),
+              IuSext8 -> setRange(d, -128, 127),
+              IuSext16 -> setRange(d, -32768, 32767),
+              IuSext32 -> setRange(d, -2147483648, 2147483647),
+              _ -> (),
+            },
+            IntBinImm(d, IbAnd, _, imm, false) if (isSingleDef(d) && imm >= 0) ->
+              setRange(d, 0, imm),
+            IntBinImm(d, IbLShr, s0, sh, false) if (isSingleDef(d) && sh >= 1 && sh <= 63) -> {
+              let maxSh = i64MaxVal() >>> (sh - 1);
+              setRange(d, 0, maxSh);
+              if (sh == 1) {
+                let sr = resolveV(s0);
+                lshr1Of.insert(d, sr);
+                undoLshr1 <- Cons(d, @undoLshr1);
+                // If `d = (x - 1) >>> 1` and `x >= 1`: `0 <= d < x` (and `d <= x - 1`).
+                match sub1Of.get(sr) {
+                  Some(xV) -> {
+                    let (xLo, xHi) = getRange(bid, xV);
+                    if (xLo >= 1) {
+                      setRange(d, 0, (xHi - 1) >>> 1);
+                      addRelLt(d, xV)
+                    }
+                  },
+                  None -> (),
+                }
+              }
+            },
+            IntBinImm(d, IbAdd, l0, imm, false) if (isSingleDef(d)) -> {
+              let l = resolveV(l0);
+              let (lLo, lHi) = getRange(bid, l);
+              let (nLo, nHi) = optRangeAddImm(lLo, lHi, imm);
+              setRange(d, nLo, nHi);
+              if (imm >= 1 && imm <= 64 && isSingleDef(l)) {
+                addOffOf.insert(d, (l, imm));
+                undoAddOff <- Cons(d, @undoAddOff)
+              };
+              if (imm == 1 && lLo >= 0) {
+                // If `l` is known `< someBound` (any signed upper bound), `l + 1` cannot overflow -> `d >= 1`!
+                // Checked lazily against any specific bound below; also handle `lHi < i64MaxVal()` via `optRangeAddImm`.
+                ()
+              }
+            },
+            IntBinImm(d, IbSub, l0, imm, false) if (isSingleDef(d)) -> {
+              let l = resolveV(l0);
+              let (lLo, lHi) = getRange(bid, l);
+              if (imm > i64MinVal()) {
+                let (nLo, nHi) = optRangeAddImm(lLo, lHi, 0 - imm);
+                setRange(d, nLo, nHi)
+              };
+              if (imm == 1 && isSingleDef(l)) {
+                sub1Of.insert(d, l);
+                undoSub1 <- Cons(d, @undoSub1)
+              }
+            },
+            IntBin(d, IbAnd, l0, r0, false) if (isSingleDef(d)) -> {
+              let (lLo, lHi) = getRange(bid, l0);
+              let (rLo, rHi) = getRange(bid, r0);
+              if (lLo >= 0 && rLo >= 0) {
+                setRange(d, 0, if (lHi < rHi) lHi else rHi)
+              } else if (lLo >= 0) {
+                setRange(d, 0, lHi)
+              } else if (rLo >= 0) {
+                setRange(d, 0, rHi)
+              }
+            },
+            IntCmpImm(d, cond, l0, imm, false) -> {
+              let l = resolveV(l0);
+              let (lLo, lHi) = getRange(bid, l);
+              let folded = optFoldCmpImmByRange(lLo, lHi, cond, imm);
+              if (folded >= 0) {
+                blk.lbInsts.set(k, ConstI64(d, folded));
+                if (isSingleDef(d)) setRange(d, folded, folded);
+                changed <- true
+              } else if (isSingleDef(d)) {
+                setRange(d, 0, 1)
+              }
+            },
+            IntCmp(d, cond, l0, r0, false) -> {
+              let l = resolveV(l0);
+              let r = resolveV(r0);
+              let (lLo, lHi) = getRange(bid, l);
+              let (rLo, rHi) = getRange(bid, r);
+              let folded = optFoldCmpVRegByRange(lLo, lHi, rLo, rHi, cond);
+              if (folded >= 0) {
+                blk.lbInsts.set(k, ConstI64(d, folded));
+                if (isSingleDef(d)) setRange(d, folded, folded);
+                changed <- true
+              } else if (isSingleDef(d)) {
+                setRange(d, 0, 1)
+              }
+            },
+            FpCmp(d, _, _, _, _) if (isSingleDef(d)) -> setRange(d, 0, 1),
+            Select(d, _, t0, f0, RcGp) if (isSingleDef(d)) -> {
+              let (tLo, tHi) = getRange(bid, t0);
+              let (fLo, fHi) = getRange(bid, f0);
+              setRange(d, if (tLo < fLo) tLo else fLo, if (tHi > fHi) tHi else fHi)
+            },
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      };
+
+      // Helper to evaluate relational comparison `cmp(l, r)` using interval + relational facts.
+      let evalRelCmp = (cond: IntCmpCond, l0: Int, r0: Int) -> {
+        let l = resolveV(l0);
+        let r = resolveV(r0);
+        let (lLo, lHi) = getRange(bid, l);
+        let (rLo, rHi) = getRange(bid, r);
+        let byInterval = optFoldCmpVRegByRange(lLo, lHi, rLo, rHi, cond);
+        if (byInterval >= 0) byInterval
+        else {
+          let isLt = relLt.has(relPairKey(l, r));
+          let isLe = isLt || relLe.has(relPairKey(l, r));
+          let isGt = relLt.has(relPairKey(r, l));
+          let isGe = isGt || relLe.has(relPairKey(r, l));
+          let isULt = relULt.has(relPairKey(l, r)) || (lLo >= 0 && isLt);
+          let isUGt = relULt.has(relPairKey(r, l)) || (rLo >= 0 && isGt);
+          // Also check `l = (x - 1) >>> 1` where `x <= r` (heap parent `< n` when `i < n`).
+          let parentLtR = match lshr1Of.get(l) {
+            Some(s1) -> match sub1Of.get(s1) {
+              Some(xV) -> {
+                let (xLo, _) = getRange(bid, xV);
+                xLo >= 1 && (relLt.has(relPairKey(xV, r)) || relLe.has(relPairKey(xV, r)))
+              },
+              None -> false,
+            },
+            None -> false,
+          };
+          let effLt = isLt || parentLtR;
+          let effULt = isULt || (lLo >= 0 && parentLtR);
+          match cond {
+            IcSLt -> if (effLt) 1 else if (isGe) 0 else -1,
+            IcSLe -> if (effLt || isLe) 1 else if (isGt) 0 else -1,
+            IcSGt -> if (isGt) 1 else if (effLt || isLe) 0 else -1,
+            IcSGe -> if (isGe) 1 else if (effLt) 0 else -1,
+            IcULt -> if (effULt) 1 else if (isUGt) 0 else -1,
+            IcULe -> if (effULt) 1 else if (isUGt) 0 else -1,
+            IcUGt -> if (isUGt) 1 else if (effULt) 0 else -1,
+            IcUGe -> if (effULt) 0 else if (isUGt) 1 else -1,
+            IcEq -> if (effLt || isGt) 0 else -1,
+            IcNe -> if (effLt || isGt) 1 else -1,
+          }
+        }
+      };
+
+      // 3. Fold terminator `Branch` / `BranchIntCmpImm` / `BranchIntCmp` or fuse 2-branch signed bounds checks.
+      match @blk.lbTerm {
+        Branch(c0, tB, fB) -> {
+          let c = resolveV(c0);
+          let (cLo, cHi) = getRange(bid, c);
+          if (cLo == 0 && cHi == 0) {
+            blk.lbTerm <- Jump(fB);
+            changed <- true
+          } else if (cLo >= 1 || cHi <= -1) {
+            blk.lbTerm <- Jump(tB);
+            changed <- true
+          }
+        },
+        BranchIntCmpImm(cond, l0, imm, false, tB, fB) -> {
+          let l = resolveV(l0);
+          let (lLo, lHi) = getRange(bid, l);
+          let folded0 = optFoldCmpImmByRange(lLo, lHi, cond, imm);
+          // Also check `l = prev + 1` where `prev >= 0 && prev < someBound` (proves `l >= 1 > 0`!).
+          let folded =
+            if (folded0 >= 0) folded0
+            else if (imm == 0 && (cond == IcSLt || cond == IcSGe)) {
+              match addOffOf.get(l) {
+                Some((prevV, 1)) -> {
+                  let (pLo, pHi) = getRange(bid, prevV);
+                  let hasUpper = pLo >= 0 && pHi < i64MaxVal();
+                  if (optNonNegAdd1NoOverflow(pLo, hasUpper)) (if (cond == IcSLt) 0 else 1)
+                  else -1
+                },
+                _ -> -1,
+              }
+            } else -1;
+          if (folded >= 0) {
+            blk.lbTerm <- Jump(if (folded != 0) tB else fB);
+            changed <- true
+          } else if (cond == IcSLt && imm == 0 && fB >= 0 && fB < nBlocks && fB != bid && tB != fB) {
+            // Try 2-branch bounds-check fusion:
+            // `bid: if (l < 0) goto trap else goto fB`, `fB (empty, unique pred bid): if (l >= len) goto trap else goto ok`
+            let fPreds = dt.dtPreds.getOr(fB, Nil);
+            let fBlk = blocks.getOr(fB, dummy);
+            match (fPreds, fBlk.lbInsts.len(), @fBlk.lbTerm) {
+              (Cons(onlyP, Nil), 0, BranchIntCmp(IcSGe, fl0, len0, false, trap2, okB)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                let (lenLo, lenHi) = getRange(bid, len0);
+                if (optCanFuseSignedBoundsToUge(lenLo, tB == trap2)) {
+                  if (lenLo == lenHi) {
+                    blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, lenLo, false, tB, okB)
+                  } else {
+                    blk.lbTerm <- BranchIntCmp(IcUGe, l0, len0, false, tB, okB)
+                  };
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 0, BranchIntCmp(IcSLt, fl0, len0, false, okB, trap2)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                let (lenLo, lenHi) = getRange(bid, len0);
+                if (optCanFuseSignedBoundsToUge(lenLo, tB == trap2)) {
+                  if (lenLo == lenHi) {
+                    blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, lenLo, false, tB, okB)
+                  } else {
+                    blk.lbTerm <- BranchIntCmp(IcUGe, l0, len0, false, tB, okB)
+                  };
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 0, BranchIntCmpImm(IcSGe, fl0, limImm, false, trap2, okB)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                if (optCanFuseSignedBoundsToUge(limImm, tB == trap2)) {
+                  blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, limImm, false, tB, okB);
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 0, BranchIntCmpImm(IcSLt, fl0, limImm, false, okB, trap2)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                if (optCanFuseSignedBoundsToUge(limImm, tB == trap2)) {
+                  blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, limImm, false, tB, okB);
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 0, BranchIntCmp(IcSGt, fl0, hi0, false, trap2, okB)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                let (hiLo, hiHi) = getRange(bid, hi0);
+                if (hiLo == hiHi && optCanFuseSignedGtToUge(hiLo, tB == trap2)) {
+                  blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, hiLo + 1, false, tB, okB);
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 0, BranchIntCmpImm(IcSGt, fl0, hiImm, false, trap2, okB)) if (onlyP == bid && resolveV(fl0) == l) -> {
+                if (optCanFuseSignedGtToUge(hiImm, tB == trap2)) {
+                  blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, hiImm + 1, false, tB, okB);
+                  changed <- true
+                }
+              },
+              (Cons(onlyP, Nil), 1, BranchIntCmp(IcSGt, fl0, hi0, false, trap2, okB)) if (onlyP == bid && resolveV(fl0) == l) ->
+                match fBlk.lbInsts.getOr(0, ConstI64(0, 0)) {
+                  ConstI64(cV, hiImm) if (cV == hi0 && isSingleDef(cV) && optCanFuseSignedGtToUge(hiImm, tB == trap2)) -> {
+                    blk.lbInsts.push(ConstI64(cV, hiImm));
+                    blk.lbTerm <- BranchIntCmpImm(IcUGe, l0, hiImm + 1, false, tB, okB);
+                    changed <- true
+                  },
+                  _ -> (),
+                },
+              _ -> (),
+            }
+          }
+        },
+        BranchIntCmp(cond, l0, r0, false, tB, fB) -> {
+          let folded = evalRelCmp(cond, l0, r0);
+          if (folded >= 0) {
+            blk.lbTerm <- Jump(if (folded != 0) tB else fB);
+            changed <- true
+          }
+        },
+        _ -> (),
+      };
+
+      // Recurse into dominator-tree children, then roll back scoped facts.
+      dt.dtChildren.getOr(bid, Nil).forEach(cBid -> dfs(cBid, bid));
+      (@undoRange).forEach(((v, pLo, pHi)) -> {
+        match pLo { Some(x) -> vLo.insert(v, x), None -> { let _ = mapRemove(vLo, v); () } };
+        match pHi { Some(x) -> vHi.insert(v, x), None -> { let _ = mapRemove(vHi, v); () } }
+      });
+      (@undoLt).forEach(k -> { let _ = mapRemove(relLt, k); () });
+      (@undoLe).forEach(k -> { let _ = mapRemove(relLe, k); () });
+      (@undoULt).forEach(k -> { let _ = mapRemove(relULt, k); () });
+      (@undoAddOff).forEach(k -> { let _ = mapRemove(addOffOf, k); () });
+      (@undoSub1).forEach(k -> { let _ = mapRemove(sub1Of, k); () });
+      (@undoLshr1).forEach(k -> { let _ = mapRemove(lshr1Of, k); () });
+      (@undoAlias).forEach(k -> { let _ = mapRemove(aliasOf, k); () })
+    };
+
+    dfs(0, -1);
+    @changed
+  }
+}

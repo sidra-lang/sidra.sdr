@@ -10,6 +10,7 @@
 use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
 use std.list.{listRev}
+use std.str.{intToStr}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
 use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove}
 use backend.roast.types.{
@@ -23,7 +24,7 @@ use backend.roast.types.{
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
-  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  FpBin, FpUn, FpCmp, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast, Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
@@ -425,6 +426,149 @@ pub verified def optCallMayInvalidateLoad(loadKind: MemKind, isNoFreeCall: Bool)
   && ((loadKind != MemImm) ==> inv)
   = !(loadKind == MemImm && isNoFreeCall)
 
+/// Verified conditional-block pure non-trapping LICM gate (Wave N6):
+/// a pure non-trapping single-def instruction whose operands are all loop-invariant may be
+/// safely hoisted into a dedicated `Jump(header)` preheader even from conditional loop blocks
+/// (`!dominatesAllLatches`), because single-def guarantees its destination cannot overwrite
+/// any live value on other paths.
+pub verified def optCanHoistLoopPureSpec(
+  isPure: Bool,
+  allUsesLoopInv: Bool,
+  defCount: Int
+): Bool
+  requires defCount >= 0
+  ensures ok ->
+  (ok <==> (isPure && allUsesLoopInv && defCount == 1))
+  && (!isPure ==> !ok)
+  && (!allUsesLoopInv ==> !ok)
+  && ((defCount != 1) ==> !ok)
+  = isPure && allUsesLoopInv && defCount == 1
+
+/// Verified conditional-block safe `MemImm` LICM gate across Sidra calls (Wave N6):
+/// a single-def `Load(..., MemImm)` with loop-invariant `base` that is already proven
+/// dereferenceable at the preheader (`baseSafeAtPreheader`) may be hoisted out of conditional
+/// loop blocks even when the loop contains non-C-ABI Sidra calls, iff the loop performs
+/// zero `MemImm` / `MemAny` stores and zero C-ABI FFI calls (`!loopHasImmStoreOrCAbi`).
+pub verified def optCanHoistLoopImmSafeSpec(
+  isMemImmLoad: Bool,
+  loopHasImmStoreOrCAbi: Bool,
+  baseLoopInv: Bool,
+  defCount: Int,
+  baseSafeAtPreheader: Bool
+): Bool
+  requires defCount >= 0
+  ensures ok ->
+  (ok <==> (isMemImmLoad && !loopHasImmStoreOrCAbi && baseLoopInv && defCount == 1 && baseSafeAtPreheader))
+  && (!isMemImmLoad ==> !ok)
+  && (loopHasImmStoreOrCAbi ==> !ok)
+  && (!baseLoopInv ==> !ok)
+  && ((defCount != 1) ==> !ok)
+  && (!baseSafeAtPreheader ==> !ok)
+  = isMemImmLoad && !loopHasImmStoreOrCAbi && baseLoopInv && defCount == 1 && baseSafeAtPreheader
+
+/// Verified Wave N6 non-null parameter dereferenceability gate:
+/// a Sidra parameter proven non-null with at least `paramMinBytes` header bytes at function
+/// entry (`0 <= off && off + sz <= paramMinBytes`) remains safely dereferenceable at a loop
+/// preheader whenever every path from function entry to the preheader contains zero freeing
+/// calls (`reachedEntryClean`) and the parameter vreg is never dropped (`!baseDropped`).
+pub verified def optCanHoistNonNullParamLoad(
+  paramMinBytes: Int,
+  off: Int,
+  sz: Int,
+  reachedEntryClean: Bool,
+  baseDropped: Bool
+): Bool
+  requires paramMinBytes >= 0 && sz >= 0
+  ensures ok ->
+  (ok <==> (reachedEntryClean && !baseDropped && off >= 0 && sz > 0 && off <= 4096 && off + sz <= paramMinBytes))
+  && (!reachedEntryClean ==> !ok)
+  && (baseDropped ==> !ok)
+  && ((off < 0 || sz <= 0 || off + sz > paramMinBytes) ==> !ok)
+  = reachedEntryClean && !baseDropped && off >= 0 && sz > 0 && off <= 4096 && off + sz <= paramMinBytes
+
+/// Verified Wave N6 non-escaping `RcAllocFast` heap-to-stack SROA gate:
+/// a single-def `RcAllocFast(p, tls, cls, hdr)` with constant header (`initRc == 1`,
+/// `!hasDtor`, `descId == 0` leaf or `descId == 2` single child pointer at offset `0`),
+/// small size class `0 <= cls <= 5` (`8..64` bytes), zero dups (`dupCount == 0`),
+/// zero escaping uses (`!escapes`), and in-bounds accesses may be lowered to a local stack
+/// slot (with `RcDropFast` deleted for `descId == 0` or lowered to child `RcDropFast` at
+/// offset `0` for `descId == 2`) so `promoteStackSlots` promotes its fields into registers.
+pub verified def optCanSroaHeapAlloc(
+  defCount: Int,
+  hasConstHdr: Bool,
+  initRc: Int,
+  cls: Int,
+  hasDtor: Bool,
+  descId: Int,
+  dupCount: Int,
+  escapes: Bool,
+  allAccessesInBounds: Bool,
+  callerLocalBytes: Int,
+  slotBytes: Int
+): Bool
+  requires defCount >= 0 && dupCount >= 0 && callerLocalBytes >= 0 && slotBytes >= 0
+  ensures ok ->
+  (ok <==> (
+    defCount == 1
+    && hasConstHdr
+    && initRc == 1
+    && 0 <= cls && cls <= 5
+    && !hasDtor
+    && (descId == 0 || descId == 2)
+    && dupCount == 0
+    && !escapes
+    && allAccessesInBounds
+    && slotBytes >= 8 && slotBytes <= 64
+    && callerLocalBytes + slotBytes + 16 <= 16384
+  ))
+  && ((defCount != 1 || !hasConstHdr || initRc != 1 || hasDtor || dupCount != 0 || escapes || !allAccessesInBounds) ==> !ok)
+  && ((descId != 0 && descId != 2) ==> !ok)
+  = defCount == 1
+  && hasConstHdr
+  && initRc == 1
+  && 0 <= cls && cls <= 5
+  && !hasDtor
+  && (descId == 0 || descId == 2)
+  && dupCount == 0
+  && !escapes
+  && allAccessesInBounds
+  && slotBytes >= 8 && slotBytes <= 64
+  && callerLocalBytes + slotBytes + 16 <= 16384
+
+/// Verified Wave N6 inter-block Perceus `RcDupFast(p) ... RcDropFast(p)` cancellation gate:
+/// a single-def pointer `p` with `RcDupFast(p)` in `dupBid` and `RcDropFast(p)` in `dropBid`
+/// may have both RC operations cancelled iff `dupBid` dominates `dropBid`, `dropBid`
+/// post-dominates `dupBid` on all non-`Unreachable` paths, both blocks share the same loop
+/// depth, `p` has zero escaping/consuming uses in the spanned region, and either the spanned
+/// region is free-free (`regionFreeFree`) or an outer dominating `RcDupFast(p)` already holds
+/// an extra reference across the entire region (`hasOuterDominatingDup`).
+pub verified def optCanCancelInterBlockDupDrop(
+  pSingleDef: Bool,
+  dupDomDrop: Bool,
+  dropPostDomDup: Bool,
+  sameLoopDepth: Bool,
+  pEscapesInRegion: Bool,
+  regionFreeFree: Bool,
+  hasOuterDominatingDup: Bool
+): Bool
+  ensures ok ->
+  (ok <==> (
+    pSingleDef
+    && dupDomDrop
+    && dropPostDomDup
+    && sameLoopDepth
+    && !pEscapesInRegion
+    && (regionFreeFree || hasOuterDominatingDup)
+  ))
+  && ((!pSingleDef || !dupDomDrop || !dropPostDomDup || !sameLoopDepth || pEscapesInRegion) ==> !ok)
+  && ((!regionFreeFree && !hasOuterDominatingDup) ==> !ok)
+  = pSingleDef
+  && dupDomDrop
+  && dropPostDomDup
+  && sameLoopDepth
+  && !pEscapesInRegion
+  && (regionFreeFree || hasOuterDominatingDup)
+
 /// Verified semantic alias-aware natural-loop load hoisting gate:
 /// a loop-invariant `Load` may be hoisted into a dedicated `Jump(header)` preheader iff:
 ///   - its destination is single-def (`defCount == 1`),
@@ -817,7 +961,7 @@ def widthBytesLocal(w: LoadWidth): Int = match w {
   LwF64 -> 8,
 }
 
-def termForEachSucc(term: Term, f: Int -> Void): Void = match term {
+pub def termForEachSucc(term: Term, f: Int -> Void): Void = match term {
   Jump(t) -> f(t),
   Branch(_, t, fb) -> { f(t); f(fb) },
   BranchIntCmp(_, _, _, _, t, fb) -> { f(t); f(fb) },
@@ -831,7 +975,7 @@ def termForEachSucc(term: Term, f: Int -> Void): Void = match term {
   Unreachable -> (),
 }
 
-def computeRpoIds(blocks: Vec Block): List Int = {
+pub def computeRpoIds(blocks: Vec Block): List Int = {
   let nBlocks = blocks.len();
   let visited: Vec Bool = vecNew();
   for (i = 0) {
@@ -885,6 +1029,9 @@ def instDefLocal(inst: Inst): Option Int = match inst {
   FpUn(d, _, _, _) -> Some(d),
   FpCmp(d, _, _, _, _) -> Some(d),
   FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
   Conv(d, _, _) -> Some(d),
   CallDir(dOpt, _, _, _, _, _) -> dOpt,
   CallInd(dOpt, _, _, _, _, _) -> dOpt,
@@ -921,6 +1068,12 @@ def instForEachUseLocal(inst: Inst, f: Int -> Void): Void = match inst {
   FpUn(_, _, s, _) -> f(s),
   FpCmp(_, _, l, r, _) -> { f(l); f(r) },
   FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  RcAllocFast(_, tls, _, hdr) -> { f(tls); f(hdr) },
+  RcDupFast(p) -> f(p),
+  RcDropFast(p, tlsOpt, _) -> {
+    f(p);
+    match tlsOpt { Some(t) -> f(t), None -> () }
+  },
   Conv(_, _, s) -> f(s),
   CallDir(_, _, args, _, retBufOpt, _) -> {
     args.forEach(((v, _)) -> f(v));
@@ -1249,6 +1402,494 @@ data StackFieldMeta {
   sfmUniform: Cell Bool,
   sfmStoreCount: Cell Int,
   sfmLoadCount: Cell Int,
+}
+
+/// Cancel matched inter-block Perceus `RcDupFast(p) ... RcDropFast(p)` pairs (Wave N6)
+/// across free-free regions (e.g. `heapPush`/`heapPop` sift loops, `life.step` inner row loop,
+/// `squeeze.unpack`) and redundant nested dup/drop pairs (`hasOuterDominatingDup`, e.g. `route.run`).
+pub def cancelInterBlockDupDropPairs(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nVRegs: Int
+): Bool = {
+  let nB = blocks.len();
+  if (nB < 2 || nB > 512 || nVRegs <= 0) false
+  else {
+    let dummy = dummyBlock();
+    let dt = computeDomTree(blocks);
+    let rpo = dt.dtRpo;
+    let isSingleDef = (v: Int) -> v >= 0 && v < defCount.len() && defCount.getOr(v, 0) == 1;
+
+    // Collect all `RcDupFast(p)` and `RcDropFast(p)` sites per single-def pointer `p`.
+    let dupSites: Map Int (List (Int, Int)) = mapNew();
+    let dropSites: Map Int (List (Int, Int)) = mapNew();
+    let candPtrsRev: Cell (List Int) = cell Nil;
+    let seenCand: Map Int Bool = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            RcDupFast(p) if (isSingleDef(p)) -> {
+              dupSites.insert(p, Cons((bid, k), dupSites.get(p) ?? Nil));
+              if (!seenCand.has(p)) { seenCand.insert(p, true); candPtrsRev <- Cons(p, @candPtrsRev) }
+            },
+            RcDropFast(p, _, _) if (isSingleDef(p)) ->
+              dropSites.insert(p, Cons((bid, k), dropSites.get(p) ?? Nil)),
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+
+    match @candPtrsRev {
+      Nil -> false,
+      cands -> {
+        // Compute natural loop depth per block via exact dominator back-edges.
+        let blkDepth: Vec Int = vecNew();
+        for (i = 0) { if (i < nB) { blkDepth.push(0); continue(i + 1) } };
+        rpo.forEach(hBid -> {
+          let latches: Cell (List Int) = cell Nil;
+          dt.dtPreds.getOr(hBid, Nil).forEach(pr ->
+            if (dtDominates(dt, hBid, pr)) latches <- Cons(pr, @latches)
+          );
+          match @latches {
+            Nil -> (),
+            ls -> {
+              let inL: Map Int Bool = mapNew();
+              inL.insert(hBid, true);
+              let w: Vec Int = vecNew();
+              ls.forEach(lb -> if (!inL.has(lb)) { inL.insert(lb, true); w.push(lb) });
+              for (wi = 0) {
+                if (wi < w.len()) {
+                  let cb = w.getOr(wi, 0);
+                  dt.dtPreds.getOr(cb, Nil).forEach(pb ->
+                    if (!inL.has(pb)) { inL.insert(pb, true); w.push(pb) }
+                  );
+                  continue(wi + 1)
+                }
+              };
+              blkDepth.set(hBid, blkDepth.getOr(hBid, 0) + 1);
+              for (wi = 0) {
+                if (wi < w.len()) {
+                  let lb = w.getOr(wi, 0);
+                  blkDepth.set(lb, blkDepth.getOr(lb, 0) + 1);
+                  continue(wi + 1)
+                }
+              }
+            },
+          }
+        });
+
+        let instMayFree = (inst: Inst) -> match inst {
+          CallDir(_, sym, _, _, _, isCAbi) -> isCAbi || !isKnownNoFreeCallSym(sym),
+          CallInd(_, _, _, _, _, _) -> true,
+          RcDropFast(_, _, _) -> true,
+          _ -> false,
+        };
+        let instEscapesPtr = (inst: Inst, p: Int) -> match inst {
+          Load(_, _, _, _, _) -> false,
+          LoadIdx(_, _, _, _, _, _, _) -> false,
+          Store(v, _, _, _, _) -> v == p,
+          StoreIdx(v, _, _, _, _, _, _) -> v == p,
+          IntBinImm(_, IbAdd, _, _, false) -> false,
+          IntCmp(_, _, _, _, _) -> false,
+          IntCmpImm(_, _, _, _, _) -> false,
+          RcDupFast(_) -> false,
+          RcDropFast(_, _, _) -> false,
+          _ -> {
+            let hit = cell false;
+            instForEachUseLocal(inst, u -> if (u == p) hit <- true);
+            @hit
+          },
+        };
+
+        let cancelledInst: Map String Bool = mapNew();
+        let siteKey = (b: Int, k: Int) -> intToStr(b) + ":" + intToStr(k);
+        let changedAny = cell false;
+
+        cands.forEach(p -> {
+          let dups = (dupSites.get(p) ?? Nil).listRev();
+          let drops = (dropSites.get(p) ?? Nil).listRev();
+          dups.forEach(((dupB, dupK)) -> {
+            if (!cancelledInst.has(siteKey(dupB, dupK))) {
+              let matchedDrop = cell false;
+              drops.forEach(((dropB, dropK)) -> {
+                if (!@matchedDrop && dupB != dropB && !cancelledInst.has(siteKey(dropB, dropK))) {
+                  let dupDom = dtDominates(dt, dupB, dropB);
+                  let sameD = blkDepth.getOr(dupB, 0) == blkDepth.getOr(dropB, 0);
+                  if (dupDom && sameD) {
+                    // Forward BFS from `dupB` stopping at `dropB`:
+                    // verify EVERY non-`Unreachable` exit reaches `dropB` (`dropPostDomDup`),
+                    // zero back-edges into `dupB` escape without hitting `dropB`, and scan non-trap region instructions.
+                    let inReg: Map Int Bool = mapNew();
+                    let q: Vec Int = vecNew();
+                    inReg.insert(dupB, true);
+                    q.push(dupB);
+                    let postDomOk = cell true;
+                    let escHit = cell false;
+                    let freeHit = cell false;
+                    for (qi = 0) {
+                      if (qi < q.len() && @postDomOk && !@escHit) {
+                        let curB = q.getOr(qi, 0);
+                        let cBlk = blocks.getOr(curB, dummy);
+                        let isTrapBlk = match @cBlk.lbTerm { Unreachable -> true, _ -> false };
+                        if (!isTrapBlk) {
+                          let nCI = cBlk.lbInsts.len();
+                          let startK = if (curB == dupB) dupK + 1 else 0;
+                          let endK = if (curB == dropB) dropK else nCI;
+                          for (ik = startK) {
+                            if (ik < endK && !@escHit) {
+                              let inst = cBlk.lbInsts.getOr(ik, ConstI64(0, 0));
+                              if (instEscapesPtr(inst, p)) escHit <- true;
+                              if (instMayFree(inst)) freeHit <- true;
+                              continue(ik + 1)
+                            }
+                          }
+                        };
+                        if (curB != dropB) {
+                          match @cBlk.lbTerm {
+                            Ret(_) -> postDomOk <- false,
+                            Unreachable -> (),
+                            t -> termForEachSucc(t, s ->
+                              if (s == dupB) {
+                                postDomOk <- false
+                              } else if (s != dropB && !inReg.has(s)) {
+                                inReg.insert(s, true);
+                                q.push(s)
+                              }
+                            ),
+                          }
+                        };
+                        continue(qi + 1)
+                      }
+                    };
+                    // Also check `dropB` prefix `0..dropK-1`!
+                    if (@postDomOk && !@escHit) {
+                      let dBlk = blocks.getOr(dropB, dummy);
+                      for (ik = 0) {
+                        if (ik < dropK && !@escHit) {
+                          let inst = dBlk.lbInsts.getOr(ik, ConstI64(0, 0));
+                          if (instEscapesPtr(inst, p)) escHit <- true;
+                          if (instMayFree(inst)) freeHit <- true;
+                          continue(ik + 1)
+                        }
+                      }
+                    };
+                    // Check if an outer non-cancelled `RcDupFast(p)` precedes `(dupB, dupK)` in `dupB`
+                    // AND a non-cancelled `RcDropFast(p)` follows `(dropB, dropK)` in `dropB` (nested dup/drop!).
+                    let hasOuterDup = cell false;
+                    if (@freeHit && @postDomOk && !@escHit) {
+                      let hasPriorDup = cell false;
+                      dups.forEach(((ob, ok)) ->
+                        if (ob == dupB && ok < dupK && !cancelledInst.has(siteKey(ob, ok))) hasPriorDup <- true
+                      );
+                      let hasAfterDrop = cell false;
+                      drops.forEach(((ob, ok)) ->
+                        if (ob == dropB && ok > dropK && !cancelledInst.has(siteKey(ob, ok))) hasAfterDrop <- true
+                      );
+                      if (@hasPriorDup && @hasAfterDrop) hasOuterDup <- true
+                    };
+                    if (optCanCancelInterBlockDupDrop(
+                      true, dupDom, @postDomOk, sameD, @escHit, !@freeHit, @hasOuterDup
+                    )) {
+                      let dupBlk = blocks.getOr(dupB, dummy);
+                      let drpBlk = blocks.getOr(dropB, dummy);
+                      dupBlk.lbInsts.set(dupK, Mov(p, p, RcGp));
+                      drpBlk.lbInsts.set(dropK, Mov(p, p, RcGp));
+                      cancelledInst.insert(siteKey(dupB, dupK), true);
+                      cancelledInst.insert(siteKey(dropB, dropK), true);
+                      matchedDrop <- true;
+                      changedAny <- true
+                    }
+                  }
+                }
+              })
+            }
+          })
+        });
+        @changedAny
+      },
+    }
+  }
+}
+
+/// Promote strictly non-escaping local `RcAllocFast` allocations (`descId == 0` leaf or
+/// `descId == 2` single RC child at offset `0`, e.g. `VecIter`, `Cell Ptr`, local boxes)
+/// to local stack slots so `promoteStackSlots` promotes all fields directly into registers.
+pub def promoteNonEscapingHeapAllocs(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nextVRegCell: Cell Int,
+  vregClasses: Vec RegClass,
+  localBytesCell: Cell Int,
+  slotMaxSizes: Map Int Int
+): Bool = {
+  let nBlocks = blocks.len();
+  if (nBlocks == 0 || nBlocks > 512) false
+  else {
+    let dummy = dummyBlock();
+    let rpo = computeRpoIds(blocks);
+    let nV = @nextVRegCell;
+    // 1. Collect single-def `ConstI64` values and candidate `RcAllocFast` roots.
+    let constI64Map: Map Int Int = mapNew();
+    let candRootCls: Map Int Int = mapNew();
+    let candRootHdr: Map Int Int = mapNew();
+    let aliasRoot: Map Int Int = mapNew();
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            ConstI64(d, imm) if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1) ->
+              constI64Map.insert(d, imm),
+            RcAllocFast(p, _, cls, hdrV) if (p >= 0 && p < nV && defCount.getOr(p, 0) == 1 && cls >= 0 && cls <= 5) -> {
+              candRootCls.insert(p, cls);
+              candRootHdr.insert(p, hdrV);
+              aliasRoot.insert(p, p)
+            },
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+    let hasAnyCand = cell false;
+    rpo.forEach(bid -> {
+      let blk = blocks.getOr(bid, dummy);
+      let nI = blk.lbInsts.len();
+      for (k = 0) {
+        if (k < nI) {
+          match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+            RcAllocFast(p, _, _, _) if (candRootCls.has(p)) -> hasAnyCand <- true,
+            _ -> (),
+          };
+          continue(k + 1)
+        }
+      }
+    });
+    if (!@hasAnyCand) false
+    else {
+      // 2. Follow single-def `Mov(d, s, RcGp)` copies transitively to candidate roots.
+      let changedAlias = cell true;
+      for (pass = 0) {
+        if (@changedAlias && pass < 4) {
+          changedAlias <- false;
+          rpo.forEach(bid -> {
+            let blk = blocks.getOr(bid, dummy);
+            let nI = blk.lbInsts.len();
+            for (k = 0) {
+              if (k < nI) {
+                match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+                  Mov(d, s, RcGp) if (d >= 0 && d < nV && defCount.getOr(d, 0) == 1 && !aliasRoot.has(d)) ->
+                    match aliasRoot.get(s) {
+                      Some(root) -> {
+                        aliasRoot.insert(d, root);
+                        changedAlias <- true
+                      },
+                      None -> (),
+                    },
+                  _ -> (),
+                };
+                continue(k + 1)
+              }
+            }
+          });
+          continue(pass + 1)
+        }
+      };
+
+      // 3. Classify every use of every candidate root and its aliases.
+      let escapesMap: Map Int Bool = mapNew();
+      let dupCountMap: Map Int Int = mapNew();
+      let oobMap: Map Int Bool = mapNew();
+      let rootDescId: Map Int Int = mapNew();
+      let rootInitRc: Map Int Int = mapNew();
+      let rootHasDtor: Map Int Bool = mapNew();
+      let rootHasHdr: Map Int Bool = mapNew();
+      let rootBytes: Map Int Int = mapNew();
+      let clsToBytes = (cls: Int) -> match cls {
+        0 -> 8, 1 -> 16, 2 -> 24, 3 -> 32, 4 -> 48, _ -> 64,
+      };
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              RcAllocFast(p, _, cls, hdrV) if (candRootCls.has(p)) -> {
+                rootBytes.insert(p, clsToBytes(cls));
+                match constI64Map.get(hdrV) {
+                  Some(hdr) -> {
+                    rootHasHdr.insert(p, true);
+                    rootInitRc.insert(p, hdr & 4294967295);
+                    rootHasDtor.insert(p, ((hdr >>> 42) & 1) != 0);
+                    rootDescId.insert(p, (hdr >>> 44) & 1048575)
+                  },
+                  None -> rootHasHdr.insert(p, false),
+                }
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+
+      let markEsc = (v: Int) -> match aliasRoot.get(v) {
+        Some(r) -> escapesMap.insert(r, true),
+        None -> (),
+      };
+      let checkAccess = (root: Int, off: Int, w: LoadWidth) -> {
+        let sz = widthBytesLocal(w);
+        let maxB = rootBytes.get(root) ?? 0;
+        let dId = rootDescId.get(root) ?? -1;
+        if (off < 0 || off + sz > maxB) oobMap.insert(root, true)
+        else if (dId == 2 && off < 8 && (off != 0 || sz != 8)) oobMap.insert(root, true)
+      };
+
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+            match inst {
+              Mov(d, s, RcGp) if (aliasRoot.has(s)) ->
+                if (!aliasRoot.has(d)) markEsc(s),
+              Load(d, base, off, w, _) ->
+                match aliasRoot.get(base) {
+                  Some(r) -> if (d == base) escapesMap.insert(r, true) else checkAccess(r, off, w),
+                  None -> (),
+                },
+              Store(val, base, off, w, _) -> {
+                markEsc(val);
+                match aliasRoot.get(base) {
+                  Some(r) -> checkAccess(r, off, w),
+                  None -> (),
+                }
+              },
+              RcDupFast(p) ->
+                match aliasRoot.get(p) {
+                  Some(r) -> dupCountMap.insert(r, (dupCountMap.get(r) ?? 0) + 1),
+                  None -> (),
+                },
+              RcDropFast(p, tlsOpt, _) -> {
+                match tlsOpt { Some(tv) -> markEsc(tv), None -> () };
+                match aliasRoot.get(p) {
+                  Some(_) -> (),
+                  None -> (),
+                }
+              },
+              _ -> instForEachUseLocal(inst, u -> markEsc(u)),
+            };
+            continue(k + 1)
+          }
+        };
+        termForEachUseLocal(@blk.lbTerm, u -> markEsc(u))
+      });
+
+      // 4. Admit qualifying candidates via verified `optCanSroaHeapAlloc` and assign stack slots.
+      let promotedSlot: Map Int Int = mapNew();
+      let promotedDesc: Map Int Int = mapNew();
+      let promotedAny = cell false;
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              RcAllocFast(p, _, cls, _) if (candRootCls.has(p) && !promotedSlot.has(p)) -> {
+                let szB = rootBytes.get(p) ?? 0;
+                let dId = rootDescId.get(p) ?? -1;
+                let curLoc = @localBytesCell;
+                if (optCanSroaHeapAlloc(
+                  defCount.getOr(p, 0),
+                  rootHasHdr.get(p) ?? false,
+                  rootInitRc.get(p) ?? 0,
+                  cls,
+                  rootHasDtor.get(p) ?? true,
+                  dId,
+                  dupCountMap.get(p) ?? 0,
+                  escapesMap.get(p) ?? false,
+                  !(oobMap.get(p) ?? false),
+                  curLoc,
+                  szB
+                )) {
+                  let alignedOff = (curLoc + 7) & (0 - 8);
+                  localBytesCell <- alignedOff + szB;
+                  slotMaxSizes.insert(alignedOff, szB);
+                  promotedSlot.insert(p, alignedOff);
+                  promotedDesc.insert(p, dId);
+                  promotedAny <- true
+                }
+              },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
+      });
+
+      if (!@promotedAny) false
+      else {
+        let allocTmpGp = () -> {
+          let nv = @nextVRegCell;
+          nextVRegCell <- nv + 1;
+          vregClasses.push(RcGp);
+          defCount.push(1);
+          nv
+        };
+        rpo.forEach(bid -> {
+          let blk = blocks.getOr(bid, dummy);
+          let nI = blk.lbInsts.len();
+          let out: Vec Inst = vecNew();
+          let changed = cell false;
+          for (k = 0) {
+            if (k < nI) {
+              let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
+              match inst {
+                RcAllocFast(p, _, _, _) -> match promotedSlot.get(p) {
+                  Some(slotOff) -> {
+                    out.push(StackAddr(p, slotOff));
+                    if ((promotedDesc.get(p) ?? 0) == 2) {
+                      let zV = allocTmpGp();
+                      out.push(ConstI64(zV, 0));
+                      out.push(Store(zV, p, 0, Lw64, MemAny))
+                    };
+                    changed <- true
+                  },
+                  None -> out.push(inst),
+                },
+                RcDropFast(p, tlsOpt, _) -> match aliasRoot.get(p) {
+                  Some(r) if (promotedSlot.has(r)) -> {
+                    if ((promotedDesc.get(r) ?? 0) == 2) {
+                      let cV = allocTmpGp();
+                      out.push(Load(cV, p, 0, Lw64, MemAny));
+                      out.push(RcDropFast(cV, tlsOpt, true))
+                    };
+                    changed <- true
+                  },
+                  _ -> out.push(inst),
+                },
+                _ -> out.push(inst),
+              };
+              continue(k + 1)
+            }
+          };
+          if (@changed) {
+            vecClear(blk.lbInsts);
+            let nOut = out.len();
+            for (j = 0) { if (j < nOut) { blk.lbInsts.push(out.getOr(j, ConstI64(0, 0))); continue(j + 1) } }
+          }
+        });
+        true
+      }
+    }
+  }
 }
 
 /// Promote non-escaping constant-offset scalar stack slots (`Lw64`/`LwF64`/`LwF32`) directly
@@ -2173,6 +2814,9 @@ def instIsHoistablePure(inst: Inst): Bool = match inst {
   FpUn(_, _, _, _) -> true,
   FpCmp(_, _, _, _, _) -> true,
   FpDot4Step(_, _, _, _, _) -> false,
+  RcAllocFast(_, _, _, _) -> false,
+  RcDupFast(_) -> false,
+  RcDropFast(_, _, _) -> false,
   Conv(_, _, _) -> true,
   Select(_, _, _, _, _) -> true,
   Mov(_, _, _) -> false,
@@ -2182,6 +2826,7 @@ def instIsHoistablePure(inst: Inst): Bool = match inst {
   LoadAcquire(_, _, _) -> false,
   Store(_, _, _, _, _) -> false,
   StoreIdx(_, _, _, _, _, _, _) -> false,
+  CallDir(Some(_), sym, Nil, _, None, false) -> sym == "rc_tls_get",
   CallDir(_, _, _, _, _, _) -> false,
   CallInd(_, _, _, _, _, _) -> false,
   SimdBin128(_, _, _, _, _, _, _, _) -> false,
@@ -2226,6 +2871,9 @@ def instMayWriteMem(inst: Inst): Bool = match inst {
   FpUn(_, _, _, _) -> false,
   FpCmp(_, _, _, _, _) -> false,
   FpDot4Step(_, _, _, _, _) -> false,
+  RcAllocFast(_, _, _, _) -> true,
+  RcDupFast(_) -> true,
+  RcDropFast(_, _, _) -> true,
   Conv(_, _, _) -> false,
   Select(_, _, _, _, _) -> false,
 }
@@ -2270,14 +2918,20 @@ def instMayTrapOrMem(inst: Inst): Bool = match inst {
   FpUn(_, _, _, _) -> false,
   FpCmp(_, _, _, _, _) -> false,
   FpDot4Step(_, _, _, _, _) -> true,
+  RcAllocFast(_, _, _, _) -> true,
+  RcDupFast(_) -> true,
+  RcDropFast(_, _, _) -> true,
   Conv(_, _, _) -> false,
   Select(_, _, _, _, _) -> false,
 }
 
 pub def isKnownNoFreeCallSym(sym: String): Bool =
-  sym == "rc_dup"
+  sym == "rc_tls_get"
+  || sym == "__sdr_nhash_str"
+  || sym == "rc_dup"
   || sym == "rc_alloc"
   || sym == "rc_alloc_small"
+  || sym == "rc_alloc_small_tls"
   || sym == "rc_alloc_zeroed"
   || sym == "sdr_region_alloc"
   || sym == "rc_foreign_ptr_alloc"
@@ -2288,9 +2942,13 @@ pub def instWriteMemMask(inst: Inst): Int = match inst {
   Store(_, _, _, _, mk) -> optMemKindBit(mk),
   StoreIdx(_, _, _, _, _, _, mk) -> optMemKindBit(mk),
   CallDir(_, sym, _, _, _, isCAbi) ->
-    if (!isCAbi && isKnownNoFreeCallSym(sym)) 14 // MemArrayElem(2) | MemCell(4) | MemRcHdr(8); never MemImm(1)
+    if (!isCAbi && (sym == "rc_tls_get" || sym == "__sdr_nhash_str")) 0
+    else if (!isCAbi && isKnownNoFreeCallSym(sym)) 14 // MemArrayElem(2) | MemCell(4) | MemRcHdr(8); never MemImm(1)
     else 31,
   CallInd(_, _, _, _, _, _) -> 31,
+  RcAllocFast(_, _, _, _) -> 8, // MemRcHdr(8) only; fresh slot never mutates existing MemImm/MemArrayElem/MemCell
+  RcDupFast(_) -> 8, // MemRcHdr(8) only
+  RcDropFast(_, _, _) -> 31,
   SimdBin128(_, _, _, _, _, _, _, _) -> 31,
   SimdUn128(_, _, _, _, _, _) -> 31,
   SimdCmp128(_, _, _, _, _, _, _, _) -> 31,
@@ -2369,7 +3027,12 @@ pub def allPathsCleanFromIdom(
 }
 
 /// Hoist loop-invariant pure instructions and alias-free loads into dedicated `Jump(header)` preheaders.
-pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): Void = {
+pub def hoistLoopInvariants(
+  blocks: Vec Block,
+  defCount: Vec Int,
+  nVRegs: Int,
+  nonNullParamBytes: Map Int Int
+): Void = {
   let nBlocks = blocks.len();
   if (nBlocks < 2 || nBlocks > 1024) ()
   else {
@@ -2397,6 +3060,36 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
           }
         };
         blkWriteMask.set(bid, @wm)
+      });
+
+      // Precompute single-def `RcAllocFast` object sizes, local `StackAddr` vregs, & dropped-vreg set.
+      let allocObjBytes: Map Int Int = mapNew();
+      let allocDefBlock: Map Int Int = mapNew();
+      let stackAddrDef: Map Int Bool = mapNew();
+      let droppedVRegs: Map Int Bool = mapNew();
+      rpo.forEach(bid -> {
+        let blk = blocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (k = 0) {
+          if (k < nI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              StackAddr(d, _) if (d >= 0 && d < nVRegs && defCount.getOr(d, 0) == 1) ->
+                stackAddrDef.insert(d, true),
+              RcAllocFast(d, _, cls, _) if (d >= 0 && d < nVRegs && defCount.getOr(d, 0) == 1 && cls >= 0 && cls <= 7) -> {
+                let szB = match cls {
+                  0 -> 8, 1 -> 16, 2 -> 24, 3 -> 32, 4 -> 48, 5 -> 64, 6 -> 96, _ -> 128,
+                };
+                allocObjBytes.insert(d, szB);
+                allocDefBlock.insert(d, bid)
+              },
+              RcDropFast(p, _, _) -> droppedVRegs.insert(p, true),
+              CallDir(_, sym, args, _, _, _) if (sym == "rc_drop" || sym == "rc_drop_tls" || sym == "rc_drop_child_tls") ->
+                match args { Cons((p, _), _) -> droppedVRegs.insert(p, true), Nil -> () },
+              _ -> (),
+            };
+            continue(k + 1)
+          }
+        }
       });
 
       // Collect natural-loop latches per header (`headerBid -> List latchBid`).
@@ -2470,6 +3163,8 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                     let loopDefs: Map Int Bool = mapNew();
                     let loopWriteMask = cell 0;
                     let loopHasCall = cell false;
+                    let loopHasImmStoreOrCAbi = cell false;
+                    let loopHasNonStackImmStoreOrCAbi = cell false;
                     let loopRpoBlocks: Vec Int = vecNew();
                     rpo.forEach(b ->
                       if (inLoop.has(b)) {
@@ -2481,8 +3176,49 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                             let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
                             loopWriteMask <- @loopWriteMask | instWriteMemMask(inst);
                             match inst {
-                              CallDir(_, _, _, _, _, _) -> loopHasCall <- true,
-                              CallInd(_, _, _, _, _, _) -> loopHasCall <- true,
+                              Store(_, sb, _, _, MemImm) -> {
+                                loopHasImmStoreOrCAbi <- true;
+                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                              },
+                              Store(_, sb, _, _, MemAny) -> {
+                                loopHasImmStoreOrCAbi <- true;
+                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                              },
+                              StoreIdx(_, sb, _, _, _, _, MemImm) -> {
+                                loopHasImmStoreOrCAbi <- true;
+                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                              },
+                              StoreIdx(_, sb, _, _, _, _, MemAny) -> {
+                                loopHasImmStoreOrCAbi <- true;
+                                if (!stackAddrDef.has(sb)) loopHasNonStackImmStoreOrCAbi <- true
+                              },
+                              CallDir(_, _, _, _, rbOpt, isCAbi) -> {
+                                loopHasCall <- true;
+                                if (isCAbi) {
+                                  loopHasImmStoreOrCAbi <- true;
+                                  loopHasNonStackImmStoreOrCAbi <- true
+                                } else match rbOpt {
+                                  Some(_) -> loopHasImmStoreOrCAbi <- true,
+                                  None -> (),
+                                }
+                              },
+                              CallInd(_, _, _, _, rbOpt, isCAbi) -> {
+                                loopHasCall <- true;
+                                if (isCAbi) {
+                                  loopHasImmStoreOrCAbi <- true;
+                                  loopHasNonStackImmStoreOrCAbi <- true
+                                } else match rbOpt {
+                                  Some(_) -> loopHasImmStoreOrCAbi <- true,
+                                  None -> (),
+                                }
+                              },
+                              SimdBin128(_, _, _, _, _, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdUn128(_, _, _, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdCmp128(_, _, _, _, _, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdShift128(_, _, _, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdTer128(_, _, _, _, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdDupGp128(_, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
+                              SimdTbl128(_, _, _, _) -> { loopHasImmStoreOrCAbi <- true; loopHasNonStackImmStoreOrCAbi <- true },
                               _ -> (),
                             };
                             match instDefLocal(inst) {
@@ -2497,11 +3233,13 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
 
                     // Collect `(baseV, off, bytes)` already dereferenced along free-free dominator paths into `pBid`.
                     let safeDerefs: Map Int Int = mapNew(); // key = baseV * 65536 + off -> max safe accessed bytes
+                    let safeLiveBase: Map Int Bool = mapNew(); // baseV dereferenced along free-free suffix into `pBid`
                     let recordSafeDeref = (baseV: Int, off: Int, sz: Int) ->
                       if (baseV >= 0 && baseV < nVRegs && defCount.getOr(baseV, 0) == 1 && off >= 0 && off <= 4096) {
                         let key = baseV * 65536 + off;
                         let prev = safeDerefs.get(key) ?? 0;
-                        if (sz > prev) safeDerefs.insert(key, sz)
+                        if (sz > prev) safeDerefs.insert(key, sz);
+                        safeLiveBase.insert(baseV, true)
                       };
                     let scanCleanSuffix = (curBid: Int) -> {
                       let cBlk = blocks.getOr(curBid, dummy);
@@ -2523,16 +3261,21 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                       };
                       !@hitFree
                     };
+                    let reachedEntryClean = cell false;
                     for (curB = pBid, steps = 0) {
                       if (curB >= 0 && steps < 64) {
                         let wholeBlkClean = scanCleanSuffix(curB);
-                        if (wholeBlkClean && curB != 0) {
-                          let curRi = dt.dtBlkToRpo.getOr(curB, -1);
-                          if (curRi > 0) {
-                            let idomRi = dt.dtIdom.getOr(curRi, 0);
-                            let idomB = rpoVec.getOr(idomRi, 0);
-                            if (idomB != curB && allPathsCleanFromIdom(dt, blkWriteMask, idomB, curB, MemImm)) {
-                              continue(idomB, steps + 1)
+                        if (wholeBlkClean) {
+                          if (curB == 0) {
+                            reachedEntryClean <- true
+                          } else {
+                            let curRi = dt.dtBlkToRpo.getOr(curB, -1);
+                            if (curRi > 0) {
+                              let idomRi = dt.dtIdom.getOr(curRi, 0);
+                              let idomB = rpoVec.getOr(idomRi, 0);
+                              if (idomB != curB && allPathsCleanFromIdom(dt, blkWriteMask, idomB, curB, MemImm)) {
+                                continue(idomB, steps + 1)
+                              }
                             }
                           }
                         }
@@ -2540,7 +3283,19 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                     };
                     let isBaseSafeAtPreheader = (baseV: Int, off: Int, sz: Int) ->
                       if (baseV >= 0 && baseV < nVRegs && off >= 0 && off <= 4096) {
-                        (safeDerefs.get(baseV * 65536 + off) ?? 0) >= sz
+                        if ((safeDerefs.get(baseV * 65536 + off) ?? 0) >= sz) true
+                        else if (optCanHoistNonNullParamLoad(
+                          nonNullParamBytes.get(baseV) ?? 0,
+                          off,
+                          sz,
+                          @reachedEntryClean || safeLiveBase.has(baseV),
+                          droppedVRegs.has(baseV)
+                        )) true
+                        else match (allocObjBytes.get(baseV), allocDefBlock.get(baseV)) {
+                          (Some(aSz), Some(aBid)) ->
+                            off + sz <= aSz && dominates(aBid, pBid) && !droppedVRegs.has(baseV),
+                          _ -> false,
+                        }
                       } else false;
 
                     let nLoopB = loopRpoBlocks.len();
@@ -2550,8 +3305,27 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                     let hoistedF64: Map Int Int = mapNew();
                     let hoistedF32: Map Int Int = mapNew();
                     let hoistedSym: Map String Int = mapNew();
+                    let hoistedBinImm: Map String Int = mapNew();
+                    let hoistedImmLoad: Map String Int = mapNew();
+                    let binImmDedupKey = (op: IntBinOp, l: Int, imm: Int, is32: Bool) ->
+                      intToStr(match op {
+                        IbAdd -> 1, IbSub -> 2, IbMul -> 3, IbShl -> 4, IbAShr -> 5, IbLShr -> 6,
+                        IbAnd -> 7, IbOr -> 8, IbXor -> 9, IbSDiv -> 10, IbUDiv -> 11, IbSRem -> 12,
+                        IbURem -> 13, IbSMulH -> 14, IbUMulH -> 15,
+                      }) + ":" + intToStr(l) + ":" + intToStr(imm) + ":" + (if (is32) "1" else "0");
+                    let immLoadDedupKey = (bv: Int, off: Int, w: LoadWidth) ->
+                      intToStr(bv) + ":" + intToStr(off) + ":" + intToStr(match w {
+                        Lw8S -> 1, Lw8U -> 2, Lw16S -> 3, Lw16U -> 4, Lw32S -> 5, Lw32U -> 6,
+                        Lw64 -> 7, LwF32 -> 8, LwF64 -> 9,
+                      });
+                    let loadWidthRc = (w: LoadWidth) -> match w {
+                      LwF64 -> RcFp64,
+                      LwF32 -> RcFp32,
+                      Lw8S -> RcGp, Lw8U -> RcGp, Lw16S -> RcGp, Lw16U -> RcGp,
+                      Lw32S -> RcGp, Lw32U -> RcGp, Lw64 -> RcGp,
+                    };
                     for (sweep = 0) {
-                      if (sweep < 2 && @hoistedCount < 12) {
+                      if (sweep < 3 && @hoistedCount < 16) {
                         for (li = 0) {
                           if (li < nLoopB) {
                             let b = loopRpoBlocks.getOr(li, 0);
@@ -2585,13 +3359,20 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                   },
                                   Mov(_, _, _) -> None,
                                   StackAddr(_, _) -> None,
+                                  Load(d, bv, off, w, MemImm) -> match hoistedImmLoad.get(immLoadDedupKey(bv, off, w)) {
+                                    Some(hv) -> Some(Mov(d, hv, loadWidthRc(w))),
+                                    None -> None,
+                                  },
                                   Load(_, _, _, _, _) -> None,
                                   LoadIdx(_, _, _, _, _, _, _) -> None,
                                   LoadAcquire(_, _, _) -> None,
                                   Store(_, _, _, _, _) -> None,
                                   StoreIdx(_, _, _, _, _, _, _) -> None,
                                   IntBin(_, _, _, _, _) -> None,
-                                  IntBinImm(_, _, _, _, _) -> None,
+                                  IntBinImm(d, op, l, imm, is32) -> match hoistedBinImm.get(binImmDedupKey(op, l, imm, is32)) {
+                                    Some(hv) -> Some(Mov(d, hv, RcGp)),
+                                    None -> None,
+                                  },
                                   IntMadd(_, _, _, _, _, _) -> None,
                                   IntUn(_, _, _, _) -> None,
                                   IntCmp(_, _, _, _, _) -> None,
@@ -2600,6 +3381,9 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                   FpUn(_, _, _, _) -> None,
                                   FpCmp(_, _, _, _, _) -> None,
                                   FpDot4Step(_, _, _, _, _) -> None,
+                                  RcAllocFast(_, _, _, _) -> None,
+                                  RcDupFast(_) -> None,
+                                  RcDropFast(_, _, _) -> None,
                                   Conv(_, _, _) -> None,
                                   CallDir(_, _, _, _, _, _) -> None,
                                   CallInd(_, _, _, _, _, _) -> None,
@@ -2619,7 +3403,7 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                     changed <- true
                                   },
                                   None -> {
-                                    let canTry = @hoistedCount < 12;
+                                    let canTry = @hoistedCount < 16;
                                     let hoisted =
                                       if (!canTry) false
                                       else match instDefLocal(inst) {
@@ -2629,6 +3413,12 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                             _ -> false,
                                           };
                                           let isPure = instIsHoistablePure(inst) || isCheapCallFreeConst;
+                                          let isAddrPure = match inst {
+                                            IntBinImm(_, IbAdd, _, _, false) -> true,
+                                            IntBinImm(_, IbSub, _, _, false) -> true,
+                                            IntBinImm(_, IbShl, _, _, false) -> true,
+                                            _ -> false,
+                                          };
                                           let usesInv = cell true;
                                           instForEachUseLocal(inst, u -> if (loopDefs.has(u)) usesInv <- false);
                                           let allowHoist =
@@ -2637,14 +3427,20 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                                 true, false, @loopWriteMask != 0, @usesInv,
                                                 defCount.getOr(d, 0), @domAll, isHeader, true
                                               )
+                                                || (isAddrPure && optCanHoistLoopPureSpec(true, @usesInv, defCount.getOr(d, 0)))
                                             } else match inst {
                                               Load(_, bv, off, w, mk) -> {
                                                 let aliased = optMemAliasedByWriteMask(mk, @loopWriteMask);
                                                 let safePre = isBaseSafeAtPreheader(bv, off, widthBytesLocal(w));
+                                                let effImmStore = if (stackAddrDef.has(bv)) @loopHasImmStoreOrCAbi else @loopHasNonStackImmStoreOrCAbi;
                                                 optCanHoistLoopLoadSemantic(
                                                   true, aliased, @usesInv, defCount.getOr(d, 0),
                                                   @domAll, isHeader, !@seenUnhoistedTrap, safePre
                                                 )
+                                                  || optCanHoistLoopImmSafeSpec(
+                                                    mk == MemImm, effImmStore, @usesInv,
+                                                    defCount.getOr(d, 0), safePre
+                                                  )
                                               },
                                               _ -> false,
                                             };
@@ -2660,13 +3456,17 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                               SymAddr(_, nm) -> hoistedSym.insert(nm, d),
                                               Mov(_, _, _) -> (),
                                               StackAddr(_, _) -> (),
-                                              Load(_, bv, off, w, _) -> recordSafeDeref(bv, off, widthBytesLocal(w)),
+                                              Load(_, bv, off, w, mk) -> {
+                                                recordSafeDeref(bv, off, widthBytesLocal(w));
+                                                if (mk == MemImm) hoistedImmLoad.insert(immLoadDedupKey(bv, off, w), d)
+                                              },
                                               LoadIdx(_, _, _, _, _, _, _) -> (),
                                               LoadAcquire(_, _, _) -> (),
                                               Store(_, _, _, _, _) -> (),
                                               StoreIdx(_, _, _, _, _, _, _) -> (),
                                               IntBin(_, _, _, _, _) -> (),
-                                              IntBinImm(_, _, _, _, _) -> (),
+                                              IntBinImm(_, op, l, imm, is32) ->
+                                                hoistedBinImm.insert(binImmDedupKey(op, l, imm, is32), d),
                                               IntMadd(_, _, _, _, _, _) -> (),
                                               IntUn(_, _, _, _) -> (),
                                               IntCmp(_, _, _, _, _) -> (),
@@ -2675,6 +3475,9 @@ pub def hoistLoopInvariants(blocks: Vec Block, defCount: Vec Int, nVRegs: Int): 
                                               FpUn(_, _, _, _) -> (),
                                               FpCmp(_, _, _, _, _) -> (),
                                               FpDot4Step(_, _, _, _, _) -> (),
+                                              RcAllocFast(_, _, _, _) -> (),
+                                              RcDupFast(_) -> (),
+                                              RcDropFast(_, _, _) -> (),
                                               Conv(_, _, _) -> (),
                                               CallDir(_, _, _, _, _, _) -> (),
                                               CallInd(_, _, _, _, _, _) -> (),
@@ -2913,6 +3716,9 @@ def instRemapUsesByMap(inst: Inst, remap: Map Int Int): Inst = {
     FpUn(d, op, s, isF64) -> FpUn(d, op, rv(s), isF64),
     FpCmp(d, c, l, r, isF64) -> FpCmp(d, c, rv(l), rv(r), isF64),
     FpDot4Step(d, acc, bA, bB, idx) -> FpDot4Step(d, rv(acc), rv(bA), rv(bB), rv(idx)),
+    RcAllocFast(d, tls, cls, hdr) -> RcAllocFast(d, rv(tls), cls, rv(hdr)),
+    RcDupFast(p) -> RcDupFast(rv(p)),
+    RcDropFast(p, tlsOpt, isC) -> RcDropFast(rv(p), match tlsOpt { Some(t) -> Some(rv(t)), None -> None }, isC),
     Conv(d, op, s) -> Conv(d, op, rv(s)),
     CallDir(dOpt, sym, args, rk, rbOpt, isC) ->
       CallDir(dOpt, sym, args.map(((av, cak)) -> (rv(av), cak)), rk, match rbOpt { Some(rb) -> Some(rv(rb)), None -> None }, isC),

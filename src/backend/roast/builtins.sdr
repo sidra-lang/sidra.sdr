@@ -38,27 +38,29 @@ use builtins.{
 use backend.target.{TargetSpec}
 use backend.roast.types.{
   RcGp, RcFp64, RcFp32,
-  CakArgGp64, RetVoid, RetScalar,
+  CakArgGp64, RetVoid, RetScalar, RetPairGp,
   Lw8S, Lw8U, Lw16U, Lw32S, Lw32U, Lw64, MemImm, MemArrayElem, MemAny, LwF32, LwF64,
-  IbAdd, IbSub, IbMul, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  IbAdd, IbSub, IbMul, IbUMulH, IbSDiv, IbSRem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext8,
-  IcEq, IcNe, IcSLt, IcSGt, IcSGe,
+  IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe, IcULe, IcUGt, IcUGe,
   FuAbs, FuSqrt,
   CvI64ToF64, CvF64ToI64, CvI64ToF32, CvF32ToI64, CvI32ToF64, CvF64ToI32,
   CvF64ToF32, CvF32ToF64, CvF64ToBits, CvBitsToF64, CvF32ToBits, CvBitsToF32,
-  Inst, Mov, StackAddr, Load, Store, IntUn, FpUn, Conv, CallInd,
-  Jump, Branch, Ret, Unreachable,
+  Inst, Mov, ConstI64, StackAddr, Load, LoadIdx, Store, IntBinImm, IntUn, FpUn, Conv, CallInd, RcDropFast,
+  Jump, Branch, BranchIntCmpImm, Ret, Unreachable,
   RicDeferred
 }
 use backend.roast.emit.{
   Ask, Emit, RoastMod, RoastFn, withRoastFn, curMod, curFn,
-  emitStringLitAddr, newLowerFnCtx,
+  emitStringLitAddr, newLowerFnCtx, peekFnRcTlsVReg,
   freshVReg, newBlock, setBlock, emit, emitTerm, ensureDynAllocaHeadSlot,
   emitStackSlotAddr, emitPinnedStackSlotAddr, emitConstI64, emitIntBin, emitIntCmp,
   emitVoidCall, emitCall, emitForeignPtrRawNonNull, emitZeroWords, emitZeroWordsKind, finishFn, lookupInlineCellBinding
 }
 use backend.roast.abi.{
   gcHandleNeedsBox, rcKindOf, rcMayCycleOf, isStackAggTy, aggWordCount, retClassOfTy,
+  SrmScalarOrVoid, SrmPairGp, SrmHiddenSret, sidraRetModeOfTy,
+  arrayElemLayoutOf, emitLoadArrayElem, emitStoreArrayElem, emitZeroArrayElem,
   emitStoreFieldInline, emitLoadFieldInline, emitStoreFieldInlineKind, emitLoadFieldInlineKind
 }
 use backend.roast.rc.{
@@ -270,9 +272,187 @@ def ensureFmtI64Helper(): String / RoastMod = {
   sym
 }
 
+/// Synthesize a module-local native `wyhash_final4` string-hash helper (`__sdr_nhash_str`)
+/// matching `std.hash.hashString` and LLVM `@__sdr_str_hash_len` bit-for-bit, using hardware
+/// `IbUMulH` (`umulh` / `mul`) and unaligned 32/64-bit little-endian loads.
+def ensureNativeHashStrHelper(): String / RoastMod = {
+  let mc = curMod();
+  let sym = "__sdr_nhash_str";
+  if (!@mc.lmHasHashStrHelper) {
+    mc.lmHasHashStrHelper <- true;
+    let fc = newLowerFnCtx(sym);
+    let helperFn = withRoastFn(fc, () -> {
+      let sReg = freshVReg(RcGp);
+      let s0 = emitConstI64(-6884282663029611473);
+      let s1 = emitConstI64(-1800455987208640293);
+      let s2 = emitConstI64(-8161530843051276573);
+      let s3 = emitConstI64(6384245875588680899);
+      let seed0 = emitConstI64(-4646624141741004541);
+      let emitBinImm = (op: backend.roast.types.IntBinOp, lv: Int, imm: Int) -> {
+        let d = freshVReg(RcGp);
+        emit(IntBinImm(d, op, lv, imm, false));
+        d
+      };
+      let emitWyMix = (a: Int, b: Int) -> {
+        let lo = emitIntBin(IbMul, a, b, false);
+        let hi = emitIntBin(IbUMulH, a, b, false);
+        emitIntBin(IbXor, lo, hi, false)
+      };
+
+      let retEmptyBlk = newBlock();
+      let loadLenBlk = newBlock();
+      let nonEmptyBlk = newBlock();
+      let shortBlk = newBlock();
+      let len13Blk = newBlock();
+      let len416Blk = newBlock();
+      let longCheckBlk = newBlock();
+      let loop48Blk = newBlock();
+      let after48Blk = newBlock();
+      let loop16Blk = newBlock();
+      let longTailBlk = newBlock();
+      let finishBlk = newBlock();
+
+      let af = freshVReg(RcGp);
+      let bf = freshVReg(RcGp);
+      let sdf = freshVReg(RcGp);
+
+      emitTerm(BranchIntCmpImm(IcEq, sReg, 0, false, retEmptyBlk, loadLenBlk));
+
+      setBlock(retEmptyBlk);
+      emitTerm(Ret(Some((emitConstI64(534093817), RetScalar(RcGp)))));
+
+      setBlock(loadLenBlk);
+      let slen = freshVReg(RcGp);
+      emit(Load(slen, sReg, 0, Lw64, MemImm));
+      emitTerm(BranchIntCmpImm(IcSLe, slen, 0, false, retEmptyBlk, nonEmptyBlk));
+
+      setBlock(nonEmptyBlk);
+      let p = emitBinImm(IbAdd, sReg, 8);
+      emitTerm(BranchIntCmpImm(IcULe, slen, 16, false, shortBlk, longCheckBlk));
+
+      setBlock(shortBlk);
+      emitTerm(BranchIntCmpImm(IcUGe, slen, 4, false, len416Blk, len13Blk));
+
+      setBlock(len13Blk);
+      let b0 = freshVReg(RcGp);
+      emit(Load(b0, p, 0, Lw8U, MemImm));
+      let midOff = emitBinImm(IbLShr, slen, 1);
+      let b1 = freshVReg(RcGp);
+      emit(LoadIdx(b1, p, midOff, 0, 0, Lw8U, MemImm));
+      let lastOff = emitBinImm(IbSub, slen, 1);
+      let b2 = freshVReg(RcGp);
+      emit(LoadIdx(b2, p, lastOff, 0, 0, Lw8U, MemImm));
+      let a13 = emitIntBin(
+        IbOr,
+        emitIntBin(IbOr, emitBinImm(IbShl, b0, 16), emitBinImm(IbShl, b1, 8), false),
+        b2,
+        false
+      );
+      emit(Mov(af, a13, RcGp));
+      emit(ConstI64(bf, 0));
+      emit(Mov(sdf, seed0, RcGp));
+      emitTerm(Jump(finishBlk));
+
+      setBlock(len416Blk);
+      let dShr = emitBinImm(IbLShr, slen, 3);
+      let dOff = emitBinImm(IbShl, dShr, 2);
+      let w0 = freshVReg(RcGp);
+      emit(Load(w0, p, 0, Lw32U, MemImm));
+      let w1 = freshVReg(RcGp);
+      emit(LoadIdx(w1, p, dOff, 0, 0, Lw32U, MemImm));
+      let a416 = emitIntBin(IbOr, emitBinImm(IbShl, w0, 32), w1, false);
+      let t0Off = emitBinImm(IbSub, slen, 4);
+      let w2 = freshVReg(RcGp);
+      emit(LoadIdx(w2, p, t0Off, 0, 0, Lw32U, MemImm));
+      let t1Off = emitIntBin(IbSub, t0Off, dOff, false);
+      let w3 = freshVReg(RcGp);
+      emit(LoadIdx(w3, p, t1Off, 0, 0, Lw32U, MemImm));
+      let b416 = emitIntBin(IbOr, emitBinImm(IbShl, w2, 32), w3, false);
+      emit(Mov(af, a416, RcGp));
+      emit(Mov(bf, b416, RcGp));
+      emit(Mov(sdf, seed0, RcGp));
+      emitTerm(Jump(finishBlk));
+
+      setBlock(longCheckBlk);
+      let curP = freshVReg(RcGp);
+      let remL = freshVReg(RcGp);
+      let sdAcc = freshVReg(RcGp);
+      let sd1 = freshVReg(RcGp);
+      let sd2 = freshVReg(RcGp);
+      emit(Mov(curP, p, RcGp));
+      emit(Mov(remL, slen, RcGp));
+      emit(Mov(sdAcc, seed0, RcGp));
+      emit(Mov(sd1, seed0, RcGp));
+      emit(Mov(sd2, seed0, RcGp));
+      emitTerm(BranchIntCmpImm(IcUGt, slen, 48, false, loop48Blk, loop16Blk));
+
+      setBlock(loop48Blk);
+      let q0 = freshVReg(RcGp); emit(Load(q0, curP, 0, Lw64, MemImm));
+      let q1 = freshVReg(RcGp); emit(Load(q1, curP, 8, Lw64, MemImm));
+      let q2 = freshVReg(RcGp); emit(Load(q2, curP, 16, Lw64, MemImm));
+      let q3 = freshVReg(RcGp); emit(Load(q3, curP, 24, Lw64, MemImm));
+      let q4 = freshVReg(RcGp); emit(Load(q4, curP, 32, Lw64, MemImm));
+      let q5 = freshVReg(RcGp); emit(Load(q5, curP, 40, Lw64, MemImm));
+      let nSd = emitWyMix(emitIntBin(IbXor, q0, s1, false), emitIntBin(IbXor, q1, sdAcc, false));
+      let nSd1 = emitWyMix(emitIntBin(IbXor, q2, s2, false), emitIntBin(IbXor, q3, sd1, false));
+      let nSd2 = emitWyMix(emitIntBin(IbXor, q4, s3, false), emitIntBin(IbXor, q5, sd2, false));
+      emit(Mov(sdAcc, nSd, RcGp));
+      emit(Mov(sd1, nSd1, RcGp));
+      emit(Mov(sd2, nSd2, RcGp));
+      let curP48 = emitBinImm(IbAdd, curP, 48);
+      let rem48 = emitBinImm(IbSub, remL, 48);
+      emit(Mov(curP, curP48, RcGp));
+      emit(Mov(remL, rem48, RcGp));
+      emitTerm(BranchIntCmpImm(IcUGt, remL, 48, false, loop48Blk, after48Blk));
+
+      setBlock(after48Blk);
+      let mergedSd = emitIntBin(IbXor, emitIntBin(IbXor, sdAcc, sd1, false), sd2, false);
+      emit(Mov(sdAcc, mergedSd, RcGp));
+      emitTerm(BranchIntCmpImm(IcUGt, remL, 16, false, loop16Blk, longTailBlk));
+
+      setBlock(loop16Blk);
+      let u0 = freshVReg(RcGp); emit(Load(u0, curP, 0, Lw64, MemImm));
+      let u1 = freshVReg(RcGp); emit(Load(u1, curP, 8, Lw64, MemImm));
+      let nSd16 = emitWyMix(emitIntBin(IbXor, u0, s1, false), emitIntBin(IbXor, u1, sdAcc, false));
+      emit(Mov(sdAcc, nSd16, RcGp));
+      let curP16 = emitBinImm(IbAdd, curP, 16);
+      let rem16 = emitBinImm(IbSub, remL, 16);
+      emit(Mov(curP, curP16, RcGp));
+      emit(Mov(remL, rem16, RcGp));
+      emitTerm(BranchIntCmpImm(IcUGt, remL, 16, false, loop16Blk, longTailBlk));
+
+      setBlock(longTailBlk);
+      let t16Off = emitBinImm(IbSub, slen, 16);
+      let aLong = freshVReg(RcGp);
+      emit(LoadIdx(aLong, p, t16Off, 0, 0, Lw64, MemImm));
+      let t8Off = emitBinImm(IbSub, slen, 8);
+      let bLong = freshVReg(RcGp);
+      emit(LoadIdx(bLong, p, t8Off, 0, 0, Lw64, MemImm));
+      emit(Mov(af, aLong, RcGp));
+      emit(Mov(bf, bLong, RcGp));
+      emit(Mov(sdf, sdAcc, RcGp));
+      emitTerm(Jump(finishBlk));
+
+      setBlock(finishBlk);
+      let fa = emitIntBin(IbXor, af, s1, false);
+      let fb = emitIntBin(IbXor, bf, sdf, false);
+      let lo1 = emitIntBin(IbMul, fa, fb, false);
+      let hi1 = emitIntBin(IbUMulH, fa, fb, false);
+      let k1 = emitIntBin(IbXor, emitIntBin(IbXor, lo1, s0, false), slen, false);
+      let k2 = emitIntBin(IbXor, hi1, s1, false);
+      let m2 = emitWyMix(k1, k2);
+      let res = emitBinImm(IbAnd, m2, 2147483647);
+      emitTerm(Ret(Some((res, RetScalar(RcGp)))));
+      finishFn(false, [(sReg, RcGp)], Some(RcGp))
+    });
+    mc.lmSynthFnsRev <- Cons(helperFn, @mc.lmSynthFnsRev)
+  };
+  sym
+}
+
 /// Intercept hot stdlib functions backed by hardware-accelerated runtime intrinsics
-/// (`std.sha256`, `std.crc32`, `std.str.intToStr`, `std.math.{sqrt,abs}`) before
-/// falling through to their pure-Sidra fallback bodies.
+/// (`std.hash.hashString`, `std.sha256`, `std.crc32`, `std.str.intToStr`, `std.math.{sqrt,abs}`)
+/// before falling through to their pure-Sidra fallback bodies.
 pub def tryLowerStdlibDirectOverride(
   calleeName: String,
   args: List TaggedTerm,
@@ -281,6 +461,18 @@ pub def tryLowerStdlibDirectOverride(
   lowerTermFn: (TaggedTerm, List (String, (Int, Type))) -> Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst }
 ): Option Int / { RoastMod, Ask TargetSpec, RoastFn, Emit Inst } =
   match (calleeName, args, retTy) {
+    (fnNm, Cons(strArg, Nil), TyCon("Int"))
+    if ((fnNm == "std.hash.hashString" || fnNm == "$gs$borrow$0$std.hash.hashString")
+      && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.hash")
+      && match schemeBody(strArg.tscm) { TyCon("String") -> true, _ -> false }) -> {
+      let sVal = lowerTermFn(strArg, locals);
+      let helperSym = ensureNativeHashStrHelper();
+      let res = emitCall(helperSym, [(sVal, RcGp)], RcGp);
+      if (calleeParamIsOwnedNative(calleeName, 0)) {
+        emit(RcDropFast(sVal, peekFnRcTlsVReg(), false))
+      };
+      Some(res)
+    },
     (fnNm, Cons(srcArg, Cons(lenArg, Cons(outArg, Nil))), TyVoid)
     if ((fnNm == "std.sha256.digestPtrToOutPtr" || fnNm == "$gs$borrow$0$std.sha256.digestPtrToOutPtr")
       && isBuiltinStdlibFnNative(calleeName, "<builtin>/std.sha256")) -> {
@@ -310,7 +502,7 @@ pub def tryLowerStdlibDirectOverride(
       let sData = emitIntBin(IbAdd, sVal, emitConstI64(8), false);
       emitVoidCall("sdr_sha256_oneshot", [(sData, RcGp), (sLen, RcGp), (outPtr, RcGp)]);
       if (calleeParamIsOwnedNative(calleeName, 0)) {
-        emitVoidCall("rc_drop", [(sVal, RcGp)])
+        emit(RcDropFast(sVal, peekFnRcTlsVReg(), false))
       };
       emitTerm(Jump(doneBlk));
       setBlock(doneBlk);
@@ -333,31 +525,14 @@ pub def tryLowerStdlibDirectOverride(
       let doneBlk = newBlock();
       emitTerm(Branch(runOk, okBlk, doneBlk));
       setBlock(okBlk);
-      // Roast stores `MutArray Int32` with 8-byte word stride; pack/unpack the 8-word
-      // state through a 32-byte stack buffer matching C `int32_t state[8]`.
-      let stateBuf = emitStackSlotAddr(32);
-      for (i = 0) {
-        if (i < 8) {
-          let wv = freshVReg(RcGp);
-          emit(Load(wv, stArr, 8 + i * 8, Lw64, MemAny));
-          emit(Store(wv, stateBuf, i * 4, Lw32U, MemAny));
-          continue(i + 1)
-        }
-      };
+      // Roast packs `MutArray Int32` tightly at 4-byte stride starting at `stArr + 8` (matching C `int32_t[8]`).
+      let stElems = emitIntBin(IbAdd, stArr, emitConstI64(8), false);
       let srcPtr = emitIntBin(IbAdd, dataPtr, byteOff, false);
-      emitVoidCall("sdr_sha256_compress_blocks", [(stateBuf, RcGp), (srcPtr, RcGp), (numBlocks, RcGp)]);
-      for (i = 0) {
-        if (i < 8) {
-          let uv = freshVReg(RcGp);
-          emit(Load(uv, stateBuf, i * 4, Lw32S, MemAny));
-          emit(Store(uv, stArr, 8 + i * 8, Lw64, MemAny));
-          continue(i + 1)
-        }
-      };
+      emitVoidCall("sdr_sha256_compress_blocks", [(stElems, RcGp), (srcPtr, RcGp), (numBlocks, RcGp)]);
       emitTerm(Jump(doneBlk));
       setBlock(doneBlk);
-      if (calleeParamIsOwnedNative(calleeName, 0)) emitVoidCall("rc_drop", [(stArr, RcGp)]);
-      if (calleeParamIsOwnedNative(calleeName, 4)) emitVoidCall("rc_drop", [(wArr, RcGp)]);
+      if (calleeParamIsOwnedNative(calleeName, 0)) emit(RcDropFast(stArr, peekFnRcTlsVReg(), false));
+      if (calleeParamIsOwnedNative(calleeName, 4)) emit(RcDropFast(wArr, peekFnRcTlsVReg(), false));
       Some(emitConstI64(0))
     },
     (fnNm, Cons(crcArg, Cons(dataArg, Cons(offArg, Cons(lenArg, Nil)))), TyCon("Int"))
@@ -480,10 +655,10 @@ pub def tryLowerBuiltinCall(
       emit(Load(lenReg, arr, 0, Lw64, MemImm));
       emitBoundsCheck(idx, lenReg)
     };
-    let elemBytes = aggWordCount(retTy) * 8;
+    let elemBytes = arrayElemLayoutOf(retTy).aelBytes;
     let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
     let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-    Some(emitLoadFieldInlineKind(retTy, slotPtr, 0, MemArrayElem))
+    Some(emitLoadArrayElem(retTy, slotPtr, MemArrayElem))
   } else if (baseName == "printLn") {
     let s = ea(0);
     let nul = emitConstI64(0);
@@ -652,7 +827,7 @@ pub def tryLowerBuiltinCall(
                 };
                 let useZeroAlloc = roastCanZeroInitArrayAlloc(rcKindOf(elemTy) == RtkNone, initArgZero);
                 let initVal = if (useZeroAlloc) emitConstI64(0) else ea(1);
-                let elemBytes = aggWordCount(elemTy) * 8;
+                let elemBytes = arrayElemLayoutOf(elemTy).aelBytes;
                 let zero = emitConstI64(0);
                 let badLen = emitIntCmp(IcSLt, lenReg, zero, false);
                 let failBlk = newBlock();
@@ -684,7 +859,7 @@ pub def tryLowerBuiltinCall(
                   emitRcDupOrDropVal(initVal, elemTy, false);
                   let off = emitIntBin(IbAdd, c8, emitIntBin(IbMul, iReg, stride, false), false);
                   let slotPtr = emitIntBin(IbAdd, arr, off, false);
-                  emitStoreFieldInlineKind(initVal, elemTy, slotPtr, 0, MemArrayElem);
+                  emitStoreArrayElem(initVal, elemTy, slotPtr, MemArrayElem);
                   let nextI = emitIntBin(IbAdd, iReg, emitConstI64(1), false);
                   emit(Mov(iReg, nextI, RcGp));
                   emitTerm(Jump(condBlk));
@@ -695,7 +870,7 @@ pub def tryLowerBuiltinCall(
               BiArrayNewZeroed -> {
                 let lenReg = ea(0);
                 let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
-                let elemBytes = aggWordCount(elemTy) * 8;
+                let elemBytes = arrayElemLayoutOf(elemTy).aelBytes;
                 let zero = emitConstI64(0);
                 let badLen = emitIntCmp(IcSLt, lenReg, zero, false);
                 let failBlk = newBlock();
@@ -738,10 +913,10 @@ pub def tryLowerBuiltinCall(
                   emit(Load(lenReg, arr, 0, Lw64, MemImm));
                   emitBoundsCheck(idx, lenReg)
                 };
-                let elemBytes = aggWordCount(retTy) * 8;
+                let elemBytes = arrayElemLayoutOf(retTy).aelBytes;
                 let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
                 let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let dst = emitLoadFieldInlineKind(retTy, slotPtr, 0, MemArrayElem);
+                let dst = emitLoadArrayElem(retTy, slotPtr, MemArrayElem);
                 emitRcDupOrDropVal(dst, retTy, false);
                 Some(dst)
               },
@@ -757,10 +932,10 @@ pub def tryLowerBuiltinCall(
                   emit(Load(lenReg, arr, 0, Lw64, MemImm));
                   emitBoundsCheck(idx, lenReg)
                 };
-                let elemBytes = aggWordCount(retTy) * 8;
+                let elemBytes = arrayElemLayoutOf(retTy).aelBytes;
                 let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
                 let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
-                let dst = emitLoadFieldInlineKind(retTy, slotPtr, 0, MemArrayElem);
+                let dst = emitLoadArrayElem(retTy, slotPtr, MemArrayElem);
                 emitRcDupOrDropVal(dst, retTy, false);
                 Some(dst)
               },
@@ -773,7 +948,7 @@ pub def tryLowerBuiltinCall(
                 let idx = ea(1);
                 let nv = ea(2);
                 let elemTy = argTy(2);
-                let elemBytes = aggWordCount(elemTy) * 8;
+                let elemBytes = arrayElemLayoutOf(elemTy).aelBytes;
                 if (!bceSafe) {
                   let lenReg = freshVReg(RcGp);
                   emit(Load(lenReg, arr, 0, Lw64, MemImm));
@@ -782,11 +957,11 @@ pub def tryLowerBuiltinCall(
                 let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
                 let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 if (rcKindOf(elemTy) != RtkNone) {
-                  let oldV = emitLoadFieldInlineKind(elemTy, slotPtr, 0, MemArrayElem);
-                  emitStoreFieldInlineKind(nv, elemTy, slotPtr, 0, MemArrayElem);
+                  let oldV = emitLoadArrayElem(elemTy, slotPtr, MemArrayElem);
+                  emitStoreArrayElem(nv, elemTy, slotPtr, MemArrayElem);
                   emitRcDupOrDropVal(oldV, elemTy, true)
                 } else {
-                  emitStoreFieldInlineKind(nv, elemTy, slotPtr, 0, MemArrayElem)
+                  emitStoreArrayElem(nv, elemTy, slotPtr, MemArrayElem)
                 };
                 Some(emitConstI64(0))
               },
@@ -798,8 +973,7 @@ pub def tryLowerBuiltinCall(
                 let arr = ea(0);
                 let idx = ea(1);
                 let elemTy = match argTy(0) { TyComp(_, et) -> et, _ -> TyVoid };
-                let words = aggWordCount(elemTy);
-                let elemBytes = words * 8;
+                let elemBytes = arrayElemLayoutOf(elemTy).aelBytes;
                 if (!bceSafe) {
                   let lenReg = freshVReg(RcGp);
                   emit(Load(lenReg, arr, 0, Lw64, MemImm));
@@ -808,18 +982,18 @@ pub def tryLowerBuiltinCall(
                 let dataBase = emitIntBin(IbAdd, arr, emitConstI64(8), false);
                 let slotPtr = emitIntBin(IbAdd, dataBase, emitIntBin(IbMul, idx, emitConstI64(elemBytes), false), false);
                 if (rcKindOf(elemTy) != RtkNone) {
-                  let oldV = emitLoadFieldInlineKind(elemTy, slotPtr, 0, MemArrayElem);
-                  emitZeroWordsKind(slotPtr, words, MemArrayElem);
+                  let oldV = emitLoadArrayElem(elemTy, slotPtr, MemArrayElem);
+                  emitZeroArrayElem(elemTy, slotPtr, MemArrayElem);
                   emitRcDupOrDropVal(oldV, elemTy, true)
                 } else {
-                  emitZeroWordsKind(slotPtr, words, MemArrayElem)
+                  emitZeroArrayElem(elemTy, slotPtr, MemArrayElem)
                 };
                 Some(emitConstI64(0))
               },
               BiArrayFreeze -> {
                 let src = ea(0);
                 let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
-                let elemBytes = aggWordCount(elemTy) * 8;
+                let elemBytes = arrayElemLayoutOf(elemTy).aelBytes;
                 let isAgg = isStackAggTy(elemTy);
                 let lenReg = freshVReg(RcGp);
                 emit(Load(lenReg, src, 0, Lw64, MemAny));
@@ -1192,24 +1366,32 @@ pub def tryLowerBuiltinCall(
                 let raw = emitForeignPtrRawNonNull(fp);
                 let fnPtr = freshVReg(RcGp);
                 emit(Load(fnPtr, cls, 0, Lw64, MemAny));
-                if (isStackAggTy(retTy)) {
-                  let sret = emitStackSlotAddr(aggWordCount(retTy) * 8);
-                  emit(CallInd(None, fnPtr, [(sret, CakArgGp64), (raw, CakArgGp64), (cls, CakArgGp64)], RetVoid, None, false));
-                  Some(sret)
-                } else {
-                  let retRcOpt = retClassOfTy(retTy);
-                  let res = match retRcOpt {
-                    None -> {
-                      emit(CallInd(None, fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], RetVoid, None, false));
-                      emitConstI64(0)
-                    },
-                    Some(rc) -> {
-                      let r = freshVReg(rc);
-                      emit(CallInd(Some(r), fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], RetScalar(rc), None, false));
-                      r
-                    },
-                  };
-                  Some(res)
+                match sidraRetModeOfTy(retTy) {
+                  SrmPairGp -> {
+                    let retBuf = emitStackSlotAddr(16);
+                    emit(CallInd(None, fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], RetPairGp, Some(retBuf), false));
+                    Some(retBuf)
+                  },
+                  SrmHiddenSret -> {
+                    let sret = emitStackSlotAddr(aggWordCount(retTy) * 8);
+                    emit(CallInd(None, fnPtr, [(sret, CakArgGp64), (raw, CakArgGp64), (cls, CakArgGp64)], RetVoid, None, false));
+                    Some(sret)
+                  },
+                  SrmScalarOrVoid -> {
+                    let retRcOpt = retClassOfTy(retTy);
+                    let res = match retRcOpt {
+                      None -> {
+                        emit(CallInd(None, fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], RetVoid, None, false));
+                        emitConstI64(0)
+                      },
+                      Some(rc) -> {
+                        let r = freshVReg(rc);
+                        emit(CallInd(Some(r), fnPtr, [(raw, CakArgGp64), (cls, CakArgGp64)], RetScalar(rc), None, false));
+                        r
+                      },
+                    };
+                    Some(res)
+                  },
                 }
               },
               BiGsPtrIsNull -> Some(emitIntCmp(IcEq, ea(0), emitConstI64(0), false)),

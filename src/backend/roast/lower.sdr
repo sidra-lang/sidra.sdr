@@ -53,7 +53,7 @@ use builtins.{lookupBuiltinId, BiCFnPtrTyped, BiPanic, BiGsContractFail}
 use backend.target.{TargetSpec}
 use backend.roast.types.{
   RegClass, RcGp, RcFp64, RcFp32, Lw64, MemImm, MemAny,
-  callArgFromRegClass, RetVoid, RetScalar,
+  callArgFromRegClass, RetVoid, RetScalar, RetPairGp,
   NativeCguUnit, NativeEmitOpts, defaultNativeEmitOpts,
   NativeBootDepSummary, NativeModInitPlan, CallbackTrampPlan,
   IbAdd, IbSub, IbMul, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
@@ -61,7 +61,7 @@ use backend.roast.types.{
   IcEq, IcNe, IcSLt, IcSLe, IcSGt, IcSGe,
   FbAdd, FbSub, FbMul, FbDiv, FuNeg,
   FcEq, FcNe, FcLt, FcLe, FcGt, FcGe,
-  Inst, Mov, ConstI64, Load, LoadAcquire, Store, IntUn, FpBin, FpUn, FpCmp, CallInd, Select,
+  Inst, Mov, ConstI64, Load, LoadAcquire, Store, IntUn, FpBin, FpUn, FpCmp, CallDir, CallInd, Select,
   Jump, Branch, Ret, Unreachable,
   Fn, ZeroData, RcDescTable, Module,
   NativeDescEntry, LowerModCtx, InlineCellBinding, RicDeferred, RicActive, NjcDropCell, NjcDropStackAdt, NjcRegion, JoinTarget,
@@ -74,13 +74,14 @@ use backend.roast.emit.{
   freshVReg, newBlock, setBlock, curTerminated, emit, emitTerm,
   emitStackSlotAddr, canRewindStackAfterLetVal, saveLocalStackCursor, restoreLocalStackCursor,
   emitConstI64, emitConstF64, emitConstF32, emitSymAddr,
-  emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitZeroWords, emitCopyWords, finishFn,
+  emitIntBin, emitIntCmp, emitVoidCall, emitCall, emitZeroWords, emitCopyWords, mapSidraCallArgs, finishFn, finishFnCAbi,
   roastRegionHandle, roastEnterRegion, roastInstallRegionPlans, roastWithFactEnvScope,
   lookupInlineCellBinding, isRoastDeferredInlineCell
 }
 use backend.roast.abi.{
   regClassOfTy, isInt32Ty, isFloat64Ty, isFloat32Ty, isStringTy,
   rcKindOf, rcMayCycleOf, resolveAdtRepr, isStackAggTy, aggWordCount, fieldListTotalWords, retClassOfTy,
+  SrmScalarOrVoid, SrmPairGp, SrmHiddenSret, sidraRetModeOfTy,
   emitStoreFieldInline, emitLoadFieldInline, emitStoreFieldList, emitNichePayloadCheck,
   lookupInlineCellSpec, effectiveInlineFieldTypes
 }
@@ -1234,24 +1235,33 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
       });
       let fnPtr = freshVReg(RcGp);
       emit(Load(fnPtr, clsPtr, 0, Lw64, MemImm));
-      let callRes = if (isStackAggTy(resTy)) {
-        let sret = emitStackSlotAddr(aggWordCount(resTy) * 8);
-        let fullArgs = Cons((sret, RcGp), listAppend(argPairs, [(clsPtr, RcGp)])).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
-        emit(CallInd(None, fnPtr, fullArgs, RetVoid, None, false));
-        sret
-      } else {
-        let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
-        match retClassOfTy(resTy) {
-          None -> {
-            emit(CallInd(None, fnPtr, fullArgs, RetVoid, None, false));
-            emitConstI64(0)
-          },
-          Some(rc) -> {
-            let r = freshVReg(rc);
-            emit(CallInd(Some(r), fnPtr, fullArgs, RetScalar(rc), None, false));
-            r
-          },
-        }
+      let callRes = match sidraRetModeOfTy(resTy) {
+        SrmPairGp -> {
+          let retBuf = emitStackSlotAddr(16);
+          let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
+          emit(CallInd(None, fnPtr, fullArgs, RetPairGp, Some(retBuf), false));
+          retBuf
+        },
+        SrmHiddenSret -> {
+          let sret = emitStackSlotAddr(aggWordCount(resTy) * 8);
+          let fullArgs = Cons((sret, RcGp), listAppend(argPairs, [(clsPtr, RcGp)])).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
+          emit(CallInd(None, fnPtr, fullArgs, RetVoid, None, false));
+          sret
+        },
+        SrmScalarOrVoid -> {
+          let fullArgs = listAppend(argPairs, [(clsPtr, RcGp)]).map(((v, rc)) -> (v, callArgFromRegClass(rc)));
+          match retClassOfTy(resTy) {
+            None -> {
+              emit(CallInd(None, fnPtr, fullArgs, RetVoid, None, false));
+              emitConstI64(0)
+            },
+            Some(rc) -> {
+              let r = freshVReg(rc);
+              emit(CallInd(Some(r), fnPtr, fullArgs, RetScalar(rc), None, false));
+              r
+            },
+          }
+        },
       };
       factOnContainerMutationOpt(@fc.lfcFactState);
       callRes
@@ -1282,26 +1292,39 @@ def lowerTerm(tm: TaggedTerm, locals: List (String, (Int, Type))): Int / { Roast
               TyArr(_, _, _, r) -> r,
               _ -> resTy,
             };
+            let retMode = sidraRetModeOfTy(fnRetTy);
             if (mc.lmNoreturnFns.has(nm)) {
               // Pre-strip immutable noreturn summary (e.g. `std.vec.vecOobFail`):
               // emitting a void call with null sret + `Unreachable` avoids unused def vregs (allowing
               // `raIsColdSinkBlock` to sink the trap out of hot loops) and avoids escaping aggregate slots.
-              let callArgs = if (isStackAggTy(fnRetTy)) Cons((emitConstI64(0), RcGp), argPairs) else argPairs;
+              let callArgs = match retMode {
+                SrmHiddenSret -> Cons((emitConstI64(0), RcGp), argPairs),
+                SrmPairGp -> argPairs,
+                SrmScalarOrVoid -> argPairs,
+              };
               emitVoidCall(fnSym, callArgs);
               match @fc.lfcFactState { Some(st) -> factMarkDiverged(st), None -> () };
               emitTerm(Unreachable);
               emitConstI64(0)
             } else {
-              let callRes = if (isStackAggTy(fnRetTy)) {
-                let sret = emitStackSlotAddr(aggWordCount(fnRetTy) * 8);
-                emitVoidCall(fnSym, Cons((sret, RcGp), argPairs));
-                sret
-              } else match retClassOfTy(fnRetTy) {
-                None -> {
-                  emitVoidCall(fnSym, argPairs);
-                  emitConstI64(0)
+              let callRes = match retMode {
+                SrmPairGp -> {
+                  let retBuf = emitStackSlotAddr(16);
+                  emit(CallDir(None, fnSym, mapSidraCallArgs(argPairs), RetPairGp, Some(retBuf), false));
+                  retBuf
                 },
-                Some(rc) -> emitCall(fnSym, argPairs, rc),
+                SrmHiddenSret -> {
+                  let sret = emitStackSlotAddr(aggWordCount(fnRetTy) * 8);
+                  emitVoidCall(fnSym, Cons((sret, RcGp), argPairs));
+                  sret
+                },
+                SrmScalarOrVoid -> match retClassOfTy(fnRetTy) {
+                  None -> {
+                    emitVoidCall(fnSym, argPairs);
+                    emitConstI64(0)
+                  },
+                  Some(rc) -> emitCall(fnSym, argPairs, rc),
+                },
               };
               factOnContainerMutationOpt(@fc.lfcFactState);
               callRes
@@ -1417,19 +1440,34 @@ def lowerFunDef(fd: FunDef): Fn / { RoastMod, Ask TargetSpec } = {
       TyArr(_, _, _, r) -> r,
       _ -> schemeBody(fd.fnBody.tscm),
     };
-    let retIsAgg = isStackAggTy(fnRetTy);
+    let retMode = sidraRetModeOfTy(fnRetTy);
     let paramsRev: Cell (List (Int, RegClass)) = cell Nil;
     let sretOpt: Cell (Option Int) = cell None;
-    if (retIsAgg) {
-      let sr = freshVReg(RcGp);
-      paramsRev <- Cons((sr, RcGp), @paramsRev);
-      sretOpt <- Some(sr)
+    match retMode {
+      SrmHiddenSret -> {
+        let sr = freshVReg(RcGp);
+        paramsRev <- Cons((sr, RcGp), @paramsRev);
+        sretOpt <- Some(sr)
+      },
+      SrmPairGp -> (),
+      SrmScalarOrVoid -> (),
     };
     let locals = cell Nil;
     fd.fnParams.forEach((vd: VarDecl) -> {
       let pty = schemeBody(vd.vscm);
       let prc = regClassOfTy(pty);
       let pv = freshVReg(prc);
+      let minNonNullB = match pty {
+        TyCon("String") -> 8,
+        TyComp(TyCon("MutArray"), _) -> 8,
+        TyComp(TyCon("ImmArray"), _) -> 8,
+        TyComp(TyCon("Cell"), _) -> 8,
+        _ -> match resolveAdtRepr(pty) {
+          Some(NarSingleStruct(Cons(_, _), true)) -> 8,
+          _ -> 0,
+        },
+      };
+      if (minNonNullB > 0) fc.lfcNonNullParamBytes.insert(pv, minNonNullB);
       paramsRev <- Cons((pv, prc), @paramsRev);
       locals <- Cons((vd.vname, (pv, pty)), @locals)
     });
@@ -1462,21 +1500,40 @@ def lowerFunDef(fd: FunDef): Fn / { RoastMod, Ask TargetSpec } = {
       fd.fnBody, fd.fnParams, fd.fnFvs, mc.lmProg.coreFns, mc.lmProg.coreExterns,
       mc.lmProg.coreOrigFnNames, None, false, mapNew(), mapNew(), false
     ));
-    let retRcOpt = if (retIsAgg) None else retClassOfTy(fnRetTy);
+    let retRcOpt = match retMode {
+      SrmScalarOrVoid -> retClassOfTy(fnRetTy),
+      SrmPairGp -> None,
+      SrmHiddenSret -> None,
+    };
     let bodyV = lowerTerm(fd.fnBody, @locals);
     if (!curTerminated()) {
-      match @sretOpt {
-        Some(sr) -> {
-          emitCopyWords(sr, bodyV, aggWordCount(fnRetTy));
-          emitTerm(Ret(None))
+      match retMode {
+        SrmHiddenSret -> match @sretOpt {
+          Some(sr) -> {
+            emitCopyWords(sr, bodyV, aggWordCount(fnRetTy));
+            emitTerm(Ret(None))
+          },
+          None -> emitTerm(Ret(None)),
         },
-        None -> match retRcOpt {
+        SrmPairGp -> emitTerm(Ret(Some((bodyV, RetPairGp)))),
+        SrmScalarOrVoid -> match retRcOpt {
           None -> emitTerm(Ret(None)),
           Some(rc) -> emitTerm(Ret(Some((bodyV, RetScalar(rc))))),
         },
       }
     };
-    finishFn(curMod().lmIsMultiCgu, (@paramsRev).listRev(), retRcOpt)
+    match retMode {
+      SrmPairGp ->
+        finishFnCAbi(
+          curMod().lmIsMultiCgu,
+          mapSidraCallArgs((@paramsRev).listRev()).map(((v, cak)) -> (v, cak, None)),
+          false,
+          None,
+          RetPairGp
+        ),
+      SrmHiddenSret -> finishFn(curMod().lmIsMultiCgu, (@paramsRev).listRev(), None),
+      SrmScalarOrVoid -> finishFn(curMod().lmIsMultiCgu, (@paramsRev).listRev(), retRcOpt),
+    }
   })
 }
 
@@ -1616,13 +1673,21 @@ def emitCMainEntry(
       _ -> schemeBody(mainFd.fnBody.tscm),
     };
     let callMainVal = () ->
-      if (isStackAggTy(mainRetTy)) {
-        let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
-        emitVoidCall(mainSym, [(sret, RcGp)]);
-        sret
-      } else match retClassOfTy(mainRetTy) {
-        None -> { emitVoidCall(mainSym, Nil); emitConstI64(0) },
-        Some(rc) -> emitCall(mainSym, Nil, rc),
+      match sidraRetModeOfTy(mainRetTy) {
+        SrmPairGp -> {
+          let retBuf = emitStackSlotAddr(16);
+          emit(CallDir(None, mainSym, Nil, RetPairGp, Some(retBuf), false));
+          retBuf
+        },
+        SrmHiddenSret -> {
+          let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
+          emitVoidCall(mainSym, [(sret, RcGp)]);
+          sret
+        },
+        SrmScalarOrVoid -> match retClassOfTy(mainRetTy) {
+          None -> { emitVoidCall(mainSym, Nil); emitConstI64(0) },
+          Some(rc) -> emitCall(mainSym, Nil, rc),
+        },
       };
 
     let sp = emptySpan();
@@ -1702,12 +1767,19 @@ def emitNativeCustomBootFns(
           TyArr(_, _, _, r) -> r,
           _ -> schemeBody(mfd.fnBody.tscm),
         };
-        if (isStackAggTy(mainRetTy)) {
-          let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
-          emitVoidCall(mainSym, [(sret, RcGp)])
-        } else match retClassOfTy(mainRetTy) {
-          None -> emitVoidCall(mainSym, Nil),
-          Some(rc) -> { let _ = emitCall(mainSym, Nil, rc); () },
+        match sidraRetModeOfTy(mainRetTy) {
+          SrmPairGp -> {
+            let retBuf = emitStackSlotAddr(16);
+            emit(CallDir(None, mainSym, Nil, RetPairGp, Some(retBuf), false))
+          },
+          SrmHiddenSret -> {
+            let sret = emitStackSlotAddr(aggWordCount(mainRetTy) * 8);
+            emitVoidCall(mainSym, [(sret, RcGp)])
+          },
+          SrmScalarOrVoid -> match retClassOfTy(mainRetTy) {
+            None -> emitVoidCall(mainSym, Nil),
+            Some(rc) -> { let _ = emitCall(mainSym, Nil, rc); () },
+          },
         }
       },
       None -> (),
@@ -2006,6 +2078,7 @@ pub def lowerCoreToRoastEx(prog: CoreProgram, opts: NativeEmitOpts): Result Modu
     lmInlineCellPlan: inlineCellPlan,
     lmNoreturnFns: noreturnFns,
     lmHasFmtI64Helper: cell false,
+    lmHasHashStrHelper: cell false,
     lmFnSymMap: mapNew(),
     lmUsedSyms: mapNew(),
     lmStrPool: mapNew(),

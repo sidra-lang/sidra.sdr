@@ -16,11 +16,11 @@ use backend.roast.types.{
   CallArgKind, CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32,
   CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32, CakArgSysVStruct, CakArgStackMem, CakArgWin64RegStruct,
   callArgRegClass,
-  RetKind, RetVoid, RetScalar, RetCIntStruct, RetCHfaF64, RetCHfaF32, RetSysVStruct, RetWin64RegStruct, RetCSret,
+  RetKind, RetVoid, RetScalar, RetPairGp, RetCIntStruct, RetCHfaF64, RetCHfaF32, RetSysVStruct, RetWin64RegStruct, RetCSret,
   Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
-  MemAny, Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  LoadWidth, Lw64, MemAny, Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
-  FpBin, FpUn, FpCmp, FpDot4Step, Conv, CallDir, CallInd, Select,
+  FpBin, FpUn, FpCmp, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast, Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
@@ -43,6 +43,59 @@ pub verified def optInlineMaxCalleeInsts(callInLoop: Bool): Int
   && (!callInLoop ==> (lim == 48))
   && (lim >= 48 && lim <= 80)
   = if (callInLoop) 80 else 48
+
+/// Verified Wave N6 cold slow-path protection gate: prevents small fast-path wrappers
+/// (`callerInsts <= 112`, e.g. `bytesPushStr`, `bytesPushByte`, `vecPush`) from swallowing
+/// cold non-entry slow-path helpers (`calleeCallsBigCold`, e.g. `bytesPushStrSlow` calling
+/// `growExtraSlow`) at non-loop call sites, preserving the fast/slow split so the fast
+/// wrapper stays small enough to inline into hot callers.
+pub verified def optInlineRejectColdSlowPath(
+  calleeCallsBigCold: Bool,
+  callerInsts: Int,
+  callInLoop: Bool,
+  inEntryBlock: Bool
+): Bool
+  requires callerInsts >= 0
+  ensures rej ->
+  (rej <==> (calleeCallsBigCold && !callInLoop && !inEntryBlock && callerInsts <= 112))
+  && (!calleeCallsBigCold ==> !rej)
+  && (callInLoop ==> !rej)
+  && (inEntryBlock ==> !rej)
+  && ((callerInsts > 112) ==> !rej)
+  = calleeCallsBigCold && !callInLoop && !inEntryBlock && callerInsts <= 112
+
+/// Verified Wave N6 effective per-site callee budget and tiny-loop override:
+/// builds on `optInlineMaxCalleeInsts(callInLoop)` while allowing:
+///   - tiny loop-bearing helpers (`calleeInsts <= 44`, e.g. `parse.peek`, `skipWs`) to
+///     inline into moderate non-loop callers (`callerInsts <= 800`), and
+///   - loop-free fast-path push helpers (`calleeInsts <= 64`, e.g. `vecPush` for 16B structs)
+///     to inline into compact non-loop callers (`callerInsts <= 400`).
+pub verified def optInlineEffectiveBudget(
+  callInLoop: Bool,
+  calleeHasLoop: Bool,
+  calleeInsts: Int,
+  callerInsts: Int
+): (Int, Bool)
+  requires calleeInsts >= 0 && callerInsts >= 0
+  ensures res -> match res {
+    (maxC, effHasLoop) ->
+      maxC >= 48 && maxC <= 128
+      && ((callInLoop && callerInsts <= 500) ==> (maxC == 128 && effHasLoop == calleeHasLoop))
+      && ((callInLoop && callerInsts > 500) ==> (maxC == 80 && effHasLoop == calleeHasLoop))
+      && ((!callInLoop && !calleeHasLoop && callerInsts <= 300) ==> (maxC == 64 && !effHasLoop))
+      && ((!callInLoop && !calleeHasLoop && callerInsts > 300) ==> (maxC == 48 && !effHasLoop))
+      && ((!callInLoop && calleeHasLoop && calleeInsts <= 72 && callerInsts <= 350) ==> (maxC == 72 && !effHasLoop))
+      && ((!callInLoop && calleeHasLoop && (calleeInsts > 72 || callerInsts > 350)) ==> (maxC == 48 && effHasLoop))
+  }
+= {
+  let baseMax = optInlineMaxCalleeInsts(callInLoop);
+  let allowTinyLoop = !callInLoop && calleeHasLoop && calleeInsts <= 72 && callerInsts <= 350;
+  let allowFastPush = !callInLoop && !calleeHasLoop && callerInsts <= 300;
+  let allowHotLoopMed = callInLoop && callerInsts <= 500;
+  let maxC = if (allowHotLoopMed) 128 else if (allowTinyLoop) 72 else if (allowFastPush) 64 else baseMax;
+  let effHasLoop = if (allowTinyLoop) false else calleeHasLoop;
+  (maxC, effHasLoop)
+}
 
 /// Verified whole-call-site inlining admissibility & budget gate:
 /// guarantees zero self/mutual recursion, simple scalar ABI compatibility,
@@ -176,6 +229,7 @@ def isScalarCallArgKind(k: CallArgKind): Bool = match k {
 def isSimpleRetKind(rk: RetKind): Bool = match rk {
   RetVoid -> true,
   RetScalar(_) -> true,
+  RetPairGp -> true,
   RetCIntStruct(_) -> false,
   RetCHfaF64(_) -> false,
   RetCHfaF32(_) -> false,
@@ -336,6 +390,10 @@ def remapInst(inst: Inst, vBase: Int, callerLocalBytes: Int): Inst = {
     FpUn(d, op, s, isF64) -> FpUn(rv(d), op, rv(s), isF64),
     FpCmp(d, cond, l, r, isF64) -> FpCmp(rv(d), cond, rv(l), rv(r), isF64),
     FpDot4Step(d, acc, bA, bB, idx) -> FpDot4Step(rv(d), rv(acc), rv(bA), rv(bB), rv(idx)),
+    RcAllocFast(d, tls, cls, hdr) -> RcAllocFast(rv(d), rv(tls), cls, rv(hdr)),
+    RcDupFast(p) -> RcDupFast(rv(p)),
+    RcDropFast(p, tlsOpt, isC) ->
+      RcDropFast(rv(p), match tlsOpt { Some(t) -> Some(rv(t)), None -> None }, isC),
     Conv(d, op, s) -> Conv(rv(d), op, rv(s)),
     CallDir(dOpt, sym, args, rk, rbOpt, isCAbi) ->
       CallDir(
@@ -386,17 +444,19 @@ def checkCallArgsCompatible(
 def checkCallRetCompatible(
   callDstOpt: Option Int,
   callRetKind: RetKind,
+  callRetBufOpt: Option Int,
   calleeRetKind: RetKind,
   callerClasses: Vec RegClass
 ): Bool =
   isSimpleRetKind(callRetKind)
   && isSimpleRetKind(calleeRetKind)
   && callRetKind == calleeRetKind
-  && match (callDstOpt, callRetKind) {
-    (None, RetVoid) -> true,
-    (None, RetScalar(_)) -> true,
-    (Some(dv), RetScalar(rc)) -> callerClasses.getOr(dv, RcGp) == rc,
-    (Some(_), RetVoid) -> false,
+  && match (callDstOpt, callRetKind, callRetBufOpt) {
+    (None, RetVoid, None) -> true,
+    (None, RetScalar(_), None) -> true,
+    (Some(dv), RetScalar(rc), None) -> callerClasses.getOr(dv, RcGp) == rc,
+    (None, RetPairGp, Some(_)) -> true,
+    (None, RetPairGp, None) -> true,
     _ -> false,
   }
 
@@ -410,8 +470,9 @@ data InlineVisitState {
   IvsDone,
 } : Eq
 
-def inlineDirectCallInfo(inst: Inst): Option (Option Int, String, List (Int, CallArgKind), RetKind) = match inst {
-  CallDir(dstOpt, sym, args, retKind, None, false) -> Some((dstOpt, sym, args, retKind)),
+def inlineDirectCallInfo(inst: Inst): Option (Option Int, String, List (Int, CallArgKind), RetKind, Option Int) = match inst {
+  CallDir(dstOpt, sym, args, RetPairGp, retBufOpt, false) -> Some((dstOpt, sym, args, RetPairGp, retBufOpt)),
+  CallDir(dstOpt, sym, args, retKind, None, false) -> Some((dstOpt, sym, args, retKind, None)),
   CallDir(_, _, _, _, _, _) -> None,
   CallInd(_, _, _, _, _, _) -> None,
   Mov(_, _, _) -> None,
@@ -435,6 +496,9 @@ def inlineDirectCallInfo(inst: Inst): Option (Option Int, String, List (Int, Cal
   FpUn(_, _, _, _) -> None,
   FpCmp(_, _, _, _, _) -> None,
   FpDot4Step(_, _, _, _, _) -> None,
+  RcAllocFast(_, _, _, _) -> None,
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
   Conv(_, _, _) -> None,
   Select(_, _, _, _, _) -> None,
   SimdBin128(_, _, _, _, _, _, _, _) -> None,
@@ -467,7 +531,7 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
         let f = fnVec.getOr(i, match fns { Cons(h, _) -> h, Nil -> Fn {
           lfName: "", lfGlobal: false, lfInlineOnly: true, lfParams: Nil, lfIsCAbi: false,
           lfSretVReg: None, lfRetKind: RetVoid, lfBlocks: vecNew(), lfNextVReg: 0,
-          lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(),
+          lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(), lfNonNullParamBytes: mapNew(),
         } });
         if (!f.lfInlineOnly) outRev <- Cons(f, @outRev);
         continue(i + 1)
@@ -478,7 +542,7 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
     let dummyFn = fnVec.getOr(0, match fns { Cons(h, _) -> h, Nil -> Fn {
       lfName: "", lfGlobal: false, lfInlineOnly: true, lfParams: Nil, lfIsCAbi: false,
       lfSretVReg: None, lfRetKind: RetVoid, lfBlocks: vecNew(), lfNextVReg: 0,
-      lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(),
+      lfVRegClasses: vecNew(), lfLocalBytes: 0, lfSlotMaxSizes: mapNew(), lfNonNullParamBytes: mapNew(),
     } });
     let dummyBlk = dummyInlineBlock();
 
@@ -488,6 +552,7 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
     let compParamVec: Vec Bool = vecNew();
     let instCountVec: Vec Int = vecNew();
     let hasLoopVec: Vec Bool = vecNew();
+    let callsBigColdVec: Vec Bool = vecNew();
     for (i = 0) {
       if (i < nFns) {
         let f = fnVec.getOr(i, dummyFn);
@@ -506,6 +571,47 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
           }
         };
         hasLoopVec.push(@anyLoop);
+        callsBigColdVec.push(false);
+        continue(i + 1)
+      }
+    };
+    let isKnownFastLeafCallSym = (sym: String) ->
+      sym == "memcpy"
+      || sym == "memmove"
+      || sym == "memset"
+      || sym == "rc_tls_get"
+      || sym == "__sdr_nhash_str";
+    let computeCallsBigCold = (f: Fn) -> {
+      let hit = cell false;
+      let nFB = f.lfBlocks.len();
+      for (bi = 0) {
+        if (bi < nFB && !@hit) {
+          let blk = f.lfBlocks.getOr(bi, dummyBlk);
+          let nBI = blk.lbInsts.len();
+          for (ki = 0) {
+            if (ki < nBI && !@hit) {
+              match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+                CallDir(_, sym, _, _, _, _) ->
+                  if (!isKnownFastLeafCallSym(sym)) {
+                    match nameToIdx.get(sym) {
+                      Some(tIdx) ->
+                        if (instCountVec.getOr(tIdx, 0) > 80 || coldPanicVec.getOr(tIdx, false)) hit <- true,
+                      None -> hit <- true,
+                    }
+                  },
+                _ -> (),
+              };
+              continue(ki + 1)
+            }
+          };
+          continue(bi + 1)
+        }
+      };
+      @hit
+    };
+    for (i = 0) {
+      if (i < nFns) {
+        callsBigColdVec.set(i, computeCallsBigCold(fnVec.getOr(i, dummyFn)));
         continue(i + 1)
       }
     };
@@ -537,12 +643,13 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
           let splitAt = cell -1;
           let splitCalleeIdx = cell -1;
           let splitDstOpt: Cell (Option Int) = cell None;
+          let splitRetBufOpt: Cell (Option Int) = cell None;
           let splitArgs: Cell (List (Int, CallArgKind)) = cell Nil;
 
           for (k = 0) {
             if (k < nI && @splitAt < 0) {
               match inlineDirectCallInfo(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
-                Some((dstOpt, sym, args, retKind)) ->
+                Some((dstOpt, sym, args, retKind, retBufOpt)) ->
                   match nameToIdx.get(sym) {
                     Some(cIdx) -> {
                       let callee = fnVec.getOr(cIdx, dummyFn);
@@ -553,11 +660,22 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
                       };
                       let argsOk =
                         checkCallArgsCompatible(args, callee.lfParams, vregClasses, callee.lfVRegClasses)
-                        && checkCallRetCompatible(dstOpt, retKind, callee.lfRetKind, vregClasses);
-                      let maxC = optInlineMaxCalleeInsts(callInLoop);
+                        && checkCallRetCompatible(dstOpt, retKind, retBufOpt, callee.lfRetKind, vregClasses);
                       let cInsts = instCountVec.getOr(cIdx, 0);
+                      let (maxC, effHasLoop) = optInlineEffectiveBudget(
+                        callInLoop,
+                        hasLoopVec.getOr(cIdx, true),
+                        cInsts,
+                        @callerInsts
+                      );
+                      let rejColdSlow = optInlineRejectColdSlowPath(
+                        callsBigColdVec.getOr(cIdx, false),
+                        @callerInsts,
+                        callInLoop,
+                        bid == 0
+                      );
                       let cHasSret = match callee.lfSretVReg { Some(_) -> true, None -> false };
-                      if (optCanInlineCallee(
+                      if (!rejColdSlow && optCanInlineCallee(
                         cIdx == callerIdx,
                         callee.lfIsCAbi,
                         cHasSret,
@@ -568,21 +686,22 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
                         onActiveStack,
                         coldPanicVec.getOr(cIdx, true),
                         callee.lfBlocks.len() > 0,
-                        hasLoopVec.getOr(cIdx, true),
+                        effHasLoop,
                         callInLoop,
                         cInsts,
                         maxC,
                         @callerInsts,
-                        2400,
+                        4000,
                         @callerLocalBytes,
                         callee.lfLocalBytes,
                         16384,
                         @inlineCount,
-                        24
+                        64
                       )) {
                         splitAt <- k;
                         splitCalleeIdx <- cIdx;
                         splitDstOpt <- dstOpt;
+                        splitRetBufOpt <- retBufOpt;
                         splitArgs <- args
                       }
                     },
@@ -598,6 +717,7 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
             let k = @splitAt;
             let callee = fnVec.getOr(@splitCalleeIdx, dummyFn);
             let dstOpt = @splitDstOpt;
+            let retBufOpt = @splitRetBufOpt;
             let callArgs = @splitArgs;
 
             // 1. Allocate continuation block `contBid` holding suffix instructions `k+1..nI-1`
@@ -692,10 +812,23 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
                   BranchFpCmp(cond, l, r, isF64, t, fB) -> BranchFpCmp(cond, rv(l), rv(r), isF64, rb(t), rb(fB)),
                   Switch(s, minVal, targets, defBid) -> Switch(rv(s), minVal, targets.map(rb), rb(defBid)),
                   Ret(retOpt) -> {
-                    match (dstOpt, retOpt) {
-                      (Some(dstV), Some((retV, _))) -> {
+                    match (dstOpt, retBufOpt, retOpt) {
+                      (Some(dstV), _, Some((retV, _))) -> {
                         let rc = vregClasses.getOr(dstV, RcGp);
                         cInsts.push(Mov(dstV, rv(retV), rc))
+                      },
+                      (None, Some(rbV), Some((retV, RetPairGp))) -> {
+                        let t0 = @nextVReg;
+                        nextVReg <- t0 + 1;
+                        vregClasses.push(RcGp);
+                        let t1 = @nextVReg;
+                        nextVReg <- t1 + 1;
+                        vregClasses.push(RcGp);
+                        let rSrc = rv(retV);
+                        cInsts.push(Load(t0, rSrc, 0, Lw64, MemAny));
+                        cInsts.push(Load(t1, rSrc, 8, Lw64, MemAny));
+                        cInsts.push(Store(t0, rbV, 0, Lw64, MemAny));
+                        cInsts.push(Store(t1, rbV, 8, Lw64, MemAny))
                       },
                       _ -> (),
                     };
@@ -735,7 +868,8 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
         let finalFn = if (updated.lfInlineOnly || @callerInsts <= 200) simplifyFn(updated) else updated;
         fnVec.set(callerIdx, finalFn);
         instCountVec.set(callerIdx, countFnInsts(finalFn));
-        coldPanicVec.set(callerIdx, fnIsColdPanic(finalFn))
+        coldPanicVec.set(callerIdx, fnIsColdPanic(finalFn));
+        callsBigColdVec.set(callerIdx, computeCallsBigCold(finalFn))
       }
     };
 
@@ -757,7 +891,7 @@ pub def inlineSmallFns(fns: List Fn, simplifyFn: Fn -> Fn): List Fn = {
               for (k = 0) {
                 if (k < nI) {
                   match inlineDirectCallInfo(blk.lbInsts.getOr(k, ConstI64(0, 0))) {
-                    Some((_, sym, _, _)) ->
+                    Some((_, sym, _, _, _)) ->
                       match nameToIdx.get(sym) {
                         Some(cIdx) if (cIdx != idx && !seenC.has(cIdx)) -> {
                           seenC.insert(cIdx, true);

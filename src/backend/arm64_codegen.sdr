@@ -11,7 +11,13 @@ use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
 use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has}
 use std.bytes.{Bytes, bytesWithCap, bytesPushByte as pushByte, bytesPushBytes as pushBytes}
-use codegen.rc_layout.{rcImmortalHeaderWord}
+use codegen.rc_layout.{
+  rcImmortalHeaderWord,
+  rcTlsOffTid, rcTlsOffDropDraining, rcTlsOffAllocBytesLocal, rcTlsOffAllocSmallPending, rcTlsOffDirectPages,
+  rcPageOffFreeHead, rcPageOffRemoteFree, rcPageOffBumpCur, rcPageOffOwnerTid, rcPageOffBumpRem,
+  rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
+  rcHeaderMayCycleMetaBit, planRoastFastLeafFree, rcRoastStubSaveFrameBytes
+}
 use backend.target.{
   TargetSpec, targetSpecOf, objSymAddrUsesDirect, objSymName,
   ObjSect, OsText, OsConst, OsData, OsBss,
@@ -28,13 +34,16 @@ use backend.arm64_enc.{
   Arm64SmallMulPlan, AsmMulImm, AsmAddLsl, AsmLslSub, AsmAddLslShl, arm64PlanSmallMul,
   Arm64FpDot4Action, AfdReloadAcc, AfdMaterializeAddrs, AfdEmitNeonDot4, AfdCommitAcc,
   Arm64FpDot4Plan, arm64PlanFpDot4Step,
+  arm64EncLogicalShiftedReg, arm64PlanShiftAluFuse, arm64PlanAluZext32Fuse, arm64PlanCmpSelectFuse,
+  arm64Pow2ShiftBits, arm64PlanFpPair2x64, arm64PlanInlineRcFastPath,
+  emitNeonInsD1FromD0, emitNeonFsqrt2d, emitNeonFdiv2d, emitAddsImm32, ccVs,
   arm64NeedSext32AfterOp,
   arm64EncBranch26, arm64EncBCond, arm64EncCbzCbnz, arm64EncAdr,
   emitRet, emitBrk, emitBlr, emitBr, emitAdr, emitB, emitBl, emitBCond, emitCbz, emitCbnz, emitAdrp,
   emitAddImm, emitSubImm, emitCmpImm, emitAddReg, emitSubReg, emitCmpReg, emitNegReg,
   emitAndReg, emitOrrReg, emitEorReg, emitMvnReg, emitMovReg, emitMovSp,
   emitMul, emitMadd, emitMsub, emitSmulh, emitUmulh, emitUdiv, emitSdiv, emitLslv, emitLsrv, emitAsrv,
-  emitAddShiftedLsl, emitLslImm, emitLsrImm, emitAsrImm, emitLogicalLowOnesImm,
+  emitAddShiftedLsl, emitAddSubShifted, emitLogicalShifted, emitLslImm, emitLsrImm, emitAsrImm, emitLogicalLowOnesImm,
   emitCsel, emitCset, emitClz, emitRbit,
   emitSxtw, emitSxth, emitSxtb, emitUxtb, emitUxth, emitUxtw,
   emitMovImm64, emitAddOffset, emitMemLoad, emitMemStore, emitMemLoadRegOff, emitMemStoreRegOff, emitLdar,
@@ -53,7 +62,7 @@ use backend.roast.{
   RegClass, RcGp, RcFp64, RcFp32,
   CallArgKind, CakArgGp32, CakArgGp8, CakArgFp32, CakArgCIntStruct, CakArgCHfaF64, CakArgCHfaF32,
   callArgRegClass,
-  RetKind, RetVoid, RetScalar, RetCIntStruct, RetCHfaF64, RetCHfaF32, RetSysVStruct, RetWin64RegStruct, RetCSret,
+  RetKind, RetVoid, RetScalar, RetPairGp, RetCIntStruct, RetCHfaF64, RetCHfaF32, RetSysVStruct, RetWin64RegStruct, RetCSret,
   LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64,
   IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
   IntUnOp, IuNeg, IuNot, IuClz, IuCtz, IuPopCnt, IuSext32, IuZext32, IuZext8, IuZext16, IuSext8, IuSext16,
@@ -68,6 +77,8 @@ use backend.roast.{
   Load, LoadIdx, LoadAcquire, Store, StoreIdx,
   IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
   FpBin, FpUn, FpCmp, FpDot4Step,
+  RcAllocFast, RcDupFast, RcDropFast,
+  planNativeRcFastPath,
   Conv, CallDir, CallInd, Select,
   SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
   SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
@@ -103,6 +114,12 @@ data BranchPatch {
   bpWordIdx: Int,
   bpTargetBid: Int,
   bpKind: BranchPatchKind,
+}
+
+data Arm64ColdRcThunk {
+  AcrtDup(Int, Int, Int, Int), // (bLtIdx, bVsIdx, resumeWord, ptrReg)
+  AcrtDrop(Int, Int, Int, Int, Option Int, String), // (bLtIdx, bVsIdx, resumeWord, ptrReg, tlsRegOpt, stubSym)
+  AcrtAlloc(Int, Int, Int, Int, Int, Int, Int, Int, Int), // (bNoTls, bNoPg, bNoFree, resumeWord, tlsReg, cls, hdrReg, dstReg, dummy)
 }
 
 data Arm64FnEmitCtx {
@@ -446,6 +463,13 @@ def receiveCallRet(dstOpt: Option Int, retKind: RetKind, retBufOpt: Option Int):
     RetWin64RegStruct -> (),
     RetScalar(RcGp) -> match dstOpt { Some(d) -> commitGp(d, 0, regScratch0()), None -> () },
     RetScalar(_) -> match dstOpt { Some(d) -> commitFp(d, 0), None -> () },
+    RetPairGp -> match retBufOpt {
+      Some(rb) -> {
+        let br = loadGp(rb, regScratch0());
+        emitStpSigned(code, false, 0, 1, br, 0)
+      },
+      None -> (),
+    },
     RetCIntStruct(nWords) -> match retBufOpt {
       Some(rb) -> {
         let br = loadGp(rb, regScratch0());
@@ -1064,6 +1088,39 @@ def emitInstruction(inst: Inst, lastIntCmpOpt: Cell (Option (Int, Int))): Void /
         commitFp(d, dr)
       },
     },
+    RcAllocFast(d, tlsV, cls, hdrV) -> {
+      let tr = loadGp(tlsV, 0);
+      if (tr != 0) emitMovReg(code, true, 0, tr);
+      let hr = loadGp(hdrV, 2);
+      if (hr != 2) emitMovReg(code, true, 2, hr);
+      emitMovImm64(code, 1, cls);
+      let blIdx = code.len();
+      emitBl(code, 0);
+      addTextReloc(blIdx, "L$sdr_roast_rc_alloc_fast", OrkArm64Branch26);
+      commitGp(d, 0, regScratch1())
+    },
+    RcDupFast(pV) -> {
+      let pr = loadGp(pV, 0);
+      if (pr != 0) emitMovReg(code, true, 0, pr);
+      let blIdx = code.len();
+      emitBl(code, 0);
+      addTextReloc(blIdx, "L$sdr_roast_rc_dup", OrkArm64Branch26)
+    },
+    RcDropFast(pV, tlsOpt, isChild) -> {
+      let pr = loadGp(pV, 0);
+      if (pr != 0) emitMovReg(code, true, 0, pr);
+      let sym = match tlsOpt {
+        Some(tv) -> {
+          let tr = loadGp(tv, 1);
+          if (tr != 1) emitMovReg(code, true, 1, tr);
+          if (isChild) "L$sdr_roast_rc_drop_child_tls" else "L$sdr_roast_rc_drop_tls"
+        },
+        None -> "L$sdr_roast_rc_drop",
+      };
+      let blIdx = code.len();
+      emitBl(code, 0);
+      addTextReloc(blIdx, sym, OrkArm64Branch26)
+    },
     CallDir(dstOpt, sym, args, retKind, retBufOpt, isCAbi) -> {
       marshalCallArgs(args, isCAbi);
       prepareCallSretX8(retKind, retBufOpt);
@@ -1375,6 +1432,12 @@ def computeVRegReadAs64Arm64(fn: Fn): Vec Bool = {
             FpUn(_, _, s, _) -> mark(s),
             FpCmp(_, _, l, r, _) -> { mark(l); mark(r) },
             FpDot4Step(_, acc, bA, bB, idx) -> { mark(acc); mark(bA); mark(bB); mark(idx) },
+            RcAllocFast(_, tls, _, hdr) -> { mark(tls); mark(hdr) },
+            RcDupFast(p) -> mark(p),
+            RcDropFast(p, tlsOpt, _) -> {
+              mark(p);
+              match tlsOpt { Some(t) -> mark(t), None -> () }
+            },
             Conv(_, _, s) -> mark(s),
             CallDir(_, _, args, _, retBufOpt, _) -> {
               args.forEach(((av, _)) -> mark(av));
@@ -1571,12 +1634,136 @@ def emitFunctionArm64(
     ra.raRpoBlocks.forEach(bid -> rpoVec.push(bid));
     let nRpo = rpoVec.len();
 
+    let nVRegs = fn.lfNextVReg;
+    let vregDefCnt: Vec Int = vecNew();
+    let vregUseCnt: Vec Int = vecNew();
+    for (vi = 0) {
+      if (vi < nVRegs) { vregDefCnt.push(0); vregUseCnt.push(0); continue(vi + 1) }
+    };
+    let bumpDef = (v: Int) -> if (v >= 0 && v < nVRegs) vregDefCnt.set(v, vregDefCnt.getOr(v, 0) + 1);
+    let bumpUse = (v: Int) -> if (v >= 0 && v < nVRegs) vregUseCnt.set(v, vregUseCnt.getOr(v, 0) + 1);
+    fn.lfParams.forEach(((pv, _, _)) -> bumpDef(pv));
+    match fn.lfSretVReg { Some(sv) -> bumpDef(sv), None -> () };
+
     let totalRoastInsts = cell 0;
+    let totalRcSites = cell 0;
+    let blkToRpoPos: Vec Int = vecNew();
+    for (bi = 0) { if (bi < nBlocks) { blkToRpoPos.push(-1); continue(bi + 1) } };
+    for (ri = 0) {
+      if (ri < nRpo) {
+        blkToRpoPos.set(rpoVec.getOr(ri, 0), ri);
+        continue(ri + 1)
+      }
+    };
+    let blkInLoop: Vec Bool = vecNew();
+    for (bi = 0) { if (bi < nBlocks) { blkInLoop.push(false); continue(bi + 1) } };
+    let markLoopBack = (fromRi: Int, toBid: Int) -> {
+      let toRi = if (toBid >= 0 && toBid < nBlocks) blkToRpoPos.getOr(toBid, -1) else -1;
+      if (toRi >= 0 && toRi <= fromRi) {
+        for (li = toRi) {
+          if (li <= fromRi) { blkInLoop.set(rpoVec.getOr(li, 0), true); continue(li + 1) }
+        }
+      }
+    };
+    let zeroConstVReg: Vec Bool = vecNew();
+    let storeValUseCnt: Vec Int = vecNew();
+    for (vi = 0) {
+      if (vi < nVRegs) { zeroConstVReg.push(false); storeValUseCnt.push(0); continue(vi + 1) }
+    };
+    let coldRcThunks: Vec Arm64ColdRcThunk = vecNew();
     for (ri = 0) {
       if (ri < nRpo) {
         let bid = rpoVec.getOr(ri, 0);
         let blk = fn.lfBlocks.getOr(bid, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
-        totalRoastInsts <- @totalRoastInsts + blk.lbInsts.len();
+        let nBI = blk.lbInsts.len();
+        totalRoastInsts <- @totalRoastInsts + nBI;
+        for (k = 0) {
+          if (k < nBI) {
+            match blk.lbInsts.getOr(k, ConstI64(0, 0)) {
+              Mov(d, s, _) -> { bumpDef(d); bumpUse(s) },
+              ConstI64(d, imm) -> {
+                bumpDef(d);
+                if (imm == 0 && d >= 0 && d < nVRegs) zeroConstVReg.set(d, true)
+              },
+              ConstF64(d, _) -> bumpDef(d),
+              ConstF32(d, _) -> bumpDef(d),
+              SymAddr(d, _) -> bumpDef(d),
+              StackAddr(d, _) -> bumpDef(d),
+              Load(d, b, _, _, _) -> { bumpDef(d); bumpUse(b) },
+              LoadIdx(d, b, idx, _, _, _, _) -> { bumpDef(d); bumpUse(b); bumpUse(idx) },
+              LoadAcquire(d, b, _) -> { bumpDef(d); bumpUse(b) },
+              Store(v, b, _, w, _) -> {
+                bumpUse(v);
+                bumpUse(b);
+                if (w != LwF32 && w != LwF64 && v >= 0 && v < nVRegs) {
+                  storeValUseCnt.set(v, storeValUseCnt.getOr(v, 0) + 1)
+                }
+              },
+              StoreIdx(v, b, idx, _, _, w, _) -> {
+                bumpUse(v);
+                bumpUse(b);
+                bumpUse(idx);
+                if (w != LwF32 && w != LwF64 && v >= 0 && v < nVRegs) {
+                  storeValUseCnt.set(v, storeValUseCnt.getOr(v, 0) + 1)
+                }
+              },
+              IntBin(d, _, l, r, _) -> { bumpDef(d); bumpUse(l); bumpUse(r) },
+              IntBinImm(d, _, l, _, _) -> { bumpDef(d); bumpUse(l) },
+              IntMadd(d, ml, mr, acc, _, _) -> { bumpDef(d); bumpUse(ml); bumpUse(mr); bumpUse(acc) },
+              IntUn(d, _, s, _) -> { bumpDef(d); bumpUse(s) },
+              IntCmp(d, _, l, r, _) -> { bumpDef(d); bumpUse(l); bumpUse(r) },
+              IntCmpImm(d, _, l, _, _) -> { bumpDef(d); bumpUse(l) },
+              FpBin(d, _, l, r, _) -> { bumpDef(d); bumpUse(l); bumpUse(r) },
+              FpUn(d, _, s, _) -> { bumpDef(d); bumpUse(s) },
+              FpCmp(d, _, l, r, _) -> { bumpDef(d); bumpUse(l); bumpUse(r) },
+              FpDot4Step(d, acc, bA, bB, idx) -> { bumpDef(d); bumpUse(acc); bumpUse(bA); bumpUse(bB); bumpUse(idx) },
+              RcAllocFast(d, tls, _, hdr) -> { bumpDef(d); bumpUse(tls); bumpUse(hdr); totalRcSites <- @totalRcSites + 1 },
+              RcDupFast(p) -> { bumpUse(p); totalRcSites <- @totalRcSites + 1 },
+              RcDropFast(p, tlsOpt, _) -> {
+                bumpUse(p);
+                match tlsOpt { Some(t) -> bumpUse(t), None -> () };
+                totalRcSites <- @totalRcSites + 1
+              },
+              Conv(d, _, s) -> { bumpDef(d); bumpUse(s) },
+              CallDir(dOpt, _, args, _, rbOpt, _) -> {
+                match dOpt { Some(d) -> bumpDef(d), None -> () };
+                args.forEach(((a, _)) -> bumpUse(a));
+                match rbOpt { Some(rb) -> bumpUse(rb), None -> () }
+              },
+              CallInd(dOpt, fp, args, _, rbOpt, _) -> {
+                match dOpt { Some(d) -> bumpDef(d), None -> () };
+                bumpUse(fp);
+                args.forEach(((a, _)) -> bumpUse(a));
+                match rbOpt { Some(rb) -> bumpUse(rb), None -> () }
+              },
+              Select(d, c, t, f, _) -> { bumpDef(d); bumpUse(c); bumpUse(t); bumpUse(f) },
+              SimdBin128(d, l, r, _, _, _, _, _) -> { bumpUse(d); bumpUse(l); bumpUse(r) },
+              SimdUn128(d, s, _, _, _, _) -> { bumpUse(d); bumpUse(s) },
+              SimdCmp128(d, l, r, _, _, _, _, _) -> { bumpUse(d); bumpUse(l); bumpUse(r) },
+              SimdShift128(d, s, a, _, _, _) -> { bumpUse(d); bumpUse(s); bumpUse(a) },
+              SimdTer128(d, a, b, c, _, _, _) -> { bumpUse(d); bumpUse(a); bumpUse(b); bumpUse(c) },
+              SimdDupGp128(d, g, _, _) -> { bumpUse(d); bumpUse(g) },
+              SimdTbl128(d, t, idx, _) -> { bumpUse(d); bumpUse(t); bumpUse(idx) },
+              SimdReduce128(d, s, _, _, _) -> { bumpDef(d); bumpUse(s) },
+            };
+            continue(k + 1)
+          }
+        };
+        match @blk.lbTerm {
+          Jump(t) -> markLoopBack(ri, t),
+          Branch(c, t, f) -> { bumpUse(c); markLoopBack(ri, t); markLoopBack(ri, f) },
+          BranchIntCmp(_, l, r, _, t, f) -> { bumpUse(l); bumpUse(r); markLoopBack(ri, t); markLoopBack(ri, f) },
+          BranchIntCmpImm(_, l, _, _, t, f) -> { bumpUse(l); markLoopBack(ri, t); markLoopBack(ri, f) },
+          BranchFpCmp(_, l, r, _, t, f) -> { bumpUse(l); bumpUse(r); markLoopBack(ri, t); markLoopBack(ri, f) },
+          Switch(s, _, targets, defBid) -> {
+            bumpUse(s);
+            markLoopBack(ri, defBid);
+            targets.forEach(t -> markLoopBack(ri, t))
+          },
+          Ret(Some((v, _))) -> bumpUse(v),
+          Ret(None) -> (),
+          Unreachable -> (),
+        };
         continue(ri + 1)
       }
     };
@@ -1621,11 +1808,183 @@ def emitFunctionArm64(
         for (k = 0) {
           if (k < nInsts) {
             let inst = blk.lbInsts.getOr(k, ConstI64(0, 0));
-            // Fold consecutive 64-bit `Store`/`Load` via the verified SSOT `arm64PlanLdpStpPair` kernel.
+            // Fold consecutive 64-bit `Store`/`Load` via `arm64PlanLdpStpPair`,
+            // shifted-register ALU via `arm64PlanShiftAluFuse`, and 32-bit zero-extending ALU via `arm64PlanAluZext32Fuse`.
             let paired =
               if (k + 1 < nInsts) {
                 let nxt = blk.lbInsts.getOr(k + 1, ConstI64(0, 0));
                 match (inst, nxt) {
+                  (FpUn(d0, FuSqrt, x0, true), FpUn(d1, FuSqrt, x1, true)) ->
+                    if (arm64PlanFpPair2x64(true, true, d0, d1, x1, -1)) {
+                      let r0 = loadFp(x0, regFpScratch0());
+                      if (r0 != regFpScratch0()) emitFmovReg(code, true, regFpScratch0(), r0);
+                      let r1 = loadFp(x1, regFpScratch1());
+                      emitNeonInsD1FromD0(code, regFpScratch0(), r1);
+                      emitNeonFsqrt2d(code, regFpScratch0(), regFpScratch0());
+                      let dr0 = dstFp(d0, regFpScratch1());
+                      if (dr0 != regFpScratch0()) emitFmovReg(code, true, dr0, regFpScratch0());
+                      commitFp(d0, dr0);
+                      let dr1 = dstFp(d1, regFpScratch1());
+                      emitNeonDupD1(code, dr1, regFpScratch0());
+                      commitFp(d1, dr1);
+                      lastIntCmpOpt <- None;
+                      true
+                    } else false,
+                  (FpBin(d0, FbDiv, a0, b0, true), FpBin(d1, FbDiv, a1, b1, true)) ->
+                    match locOf(b1) {
+                      LocFpReg(rb1) if (arm64PlanFpPair2x64(true, true, d0, d1, a1, b1)) -> {
+                        let la0 = loadFp(a0, regFpScratch0());
+                        if (la0 != regFpScratch0()) emitFmovReg(code, true, regFpScratch0(), la0);
+                        let la1 = loadFp(a1, regFpScratch1());
+                        emitNeonInsD1FromD0(code, regFpScratch0(), la1);
+                        let lb0 = loadFp(b0, regFpScratch1());
+                        if (lb0 != regFpScratch1()) emitFmovReg(code, true, regFpScratch1(), lb0);
+                        emitNeonInsD1FromD0(code, regFpScratch1(), rb1);
+                        emitNeonFdiv2d(code, regFpScratch0(), regFpScratch0(), regFpScratch1());
+                        let dr0 = dstFp(d0, regFpScratch1());
+                        if (dr0 != regFpScratch0()) emitFmovReg(code, true, dr0, regFpScratch0());
+                        commitFp(d0, dr0);
+                        let dr1 = dstFp(d1, regFpScratch1());
+                        emitNeonDupD1(code, dr1, regFpScratch0());
+                        commitFp(d1, dr1);
+                        lastIntCmpOpt <- None;
+                        true
+                      },
+                      _ -> false,
+                    },
+                  (IntCmp(c, cond, l, r, is32), Select(d, c2, tV, fV, rc)) ->
+                    if (arm64PlanCmpSelectFuse(vregDefCnt.getOr(c, 0), vregUseCnt.getOr(c, 0), c == c2)) {
+                      let lr = loadGp(l, regScratch0());
+                      let rr = loadGp(r, regScratch1());
+                      let cc = intCmpToCc(cond);
+                      emitCmpReg(code, !is32, lr, rr);
+                      match rc {
+                        RcGp -> {
+                          let tr = loadGp(tV, regScratch0());
+                          let fr = loadGp(fV, regScratch1());
+                          let dr = dstGp(d, regScratch0());
+                          emitCsel(code, true, dr, tr, fr, cc);
+                          commitGp(d, dr, regScratch1())
+                        },
+                        RcFp64 -> {
+                          let tr = loadFp(tV, regFpScratch0());
+                          let fr = loadFp(fV, regFpScratch1());
+                          let dr = dstFp(d, regFpScratch0());
+                          emitFcsel(code, true, dr, tr, fr, cc);
+                          commitFp(d, dr)
+                        },
+                        RcFp32 -> {
+                          let tr = loadFp(tV, regFpScratch0());
+                          let fr = loadFp(fV, regFpScratch1());
+                          let dr = dstFp(d, regFpScratch0());
+                          emitFcsel(code, false, dr, tr, fr, cc);
+                          commitFp(d, dr)
+                        },
+                      };
+                      lastIntCmpOpt <- None;
+                      true
+                    } else false,
+                  (IntCmpImm(c, cond, l, imm, is32), Select(d, c2, tV, fV, rc)) ->
+                    if (arm64PlanCmpSelectFuse(vregDefCnt.getOr(c, 0), vregUseCnt.getOr(c, 0), c == c2)) {
+                      let lr = loadGp(l, regScratch0());
+                      let cc = intCmpToCc(cond);
+                      if (imm >= 0 && imm <= 4095) {
+                        emitCmpImm(code, !is32, lr, imm)
+                      } else {
+                        emitMovImm64(code, regScratch1(), imm);
+                        emitCmpReg(code, !is32, lr, regScratch1())
+                      };
+                      match rc {
+                        RcGp -> {
+                          let tr = loadGp(tV, regScratch0());
+                          let fr = loadGp(fV, regScratch1());
+                          let dr = dstGp(d, regScratch0());
+                          emitCsel(code, true, dr, tr, fr, cc);
+                          commitGp(d, dr, regScratch1())
+                        },
+                        RcFp64 -> {
+                          let tr = loadFp(tV, regFpScratch0());
+                          let fr = loadFp(fV, regFpScratch1());
+                          let dr = dstFp(d, regFpScratch0());
+                          emitFcsel(code, true, dr, tr, fr, cc);
+                          commitFp(d, dr)
+                        },
+                        RcFp32 -> {
+                          let tr = loadFp(tV, regFpScratch0());
+                          let fr = loadFp(fV, regFpScratch1());
+                          let dr = dstFp(d, regFpScratch0());
+                          emitFcsel(code, false, dr, tr, fr, cc);
+                          commitFp(d, dr)
+                        },
+                      };
+                      lastIntCmpOpt <- None;
+                      true
+                    } else false,
+                  (IntBinImm(t, sOp, src, sh, false), IntBin(d, aOp, l, r, false)) -> {
+                    let shiftType = match sOp {
+                      IbShl -> 0,
+                      IbLShr -> 1,
+                      IbAShr -> 2,
+                      _ -> -1,
+                    };
+                    let (isSupp, isComm) = match aOp {
+                      IbAdd -> (true, true),
+                      IbSub -> (true, false),
+                      IbAnd -> (true, true),
+                      IbOr -> (true, true),
+                      IbXor -> (true, true),
+                      _ -> (false, false),
+                    };
+                    let mode = arm64PlanShiftAluFuse(
+                      vregDefCnt.getOr(t, 0), vregUseCnt.getOr(t, 0),
+                      shiftType, sh, isComm, isSupp, t == r, t == l
+                    );
+                    if (mode > 0) {
+                      let otherV = if (mode == 1) l else r;
+                      let rn = loadGp(otherV, regScratch0());
+                      let rm = loadGp(src, regScratch1());
+                      let dr = dstGp(d, regScratch0());
+                      match aOp {
+                        IbAdd -> emitAddSubShifted(code, true, false, shiftType, dr, rn, rm, sh),
+                        IbSub -> emitAddSubShifted(code, true, true, shiftType, dr, rn, rm, sh),
+                        IbAnd -> emitLogicalShifted(code, true, 0, shiftType, dr, rn, rm, sh),
+                        IbOr -> emitLogicalShifted(code, true, 1, shiftType, dr, rn, rm, sh),
+                        IbXor -> emitLogicalShifted(code, true, 2, shiftType, dr, rn, rm, sh),
+                        _ -> (),
+                      };
+                      commitGp(d, dr, regScratch1());
+                      lastIntCmpOpt <- None;
+                      true
+                    } else false
+                  },
+                  (IntBin(t, aOp, l, r, false), IntUn(d, IuZext32, t2, false)) -> {
+                    let isMod32 = match aOp {
+                      IbAdd -> true,
+                      IbSub -> true,
+                      IbMul -> true,
+                      IbAnd -> true,
+                      IbOr -> true,
+                      IbXor -> true,
+                      _ -> false,
+                    };
+                    if (arm64PlanAluZext32Fuse(vregDefCnt.getOr(t, 0), vregUseCnt.getOr(t, 0), t == t2, isMod32)) {
+                      let rn = loadGp(l, regScratch0());
+                      let rm = loadGp(r, regScratch1());
+                      let dr = dstGp(d, regScratch0());
+                      match aOp {
+                        IbAdd -> emitAddReg(code, false, dr, rn, rm),
+                        IbSub -> emitSubReg(code, false, dr, rn, rm),
+                        IbMul -> emitMul(code, false, dr, rn, rm),
+                        IbAnd -> emitAndReg(code, false, dr, rn, rm),
+                        IbOr -> emitOrrReg(code, false, dr, rn, rm),
+                        IbXor -> emitEorReg(code, false, dr, rn, rm),
+                        _ -> (),
+                      };
+                      commitGp(d, dr, regScratch1());
+                      lastIntCmpOpt <- None;
+                      true
+                    } else false
+                  },
                   (Store(v1, b1, off1, w1, _), Store(v2, b2, off2, w2, _)) -> {
                     let isFp = w1 == LwF64;
                     let is64 = w1 == Lw64 || w1 == LwF64;
@@ -1645,8 +2004,8 @@ def emitFunctionArm64(
                             let r2 = loadFp(v2, regFpScratch1());
                             emitStpSigned(code, true, r1, r2, pBase, pOff)
                           } else {
-                            let r1 = loadGp(v1, regScratch0());
-                            let r2 = loadGp(v2, regScratch1());
+                            let r1 = if (v1 >= 0 && v1 < nVRegs && zeroConstVReg.getOr(v1, false) && vregDefCnt.getOr(v1, 0) == 1) 31 else loadGp(v1, regScratch0());
+                            let r2 = if (v2 >= 0 && v2 < nVRegs && zeroConstVReg.getOr(v2, false) && vregDefCnt.getOr(v2, 0) == 1) 31 else loadGp(v2, regScratch1());
                             emitStpSigned(code, false, r1, r2, pBase, pOff)
                           };
                           lastIntCmpOpt <- None;
@@ -1703,8 +2062,8 @@ def emitFunctionArm64(
                           let r2 = loadFp(v2, regFpScratch1());
                           emitStpSigned(code, true, r1, r2, 8, pOff)
                         } else {
-                          let r1 = loadGp(v1, regScratch0());
-                          let r2 = loadGp(v2, regScratch1());
+                          let r1 = if (v1 >= 0 && v1 < nVRegs && zeroConstVReg.getOr(v1, false) && vregDefCnt.getOr(v1, 0) == 1) 31 else loadGp(v1, regScratch0());
+                          let r2 = if (v2 >= 0 && v2 < nVRegs && zeroConstVReg.getOr(v2, false) && vregDefCnt.getOr(v2, 0) == 1) 31 else loadGp(v2, regScratch1());
                           emitStpSigned(code, false, r1, r2, 8, pOff)
                         };
                         lastIntCmpOpt <- None;
@@ -1747,7 +2106,163 @@ def emitFunctionArm64(
             if (paired) {
               continue(k + 2)
             } else {
-              emitInstruction(inst, lastIntCmpOpt);
+              let handledFast = match inst {
+                ConstI64(d, 0) if (
+                  d >= 0 && d < nVRegs
+                  && zeroConstVReg.getOr(d, false)
+                  && vregDefCnt.getOr(d, 0) == 1
+                  && vregUseCnt.getOr(d, 0) > 0
+                  && storeValUseCnt.getOr(d, 0) == vregUseCnt.getOr(d, 0)
+                ) -> true,
+                Store(v, base, off, width, _) if (
+                  width != LwF32 && width != LwF64
+                  && v >= 0 && v < nVRegs
+                  && zeroConstVReg.getOr(v, false)
+                  && vregDefCnt.getOr(v, 0) == 1
+                ) -> {
+                  let (br, effOff) = match locOf(base) {
+                    LocStackAddr(sOff) -> (regSp(), fl.flLocalsOff + sOff + off),
+                    _ -> (loadGp(base, regScratch0()), off),
+                  };
+                  let szLog2 = match width {
+                    Lw8S -> 0, Lw8U -> 0,
+                    Lw16S -> 1, Lw16U -> 1,
+                    Lw32S -> 2, Lw32U -> 2,
+                    _ -> 3,
+                  };
+                  emitMemStore(code, szLog2, false, 31, br, effOff, regScratch1());
+                  lastIntCmpOpt <- None;
+                  true
+                },
+                StoreIdx(v, base, idx, sc, off, width, _) if (
+                  width != LwF32 && width != LwF64
+                  && v >= 0 && v < nVRegs
+                  && zeroConstVReg.getOr(v, false)
+                  && vregDefCnt.getOr(v, 0) == 1
+                ) -> {
+                  let szLog2 = match width {
+                    Lw8S -> 0, Lw8U -> 0,
+                    Lw16S -> 1, Lw16U -> 1,
+                    Lw32S -> 2, Lw32U -> 2,
+                    _ -> 3,
+                  };
+                  match arm64PlanIdxAddr(sc, off, szLog2, false) {
+                    ArmIdxDirectRegOff(baseScratch, idxScratch, _, scaleBit) -> {
+                      let br = loadGp(base, baseScratch);
+                      let ir = loadGp(idx, idxScratch);
+                      emitMemStoreRegOff(code, szLog2, false, 31, br, ir, scaleBit)
+                    },
+                    ArmIdxShiftedBase(baseScratch, idxScratch, addrReg, offScratchReg, _) -> {
+                      let br = loadGp(base, baseScratch);
+                      let ir = loadGp(idx, idxScratch);
+                      emitAddShiftedLsl(code, true, addrReg, br, ir, sc);
+                      emitMemStore(code, szLog2, false, 31, addrReg, off, offScratchReg)
+                    },
+                  };
+                  lastIntCmpOpt <- None;
+                  true
+                },
+                RcDupFast(pV) if (arm64PlanInlineRcFastPath(blkInLoop.getOr(bid, false), false, @totalRcSites, @totalRoastInsts)) -> {
+                  let fp = planNativeRcFastPath(false);
+                  let pr = loadGp(pV, 0);
+                  emitCmpImm(code, true, pr, fp.nrfpMinPtr);
+                  let bSkip = code.len();
+                  emitBCond(code, ccLs(), 0);
+                  emitMemLoad(code, 2, false, false, 16, pr, -8, 8);
+                  emitCmpImm(code, false, 16, 1);
+                  let bLt = code.len();
+                  emitBCond(code, ccLt(), 0);
+                  emitAddsImm32(code, 17, 16, 1);
+                  let bVs = code.len();
+                  emitBCond(code, ccVs(), 0);
+                  emitMemStore(code, 2, false, 17, pr, -8, 8);
+                  let resumeW = code.len();
+                  code.set(bSkip, arm64EncBCond(ccLs(), resumeW - bSkip) & 4294967295);
+                  coldRcThunks.push(AcrtDup(bLt, bVs, resumeW, pr));
+                  lastIntCmpOpt <- None;
+                  true
+                },
+                RcDropFast(pV, tlsOpt, false) if (arm64PlanInlineRcFastPath(blkInLoop.getOr(bid, false), false, @totalRcSites, @totalRoastInsts)) -> {
+                  let stubSym = match tlsOpt {
+                    None -> "L$sdr_roast_rc_drop",
+                    Some(_) -> "L$sdr_roast_rc_drop_tls",
+                  };
+                  let fp = planNativeRcFastPath(true);
+                  let pr = loadGp(pV, 0);
+                  emitCmpImm(code, true, pr, fp.nrfpMinPtr);
+                  let bSkip = code.len();
+                  emitBCond(code, ccLs(), 0);
+                  emitMemLoad(code, 2, false, false, 16, pr, -8, 8);
+                  emitCmpImm(code, false, 16, 2);
+                  let bLt = code.len();
+                  emitBCond(code, ccLt(), 0);
+                  emitAddsImm32(code, 17, 16, 1);
+                  let bVs = code.len();
+                  emitBCond(code, ccVs(), 0);
+                  emitSubImm(code, false, 16, 16, 1);
+                  emitMemStore(code, 2, false, 16, pr, -8, 8);
+                  let resumeW = code.len();
+                  code.set(bSkip, arm64EncBCond(ccLs(), resumeW - bSkip) & 4294967295);
+                  coldRcThunks.push(AcrtDrop(bLt, bVs, resumeW, pr, tlsOpt, stubSym));
+                  lastIntCmpOpt <- None;
+                  true
+                },
+                RcAllocFast(dV, tlsV, cls, hdrV) if (
+                  cls >= 0 && cls <= 30
+                  && arm64PlanInlineRcFastPath(blkInLoop.getOr(bid, false), true, @totalRcSites, @totalRoastInsts)
+                ) -> match (locOf(tlsV), locOf(hdrV)) {
+                  (LocGpReg(tr), LocGpReg(hr)) -> {
+                    let bNoTls = code.len();
+                    emitCbz(code, true, tr, 0);
+                    emitMemLoad(code, 3, false, false, 8, tr, rcTlsOffDirectPages() + cls * 8, 16);
+                    let bNoPg = code.len();
+                    emitCbz(code, true, 8, 0);
+                    emitMemLoad(code, 3, false, false, 16, 8, rcPageOffFreeHead(), 17);
+                    let bTryBump = code.len();
+                    emitCbz(code, true, 16, 0);
+                    emitMemLoad(code, 3, false, false, 17, 16, 0, 17);
+                    emitMemStore(code, 3, false, 17, 8, rcPageOffFreeHead(), 17);
+                    let bFinish = code.len();
+                    emitB(code, 0);
+                    let bumpIdx = code.len();
+                    emitMemLoad(code, 2, false, false, 16, 8, rcPageOffBumpRem(), 17);
+                    emitMemLoad(code, 1, false, false, 17, 8, rcPageOffSlotSize(), 17);
+                    emitCmpReg(code, false, 16, 17);
+                    let bNoRoom = code.len();
+                    emitBCond(code, ccLt(), 0);
+                    emitSubReg(code, false, 16, 16, 17);
+                    emitMemStore(code, 2, false, 16, 8, rcPageOffBumpRem(), 17);
+                    emitMemLoad(code, 3, false, false, 16, 8, rcPageOffBumpCur(), 17);
+                    emitAddReg(code, true, 17, 16, 17);
+                    emitMemStore(code, 3, false, 17, 8, rcPageOffBumpCur(), 17);
+                    let finishIdx = code.len();
+                    code.set(bTryBump, arm64EncCbzCbnz(true, false, bumpIdx - bTryBump, 16) & 4294967295);
+                    code.set(bFinish, arm64EncBranch26(false, finishIdx - bFinish) & 4294967295);
+                    emitMemLoad(code, 1, false, false, 17, 8, rcPageOffUsedCount(), 17);
+                    emitAddImm(code, false, 17, 17, 1);
+                    emitMemStore(code, 1, false, 17, 8, rcPageOffUsedCount(), 17);
+                    emitMemLoad(code, 1, false, false, 17, 8, rcPageOffSlotSize(), 17);
+                    emitMemLoad(code, 3, false, false, 8, tr, rcTlsOffAllocBytesLocal(), 8);
+                    emitAddReg(code, true, 8, 8, 17);
+                    emitMemStore(code, 3, false, 8, tr, rcTlsOffAllocBytesLocal(), 8);
+                    emitLdpSigned(code, false, 8, 17, tr, rcTlsOffAllocSmallPending());
+                    emitAddImm(code, true, 8, 8, 1);
+                    emitAddImm(code, true, 17, 17, 1);
+                    emitStpSigned(code, false, 8, 17, tr, rcTlsOffAllocSmallPending());
+                    emitMemStore(code, 3, false, hr, 16, 0, 8);
+                    let dr = dstGp(dV, 17);
+                    emitAddImm(code, true, dr, 16, 8);
+                    commitGp(dV, dr, 8);
+                    let resumeW = code.len();
+                    coldRcThunks.push(AcrtAlloc(bNoTls, bNoPg, bNoRoom, resumeW, tr, cls, hr, dV, 0));
+                    lastIntCmpOpt <- None;
+                    true
+                  },
+                  _ -> false,
+                },
+                _ -> false,
+              };
+              if (!handledFast) emitInstruction(inst, lastIntCmpOpt);
               continue(k + 1)
             }
           }
@@ -1814,6 +2329,20 @@ def emitFunctionArm64(
                 emitB(code, 0);
                 addPatch(w2, fBid, BpB)
               }
+            } else if (!is32 && (cond == IcUGe || cond == IcULt) && arm64Pow2ShiftBits(imm) >= 12) {
+              let sh = arm64Pow2ShiftBits(imm);
+              emitLsrImm(code, true, 8, lr, sh);
+              let isNonZero = cond == IcUGe;
+              if (fBid == nextBid) {
+                emitCbzJump(isNonZero, 8, tBid)
+              } else if (tBid == nextBid) {
+                emitCbzJump(!isNonZero, 8, fBid)
+              } else {
+                emitCbzJump(isNonZero, 8, tBid);
+                let w2 = code.len();
+                emitB(code, 0);
+                addPatch(w2, fBid, BpB)
+              }
             } else {
               if (arm64AddSubImm12Fits(imm)) {
                 emitCmpImm(code, !is32, lr, imm)
@@ -1873,6 +2402,10 @@ def emitFunctionArm64(
                 let sr = loadFp(rv, 0);
                 if (sr != 0) emitFmovReg(code, true, 0, sr)
               },
+              Some((rv, RetPairGp)) -> {
+                let br = loadGp(rv, regScratch0());
+                emitLdpSigned(code, false, 0, 1, br, 0)
+              },
               Some((rv, RetCIntStruct(nWords))) -> {
                 let br = loadGp(rv, regScratch0());
                 for (i = 0) {
@@ -1916,6 +2449,58 @@ def emitFunctionArm64(
       }
     };
 
+    // 3b. Emit cold out-of-line slow thunks for inlined RC fast paths
+    let nThunks = coldRcThunks.len();
+    for (ti = 0) {
+      if (ti < nThunks) {
+        let thOff = code.len();
+        match coldRcThunks.getOr(ti, AcrtDup(0, 0, 0, 0)) {
+          AcrtDup(bLt, bVs, resumeW, pr) -> {
+            code.set(bLt, arm64EncBCond(ccLt(), thOff - bLt) & 4294967295);
+            code.set(bVs, arm64EncBCond(ccVs(), thOff - bVs) & 4294967295);
+            if (pr != 0) emitMovReg(code, true, 0, pr);
+            let blIdx = code.len();
+            emitBl(code, 0);
+            addTextReloc(blIdx, "L$sdr_roast_rc_dup", OrkArm64Branch26);
+            let backIdx = code.len();
+            emitB(code, resumeW - backIdx)
+          },
+          AcrtDrop(bLt, bVs, resumeW, pr, tlsVOpt, stubSym) -> {
+            code.set(bLt, arm64EncBCond(ccLt(), thOff - bLt) & 4294967295);
+            code.set(bVs, arm64EncBCond(ccVs(), thOff - bVs) & 4294967295);
+            if (pr != 0) emitMovReg(code, true, 0, pr);
+            match tlsVOpt {
+              Some(tv) -> {
+                let tr = loadGp(tv, 1);
+                if (tr != 1) emitMovReg(code, true, 1, tr)
+              },
+              None -> (),
+            };
+            let blIdx = code.len();
+            emitBl(code, 0);
+            addTextReloc(blIdx, stubSym, OrkArm64Branch26);
+            let backIdx = code.len();
+            emitB(code, resumeW - backIdx)
+          },
+          AcrtAlloc(bNoTls, bNoPg, bNoRoom, resumeW, tr, cls, hr, dV, _) -> {
+            code.set(bNoTls, arm64EncCbzCbnz(true, false, thOff - bNoTls, tr) & 4294967295);
+            code.set(bNoPg, arm64EncCbzCbnz(true, false, thOff - bNoPg, 8) & 4294967295);
+            code.set(bNoRoom, arm64EncBCond(ccLt(), thOff - bNoRoom) & 4294967295);
+            if (tr != 0) emitMovReg(code, true, 0, tr);
+            if (hr != 2) emitMovReg(code, true, 2, hr);
+            emitMovImm64(code, 1, cls);
+            let blIdx = code.len();
+            emitBl(code, 0);
+            addTextReloc(blIdx, "L$sdr_roast_rc_alloc_fast", OrkArm64Branch26);
+            commitGp(dV, 0, 8);
+            let backIdx = code.len();
+            emitB(code, resumeW - backIdx)
+          },
+        };
+        continue(ti + 1)
+      }
+    };
+
     // 4. Patch all internal branch word offsets
     (@ctx.afePatchesRev).listRev().forEach((p: BranchPatch) -> {
       let targetWord = blkWordOffs.getOr(p.bpTargetBid, 0);
@@ -1931,6 +2516,398 @@ def emitFunctionArm64(
     })
   });
 
+  code
+}
+
+// ============================================================================
+// 2b. Wave N6.1 Zero-Frame Preserve-Regs ARM64 Fast RC Stubs
+// ============================================================================
+// Fast paths touch ONLY caller-arg/scratch regs (`x0..x8, x16, x17`) with zero stack frame.
+// Cold slow paths preserve every allocatable caller-saved reg (`x9..x15`, `d18..d31`) so
+// callers treat `RcAllocFast` / `RcDupFast` / `RcDropFast` as clobbering 0 allocatable regs.
+
+def emitArm64StubTailJump(
+  code: Vec Int,
+  spec: TargetSpec,
+  stubBaseOff: Int,
+  relocsRev: Cell (List ObjReloc),
+  calleeSym: String
+): Void = {
+  let bIdx = code.len();
+  emitB(code, 0);
+  relocsRev <- Cons(ObjReloc {
+    orSect: OsText,
+    orOff: stubBaseOff + bIdx * 4,
+    orSym: objSymName(spec, calleeSym),
+    orKind: OrkArm64Branch26,
+    orAddend: 0,
+  }, @relocsRev)
+}
+
+def emitArm64StubSlowCall(
+  code: Vec Int,
+  spec: TargetSpec,
+  stubBaseOff: Int,
+  relocsRev: Cell (List ObjReloc),
+  calleeSym: String
+): Void = {
+  let frameSz = rcRoastStubSaveFrameBytes(7, 14, 8, 0, false); // 176 bytes
+  emitStpPre(code, false, regFp(), regLr(), regSp(), -16);
+  emitMovSp(code, regFp(), regSp());
+  emitSubImm(code, true, regSp(), regSp(), frameSz);
+  emitStpSigned(code, false, 9, 10, regSp(), 0);
+  emitStpSigned(code, false, 11, 12, regSp(), 16);
+  emitStpSigned(code, false, 13, 14, regSp(), 32);
+  emitMemStore(code, 3, false, 15, regSp(), 48, 16);
+  emitStpSigned(code, true, 18, 19, regSp(), 64);
+  emitStpSigned(code, true, 20, 21, regSp(), 80);
+  emitStpSigned(code, true, 22, 23, regSp(), 96);
+  emitStpSigned(code, true, 24, 25, regSp(), 112);
+  emitStpSigned(code, true, 26, 27, regSp(), 128);
+  emitStpSigned(code, true, 28, 29, regSp(), 144);
+  emitStpSigned(code, true, 30, 31, regSp(), 160);
+  let blIdx = code.len();
+  emitBl(code, 0);
+  relocsRev <- Cons(ObjReloc {
+    orSect: OsText,
+    orOff: stubBaseOff + blIdx * 4,
+    orSym: objSymName(spec, calleeSym),
+    orKind: OrkArm64Branch26,
+    orAddend: 0,
+  }, @relocsRev);
+  emitLdpSigned(code, true, 18, 19, regSp(), 64);
+  emitLdpSigned(code, true, 20, 21, regSp(), 80);
+  emitLdpSigned(code, true, 22, 23, regSp(), 96);
+  emitLdpSigned(code, true, 24, 25, regSp(), 112);
+  emitLdpSigned(code, true, 26, 27, regSp(), 128);
+  emitLdpSigned(code, true, 28, 29, regSp(), 144);
+  emitLdpSigned(code, true, 30, 31, regSp(), 160);
+  emitLdpSigned(code, false, 9, 10, regSp(), 0);
+  emitLdpSigned(code, false, 11, 12, regSp(), 16);
+  emitLdpSigned(code, false, 13, 14, regSp(), 32);
+  emitMemLoad(code, 3, false, false, 15, regSp(), 48, 16);
+  emitMovSp(code, regSp(), regFp());
+  emitLdpPost(code, false, regFp(), regLr(), regSp(), 16);
+  emitRet(code)
+}
+
+def emitArm64StubSlowCallGpOnly(
+  code: Vec Int,
+  spec: TargetSpec,
+  stubBaseOff: Int,
+  relocsRev: Cell (List ObjReloc),
+  calleeSym: String
+): Void = {
+  let frameSz = rcRoastStubSaveFrameBytes(7, 0, 8, 0, false); // 64 bytes (x9..x15 only, zero FP saves)
+  emitStpPre(code, false, regFp(), regLr(), regSp(), -16);
+  emitMovSp(code, regFp(), regSp());
+  emitSubImm(code, true, regSp(), regSp(), frameSz);
+  emitStpSigned(code, false, 9, 10, regSp(), 0);
+  emitStpSigned(code, false, 11, 12, regSp(), 16);
+  emitStpSigned(code, false, 13, 14, regSp(), 32);
+  emitMemStore(code, 3, false, 15, regSp(), 48, 16);
+  let blIdx = code.len();
+  emitBl(code, 0);
+  relocsRev <- Cons(ObjReloc {
+    orSect: OsText,
+    orOff: stubBaseOff + blIdx * 4,
+    orSym: objSymName(spec, calleeSym),
+    orKind: OrkArm64Branch26,
+    orAddend: 0,
+  }, @relocsRev);
+  emitLdpSigned(code, false, 9, 10, regSp(), 0);
+  emitLdpSigned(code, false, 11, 12, regSp(), 16);
+  emitLdpSigned(code, false, 13, 14, regSp(), 32);
+  emitMemLoad(code, 3, false, false, 15, regSp(), 48, 16);
+  emitMovSp(code, regSp(), regFp());
+  emitLdpPost(code, false, regFp(), regLr(), regSp(), 16);
+  emitRet(code)
+}
+
+def patchArm64Cond(code: Vec Int, idx: Int, cond: Int, targetIdx: Int): Void =
+  code.set(idx, arm64EncBCond(cond, targetIdx - idx))
+
+def patchArm64Cbz(code: Vec Int, idx: Int, is64: Bool, rt: Int, targetIdx: Int): Void =
+  code.set(idx, arm64EncCbzCbnz(is64, false, targetIdx - idx, rt))
+
+def patchArm64Cbnz(code: Vec Int, idx: Int, is64: Bool, rt: Int, targetIdx: Int): Void =
+  code.set(idx, arm64EncCbzCbnz(is64, true, targetIdx - idx, rt))
+
+def patchArm64B(code: Vec Int, idx: Int, targetIdx: Int): Void =
+  code.set(idx, arm64EncBranch26(false, targetIdx - idx))
+
+def buildArm64StubRcDup(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
+  let code: Vec Int = vecNew();
+  let fp = planNativeRcFastPath(false);
+  emitCmpImm(code, true, 0, fp.nrfpMinPtr);
+  let bNull = code.len();
+  emitBCond(code, ccLs(), 0);
+  emitMemLoad(code, 2, false, false, 3, 0, -8, 16);
+  emitSubImm(code, false, 4, 3, fp.nrfpSubBias);
+  emitMovImm64(code, 5, fp.nrfpRangeLimit);
+  emitCmpReg(code, false, 4, 5);
+  let bSlowChk = code.len();
+  emitBCond(code, ccCs(), 0);
+  emitAddImm(code, false, 3, 3, fp.nrfpFastDelta);
+  emitMemStore(code, 2, false, 3, 0, -8, 16);
+  let retIdx = code.len();
+  emitRet(code);
+  let slowChkIdx = code.len();
+  emitCmpImm(code, false, 3, fp.nrfpSlowCmpImm);
+  let bRet2 = code.len();
+  emitBCond(code, ccGe(), 0);
+  emitArm64StubSlowCall(code, spec, stubBaseOff, relocsRev, "rc_dup");
+  patchArm64Cond(code, bNull, ccLs(), retIdx);
+  patchArm64Cond(code, bSlowChk, ccCs(), slowChkIdx);
+  patchArm64Cond(code, bRet2, ccGe(), retIdx);
+  code
+}
+
+def buildArm64StubRcDrop(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
+  let code: Vec Int = vecNew();
+  let fp = planNativeRcFastPath(true);
+  emitCmpImm(code, true, 0, fp.nrfpMinPtr);
+  let bNull = code.len();
+  emitBCond(code, ccLs(), 0);
+  emitMemLoad(code, 2, false, false, 3, 0, -8, 16);
+  emitSubImm(code, false, 4, 3, fp.nrfpSubBias);
+  emitMovImm64(code, 5, fp.nrfpRangeLimit);
+  emitCmpReg(code, false, 4, 5);
+  let bSlowChk = code.len();
+  emitBCond(code, ccCs(), 0);
+  emitSubImm(code, false, 3, 3, fp.nrfpFastDelta);
+  emitMemStore(code, 2, false, 3, 0, -8, 16);
+  let retIdx = code.len();
+  emitRet(code);
+  let slowChkIdx = code.len();
+  let bZero = code.len();
+  emitCbz(code, false, 3, 0);
+  emitCmpImm(code, false, 3, fp.nrfpSlowCmpImm);
+  let bMtChk = code.len();
+  emitBCond(code, ccNe(), 0);
+  emitMemStore(code, 2, false, 31, 0, -8, 16);
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_destroy_obj");
+  let mtChkIdx = code.len();
+  emitCmpImm(code, false, 3, 0);
+  let bSat = code.len();
+  emitBCond(code, ccGe(), 0);
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_drop");
+  patchArm64Cond(code, bNull, ccLs(), retIdx);
+  patchArm64Cond(code, bSlowChk, ccCs(), slowChkIdx);
+  patchArm64Cbz(code, bZero, false, 3, retIdx);
+  patchArm64Cond(code, bMtChk, ccNe(), mtChkIdx);
+  patchArm64Cond(code, bSat, ccGe(), retIdx);
+  code
+}
+
+def buildArm64StubRcDropTls(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
+  let code: Vec Int = vecNew();
+  let fp = planNativeRcFastPath(true);
+  let lf = planRoastFastLeafFree();
+  emitCmpImm(code, true, 0, fp.nrfpMinPtr);
+  let bNull = code.len();
+  emitBCond(code, ccLs(), 0);
+  emitMemLoad(code, 2, false, false, 3, 0, -8, 16);
+  emitSubImm(code, false, 4, 3, fp.nrfpSubBias);
+  emitMovImm64(code, 5, fp.nrfpRangeLimit);
+  emitCmpReg(code, false, 4, 5);
+  let bSlowChk = code.len();
+  emitBCond(code, ccCs(), 0);
+  emitSubImm(code, false, 3, 3, fp.nrfpFastDelta);
+  emitMemStore(code, 2, false, 3, 0, -8, 16);
+  let retIdx = code.len();
+  emitRet(code);
+
+  let slowChkIdx = code.len();
+  let bZero = code.len();
+  emitCbz(code, false, 3, 0);
+  emitCmpImm(code, false, 3, fp.nrfpSlowCmpImm);
+  let bMtChk = code.len();
+  emitBCond(code, ccNe(), 0);
+  // rc == 1 -> store 0 and attempt zero-frame inline small-leaf free onto pg->free_head
+  emitMemStore(code, 2, false, 31, 0, -8, 16);
+  let bNoTls = code.len();
+  emitCbz(code, true, 1, 0);
+  emitMemLoad(code, 2, false, false, 4, 0, -4, 16); // meta32
+  emitCmpImm(code, false, 4, lf.rlfpMaxFastMeta);
+  let bNotLeaf = code.len();
+  emitBCond(code, ccCs(), 0);
+  emitMemLoad(code, 2, false, false, 5, 1, rcTlsOffDropDraining(), 16);
+  let bDraining = code.len();
+  emitCbnz(code, false, 5, 0);
+  // hdrAddr = x0 - 8; segBase = (hdrAddr >>> 22) << 22; pidx = (hdrAddr >>> 14) & 255; pg = segBase + 16384 + (pidx << 6)
+  emitSubImm(code, true, 3, 0, 8);
+  emitLsrImm(code, true, 4, 3, lf.rlfpSegShift);
+  emitLslImm(code, true, 4, 4, lf.rlfpSegShift);
+  emitLsrImm(code, true, 5, 3, lf.rlfpPageShift);
+  emitLogicalLowOnesImm(code, true, 0, 5, 5, lf.rlfpPageIdxMaskBits);
+  emitMovImm64(code, 7, lf.rlfpPageMetaBaseOff);
+  emitAddReg(code, true, 6, 4, 7);
+  emitAddShiftedLsl(code, true, 6, 6, 5, lf.rlfpPageMetaStrideShift);
+  // owner_tid > 0 && owner_tid == t->tid
+  emitMemLoad(code, 2, false, false, 4, 6, rcPageOffOwnerTid(), 16);
+  emitCmpImm(code, false, 4, 0);
+  let bBadOwner = code.len();
+  emitBCond(code, ccLe(), 0);
+  emitMemLoad(code, 2, false, false, 5, 1, rcTlsOffTid(), 16);
+  emitCmpReg(code, false, 4, 5);
+  let bDiffTid = code.len();
+  emitBCond(code, ccNe(), 0);
+  // remote_free == 0
+  emitMemLoad(code, 3, false, false, 4, 6, rcPageOffRemoteFree(), 16);
+  let bRemFree = code.len();
+  emitCbnz(code, true, 4, 0);
+  // used_count > 1 && page_flags != 8
+  emitMemLoad(code, 1, false, false, 4, 6, rcPageOffUsedCount(), 16);
+  emitCmpImm(code, false, 4, lf.rlfpMinKeepUsedCount);
+  let bEmptyPg = code.len();
+  emitBCond(code, ccLs(), 0);
+  emitMemLoad(code, 0, false, false, 5, 6, rcPageOffFlags(), 16);
+  emitCmpImm(code, false, 5, lf.rlfpFullPageFlag);
+  let bFullPg = code.len();
+  emitBCond(code, ccEq(), 0);
+  // nextLocal = alloc_bytes_local - slot_size; check (nextLocal + 65535) <u 131071
+  emitMemLoad(code, 1, false, false, 5, 6, rcPageOffSlotSize(), 16);
+  emitMemLoad(code, 3, false, false, 7, 1, rcTlsOffAllocBytesLocal(), 16);
+  emitSubReg(code, true, 7, 7, 5);
+  emitMovImm64(code, 8, lf.rlfpLocalWindowBias);
+  emitAddReg(code, true, 16, 7, 8);
+  emitMovImm64(code, 17, lf.rlfpLocalWindowSpan);
+  emitCmpReg(code, true, 16, 17);
+  let bFlushLocal = code.len();
+  emitBCond(code, ccCs(), 0);
+  // Commit local free directly onto pg->free_head (zero frame, zero call!)
+  emitMemLoad(code, 3, false, false, 8, 6, rcPageOffFreeHead(), 16);
+  emitMemStore(code, 3, false, 8, 3, 0, 16);
+  emitMemStore(code, 3, false, 3, 6, rcPageOffFreeHead(), 16);
+  emitSubImm(code, false, 4, 4, 1);
+  emitMemStore(code, 1, false, 4, 6, rcPageOffUsedCount(), 16);
+  emitMemStore(code, 3, false, 7, 1, rcTlsOffAllocBytesLocal(), 16);
+  emitRet(code);
+
+  let destroySlowIdx = code.len();
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_destroy_obj_tls");
+
+  let mtChkIdx = code.len();
+  emitCmpImm(code, false, 3, 0);
+  let bSat = code.len();
+  emitBCond(code, ccGe(), 0);
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_drop");
+
+  patchArm64Cond(code, bNull, ccLs(), retIdx);
+  patchArm64Cond(code, bSlowChk, ccCs(), slowChkIdx);
+  patchArm64Cbz(code, bZero, false, 3, retIdx);
+  patchArm64Cond(code, bMtChk, ccNe(), mtChkIdx);
+  patchArm64Cbz(code, bNoTls, true, 1, destroySlowIdx);
+  patchArm64Cond(code, bNotLeaf, ccCs(), destroySlowIdx);
+  patchArm64Cbnz(code, bDraining, false, 5, destroySlowIdx);
+  patchArm64Cond(code, bBadOwner, ccLe(), destroySlowIdx);
+  patchArm64Cond(code, bDiffTid, ccNe(), destroySlowIdx);
+  patchArm64Cbnz(code, bRemFree, true, 4, destroySlowIdx);
+  patchArm64Cond(code, bEmptyPg, ccLs(), destroySlowIdx);
+  patchArm64Cond(code, bFullPg, ccEq(), destroySlowIdx);
+  patchArm64Cond(code, bFlushLocal, ccCs(), destroySlowIdx);
+  patchArm64Cond(code, bSat, ccGe(), retIdx);
+  code
+}
+
+def buildArm64StubRcDropChildTls(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
+  let code: Vec Int = vecNew();
+  let fp = planNativeRcFastPath(true);
+  emitCmpImm(code, true, 0, fp.nrfpMinPtr);
+  let bNull = code.len();
+  emitBCond(code, ccLs(), 0);
+  emitMemLoad(code, 2, false, false, 3, 0, -8, 16);
+  emitCmpImm(code, false, 3, fp.nrfpSlowCmpImm);
+  let bUnique = code.len();
+  emitBCond(code, ccEq(), 0);
+  emitSubImm(code, false, 4, 3, fp.nrfpSubBias);
+  emitMovImm64(code, 5, fp.nrfpRangeLimit);
+  emitCmpReg(code, false, 4, 5);
+  let bSlowChk = code.len();
+  emitBCond(code, ccCs(), 0);
+  // Check acyclic (`(meta32 & 512) == 0`) before fast non-unique child decrement.
+  emitMemLoad(code, 2, false, false, 6, 0, -4, 16);
+  emitMovImm64(code, 7, rcHeaderMayCycleMetaBit());
+  emitAndReg(code, true, 6, 6, 7);
+  let bCyc = code.len();
+  emitCbnz(code, true, 6, 0);
+  emitSubImm(code, false, 3, 3, fp.nrfpFastDelta);
+  emitMemStore(code, 2, false, 3, 0, -8, 16);
+  let retIdx = code.len();
+  emitRet(code);
+
+  let uniqueIdx = code.len();
+  emitMemStore(code, 2, false, 31, 0, -8, 16);
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_drop_unique_child_tls");
+
+  let slowChkIdx = code.len();
+  emitCmpImm(code, false, 3, 0);
+  let bSat = code.len();
+  emitBCond(code, ccGe(), 0);
+  let childSlowIdx = code.len();
+  emitArm64StubSlowCallGpOnly(code, spec, stubBaseOff, relocsRev, "rc_drop_child_tls");
+
+  patchArm64Cond(code, bNull, ccLs(), retIdx);
+  patchArm64Cond(code, bUnique, ccEq(), uniqueIdx);
+  patchArm64Cond(code, bSlowChk, ccCs(), slowChkIdx);
+  patchArm64Cbnz(code, bCyc, true, 6, childSlowIdx);
+  patchArm64Cond(code, bSat, ccGe(), retIdx);
+  code
+}
+
+def buildArm64StubRcAllocFast(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
+  let code: Vec Int = vecNew();
+  let bNoTls = code.len();
+  emitCbz(code, true, 0, 0);
+  emitAddShiftedLsl(code, true, 3, 0, 1, 3);
+  emitMemLoad(code, 3, false, false, 4, 3, rcTlsOffDirectPages(), 16);
+  let bNoPg = code.len();
+  emitCbz(code, true, 4, 0);
+  emitMemLoad(code, 3, false, false, 5, 4, rcPageOffFreeHead(), 16);
+  let bTryBump = code.len();
+  emitCbz(code, true, 5, 0);
+  emitMemLoad(code, 3, false, false, 6, 5, 0, 16);
+  emitMemStore(code, 3, false, 6, 4, rcPageOffFreeHead(), 16);
+  emitMemLoad(code, 1, false, false, 6, 4, rcPageOffSlotSize(), 16);
+  let bFinish = code.len();
+  emitB(code, 0);
+
+  let bumpIdx = code.len();
+  emitMemLoad(code, 2, false, false, 7, 4, rcPageOffBumpRem(), 16);
+  emitMemLoad(code, 1, false, false, 6, 4, rcPageOffSlotSize(), 16);
+  emitCmpReg(code, false, 7, 6);
+  let bNoRoom = code.len();
+  emitBCond(code, ccLt(), 0);
+  emitMemLoad(code, 3, false, false, 5, 4, rcPageOffBumpCur(), 16);
+  emitAddReg(code, true, 8, 5, 6);
+  emitMemStore(code, 3, false, 8, 4, rcPageOffBumpCur(), 16);
+  emitSubReg(code, false, 7, 7, 6);
+  emitMemStore(code, 2, false, 7, 4, rcPageOffBumpRem(), 16);
+
+  let finishIdx = code.len();
+  emitMemLoad(code, 1, false, false, 7, 4, rcPageOffUsedCount(), 16);
+  emitAddImm(code, false, 7, 7, 1);
+  emitMemStore(code, 1, false, 7, 4, rcPageOffUsedCount(), 16);
+  emitMemLoad(code, 3, false, false, 7, 0, rcTlsOffAllocBytesLocal(), 16);
+  emitAddReg(code, true, 7, 7, 6);
+  emitMemStore(code, 3, false, 7, 0, rcTlsOffAllocBytesLocal(), 16);
+  emitLdpSigned(code, false, 7, 8, 0, rcTlsOffAllocSmallPending());
+  emitAddImm(code, true, 7, 7, 1);
+  emitAddImm(code, true, 8, 8, 1);
+  emitStpSigned(code, false, 7, 8, 0, rcTlsOffAllocSmallPending());
+  emitMemStore(code, 3, false, 2, 5, 0, 16);
+  emitAddImm(code, true, 0, 5, 8);
+  emitRet(code);
+
+  let slowIdx = code.len();
+  emitArm64StubSlowCall(code, spec, stubBaseOff, relocsRev, "rc_alloc_small_tls");
+
+  patchArm64Cbz(code, bNoTls, true, 0, slowIdx);
+  patchArm64Cbz(code, bNoPg, true, 4, slowIdx);
+  patchArm64Cbz(code, bTryBump, true, 5, bumpIdx);
+  patchArm64B(code, bFinish, finishIdx);
+  patchArm64Cond(code, bNoRoom, ccLt(), slowIdx);
   code
 }
 
@@ -1959,6 +2936,41 @@ pub def codegenArm64Module(m: Module): ObjModuleInput = {
     RcDescTable(sym, _) -> localDefGlobal.insert(sym, false),
   });
 
+  // Scan which Wave N6.1 preserve-regs RC stubs are referenced in this module.
+  let needAllocFast = cell false;
+  let needDupFast = cell false;
+  let needDropFast = cell false;
+  let needDropTlsFast = cell false;
+  let needDropChildTlsFast = cell false;
+  m.lmFns.forEach((fn: Fn) -> {
+    let nb = fn.lfBlocks.len();
+    for (bi = 0) {
+      if (bi < nb) {
+        let blk = fn.lfBlocks.getOr(bi, Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false });
+        let ni = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < ni) {
+            match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+              RcAllocFast(_, _, _, _) -> needAllocFast <- true,
+              RcDupFast(_) -> needDupFast <- true,
+              RcDropFast(_, None, _) -> needDropFast <- true,
+              RcDropFast(_, Some(_), false) -> needDropTlsFast <- true,
+              RcDropFast(_, Some(_), true) -> needDropChildTlsFast <- true,
+              _ -> (),
+            };
+            continue(ki + 1)
+          }
+        };
+        continue(bi + 1)
+      }
+    }
+  });
+  if (@needAllocFast) localDefGlobal.insert("L$sdr_roast_rc_alloc_fast", false);
+  if (@needDupFast) localDefGlobal.insert("L$sdr_roast_rc_dup", false);
+  if (@needDropFast) localDefGlobal.insert("L$sdr_roast_rc_drop", false);
+  if (@needDropTlsFast) localDefGlobal.insert("L$sdr_roast_rc_drop_tls", false);
+  if (@needDropChildTlsFast) localDefGlobal.insert("L$sdr_roast_rc_drop_child_tls", false);
+
   // 1. Emit all functions into .text / __TEXT,__text
   m.lmFns.forEach((fn: Fn) -> {
     let fnOff = textBytes.len();
@@ -1979,6 +2991,32 @@ pub def codegenArm64Module(m: Module): ObjModuleInput = {
       }
     }
   });
+
+  // 1b. Emit referenced local zero-frame preserve-regs RC stubs into .text
+  let emitArm64Stub = (symName: String, builder: Int -> Vec Int) -> {
+    let stubOff = textBytes.len();
+    let words = builder(stubOff);
+    let nWords = words.len();
+    defsRev <- Cons(ObjSymDef {
+      osdName: objSymName(spec, symName),
+      osdSect: OsText,
+      osdOff: stubOff,
+      osdSize: nWords * 4,
+      osdGlobal: false,
+      osdIsFunc: true,
+    }, @defsRev);
+    for (i = 0) {
+      if (i < nWords) {
+        pushU32Le(textBytes, words.getOr(i, 0));
+        continue(i + 1)
+      }
+    }
+  };
+  if (@needAllocFast) emitArm64Stub("L$sdr_roast_rc_alloc_fast", off -> buildArm64StubRcAllocFast(spec, off, relocsRev));
+  if (@needDupFast) emitArm64Stub("L$sdr_roast_rc_dup", off -> buildArm64StubRcDup(spec, off, relocsRev));
+  if (@needDropFast) emitArm64Stub("L$sdr_roast_rc_drop", off -> buildArm64StubRcDrop(spec, off, relocsRev));
+  if (@needDropTlsFast) emitArm64Stub("L$sdr_roast_rc_drop_tls", off -> buildArm64StubRcDropTls(spec, off, relocsRev));
+  if (@needDropChildTlsFast) emitArm64Stub("L$sdr_roast_rc_drop_child_tls", off -> buildArm64StubRcDropChildTls(spec, off, relocsRev));
 
   // 2. Emit all immutable constants into .rodata / __TEXT,__const (8-byte aligned).
   // Define each symbol at byte 0 of its blob (including the leading 8-byte immortal RC header)
