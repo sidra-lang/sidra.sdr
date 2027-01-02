@@ -22248,10 +22248,38 @@ def test_verify_native_wave_n6_kernels(sidra: str, z3_bin: str, repo_root: Path)
         return prefix + txt[i:j]
 
     load_width_prefix = (
-        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n\n"
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
+        "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n\n"
     )
 
     cross_layer_equiv_thm = """
+def evalFastFreeStep(
+  isArm64: Bool,
+  st: RcFastAccountStep,
+  inFastWindow: Bool,
+  cand: Int,
+  state: (Bool, Bool, Int, Int)
+): (Bool, Bool, Int, Int) =
+  match state {
+    (aborted, pageMut, writes, curVal) ->
+      if (aborted) (aborted, pageMut, writes, curVal)
+      else match st {
+        RfasCheckWindow(cond) -> {
+          let slow =
+            if (isArm64) {
+              let armCc = arm64RcFastBranchCc(cond);
+              if (armCc == 2) !inFastWindow else inFastWindow
+            } else {
+              let x64Cc = x64RcFastBranchCc(cond);
+              if (x64Cc == 3) !inFastWindow else inFastWindow
+            };
+          (slow, pageMut, writes, curVal)
+        },
+        RfasMutatePage -> (false, true, writes, curVal),
+        RfasCommitLocalCounter -> (false, pageMut, writes + 1, cand),
+      },
+  }
+
 pub verified def thmFastFreeMatchesRuntimeStep(
   curLocal: Int,
   slotSize: Int,
@@ -22265,28 +22293,34 @@ pub verified def thmFastFreeMatchesRuntimeStep(
 = {
   let acc = planRoastFastAccount(true);
   let lf = planRoastFastLeafFree();
-  let armCc = arm64RcFastBranchCc(acc.rfapSlowCond);
-  let x64Cc = x64RcFastBranchCc(acc.rfapSlowCond);
   let cand = curLocal + acc.rfapDeltaSign * slotSize;
   let shifted = cand + acc.rfapWindowBias;
   let inFastWindow = shifted >= 0 && shifted < acc.rfapWindowSpan;
-  let armSlow = if (armCc == 2) !inFastWindow else inFastWindow;
-  let x64Slow = if (x64Cc == 3) !inFastWindow else inFastWindow;
+  let s0 = (false, false, 0, curLocal);
+  let arm1 = evalFastFreeStep(true, acc.rfapStep0, inFastWindow, cand, s0);
+  let arm2 = evalFastFreeStep(true, acc.rfapStep1, inFastWindow, cand, arm1);
+  let armRes = evalFastFreeStep(true, acc.rfapStep2, inFastWindow, cand, arm2);
+  let x64_1 = evalFastFreeStep(false, acc.rfapStep0, inFastWindow, cand, s0);
+  let x64_2 = evalFastFreeStep(false, acc.rfapStep1, inFastWindow, cand, x64_1);
+  let x64Res = evalFastFreeStep(false, acc.rfapStep2, inFastWindow, cand, x64_2);
   let rt = rcFreeSmallLocalStep(curLocal, slotSize, rem, pageFlags);
-  match rt {
-    (rtNextLocal, rtGlobalDelta, rtPageAct) -> {
+  match (armRes, x64Res, rt) {
+    ((armSlow, armMut, armWrites, armVal), (x64Slow, x64Mut, x64Writes, x64Val), (rtNextLocal, rtGlobalDelta, rtPageAct)) -> {
       let pageOkForFast = rem > 0 && pageFlags != lf.rlfpFullPageFlag;
       let fastTaken = pageOkForFast && !armSlow && !x64Slow;
-      (armSlow == x64Slow)
-        && ((rtGlobalDelta != 0) ==> (armSlow && x64Slow))
+      (armSlow == x64Slow && armMut == x64Mut && armWrites == x64Writes && armVal == x64Val)
+        && ((rtGlobalDelta != 0) ==> (armSlow && x64Slow && !armMut && armWrites == 0))
         && (fastTaken ==> (
-          rtNextLocal == cand
+          armMut
+          && armWrites == 1
+          && armVal == rtNextLocal
+          && rtNextLocal == cand
           && rtGlobalDelta == 0
           && rtPageAct == RlpaNone
           && rtNextLocal >= -65535
           && rtNextLocal <= 65535
         ))
-    }
+    },
   }
 }
 """
@@ -22376,6 +22410,24 @@ pub verified def thmFastFreeMatchesRuntimeStep(
         )
         + "\n"
         + slice_between(
+            "src/backend/cgu.sdr",
+            "pub verified def cguBootGlobalInitSuspendByte(",
+            "/// Verified fail-closed external linker",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/opt/passes.sdr",
+            "pub verified def optMemMayAlias(",
+            "/// Verified region-write-bitmask alias query",
+        )
+        + "\n"
+        + slice_between(
+            "src/backend/roast/opt/passes.sdr",
+            "pub verified def optRangeDisjointWide(",
+            "// ============================================================================\n// 2. Exact 64-bit Signed Constant-Division Magic Multiplier",
+        )
+        + "\n"
+        + slice_between(
             "src/backend/roast/opt/sched.sdr",
             "pub verified def optSchedCanSwap(",
             "// ============================================================================\n// 2. Instruction Classification & Hazard Queries",
@@ -22412,7 +22464,8 @@ pub verified def thmFastFreeMatchesRuntimeStep(
         ("rc_account_equiv_n6", rc_account_equiv_n6_src, [
             ("fast_account_reverse_cond", "planRoastFastAccount", "    rfapSlowCond: RfbcUge,", "    rfapSlowCond: RfbcUlt,"),
             ("fast_account_wrong_span", "planRoastFastAccount", "    rfapWindowSpan: 131071,", "    rfapWindowSpan: 131072,"),
-            ("fast_account_mut_before_check", "planRoastFastAccount", "    rfapCheckBeforePageMut: true,", "    rfapCheckBeforePageMut: false,"),
+            ("fast_account_mut_before_check", "planRoastFastAccount", "    rfapStep0: RfasCheckWindow(RfbcUge),\n    rfapStep1: RfasMutatePage,", "    rfapStep0: RfasMutatePage,\n    rfapStep1: RfasCheckWindow(RfbcUge),"),
+            ("fast_account_double_commit", "planRoastFastAccount", "    rfapStep1: RfasMutatePage,\n    rfapStep2: RfasCommitLocalCounter,", "    rfapStep1: RfasCommitLocalCounter,\n    rfapStep2: RfasCommitLocalCounter,"),
             ("arm64_cc_swap", "arm64RcFastBranchCc", "    RfbcUge -> 2,\n    RfbcUlt -> 3,", "    RfbcUge -> 3,\n    RfbcUlt -> 2,"),
             ("x64_cc_swap", "x64RcFastBranchCc", "    RfbcUge -> 3,\n    RfbcUlt -> 2,", "    RfbcUge -> 2,\n    RfbcUlt -> 3,"),
             ("leaf_free_wrong_meta", "planRoastFastLeafFree", "    rlfpMaxFastMeta: 31,", "    rlfpMaxFastMeta: 32,"),
@@ -22420,8 +22473,8 @@ pub verified def thmFastFreeMatchesRuntimeStep(
             ("rc_site_drop_may_cycle_drop", "planNativeRcSiteAction", "  } else if (mayCycle) {\n    NrsaRuntimeDrop", "  } else if (false) {\n    NrsaRuntimeDrop"),
             ("rc_abi_drop_win64_home", "planRcStubAbiContract", "      rsacCallerMinOutBytes: 32,", "      rsacCallerMinOutBytes: 0,"),
             ("rc_stub_frame_unaligned", "rcRoastStubSaveFrameBytes", "  let aligned16 = (raw + 15) & (-16);\n  if (needsOdd8Align) aligned16 + 8 else aligned16", "  let aligned16 = raw;\n  if (needsOdd8Align) aligned16 + 8 else aligned16"),
-            ("cross_layer_arm64_cc_flip", "thmFastFreeMatchesRuntimeStep", "  let armSlow = if (armCc == 2) !inFastWindow else inFastWindow;", "  let armSlow = if (armCc == 3) !inFastWindow else inFastWindow;"),
-            ("cross_layer_x64_cc_flip", "thmFastFreeMatchesRuntimeStep", "  let x64Slow = if (x64Cc == 3) !inFastWindow else inFastWindow;", "  let x64Slow = if (x64Cc == 2) !inFastWindow else inFastWindow;"),
+            ("cross_layer_arm64_cc_flip", "thmFastFreeMatchesRuntimeStep", "              if (armCc == 2) !inFastWindow else inFastWindow", "              if (armCc == 3) !inFastWindow else inFastWindow"),
+            ("cross_layer_x64_cc_flip", "thmFastFreeMatchesRuntimeStep", "              if (x64Cc == 3) !inFastWindow else inFastWindow", "              if (x64Cc == 2) !inFastWindow else inFastWindow"),
         ]),
         ("rc_suspend_abi_simd_n6", rc_suspend_abi_simd_n6_src, [
             ("tls_hoist_ignore_suspend", "planNativeRcTlsHoist", "= !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)", "= hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2"),
@@ -22435,6 +22488,10 @@ pub verified def thmFastFreeMatchesRuntimeStep(
             ("hole_mask_ignore_and", "raBlockMaskWordInterferes", "  = (aWord & bWord) != 0", "  = (aWord | bWord) != 0"),
             ("hole_evict_allow_two", "raCanEvictRegisterForHoleAware", "  = interferingCount == 1", "  = interferingCount <= 2"),
             ("sched_ignore_mem_hazard", "optSchedCanSwap", "  = !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard && !memHazard", "  = !aHasBarrier && !bHasBarrier && !rawHazard && !warHazard && !wawHazard"),
+            ("cgu_boot_suspend_always_zero", "cguBootGlobalInitSuspendByte", "  = if (globalInitMaySuspend) 1 else 0", "  = 0"),
+            ("sched_mem_unknown_base_safe", "optSchedMemHazard", "    !optRangeDisjointWide(offA, szA, offB, szB)\n  } else true", "    !optRangeDisjointWide(offA, szA, offB, szB)\n  } else false"),
+            ("sched_mem_ignore_overlap", "optSchedMemHazard", "    !optRangeDisjointWide(offA, szA, offB, szB)\n  } else true", "    false\n  } else true"),
+            ("sched_mem_ignore_missing_info", "optSchedMemHazard", "else if (!bothHaveMemInfo) true", "else if (!bothHaveMemInfo) false"),
         ]),
         ("arm64_n6", arm64_n6_src, [
             ("logical_shifted_drop_shift", "arm64EncLogicalShiftedReg", "  | (shiftType << 22)", "  | 0"),
@@ -22498,6 +22555,7 @@ pub verified def thmFastFreeMatchesRuntimeStep(
         "rcLayoutCycleSuspendAndWin64Universal",
         "narrowArrayAndSimdLayoutUniversal",
         "schedAndRegallocUniversal",
+        "schedMemHazardAndBootKeyUniversal",
         "arm64WaveN6EncAndFusionUniversal",
     }
     r_univ = run([sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n6_theorems.sdr")], cwd=str(repo_root))

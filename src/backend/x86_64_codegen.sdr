@@ -16,7 +16,8 @@ use codegen.rc_layout.{
   rcTlsOffTid, rcTlsOffDropDraining, rcTlsOffAllocBytesLocal, rcTlsOffAllocSmallPending, rcTlsOffAllocCountTotal, rcTlsOffDirectPages,
   rcPageOffFreeHead, rcPageOffRemoteFree, rcPageOffBumpCur, rcPageOffOwnerTid, rcPageOffBumpRem,
   rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
-  rcHeaderMayCycleMetaBit, planRoastFastAccount, planRoastFastLeafFree, rcRoastStubSaveFrameBytes, planRcStubAbiContract
+  rcHeaderMayCycleMetaBit, RcFastBranchCond, RcFastAccountStep, RfasCheckWindow, RfasMutatePage, RfasCommitLocalCounter,
+  RcFastAccountPlan, planRoastFastAccount, planRoastFastLeafFree, rcRoastStubSaveFrameBytes, planRcStubAbiContract
 }
 use backend.target.{
   TargetSpec, TabiWin64, targetSpecOf, objSymAddrUsesDirect, objSymName,
@@ -2276,22 +2277,29 @@ def buildX64StubRcDropTls(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (L
   emitLoadMem8U(code, 11, 9, rcPageOffFlags());
   emitCmpRImm(code, false, 11, lf.rlfpFullPageFlag);
   let jFullPg = emitJccRel32(code, x64CcE());
-  // nextLocal = alloc_bytes_local - slot_size; check (nextLocal + 65535) <u 131071
-  emitLoadMem16U(code, 11, 9, rcPageOffSlotSize());
-  emitLoadMem64(code, 10, a1, rcTlsOffAllocBytesLocal());
-  emitSubRR(code, true, 10, 11);
-  emitMovRR(code, true, 11, 10);
-  emitAddRImm(code, true, 11, acc.rfapWindowBias);
-  emitCmpRImm(code, true, 11, acc.rfapWindowSpan);
-  let jFlush = emitJccRel32(code, x64RcFastBranchCc(acc.rfapSlowCond));
-  // Commit local free: *(void**)hdrAddr = pg->free_head; pg->free_head = hdrAddr; used_count -= 1; alloc_bytes_local = nextLocal
-  emitLoadMem64(code, 11, 9, rcPageOffFreeHead());
-  emitStoreMem64(code, 11, regRax(), 0);
-  emitStoreMem64(code, regRax(), 9, rcPageOffFreeHead());
-  emitLoadMem16U(code, 11, 9, rcPageOffUsedCount());
-  emitSubRImm(code, false, 11, 1);
-  emitStoreMem16(code, 11, 9, rcPageOffUsedCount());
-  emitStoreMem64(code, 10, a1, rcTlsOffAllocBytesLocal());
+  // Interpret ordered `planRoastFastAccount(true)` steps: CheckWindow -> MutatePage -> CommitLocalCounter
+  let jFlushRef = cell -1;
+  execX64FastAccountPlan(
+    acc,
+    (cond: RcFastBranchCond) -> {
+      emitLoadMem16U(code, 11, 9, rcPageOffSlotSize());
+      emitLoadMem64(code, 10, a1, rcTlsOffAllocBytesLocal());
+      emitSubRR(code, true, 10, 11);
+      emitMovRR(code, true, 11, 10);
+      emitAddRImm(code, true, 11, acc.rfapWindowBias);
+      emitCmpRImm(code, true, 11, acc.rfapWindowSpan);
+      jFlushRef <- emitJccRel32(code, x64RcFastBranchCc(cond))
+    },
+    () -> {
+      emitLoadMem64(code, 11, 9, rcPageOffFreeHead());
+      emitStoreMem64(code, 11, regRax(), 0);
+      emitStoreMem64(code, regRax(), 9, rcPageOffFreeHead());
+      emitLoadMem16U(code, 11, 9, rcPageOffUsedCount());
+      emitSubRImm(code, false, 11, 1);
+      emitStoreMem16(code, 11, 9, rcPageOffUsedCount())
+    },
+    () -> emitStoreMem64(code, 10, a1, rcTlsOffAllocBytesLocal())
+  );
   emitRet(code);
 
   let destroySlowOff = code.len();
@@ -2314,7 +2322,7 @@ def buildX64StubRcDropTls(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (L
   patchX64Rel32(code, jRemFree, destroySlowOff);
   patchX64Rel32(code, jEmptyPg, destroySlowOff);
   patchX64Rel32(code, jFullPg, destroySlowOff);
-  patchX64Rel32(code, jFlush, destroySlowOff);
+  patchX64Rel32(code, @jFlushRef, destroySlowOff);
   patchX64Rel32(code, jSat, retOff);
   code
 }
@@ -2360,6 +2368,22 @@ def buildX64StubRcDropChildTls(spec: TargetSpec, stubBaseOff: Int, relocsRev: Ce
   code
 }
 
+def execX64FastAccountPlan(
+  acc: RcFastAccountPlan,
+  emitCheck: RcFastBranchCond -> Void,
+  emitMutPage: () -> Void,
+  emitCommitLocal: () -> Void
+): Void = {
+  let runStep = (st: RcFastAccountStep) -> match st {
+    RfasCheckWindow(cond) -> emitCheck(cond),
+    RfasMutatePage -> emitMutPage(),
+    RfasCommitLocalCounter -> emitCommitLocal(),
+  };
+  runStep(acc.rfapStep0);
+  runStep(acc.rfapStep1);
+  runStep(acc.rfapStep2)
+}
+
 def buildX64StubRcAllocFast(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell (List ObjReloc)): Vec Int = {
   let code: Vec Int = vecNew();
   let acc = planRoastFastAccount(false);
@@ -2373,42 +2397,54 @@ def buildX64StubRcAllocFast(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell 
   emitLoadSibMem64(code, 9, a0, a1, 3, rcTlsOffDirectPages());
   emitTestRR(code, true, 9, 9);
   let jNoPg = emitJccRel32(code, x64CcE());
-  // Pre-mutation 64 KiB local-byte accounting guard matching `rcAccountLocalBytes`:
-  // r10 = slotSize, r11 = nextLocal = alloc_bytes_local + slotSize; check `(nextLocal + 65535) <u 131071`.
-  emitLoadMem16U(code, 10, 9, rcPageOffSlotSize());
-  emitLoadMem64(code, 11, a0, rcTlsOffAllocBytesLocal());
-  emitAddRR(code, true, 11, 10);
-  emitMovRR(code, true, regRax(), 11);
-  emitAddRImm(code, true, regRax(), acc.rfapWindowBias);
-  emitCmpRImm(code, true, regRax(), acc.rfapWindowSpan);
-  let jFlush = emitJccRel32(code, x64RcFastBranchCc(acc.rfapSlowCond));
-  // rax = fh = pg->free_head
-  emitLoadMem64(code, regRax(), 9, rcPageOffFreeHead());
-  emitTestRR(code, true, regRax(), regRax());
-  let jBump = emitJccRel32(code, x64CcE());
-  emitLoadMem64(code, 11, regRax(), 0);
-  emitStoreMem64(code, 11, 9, rcPageOffFreeHead());
-  let jFinish = emitJmpRel32(code);
+  let jFlushRef = cell -1;
+  let jBumpRef = cell -1;
+  let jFinishRef = cell -1;
+  let bumpOffRef = cell 0;
+  let jNoRoomRef = cell -1;
+  let finishOffRef = cell 0;
+  execX64FastAccountPlan(
+    acc,
+    (cond: RcFastBranchCond) -> {
+      emitLoadMem16U(code, 10, 9, rcPageOffSlotSize());
+      emitLoadMem64(code, 11, a0, rcTlsOffAllocBytesLocal());
+      emitAddRR(code, true, 11, 10);
+      emitMovRR(code, true, regRax(), 11);
+      emitAddRImm(code, true, regRax(), acc.rfapWindowBias);
+      emitCmpRImm(code, true, regRax(), acc.rfapWindowSpan);
+      jFlushRef <- emitJccRel32(code, x64RcFastBranchCc(cond))
+    },
+    () -> {
+      emitLoadMem64(code, regRax(), 9, rcPageOffFreeHead());
+      emitTestRR(code, true, regRax(), regRax());
+      jBumpRef <- emitJccRel32(code, x64CcE());
+      emitLoadMem64(code, 11, regRax(), 0);
+      emitStoreMem64(code, 11, 9, rcPageOffFreeHead());
+      jFinishRef <- emitJmpRel32(code);
 
-  let bumpOff = code.len();
-  emitLoadMem32U(code, 11, 9, rcPageOffBumpRem());
-  emitCmpRR(code, false, 11, 10);
-  let jNoRoom = emitJccRel32(code, x64CcL());
-  emitLoadMem64(code, regRax(), 9, rcPageOffBumpCur());
-  emitSubRR(code, false, 11, 10);
-  emitStoreMem32(code, 11, 9, rcPageOffBumpRem());
-  emitMovRR(code, true, 11, regRax());
-  emitAddRR(code, true, 11, 10);
-  emitStoreMem64(code, 11, 9, rcPageOffBumpCur());
+      bumpOffRef <- code.len();
+      emitLoadMem32U(code, 11, 9, rcPageOffBumpRem());
+      emitCmpRR(code, false, 11, 10);
+      jNoRoomRef <- emitJccRel32(code, x64CcL());
+      emitLoadMem64(code, regRax(), 9, rcPageOffBumpCur());
+      emitSubRR(code, false, 11, 10);
+      emitStoreMem32(code, 11, 9, rcPageOffBumpRem());
+      emitMovRR(code, true, 11, regRax());
+      emitAddRR(code, true, 11, 10);
+      emitStoreMem64(code, 11, 9, rcPageOffBumpCur());
 
-  let finishOff = code.len();
-  // rax = rawSlot, r10 = slotSize, r9 = pg, a0 = tls, a2 = hdr
-  emitLoadMem16U(code, 11, 9, rcPageOffUsedCount());
-  emitAddRImm(code, false, 11, 1);
-  emitStoreMem16(code, 11, 9, rcPageOffUsedCount());
-  emitLoadMem64(code, 11, a0, rcTlsOffAllocBytesLocal());
-  emitAddRR(code, true, 11, 10);
-  emitStoreMem64(code, 11, a0, rcTlsOffAllocBytesLocal());
+      finishOffRef <- code.len();
+      // rax = rawSlot, r10 = slotSize, r9 = pg, a0 = tls, a2 = hdr
+      emitLoadMem16U(code, 11, 9, rcPageOffUsedCount());
+      emitAddRImm(code, false, 11, 1);
+      emitStoreMem16(code, 11, 9, rcPageOffUsedCount())
+    },
+    () -> {
+      emitLoadMem64(code, 11, a0, rcTlsOffAllocBytesLocal());
+      emitAddRR(code, true, 11, 10);
+      emitStoreMem64(code, 11, a0, rcTlsOffAllocBytesLocal())
+    }
+  );
   emitLoadMem64(code, 11, a0, rcTlsOffAllocSmallPending());
   emitAddRImm(code, true, 11, 1);
   emitStoreMem64(code, 11, a0, rcTlsOffAllocSmallPending());
@@ -2424,10 +2460,10 @@ def buildX64StubRcAllocFast(spec: TargetSpec, stubBaseOff: Int, relocsRev: Cell 
 
   patchX64Rel32(code, jNoTls, slowOff);
   patchX64Rel32(code, jNoPg, slowOff);
-  patchX64Rel32(code, jFlush, slowOff);
-  patchX64Rel32(code, jBump, bumpOff);
-  patchX64Rel32(code, jFinish, finishOff);
-  patchX64Rel32(code, jNoRoom, slowOff);
+  patchX64Rel32(code, @jFlushRef, slowOff);
+  patchX64Rel32(code, @jBumpRef, @bumpOffRef);
+  patchX64Rel32(code, @jFinishRef, @finishOffRef);
+  patchX64Rel32(code, @jNoRoomRef, slowOff);
   code
 }
 

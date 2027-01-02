@@ -29,6 +29,7 @@ use backend.target.{
 }
 use codegen.rc_layout.{
   RcFastBranchCond, RfbcUge, RfbcUlt,
+  RcFastAccountStep, RfasCheckWindow, RfasMutatePage, RfasCommitLocalCounter,
   planRoastFastAccount, planRoastFastLeafFree,
   planRcStubAbiContract, rcRoastStubSaveFrameBytes
 }
@@ -45,7 +46,7 @@ use backend.roast.{
   SimdReduceOp, AddAcross, AnyNonZero, Bitmask,
   Inst, Mov, ConstI64, ConstF64, StackAddr, Load, LoadIdx, Store, StoreIdx, IntBin, IntBinImm, IntMadd, IntUn, IntCmp, FpBin, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast, Conv, SimdReduce128,
   Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, Switch, Ret, RetScalar, Unreachable,
-  NativeEmitOpts, defaultNativeEmitOpts,
+  NativeEmitOpts, defaultNativeEmitOpts, NativeCguUnit,
   Block, Fn, Module,
   collectEmit, withTarget, withRoastFn, curTargetSpec, emit, roastForeignPtrRawOff, roastCanZeroInitArrayAlloc,
   ArrayScalarKind, AskWord64, AskBool, AskChar, AskInt32, AskFloat32, AskFloat64, planRoastArrayElemLayout,
@@ -53,10 +54,10 @@ use backend.roast.{
   NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
   planNativeRcSiteAction, planNativeRcTlsHoist,
   SuspendCallClass, SccSafe, SccFollowCallee, SccMaySuspend, optClassifySuspendCall,
-  nativeGlobalInitSuspendKey, computeNativeMaySuspendFns,
+  nativeGlobalInitSuspendKey, computeNativeMaySuspendFns, buildNativeBootDepSummary,
   lowerCoreToRoastEx, optimizeModule
 }
-use backend.roast.opt.sched.{optSchedCanSwap}
+use backend.roast.opt.sched.{optSchedCanSwap, optSchedMemHazard, scheduleBlocksForPairingAndLatency}
 use backend.x86_64_enc.{x64RcFastBranchCc}
 use backend.roast.opt.{
   MfpReject, MfpFuseRight, MfpFuseLeft, optPlanMaddFusion,
@@ -109,8 +110,9 @@ use backend.regalloc.{
   allocateRegistersForTarget
 }
 use backend.cgu.{
-  hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte,
-  cguCanCarryInlineCandidate, cguShouldAttachInlineToUnit, cguInlineTemplateSummaryWord
+  hasExternalLinkEnvOrFlags, parErrShouldReplace, cguExtCalleeSummaryByte, cguBootGlobalInitSuspendByte,
+  cguCanCarryInlineCandidate, cguShouldAttachInlineToUnit, cguInlineTemplateSummaryWord,
+  computeNativeCguBucketKey
 }
 use backend.roast.emit.{
   newLowerFnCtx, allocStackSlot, canRewindStackAfterLetVal, saveLocalStackCursor, restoreLocalStackCursor,
@@ -1845,7 +1847,16 @@ def test_wave_n6_base_roast_opt(): Void = {
   if (accAlloc.rfapDeltaSign != 1 || accFree.rfapDeltaSign != -1) panic("unexpected rfapDeltaSign");
   if (accAlloc.rfapWindowBias != 65535 || accAlloc.rfapWindowSpan != 131071) panic("unexpected rfap window");
   if (accAlloc.rfapSlowCond != RfbcUge || accFree.rfapSlowCond != RfbcUge) panic("expected RfbcUge slow cond");
-  if (!accAlloc.rfapCheckBeforePageMut || !accFree.rfapCheckBeforePageMut) panic("expected check-before-mut");
+  if (accAlloc.rfapStep0 != RfasCheckWindow(RfbcUge)
+    || accAlloc.rfapStep1 != RfasMutatePage
+    || accAlloc.rfapStep2 != RfasCommitLocalCounter) {
+    panic("expected CheckWindow -> MutatePage -> CommitLocalCounter on alloc")
+  };
+  if (accFree.rfapStep0 != RfasCheckWindow(RfbcUge)
+    || accFree.rfapStep1 != RfasMutatePage
+    || accFree.rfapStep2 != RfasCommitLocalCounter) {
+    panic("expected CheckWindow -> MutatePage -> CommitLocalCounter on free")
+  };
   if (arm64RcFastBranchCc(accAlloc.rfapSlowCond) != 2 || arm64RcFastBranchCc(RfbcUlt) != 3) panic("bad arm64RcFastBranchCc");
   if (x64RcFastBranchCc(accFree.rfapSlowCond) != 3 || x64RcFastBranchCc(RfbcUlt) != 2) panic("bad x64RcFastBranchCc");
   let lf = planRoastFastLeafFree();
@@ -1949,6 +1960,33 @@ def test_wave_n6_base_roast_opt(): Void = {
   if (hasSusp("m_pure_helper")) panic("pure intToFloat helper must not suspend");
   if (!hasSusp("m_unk_helper")) panic("unknown builtin must conservatively suspend");
   if (!hasSusp(nativeGlobalInitSuspendKey())) panic("global initializer calling suspending fn must mark __sdr_ninit_globals");
+  if (cguBootGlobalInitSuspendByte(false) != 0 || cguBootGlobalInitSuspendByte(true) != 1) {
+    panic("bad cguBootGlobalInitSuspendByte")
+  };
+  // P1-2: Boot CGU bucket key MUST invalidate when an external callee called by a global initializer
+  // transitions from non-suspending (`intToFloat`) to suspending (`__concSleepMs`).
+  let bootUnit = NativeCguUnit { ncuName: "__boot", ncuIsBoot: true, ncuFns: Nil, ncuInlineOnlyFns: Nil };
+  let bootOpts = defaultNativeEmitOpts();
+  let bootDep = buildNativeBootDepSummary(suspProg, bootOpts, true, false);
+  let globByName: Map String GlobalValDef = mapNew();
+  match suspProg.coreGlobals {
+    Cons(gv, _) -> mapInsert(globByName, gv.gvName, gv),
+    Nil -> (),
+  };
+  let emptyBoolMap: Map String Bool = mapNew();
+  let emptySkipMap: Map String (List String) = mapNew();
+  let safeSuspMap: Map String Bool = mapNew();
+  let keyBootSafe = computeNativeCguBucketKey(
+    suspProg, bootUnit, bootOpts, "unit-test", globByName,
+    emptyBoolMap, emptyBoolMap, safeSuspMap, bootDep, false, false, emptySkipMap
+  );
+  let keyBootSusp = computeNativeCguBucketKey(
+    suspProg, bootUnit, bootOpts, "unit-test", globByName,
+    emptyBoolMap, emptyBoolMap, suspSet, bootDep, false, false, emptySkipMap
+  );
+  if (keyBootSafe == keyBootSusp) {
+    panic("boot CGU bucket key must change when global initializer suspend summary flips")
+  };
 
   // 4. Scalar + SIMD packed array element layout SSOT.
   let layChar = planRoastArrayElemLayout(false, AskChar, 1);
@@ -1964,9 +2002,45 @@ def test_wave_n6_base_roast_opt(): Void = {
   if (simdI32.saapElemStride != 4 || simdI32.saapSpanBytes != 16) panic("SIMD Int32 stride must match scalar 4B");
   if (simdChar.saapElemStride != 1 || simdChar.saapSpanBytes != 16) panic("SIMD Char stride must match scalar 1B");
 
-  // 5. Scheduler, hole-aware regalloc & ARM64 Wave N6-Base kernels (R3 P2-2).
+  // 5. Scheduler (`optSchedCanSwap` + `optSchedMemHazard` + LIR swap test), hole-aware regalloc & ARM64 Wave N6-Base kernels (R3 P2-2).
   if (!optSchedCanSwap(false, false, false, false, false, false)) panic("clean swap allowed");
   if (optSchedCanSwap(false, false, false, false, false, true)) panic("mem hazard must block swap");
+  if (!optSchedMemHazard(false, true, true, false, true, MemArrayElem, MemArrayElem, false, 0, 8, 8, 8)) {
+    panic("unknown-base store/load must report memory hazard")
+  };
+  if (!optSchedMemHazard(false, true, true, false, true, MemArrayElem, MemArrayElem, true, 4, 8, 8, 8)) {
+    panic("overlapping same-base store/load must report memory hazard")
+  };
+  if (optSchedMemHazard(false, true, true, false, true, MemArrayElem, MemArrayElem, true, 0, 8, 8, 8)) {
+    panic("disjoint same-base store/load must not hazard")
+  };
+  if (optSchedMemHazard(true, false, true, false, true, MemAny, MemAny, false, 0, 8, 0, 8)) {
+    panic("load/load must never hazard")
+  };
+  // Verify `scheduleBlocksForPairingAndLatency` never bubbles `Load(baseA, 8)` across an
+  // unknown-base `Store(baseB, 8)` that could alias `baseA`.
+  let schedFn = withRoastFn(newLowerFnCtx("n6_sched_unknown_base_store"), () -> {
+    let baseA = freshVReg(RcGp);
+    let baseB = freshVReg(RcGp);
+    let valV = freshVReg(RcGp);
+    let l0 = freshVReg(RcGp);
+    let l1 = freshVReg(RcGp);
+    let s = freshVReg(RcGp);
+    emit(Load(l0, baseA, 0, Lw64, MemArrayElem));
+    emit(Store(valV, baseB, 8, Lw64, MemArrayElem));
+    emit(Load(l1, baseA, 8, Lw64, MemArrayElem));
+    emit(IntBin(s, IbAdd, l0, l1, false));
+    emitTerm(Ret(Some((s, RetScalar(RcGp)))));
+    finishFn(false, [(baseA, RcGp), (baseB, RcGp), (valV, RcGp)], Some(RcGp))
+  });
+  scheduleBlocksForPairingAndLatency(schedFn.lfBlocks);
+  match vecGet(schedFn.lfBlocks, 0) {
+    Some(schedBlk0) -> match vecGet(schedBlk0.lbInsts, 1) {
+      Some(Store(_, _, _, _, _)) -> (),
+      _ -> panic("scheduler must not reorder Load(baseA, 8) before potentially aliasing Store(baseB, 8)"),
+    },
+    None -> panic("missing scheduled block 0"),
+  };
   if (raArm64ExtraCallerStart(2, 4, 3) != 4 || raArm64ExtraCallerStart(9, 1, 2) != 8) panic("bad raArm64ExtraCallerStart");
   if (raEffectiveSpillLen(3) != 8 || raEffectiveSpillLen(20) != 20 || raEffectiveSpillLen(2000) != 256) panic("bad raEffectiveSpillLen");
   if (raBlockMaskWordInterferes(5, 2) || !raBlockMaskWordInterferes(5, 4)) panic("bad raBlockMaskWordInterferes");
