@@ -55,7 +55,7 @@ Run it directly:
 sidra run hello.sdr
 ```
 
-Scripts are compiled once and cached by content hash under `~/.sidra/cache/scripts/`.
+Scripts are compiled once and cached by content hash under `$XDG_CACHE_HOME/sidra/scripts/` (default `~/.cache/sidra/scripts/`).
 
 ---
 
@@ -77,7 +77,7 @@ For a library package:
 sidra init --lib my_lib
 ```
 
-On macOS arm64, you can also try the pure Sidra ARM64 Mach-O backend (bypasses LLVM):
+For faster cold builds without LLVM, pass `--backend=native` to use the self-hosted **Roast** backend. Roast emits Mach-O (`arm64` macOS/iOS/Simulator + `.app` bundles), ELF64 (`arm64`/`x86_64` Linux), and PE/COFF (`x86_64` Windows) object files directly without LLVM IR or `clang -c` (archiving, host `c_sources`, and linking still use platform tools):
 
 ```sh
 sidra build --backend=native -o build/my_app
@@ -139,10 +139,10 @@ Missing a variant in `match` is a compile-time error.
 ### Concepts, Deriving, `ToStr` & `Show`
 
 ```sidra
-pub data User : Eq, Ord {
+pub data User {
   name: String,
   age: Int,
-}
+} : Eq, Ord
 ```
 
 - Prelude `ToStr` (`toStr(x)` / `f"{x}"`) covers natural text formatting for the 7 scalar types (`String`, `Int`, `Int32`, `Float`, `Float32`, `Bool`, `Char`).
@@ -158,6 +158,30 @@ verified def clamp(x: Int, lo: Int, hi: Int): Int
 ```
 
 Run `sidra verify` to prove contracts statically with Z3 (and `--check-wired .` to ensure zero orphan verified kernels). Contracts are checked in `sidra test` and erased to zero cost in release builds.
+
+### Direct-Style Algebraic Effects
+
+Declare side-effect interfaces with `effect` and handle them inline with `match ... { effect Op(...) -> ... }` — no `async`/`await` coloring or monad stacks required:
+
+```sidra
+effect Log { def log(msg: String): Void }
+
+def total(xs: List Int): Int / Log = {
+  let ys = xs.map(x -> x * 2);
+  Log.log(f"{ys.len()} items");
+  ys.foldl(0, (a, b) -> a + b)
+}
+
+def main(): Void = {
+  let n = match total([1, 2, 3]) {
+    v -> v,
+    effect Log.log(msg) -> { printLn(msg); resume(()) },
+  };
+  printLn(f"total = {n}")
+}
+```
+
+Tail-resumptive (`L1`) handlers compile to direct calls with zero handler allocation. Abort handlers (`L2`) unwind cleanly with LIFO `defer`, and one-shot continuations (`L3`) lower to M:N Fibers and Selective CPS.
 
 ### Error Handling with `Result`, `Option`, and `?`
 
@@ -198,7 +222,7 @@ The compiler prevents `p: local Ptr` or a `->[local]` closure capturing it from 
 
 ## 5. Exploring the Standard Library
 
-Query the compiler directly for exact signatures across all 40 built-in modules (`std.*` and `sys.*`):
+Query the compiler directly for exact signatures across all 43 built-in modules (`std.*` and `sys.*`):
 
 ```sh
 sidra doc              # List all std.*, sys.*, and project modules

@@ -30,7 +30,7 @@
 
 Sidra is built around five core invariants:
 
-1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, open Concepts/Instances, and dot-syntax UFCS (`recv.f(...)`), paired with explicit `Cell a` / `MutArray a` mutability and immutable `for (i = 0, acc = 0)` state loops (`while` is retained for compatibility).
+1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, open Concepts/Instances, and dot-syntax UFCS (`recv.f(...)`), paired with explicit `Cell a` / `MutArray a` mutability, collection `for x in xs` loops, and immutable `for (i = 0, acc = 0)` state loops (`while` loop syntax was removed in `v0.12.0`; the token remains lexically reserved solely to emit a dedicated migration diagnostic).
 2. **Compile-Time Data-Race Freedom & User Auto Concepts**: User-extensible zero-method `auto concept`s with structural coinduction, negative instances (`instance !P T`), and closure capture mode variables `c` with `Cap(c, T)` (`a ->[P] b`) generalize `Send` into ordinary prelude declarations (`Send => global`), preventing unsynchronized shared mutable state across threads while allowing `Actor s` to encapsulate `!Send` global state safely.
 3. **Zero-Copy Scoped Regions & Deterministic Stack Allocation**: `ForeignPtr` and erased `local` modes (`local Ptr`, `local stackBytes`, `local cell`, `local[m] T`, `->[local]`) provide deterministic, zero-copy FFI/stack-scratch access whose lexical region lifetimes are enforced statically via the 2-axis mode lattice (`Send × local`) and `Cap(c, T)` closure capture constraints.
 4. **Perceus Reference Counting + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to stack slots; escaping heap objects use a pure-Sidra Perceus RC runtime (4 MiB TLS slab allocator, borrow inference, FBIP in-place reuse, static no-evacuation `RcRegionV2` 16 KiB bump slabs, and two-phase multi-threaded cycle collection) with zero stop-the-world pauses.
@@ -52,10 +52,11 @@ Sidra is built around five core invariants:
 ### 2.3 Keywords
 Reserved keywords:
 ```text
-def      extern   if       else     while    for      break
+def      extern   if       else     while*   for      break
 continue defer    let      cell     type     data     match
 concept  instance pub      use      as       true     false
 ```
+`*` `while` remains lexically reserved (`TkWhile`) solely so the parser emits a dedicated migration diagnostic; `while` loop syntax was removed in `v0.12.0`.
 `Void` is an ordinary built-in uppercase type identifier (on par with `Int`, `Bool`, and `Never`), not a reserved keyword. Contextual keywords (recognized in specific syntactic positions and valid as ordinary identifiers elsewhere, e.g., `auto` before `concept`, `in` in `for x in xs`, `opaque` in `pub opaque data`, `effect` on declarations and handler arms, `verified`, `requires`, `ensures`, `invariant`, `decreases`, `forall`, and `exists` in §3.6, and `noalloc`, `ptr`, and `init` in §11.1).
 
 ### 2.4 Literals & Escapes
@@ -97,7 +98,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - `defer` statements inside blocks (and top-level scripts):
   - Syntax: `defer expr` or `defer { ... }` (where the cleanup expression has type `Void`).
   - Scope & order: lexically scoped to the enclosing `{ ... }` block (not the whole function). Only `defer` statements actually reached by execution run, in strict **LIFO** (last-in, first-out) order.
-  - Evaluation & exits: when exiting a block normally, the block's result expression is evaluated first, then registered `defer` cleanups run in LIFO order, and finally the saved result value is returned. Registered `defer` cleanups also run deterministically in LIFO order on `?` (`Result`/`Option`) early return and on `break`/`continue` exiting the block; inside `while`/`for` loop bodies, `defer` executes at the end of each iteration and never accumulates across iterations.
+  - Evaluation & exits: when exiting a block normally, the block's result expression is evaluated first, then registered `defer` cleanups run in LIFO order, and finally the saved result value is returned. Registered `defer` cleanups also run deterministically in LIFO order on `?` (`Result`/`Option`) early return and on `break`/`continue` exiting the block; inside `for` loop bodies, `defer` executes at the end of each iteration and never accumulates across iterations.
   - Restrictions: `break`, `continue`, and `?` may not escape a `defer` body (though loops or lambdas declared *within* the `defer` body may use their own local `break`/`continue`/`?`), and `defer` is forbidden inside contract specifications (`requires`, `ensures`, `invariant`, `decreases`) and `assert`/`assume`.
 
 ### 3.2 Control Flow
@@ -115,12 +116,11 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - Arguments are evaluated left to right before simultaneous rebinding. `continue(b, a)` swaps the two current values. A transition has no normal result. The loop result type unifies all ordinary exits. `for () { ... }` uses `continue()`. Bare `break` and bare `continue` are invalid in this form.
   - `loopSpecs` admits `invariant` predicates and one optional integer `decreases` measure in the scope of the state parameters. Invariants are established on entry and preserved on each transfer. The header measure must be nonnegative on a taken back edge and strictly greater than the measure evaluated on the next state. Normal exits need no further decrease.
   - Core uses a recursive join with one parameter per binding, an entry jump carrying initial values, and one back edge per transfer. The loop itself introduces no closure, tuple, or mutable storage. Expressions in the body and arguments can still allocate.
-- **Compatibility loop** (retained for locked dependencies): `while (cond) bodyExpr` (or with loop contracts `while (cond) invariant ... decreases ... bodyExpr`)
-  - Parentheses around `cond` are **required**; `bodyExpr` may be any expression (a bare expression or a `{ ... }` block). Evaluates to `Void`.
+- **Removed Loop Syntax (`while`)**: `while` loop syntax was removed in `v0.12.0`. The keyword remains lexically reserved (`TkWhile`) strictly so writing `while` produces a dedicated migration diagnostic pointing to `for (i = 0, acc = seed) { ... continue(...) }`, `for () { ... continue() }`, or `for x in xs { ... }`.
 - **For Loop**: `for <pat> in <iter> { ... }` (or with loop contracts `for <pat> in <iter> invariant ... decreases ... { ... }`)
   - Driven by the `std.iter.Iterable` / `Cursor` protocol (`iterInit`, `iterHasNext`, `iterElem`, `iterAdvance`), with built-in instances for `List a`, `Vec a` (length snapshotted at entry, unified with `Foldable Vec`), `MutArray a`, `ImmArray a`, `Bytes` (unsigned byte `Int`), `String` (`Char`), `Range` (`range(start, end)`, `Int`), `Option a`, and `Map k v` (`(k, v)` via `mapEntries` snapshot at `iterInit`), plus custom user `instance Cursor` + `instance Iterable` implementations. Built-in sequential cursors perform zero per-iteration allocation (`Map` allocates its entry snapshot once in `iterInit`).
   - Top-level bare record literals (`Upper { ... }`) are disallowed directly in `<iter>` so `{` unambiguously starts the loop body; parenthesize record literals inside a `for` header (e.g. `for x in (Rows { xs }).xs { ... }`). Evaluates to `Void`. Each iteration calls `iterElem(cur)` and then `iterAdvance(cur)` before executing the loop body, so `continue` naturally advances the cursor and `iterAdvance(cur)` has already run for the current element before a `break` exits the loop.
-- **Loop Control (`break` / `continue`)**: `break` exits and `continue` advances the innermost enclosing compatibility or traversal loop (running lexical `defer` cleanups inside exited blocks in LIFO order; forbidden outside loops, across lambda or effect-handler boundaries, and inside `defer` bodies or contracts).
+- **Loop Control (`break` / `continue`)**: `break` exits and `continue` advances the innermost enclosing traversal `for` loop (running lexical `defer` cleanups inside exited blocks in LIFO order; forbidden outside loops, across lambda or effect-handler boundaries, and inside `defer` bodies or contracts).
 - **Pattern Match**:
   ```sidra
   match scrutinee {
@@ -139,7 +139,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   ```
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
-- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `for`/`while` loops and value `match` guards; direct Rule 1 `?` is rejected inside `defer` bodies, `assert(...)`, `assume(...)`, contract clauses, `effect` handler operation guards, and across `match ... effect` handlers or closure-capturing Tier B `boundary` blocks, while nested lambdas propagate according to their own return type; to propagate failures across effect handlers, use Direct-Style `/ Fail E` or `/ Missing` with `reify { ... }`).
+- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `for` loops and value `match` guards; direct Rule 1 `?` is rejected inside `defer` bodies, `assert(...)`, `assume(...)`, contract clauses, `effect` handler operation guards, and across `match ... effect` handlers or closure-capturing Tier B `boundary` blocks, while nested lambdas propagate according to their own return type; to propagate failures across effect handlers, use Direct-Style `/ Fail E` or `/ Missing` with `reify { ... }`).
 - `Cell` syntax: `cell` is a prefix keyword (`cell e`, `cell(e)`, `cell (e)` all construct a `Cell` with unary argument precedence), `@c` reads, and `c <- e` writes; all three desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts (legacy `cellNew`/`cellGet`/`cellSet` are deprecated).
 
 ### 3.4 Data Construction & Field Projection
@@ -182,7 +182,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 - **Function modifier**: `[pub] verified def` marks a function for selective static verification by `sidra verify` within mixed pure/impure modules (`sidra verify --all` verifies all functions in scope).
 - **Contract clauses**:
   - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>`, `decreases <Int>`.
-  - `while` and `for` loops: `invariant <Bool>`, `decreases <Int>` (at most one `decreases` per loop).
+  - `for` loops: `invariant <Bool>`, `decreases <Int>` (at most one `decreases` per loop).
 - **Pre-state & Quantifiers**:
   - `old(expr)` in `ensures` evaluates `expr` in the function's entry heap state (post-`requires`, pre-body), supporting both scalar cells (`old(cellGet(c))`) and element-wise array reads (`old(arrayGet(arr, i))`).
   - `forall (x: T, ...) -> body` and contextual `exists (x: T, ...) -> body` are allowed inside `requires`, `ensures`, `invariant`, `assert`, and `assume`.
@@ -198,7 +198,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 Sidra supports two execution forms:
 1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated WasmGC modules expose `main`/`__sidra_init` directly to the host).
 2. **Script Mode**: Standalone `.sdr` files (including `#!/usr/bin/env -S sidra run`), `sidra run -`, or `sidra eval '<code>'|'-'` may contain top-level `let` bindings, statements, and top-level `?` error propagation without `def main()`.
-   - `sidra run file.sdr [args...]` and `sidra eval` default to `-O0`, automatically attach any enclosing `sidra.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `~/.sidra/cache/scripts/` with bounded LRU eviction (`SIDRA_SCRIPT_CACHE_MAX`, default 256).
+   - `sidra run file.sdr [args...]` and `sidra eval` default to `-O0`, automatically attach any enclosing `sidra.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `$XDG_CACHE_HOME/sidra/scripts/` (default `~/.cache/sidra/scripts/`) with bounded LRU eviction (`SIDRA_SCRIPT_CACHE_MAX`, default 256).
 
 ---
 
@@ -477,7 +477,7 @@ web_assets = ["host/web/index.html"]
 
 ### 12.2 Resolution, Caching & Overrides
 - **MVS**: Selects the minimum version satisfying all dependency constraints across the graph.
-- **Global Cache**: Treeless bare clones and content-addressed package snapshots live in `~/.sidra/cache/p/<name>-<ver>-<sha256_12>/`.
+- **Global Cache**: Disposable global caches (`scripts/`, `benches/`, `watch-live/`, and default `build/`, `verify/`, `jobserver/`) live under `<global-cache-root>` (`$XDG_CACHE_HOME/sidra` when absolute, else `$SIDRA_HOME/cache` when set, else `~/.cache/sidra`). `SIDRA_CACHE_DIR` overrides only the `build/` cache root and moves `verify/` (and `sf_locks/`) under it — it does not move `scripts/` or `jobserver/` (controlled independently by `SIDRA_JOBSERVER_DIR`). Bare Git repositories live in `$SIDRA_HOME/git/db/`, and extracted content-addressed package snapshots live in `$SIDRA_HOME/cache/p/<name>-<ver>-<sha256_12>/` (default `~/.sidra/cache/p/`).
 - **Lockfile**: `sidra.lock` records exact `[[pkg]]` entries (`name`, `url`, `subdir`, `version`, `rev`, `sha256`).
 - **Index**: Optional `$SIDRA_INDEX` static Git index maps short package names to Git URLs.
 - **Local Overrides**: Untracked `sidra.local.toml` supports `[overrides]` (`"github.com/org/repo" = { path = "../repo" }`) as well as machine-local `[target.macos]`, `[target.ios]`, `[target.native]`, and `[target.wasm-gc]` overrides (e.g. local `codesign` certificates or SDK flags) without modifying `sidra.toml` or `sidra.lock`.
@@ -493,7 +493,7 @@ web_assets = ["host/web/index.html"]
 - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).
 - `sidra doc [module|file] [--all] [--html [--out <dir>]] [--json]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules, emits JSON metadata (`--json`), or generates a static searchable HTML documentation site (`--html`).
 - `sidra fmt [--check] [--write] [--stdout] [paths...]`: Formats `.sdr` source files in canonical 2-space indentation and same-line `{` braces (verified structurally against the AST; also powers LSP document formatting).
-- `sidra cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]`: Inspects or cleans `~/.sidra/cache/`.
+- `sidra cache [status | gc [--dry-run|--max-age <dur>|--keep-gens <n>|--max-gb <n>|--max-mb <n>|--keep-legacy|--all] | clean [--scripts|--cgu|--native|--proj|--verify|--packages|--all]]`: Inspects, garbage-collects, or cleans disposable caches under `<global-cache-root>` / `SIDRA_CACHE_DIR` (and reports/reclaims legacy disposable `~/.sidra/cache/` entries). `gc --all` prunes disposable caches with TTL=0 and never deletes packages in `$SIDRA_HOME/cache/p/`; `clean --verify` clears verification proofs; `clean --all` includes `--packages` only under the default build cache root (when a custom `SIDRA_CACHE_DIR` is set, both `gc --all` and `clean --all` skip global packages).
 - `sidra guide`: Prints the built-in [`AGENT_GUIDE.md`](../AGENT_GUIDE.md).
 - `sidra lsp`: Starts the built-in JSON-RPC 2.0 Language Server over stdio (live diagnostics, hover with inferred types and `///` docs, go-to-definition, find references, scope-aware rename, inlay hints, quick-fix code actions, document symbols, and completion).
 - `sidra build --dump-core <file.sdrcore>`: Emits Core Sidra S-expressions for translation validation against the Lean 4 checker (`make verify-core`).
