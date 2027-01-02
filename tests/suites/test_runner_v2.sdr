@@ -19,23 +19,81 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesZeroed, bytesPushSlice, bytesToString}
 use std.path.{pathJoin, isWinHost}
 use std.list.{listAppend, listRev}
 use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
 use std.sha256.{sha256HexBytes}
 use sys.env.{getEnv}
+use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
 use sys.fs.{fileExists, isDir, readDir, mkdirAll, chmod, renameFile, removeFile, removeDirAll, readFileBytes}
-use sys.time.{monotonicMs, sleepMs}
+use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use sys.proc.{
-  Child, Stdio, Inherit, Null, Piped, EnvMode, OverrideEnv, InheritEnv, Exited,
-  command, cmdCwd, cmdEnvMode, cmdStdio, spawn, childWait, childWaitTimeout,
-  childStdout, childStderr, pipeReadAll, pipeClose,
+  Child, Stdio, Inherit, Null, Piped, EnvMode, OverrideEnv, InheritEnv, Exited, SigKill,
+  command, cmdCwd, cmdEnvMode, cmdStdio, spawn, childWait, childTryWait, childSignal,
+  childStdout, childStderr, pipeTryReadBytes, pipeClose,
 }
 use suites.harness.{
   TestFail, CmdOut, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc,
   findTool, withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  tryRunCmdStdinTimeout, findSubstr,
   strReplaceAll, assertEqInt, assertEqExact, assertTrue, assertContains,
-  assertNotContains, stripCr, stripAllTrailingLf,
+  assertNotContains, stripAllTrailingLf,
+}
+
+def normEol(s: String): String = strReplaceAll(s, "\r\n", "\n")
+
+def stripExactOut(s: String): String = stripAllTrailingLf(normEol(s))
+
+def resolveConfiguredPython(): String / TestFail = {
+  let tryEnv = (key: String) -> match getEnv(key) {
+    Some(v) -> if (strLen(strTrim(v)) > 0) Some(strTrim(v)) else None,
+    None -> None,
+  };
+  match tryEnv("PYTHON") {
+    Some(p) -> p,
+    None -> match tryEnv("SIDRA_TEST_PYTHON") {
+      Some(p) -> p,
+      None -> match findTool("python3") {
+        Some(p) -> p,
+        None -> requireTool("python"),
+      },
+    },
+  }
+}
+
+def insertStrSorted(x: String, xs: List String): List String = match xs {
+  Nil -> [x],
+  Cons(h, t) -> if (x <= h) Cons(x, xs) else Cons(h, insertStrSorted(x, t)),
+}
+
+def sortStrings(xs: List String): List String = match xs {
+  Nil -> Nil,
+  Cons(h, t) -> insertStrSorted(h, sortStrings(t)),
+}
+
+def listEqStr(a: List String, b: List String): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons(x, xs), Cons(y, ys)) -> x == y && listEqStr(xs, ys),
+  _ -> false,
+}
+
+def listEqInt(a: List Int, b: List Int): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons(x, xs), Cons(y, ys)) -> x == y && listEqInt(xs, ys),
+  _ -> false,
+}
+
+def fmtStrList(xs: List String): String = match xs {
+  Nil -> "",
+  Cons(x, Nil) -> x,
+  Cons(x, rest) -> x + ", " + fmtStrList(rest),
+}
+
+def fmtIntList(xs: List Int): String = match xs {
+  Nil -> "",
+  Cons(x, Nil) -> intToStr(x),
+  Cons(x, rest) -> intToStr(x) + ", " + fmtIntList(rest),
 }
 
 def requireTool(name: String): String / TestFail =
@@ -68,7 +126,7 @@ def shSingleQuote(s: String): String =
   "'" + strReplaceAll(s, "'", "'\\''") + "'"
 
 def collectRuns(text: String): String = {
-  let lines = strSplitChar(stripCr(text), '\n');
+  let lines = strSplitChar(normEol(text), '\n');
   let out = cell "";
   for ln in lines {
     if (strStartsWith(ln, "RUN:")) {
@@ -79,7 +137,7 @@ def collectRuns(text: String): String = {
 }
 
 def foldLines(text: String): String = {
-  let norm = stripAllTrailingLf(stripCr(text));
+  let norm = stripExactOut(text);
   if (strLen(norm) == 0) ""
   else {
     let lines = strSplitChar(norm, '\n');
@@ -92,7 +150,7 @@ def foldLines(text: String): String = {
 }
 
 def countLinesStartingWith(text: String, prefix: String): Int = {
-  let lines = strSplitChar(stripCr(text), '\n');
+  let lines = strSplitChar(normEol(text), '\n');
   let c = cell 0;
   for ln in lines {
     if (strStartsWith(ln, prefix)) c <- @c + 1
@@ -101,7 +159,7 @@ def countLinesStartingWith(text: String, prefix: String): Int = {
 }
 
 def countLinesContaining(text: String, needle: String): Int = {
-  let lines = strSplitChar(stripCr(text), '\n');
+  let lines = strSplitChar(normEol(text), '\n');
   let c = cell 0;
   for ln in lines {
     if (strContains(ln, needle)) c <- @c + 1
@@ -110,11 +168,15 @@ def countLinesContaining(text: String, needle: String): Int = {
 }
 
 def countRegexPkgHitPrebaked(text: String): Int = {
-  let lines = strSplitChar(stripCr(text), '\n');
+  let lines = strSplitChar(normEol(text), '\n');
   let c = cell 0;
+  let pat = "build_pkg_hit=1 build_pkg_miss=0 ";
   for ln in lines {
-    let p1 = strContains(ln, "build_pkg_hit=1 build_pkg_miss=0 ");
-    if (p1 && strContains(ln, "prebaked_builtin=1")) c <- @c + 1
+    let p1 = findSubstr(ln, pat);
+    if (p1 >= 0) {
+      let rest = strSlice(ln, p1 + strLen(pat), strLen(ln));
+      if (strContains(rest, "prebaked_builtin=1")) c <- @c + 1
+    }
   };
   @c
 }
@@ -136,7 +198,7 @@ def hasPositiveDigitAfter(s: String, prefix: String): Bool = {
 }
 
 def countCguPreHitPos(text: String): Int = {
-  let lines = strSplitChar(stripCr(text), '\n');
+  let lines = strSplitChar(normEol(text), '\n');
   let c = cell 0;
   for ln in lines {
     if (hasPositiveDigitAfter(ln, "cgu_pre_hit=")) c <- @c + 1
@@ -175,63 +237,163 @@ def spawnPiped(prog: String, args: List String, cwd: String, envMode: EnvMode): 
   }
 }
 
-def finishChild(label: String, c: Child): (Int, String, String) / TestFail = {
-  let pOut = childStdout(c);
-  let pErr = childStderr(c);
-  let out = match pOut {
-    Some(p) -> {
-      let s = match pipeReadAll(p) { Ok(v) -> v, Err(e) -> { pipeClose(p); failTest(f"FAIL [{label}]: pipeReadAll stdout failed: {e}") } };
-      pipeClose(p);
-      s
-    },
-    None -> "",
-  };
-  let err = match pErr {
-    Some(p) -> {
-      let s = match pipeReadAll(p) { Ok(v) -> v, Err(e) -> { pipeClose(p); failTest(f"FAIL [{label}]: pipeReadAll stderr failed: {e}") } };
-      pipeClose(p);
-      s
-    },
-    None -> "",
-  };
-  let rc = match childWaitTimeout(c, 60000) {
-    Ok(Some(Exited(code))) -> code,
-    Ok(Some(_)) -> -1,
-    Ok(None) -> failTest(f"FAIL [{label}]: child timed out after 60s"),
-    Err(e) -> failTest(f"FAIL [{label}]: childWaitTimeout failed: {e}"),
-  };
-  (rc, out, err)
+def killAndReap(c: Child): Void = {
+  match childStdout(c) { Some(p) -> pipeClose(p), None -> () };
+  match childStderr(c) { Some(p) -> pipeClose(p), None -> () };
+  let _ = childSignal(c, SigKill);
+  let _ = childWait(c);
+  ()
 }
 
-def waitForFileOrExit(marker: String, c: Child, maxMs: Int): Bool = {
-  let start = monotonicMs();
+def finishChild(label: String, c: Child): (Int, String, String) / TestFail = {
+  let pOutOpt = childStdout(c);
+  let pErrOpt = childStderr(c);
+  let outOpen = cell (match pOutOpt { Some(_) -> true, None -> false });
+  let errOpen = cell (match pErrOpt { Some(_) -> true, None -> false });
+  let waitDone = cell false;
+  let childReaped = cell false;
+  let rcOpt: Cell (Option Int) = cell None;
+  let ioErrOpt: Cell (Option String) = cell None;
+  let timedOut = cell false;
+  let outBuf = bytesNew();
+  let errBuf = bytesNew();
+  let chunkCap = 16384;
+  let rChunk = bytesZeroed(chunkCap);
+  let deadlineNs = monotonicNanos() + 60000 * 1000000;
+
+  for () {
+    if (!@waitDone || @outOpen || @errOpen) {
+      if (monotonicNanos() >= deadlineNs) {
+        timedOut <- true
+      } else {
+        let progressed = cell false;
+        if (@outOpen) {
+          match pOutOpt {
+            Some(pout) -> match pipeTryReadBytes(pout, rChunk, chunkCap) {
+              Ready(0) -> { pipeClose(pout); outOpen <- false; progressed <- true },
+              Ready(n) -> { bytesPushSlice(outBuf, rChunk, 0, n); progressed <- true },
+              WouldBlock -> (),
+              IoErr(e) -> {
+                if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                  ioErrOpt <- Some("stdout read failed: " + ioErrorToString(e))
+                };
+                pipeClose(pout);
+                outOpen <- false;
+                progressed <- true
+              },
+            },
+            None -> outOpen <- false,
+          }
+        };
+        if (@errOpen) {
+          match pErrOpt {
+            Some(perr) -> match pipeTryReadBytes(perr, rChunk, chunkCap) {
+              Ready(0) -> { pipeClose(perr); errOpen <- false; progressed <- true },
+              Ready(n) -> { bytesPushSlice(errBuf, rChunk, 0, n); progressed <- true },
+              WouldBlock -> (),
+              IoErr(e) -> {
+                if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                  ioErrOpt <- Some("stderr read failed: " + ioErrorToString(e))
+                };
+                pipeClose(perr);
+                errOpen <- false;
+                progressed <- true
+              },
+            },
+            None -> errOpen <- false,
+          }
+        };
+        if (!@waitDone) {
+          match childTryWait(c) {
+            Ok(Some(Exited(code))) -> { childReaped <- true; waitDone <- true; rcOpt <- Some(code); progressed <- true },
+            Ok(Some(_)) -> { childReaped <- true; waitDone <- true; rcOpt <- Some(-1); progressed <- true },
+            Ok(None) -> (),
+            Err(e) -> {
+              if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                ioErrOpt <- Some("childTryWait failed: " + e)
+              };
+              waitDone <- true;
+              progressed <- true
+            },
+          }
+        };
+        if (!@progressed) sleepMs(1);
+        continue()
+      }
+    }
+  };
+
+  if (@outOpen) match pOutOpt { Some(p) -> pipeClose(p), None -> () };
+  if (@errOpen) match pErrOpt { Some(p) -> pipeClose(p), None -> () };
+  if (@timedOut || (match @ioErrOpt { Some(_) -> true, None -> false })) {
+    if (!@childReaped) {
+      let _ = childSignal(c, SigKill);
+      let _ = childWait(c)
+    }
+  } else if (!@childReaped) {
+    let _ = childWait(c)
+  };
+  if (@timedOut) failTest(f"FAIL [{label}]: child timed out after 60s");
+  match @ioErrOpt {
+    Some(e) -> failTest(f"FAIL [{label}]: {e}"),
+    None -> match @rcOpt {
+      Some(rc) -> (rc, bytesToString(outBuf), bytesToString(errBuf)),
+      None -> failTest(f"FAIL [{label}]: missing child exit status"),
+    },
+  }
+}
+
+def waitForFilesAlive(markers: List String, c: Child, maxMs: Int): Bool = {
+  let allExist = () -> {
+    let ok = cell true;
+    for m in markers {
+      if (!fileExists(m)) ok <- false
+    };
+    @ok
+  };
+  let deadlineNs = monotonicNanos() + maxMs * 1000000;
   let ok = cell false;
   for () {
-    if (fileExists(marker)) {
-      ok <- true
-    } else if (monotonicMs() - start >= maxMs) {
+    if (allExist()) {
+      ok <- match childTryWait(c) { Ok(None) -> true, _ -> false }
+    } else if (monotonicNanos() >= deadlineNs) {
       ok <- false
     } else {
-      match childWaitTimeout(c, 0) {
-        Ok(Some(_)) -> { ok <- fileExists(marker) },
-        _ -> { sleepMs(10); continue() },
+      match childTryWait(c) {
+        Ok(None) -> { sleepMs(10); continue() },
+        _ -> { ok <- false },
       }
     }
   };
   @ok
 }
 
-def listPeakValues(peakDir: String, names: List String): List Int / TestFail = {
-  let acc = cell Nil;
-  for nm in names {
-    let txt = strTrim(readFileOrFail(pathJoin(peakDir, nm)));
-    match parseInt(txt) {
-      Ok(v) -> acc <- Cons(v, @acc),
-      Err(_) -> failTest(f"invalid peak value in {nm}: {txt}"),
-    }
-  };
-  listRev(@acc)
-}
+def waitForFileOrExit(marker: String, c: Child, maxMs: Int): Bool =
+  waitForFilesAlive([marker], c, maxMs)
+
+def listPeakValuesExact(label: String, peakDir: String, wantNames: List String): List Int / TestFail =
+  match readDir(peakDir) {
+    Err(e) -> failTest(f"FAIL [{label}]: readDir failed for {peakDir}: {e}"),
+    Ok(entries) -> {
+      let pNames = cell Nil;
+      for e in entries {
+        if (strStartsWith(e, "p")) pNames <- Cons(e, @pNames)
+      };
+      let sorted = sortStrings(@pNames);
+      if (!listEqStr(sorted, wantNames)) {
+        failTest(f"FAIL [{label}]: expected peak files [{fmtStrList(wantNames)}], got [{fmtStrList(sorted)}]")
+      };
+      let acc = cell Nil;
+      for nm in sorted {
+        let txt = strTrim(readFileOrFail(pathJoin(peakDir, nm)));
+        match parseInt(txt) {
+          Ok(v) -> acc <- Cons(v, @acc),
+          Err(_) -> failTest(f"FAIL [{label}]: invalid peak value in {nm}: {txt}"),
+        }
+      };
+      listRev(@acc)
+    },
+  }
 
 def maxOfList(xs: List Int): Int = {
   let m = cell 0;
@@ -254,7 +416,7 @@ def findFirstMatching(dir: String, prefix: String): String / TestFail =
     },
   }
 
-def writeCcGateScript(scriptPath: String, realCc: String, sleepBin: String, patterns: String): Void / TestFail = {
+def writeCcGateScript(scriptPath: String, realCc: String, sleepBin: String, patterns: String, maxIters: Int): Void / TestFail = {
   // Matches last argument against `patterns` (space-separated shell case pattern)
   let body = "#!/bin/sh\n" +
     "last=\"\"\n" +
@@ -264,7 +426,7 @@ def writeCcGateScript(scriptPath: String, realCc: String, sleepBin: String, patt
     "    if [ -n \"${SYNC_DIR:-}\" ] && [ -z \"${SIDRA_TEST_INTERNAL_SINGLE_BUILD:-}\" ]; then\n" +
     "      : > \"$SYNC_DIR/$SYNC_PAUSE_NAME\"\n" +
     "      i=0\n" +
-    "      while [ \"$i\" -lt 1200 ]; do\n" +
+    "      while [ \"$i\" -lt " + intToStr(maxIters) + " ]; do\n" +
     "        [ -e \"$SYNC_DIR/$SYNC_GO_NAME\" ] && break\n" +
     "        " + shSingleQuote(sleepBin) + " 0.02\n" +
     "        i=$((i + 1))\n" +
@@ -363,14 +525,14 @@ def test_runner_v2_core_t1_to_t8(): Void =
     writeFileOrFail(pathJoin(standalone, "nest/test.sdr"), "use helper.msg\ndef main(): Void = printLn(\"RUN:\" + msg())\n");
     writeFileOrFail(pathJoin(standalone, "s2.sdr"), "use helper.msg\ndef main(): Void = printLn(\"RUN:ROOT_\" + msg())\n");
     assertEqExact("t2_standalone_nest_matches_run", "RUN:from-nest|", collectRuns(runOkStdout("t2d", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
-    assertEqExact("t2_standalone_run_ref", "RUN:from-nest", stripAllTrailingLf(stripCr(runOkStdout("t2e", sidra, ["run", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv))));
+    assertEqExact("t2_standalone_run_ref", "RUN:from-nest", stripExactOut(runOkStdout("t2e", sidra, ["run", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
     assertEqExact("t2_standalone_multi_distinct_roots", "RUN:from-nest|RUN:ROOT_from-cwd|", collectRuns(runOkStdout("t2f", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr", "s2.sdr"], Some(standalone), cacheEnv)));
     removeIfExists(pathJoin(standalone, "helper.sdr"));
     assertEqExact("t2_standalone_nest_without_cwd_helper", "RUN:from-nest|", collectRuns(runOkStdout("t2g", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
 
     // T3: Case-insensitive comma-separated `--filter` and `--list`
     writeFileOrFail(pathJoin(p1, "tests/broken_unlisted.sdr"), "def main( = @@@ BROKEN_SYNTAX\n");
-    let listAll = stripAllTrailingLf(stripCr(runOkStdout("t3_list_all", sidra, ["test", "--list"], Some(p1), InheritEnv)));
+    let listAll = stripExactOut(runOkStdout("t3_list_all", sidra, ["test", "--list"], Some(p1), InheritEnv));
     let listAllCount = match strSplitChar(listAll, '\n') {
       Nil -> 0,
       xs -> {
@@ -385,7 +547,7 @@ def test_runner_v2_core_t1_to_t8(): Void =
     assertContains("t3_filter_t2", filtOut, "RUN:T2:");
     assertContains("t3_filter_t5", filtOut, "RUN:T5:");
     assertNotContains("t3_filter_excl_t1", filtOut, "RUN:T1:");
-    assertEqExact("t3_list_no_compile_broken", "tests/broken_unlisted.sdr", stripAllTrailingLf(stripCr(runOkStdout("t3_broken_list", sidra, ["test", "--list", "tests/broken_unlisted.sdr"], Some(p1), InheritEnv))));
+    assertEqExact("t3_list_no_compile_broken", "tests/broken_unlisted.sdr", stripExactOut(runOkStdout("t3_broken_list", sidra, ["test", "--list", "tests/broken_unlisted.sdr"], Some(p1), InheritEnv)));
     runExpectFail("t3_filter_comma_empty", sidra, rt, p1, "empty pattern after '--filter'", ["--filter", " , "]);
 
     // T4: Process isolation & `-j`/`--jobs` rendezvous handshake
@@ -420,7 +582,7 @@ def test_runner_v2_core_t1_to_t8(): Void =
     writeFileOrFail(pathJoin(p4, "tests/p3.sdr"), makeSleeper("p3", "P3"));
     writeFileOrFail(pathJoin(p4, "tests/p4.sdr"), makeSleeper("p4", "P4"));
     assertEqExact("t4_handshake_parallel_j2_order", "RUN:P1|RUN:P2|RUN:P3|RUN:P4|", collectRuns(runOkStdout("t4_j2", sidra, ["test", "--dev", "--runtime", rt, "--jobs=2"], Some(p4), cacheEnv)));
-    assertEqInt("t4_peak_concurrency_cap_j2", 2, maxOfList(listPeakValues(pathJoin(p4, "peak"), ["p1", "p2", "p3", "p4"])));
+    assertEqInt("t4_peak_concurrency_cap_j2", 2, maxOfList(listPeakValuesExact("t4_peak_j2", pathJoin(p4, "peak"), ["p1", "p2", "p3", "p4"])));
     for nm in ["p1.ready", "p2.ready", "active/p1", "active/p2", "active/p3", "active/p4", "peak/p1", "peak/p2", "peak/p3", "peak/p4"] {
       removeIfExists(pathJoin(p4, nm))
     };
@@ -429,7 +591,8 @@ def test_runner_v2_core_t1_to_t8(): Void =
       removeIfExists(pathJoin(p4, nm))
     };
     assertEqExact("t4_serial_j1_order", "RUN:P3|RUN:P4|", collectRuns(runOkStdout("t4_j1", sidra, ["test", "--dev", "--runtime", rt, "-j", "1", "p3", "p4"], Some(p4), cacheEnv)));
-    assertEqInt("t4_peak_concurrency_cap_j1", 1, maxOfList(listPeakValues(pathJoin(p4, "peak"), ["p3", "p4"])));
+    let peaksJ1 = listPeakValuesExact("t4_peak_j1", pathJoin(p4, "peak"), ["p3", "p4"]);
+    assertTrue("t4_peak_concurrency_cap_j1", listEqInt(peaksJ1, [1, 1]), f"expected peak [1, 1] under -j 1, got [{fmtIntList(peaksJ1)}]");
     runExpectFail("t4_jobs_zero", sidra, rt, p4, "invalid '--jobs' value", ["-j", "0"]);
     runExpectFail("t4_jobs_bad", sidra, rt, p4, "invalid '--jobs' value", ["--jobs=abc"]);
 
@@ -440,12 +603,15 @@ def test_runner_v2_core_t1_to_t8(): Void =
     writeFileOrFail(pathJoin(p5, "sidra.toml"), "name = \"timeout_demo\"\nversion = \"0.1.0\"\ntests = [\"tests/fast_ok.sdr\", \"tests/hang_descendant.sdr\"]\n");
     writeFileOrFail(pathJoin(p5, "tests/fast_ok.sdr"), "def main(): Void = printLn(\"RUN:FAST_OK\")\n");
     let descSpawn = if (isWinHost()) {
-      let py = requireTool("python");
+      let py = resolveConfiguredPython();
       let pyEsc = strReplaceAll(py, "\\", "\\\\");
       f"command(\"{pyEsc}\", [\"-c\", \"import time; open('started','w').write('1'); time.sleep(3.5); open('survived','w').write('1')\"])"
     } else {
       let shBin = requireTool("sh");
-      f"command(\"{shBin}\", [\"-c\", \"trap '' TERM; echo start > started; sleep 2; echo done > survived\"])"
+      let sleepBin = requireTool("sleep");
+      let cmdStr = "trap '' TERM; echo start > started; " + shSingleQuote(sleepBin) + " 2; echo done > survived";
+      let cmdEsc = strReplaceAll(strReplaceAll(cmdStr, "\\", "\\\\"), "\"", "\\\"");
+      f"command(\"{shBin}\", [\"-c\", \"{cmdEsc}\"])"
     };
     writeFileOrFail(
       pathJoin(p5, "tests/hang_descendant.sdr"),
@@ -572,13 +738,23 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
       let env1 = OverrideEnv([("SIDRA_JOBS", "2"), ("SIDRA_CACHE_DIR", cache)]);
       let args1 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=check"], flags);
       let c1 = spawnPiped(sidra, args1, d, env1);
-      let okA = waitForFileOrExit(pathJoin(d, "READY"), c1, 15000);
-      let okZ = waitForFileOrExit(pathJoin(d, "SECOND"), c1, 15000);
-      assertTrue("t9_slots_" + label, okA && okZ, f"{label}: slots did not occupy");
+      let okSlots = waitForFilesAlive([pathJoin(d, "READY"), pathJoin(d, "SECOND")], c1, 15000);
+      if (!okSlots) {
+        writeFileOrFail(pathJoin(d, "RELEASE"), "y");
+        killAndReap(c1);
+        failTest(f"FAIL [t9_slots_{label}]: slots did not occupy while c1 remained alive")
+      };
       let nrFlag = if (noRun) ["--no-run"] else Nil;
       let args2 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=erase"], listAppend(flags, listAppend(nrFlag, ["b"])));
-      let r2 = runCmd(sidra, args2, Some(d), env1);
+      let r2Res = tryRunCmdStdinTimeout(sidra, args2, Some(d), env1, "", 60000);
       writeFileOrFail(pathJoin(d, "RELEASE"), "y");
+      let r2 = match r2Res {
+        Ok(v) -> v,
+        Err(e) -> {
+          killAndReap(c1);
+          failTest(f"FAIL [t9_erase_run_{label}]: {e}")
+        },
+      };
       let (rc1, out1, err1) = finishChild("t9_" + label, c1);
       assertEqInt("t9_erase_rc_" + label, 0, r2.rc);
       assertTrue("t9_check_rc_" + label, rc1 != 0, f"{label}: expected --contracts=check failure, got rc=0 out={out1} err={err1}");
@@ -595,7 +771,7 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
     if (!isWinHost()) {
       let sleepBin = requireTool("sleep");
       let ccGate = pathJoin(tmp, "cc_gate_t10");
-      writeCcGateScript(ccGate, realCc, sleepBin, "*/test_*_a|*/test_*_a.exe");
+      writeCcGateScript(ccGate, realCc, sleepBin, "*/test_*_a|*/test_*_a.exe", 500);
       for cached in [true, false] {
         let tag = if (cached) "cached" else "nocache";
         let d = pathJoin(tmp, "t10_drift_" + tag);
@@ -612,7 +788,11 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
         let flags = if (cached) Nil else ["--no-cache"];
         let envSync = OverrideEnv([("CC", ccGate), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "linking"), ("SYNC_GO_NAME", "release")]);
         let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt, "-j", "2"], flags), d, envSync);
-        assertTrue("t10_paused_" + tag, waitForFileOrExit(pathJoin(d, "linking"), c, 24000), f"{tag}: cc_gate never paused");
+        if (!waitForFileOrExit(pathJoin(d, "linking"), c, 12000)) {
+          writeFileOrFail(pathJoin(d, "release"), "1");
+          killAndReap(c);
+          failTest(f"FAIL [t10_paused_{tag}]: cc_gate never paused within 12s")
+        };
         writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def test_after(): Void = assert(false)\n");
         writeFileOrFail(pathJoin(d, "release"), "1");
         let (rc, out, err) = finishChild("t10_" + tag, c);
@@ -656,14 +836,22 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
       Err(e) -> failTest(f"t12 readDir failed: {e}"),
       Ok(es) -> {
         let bins = cell Nil;
+        let binNames = cell Nil;
         for e in es {
-          if (strStartsWith(e, "test_") && (strEndsWith(e, "_a") || strEndsWith(e, "_b") || strEndsWith(e, "_c") || strEndsWith(e, "_a.exe") || strEndsWith(e, "_b.exe") || strEndsWith(e, "_c.exe"))) {
-            bins <- Cons(pathJoin(p12, "build/tests/" + e), @bins)
+          if (strStartsWith(e, "test_")
+            && !strEndsWith(e, ".deps")
+            && !strEndsWith(e, ".o")
+            && !strEndsWith(e, ".ll")
+            && !strEndsWith(e, ".dSYM")) {
+            bins <- Cons(pathJoin(p12, "build/tests/" + e), @bins);
+            binNames <- Cons(e, @binNames)
           }
         };
         let cnt = cell 0;
         for _ in @bins { cnt <- @cnt + 1 };
-        assertEqInt("t12_strip_bin_count", 3, @cnt);
+        if (@cnt != 3) {
+          failTest(f"FAIL [t12_strip_bin_count]: expected 3 test_* entries, got {intToStr(@cnt)}: [{fmtStrList(sortStrings(@binNames))}]")
+        };
         if (!isWinHost()) {
           match findTool("nm") {
             Some(nmBin) -> for b in @bins {
@@ -681,7 +869,7 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
     if (!isWinHost()) {
       let sleepBin = requireTool("sleep");
       let ccSync = pathJoin(tmp, "cc_sync_t13");
-      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a");
+      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a", 1200);
       for (label, extra) in [("cached", ["-j", "2"]), ("nocache", ["-j", "2", "--no-cache"])] {
         let d = pathJoin(tmp, "t13_graph_" + label);
         mkdirOrFail(pathJoin(d, "src"));
@@ -697,7 +885,11 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
         writeFileOrFail(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./liba\" }\n");
         let envSync = OverrideEnv([("CC", ccSync), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
         let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt], extra), d, envSync);
-        assertTrue("t13_paused_" + label, waitForFileOrExit(pathJoin(d, "paused"), c, 24000), f"{label}: cc_sync never paused");
+        if (!waitForFileOrExit(pathJoin(d, "paused"), c, 12000)) {
+          writeFileOrFail(pathJoin(d, "go"), "1");
+          killAndReap(c);
+          failTest(f"FAIL [t13_paused_{label}]: cc_sync never paused within 12s")
+        };
         writeFileOrFail(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./libb\" }\n");
         writeFileOrFail(pathJoin(d, "go"), "1");
         let (rc, out, err) = finishChild("t13_" + label, c);
@@ -725,7 +917,7 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
     if (!isWinHost()) {
       let sleepBin = requireTool("sleep");
       let ccSync = pathJoin(tmp, "cc_sync_t15");
-      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a");
+      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a", 1200);
       let d = pathJoin(tmp, "t15_publish_gate");
       let t15Cache = pathJoin(tmp, "t15_cache");
       mkdirOrFail(pathJoin(d, "src"));
@@ -744,7 +936,11 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
       writeFileOrFail(libPath, "pub def value(): String = \"v2\"\n");
       let envSync = OverrideEnv([("SIDRA_CACHE_DIR", t15Cache), ("CC", ccSync), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
       let c = spawnPiped(sidra, ["test", "--dev", "--runtime", rt, "--no-run"], d, envSync);
-      assertTrue("t15_paused", waitForFileOrExit(pathJoin(d, "paused"), c, 24000), "t15 cc_sync never paused on link");
+      if (!waitForFileOrExit(pathJoin(d, "paused"), c, 12000)) {
+        writeFileOrFail(pathJoin(d, "go"), "1");
+        killAndReap(c);
+        failTest("FAIL [t15_paused]: t15 cc_sync never paused on link within 12s")
+      };
       match renameFile(entryPath, pathJoin(d, "held.sdr")) {
         Ok(()) -> (),
         Err(e) -> failTest(f"t15 renameFile failed: {e}"),
