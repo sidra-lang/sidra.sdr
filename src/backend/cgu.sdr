@@ -15,6 +15,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet, vecToList}
 use std.map.{Map, mapNew, mapWithCapacity, mapGet as get, mapInsert as insert, mapContains as has, mapRemove as remove, mapKeys, mapEntries, mapLen}
 use std.str.{intToStr, strStartsWith}
 use std.bytes.{Bytes}
+use sys.env.{getEnv}
 use sys.fs.{fileExists, mkdirAll, writeFileBytes, renameFile, removeFile}
 use std.path.{pathJoin, pathDirname}
 use par_pool.{parMapChunksWithInit, immortalizeParReadOnly}
@@ -42,26 +43,74 @@ use backend.target.{
   targetSpecOf, nativeTargetKey, machOBuildVersionKey
 }
 use backend.roast.{
+  TvMode, TvModeOff, TvModeStrict, TvModeFallback,
   Module, NativeCguUnit, NativePrecomputed, NativeEmitOpts, NativeBootDepSummary, globalInitScopeKey,
   collectNativeCallbackTargets, computeNativeNoreturnFns, computeNativeMaySuspendFns,
   nativeGlobalInitSuspendKey, buildNativeBootDepSummary,
   nativeBootKeyDepsWord, planNativeModInitVisibility, planCallbackTrampolineEmission,
-  lowerCoreToRoastEx, optimizeModule
+  lowerCoreToRoastEx, optimizeModule,
+  RoastOptCheckOpts, planRoastPipelineChecks, optimizeModuleChecked
 }
+use backend.roast.emit.{multiCguStableSym}
 use backend.arm64_codegen.{codegenArm64Module}
 use backend.x86_64_codegen.{codegenX86_64Module}
 use backend.macho.{emitMachOFromObj}
 use backend.elf.{emitElf64Object}
 use backend.coff.{emitCoff64Object}
 
-/// Assemble and serialize a `Module` into target-specific relocatable object bytes
-/// (Mach-O 64-bit on Darwin ARM64; ELF64 on Linux ARM64 & Linux x86_64; PE/COFF on Windows x86_64).
-pub def emitRoastModuleToObjBytes(roastMod: Module): Result Bytes String = {
+def parseEnvVerifyIr(): Bool = match getEnv("SIDRA_ROAST_VERIFY_IR") {
+  Some(v) -> v == "1" || v == "true",
+  None -> false,
+}
+
+def parseEnvTvMode(): TvMode = match getEnv("SIDRA_ROAST_TV") {
+  Some(v) ->
+    if (v == "1" || v == "strict" || v == "true") TvModeStrict
+    else if (v == "fallback") TvModeFallback
+    else TvModeOff,
+  None -> TvModeOff,
+}
+
+def buildMultiCguExtCalleeSuspendMap(fnNames: List String, maySuspendFns: Map String Bool): Map String Bool = {
+  let out: Map String Bool = mapNew();
+  fnNames.forEach(fnm -> out.insert(multiCguStableSym("__sdr_nf_", fnm), maySuspendFns.has(fnm)));
+  out.insert("__sdr_ninit_globals", maySuspendFns.has(nativeGlobalInitSuspendKey()));
+  out.insert("__sdr_ninit_once", maySuspendFns.has(nativeGlobalInitSuspendKey()));
+  out
+}
+
+/// Assemble and serialize a `Module` into target-specific relocatable object bytes with
+/// optional Roast IR verification and SMT translation validation enabled via CLI or env vars.
+pub def emitRoastModuleToObjBytesEx(
+  roastMod: Module,
+  cliVerifyIr: Bool,
+  cliTvMode: TvMode,
+  solverBinOpt: Option String,
+  extCalleeMaySuspend: Map String Bool
+): Result Bytes String = {
   let spec = targetSpecOf(roastMod.lmTarget);
   if (!spec.tsSupported) {
     Err("native backend: target '" + nativeTargetKey(roastMod.lmTarget) + "' is not yet enabled")
   } else {
-    let optMod = optimizeModule(roastMod);
+    let (doVerifyIr, effTvMode) = planRoastPipelineChecks(
+      cliVerifyIr, parseEnvVerifyIr(), cliTvMode, parseEnvTvMode()
+    );
+    let optMod =
+      if (doVerifyIr || effTvMode != TvModeOff) {
+        let solverBin = match solverBinOpt { Some(b) -> b, None -> "z3" };
+        let chkOpts = RoastOptCheckOpts {
+          rocoVerifyIr: doVerifyIr,
+          rocoTvMode: effTvMode,
+          rocoTvSolverBin: solverBin,
+          rocoTvTimeoutMs: 5000,
+          rocoTvTargetArch: spec.tsArch,
+          rocoTvUnrollBound: 10,
+          rocoExtCalleeMaySuspend: extCalleeMaySuspend,
+        };
+        optimizeModuleChecked(roastMod, chkOpts)?
+      } else {
+        optimizeModule(roastMod)
+      };
     let objInput = match spec.tsArch {
       TaArm64 -> codegenArm64Module(optMod),
       TaX86_64 -> codegenX86_64Module(optMod),
@@ -73,6 +122,11 @@ pub def emitRoastModuleToObjBytes(roastMod: Module): Result Bytes String = {
     }
   }
 }
+
+/// Assemble and serialize a `Module` into target-specific relocatable object bytes
+/// (Mach-O 64-bit on Darwin ARM64; ELF64 on Linux ARM64 & Linux x86_64; PE/COFF on Windows x86_64).
+pub def emitRoastModuleToObjBytes(roastMod: Module): Result Bytes String =
+  emitRoastModuleToObjBytesEx(roastMod, false, TvModeOff, None, mapNew())
 
 // ============================================================================
 // 1. Verified Multi-CGU Strategy & Cache-Domain Isolation Kernels
@@ -988,6 +1042,10 @@ data ParNativeCguSnapshot {
   pnsRcOwnedParamFns: List String,
   pnsRcFnParamModes: List (String, List BorrowMode),
   pnsInlineCellSpecs: List (String, InlineCellAdtSpec),
+  pnsVerifyIr: Bool,
+  pnsTvMode: TvMode,
+  pnsTvSolverBinOpt: Option String,
+  pnsExtCalleeMaySuspend: List (String, Bool),
 }
 
 data ParNativeCguTask {
@@ -1021,6 +1079,7 @@ data ParNativeCguWorkerEnv {
   pnwRcOwnedParamFns: Map String Bool,
   pnwRcFnParamModes: Map String (List BorrowMode),
   pnwInlineCellSpecs: Map String InlineCellAdtSpec,
+  pnwExtCalleeMaySuspend: Map String Bool,
 }
 
 def buildParNativeCguSnapshot(
@@ -1029,7 +1088,8 @@ def buildParNativeCguSnapshot(
   cbTargets: List String,
   hasAnyCb: Bool,
   noreturnFns: Map String Bool,
-  maySuspendFns: Map String Bool
+  maySuspendFns: Map String Bool,
+  extCalleeSuspList: List (String, Bool)
 ): ParNativeCguSnapshot = {
   let stubsRev: Cell (List (String, FunDef)) = cell Nil;
   prog.coreFnNames.forEach((fnm: String) ->
@@ -1063,6 +1123,10 @@ def buildParNativeCguSnapshot(
     pnsRcOwnedParamFns: match opts.neoRcOwnedParamFnsOpt { Some(m) -> vecToList(mapKeys(m)), None -> Nil },
     pnsRcFnParamModes: match opts.neoRcFnParamModesOpt { Some(m) -> vecToList(mapEntries(m)), None -> Nil },
     pnsInlineCellSpecs: match opts.neoInlineCellPlanOpt { Some(p) -> vecToList(mapEntries(p.icpSpecs)), None -> Nil },
+    pnsVerifyIr: opts.neoVerifyIr,
+    pnsTvMode: opts.neoTvMode,
+    pnsTvSolverBinOpt: opts.neoTvSolverBinOpt,
+    pnsExtCalleeMaySuspend: extCalleeSuspList,
   }
 }
 
@@ -1138,6 +1202,8 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
     wProg.coreAdtReg, wProg.coreEscape.escRecAdts, wProg.coreEscape.escInlineCycleAdts,
     true, false, wInlineKeys, mapNew(), mapNew()
   );
+  let wExtCalleeSusp: Map String Bool = mapWithCapacity(len(snap.pnsExtCalleeMaySuspend) + 4);
+  snap.pnsExtCalleeMaySuspend.forEach(((k, v)) -> wExtCalleeSusp.insert(k, v));
   ParNativeCguWorkerEnv {
     pnwSnap: snap,
     pnwProg: wProg,
@@ -1149,6 +1215,7 @@ def initParNativeCguWorker(snap: ParNativeCguSnapshot): ParNativeCguWorkerEnv = 
     pnwRcOwnedParamFns: wOwnedParamFns,
     pnwRcFnParamModes: wFnParamModes,
     pnwInlineCellSpecs: wInlineSpecs,
+    pnwExtCalleeMaySuspend: wExtCalleeSusp,
   }
 }
 
@@ -1209,11 +1276,14 @@ def runParNativeCguTask(wenv: ParNativeCguWorkerEnv, task: ParNativeCguTask): Pa
     neoRcFnParamModesOpt: Some(wenv.pnwRcFnParamModes),
     neoInlineCellPlanOpt: Some(InlineCellPlan { icpSpecs: wenv.pnwInlineCellSpecs, icpDeferredCells: unitDefCells }),
     neoPrecomputedOpt: Some(pre),
+    neoVerifyIr: wenv.pnwSnap.pnsVerifyIr,
+    neoTvMode: wenv.pnwSnap.pnsTvMode,
+    neoTvSolverBinOpt: wenv.pnwSnap.pnsTvSolverBinOpt,
   };
 
   let res = match lowerCoreToRoastEx(wenv.pnwProg, unitOpts) {
     Err(e) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: Some(e) },
-    Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
+    Ok(roastMod) -> match emitRoastModuleToObjBytesEx(roastMod, unitOpts.neoVerifyIr, unitOpts.neoTvMode, unitOpts.neoTvSolverBinOpt, wenv.pnwExtCalleeMaySuspend) {
       Err(e) -> ParNativeCguResult { pncrIdx: task.pnctIdx, pncrObjPath: task.pnctDstPath, pncrIsTemp: task.pnctIsTemp, pncrErr: Some(e) },
       Ok(objBytes) -> {
         let writeRes =
@@ -1258,10 +1328,12 @@ pub def compileNativeCgusCached(
   match partitionProgramForNativeCgus(prog, singleCgu) {
     None -> {
       // Single monolithic native `.o` (still cached unless `--no-cache`)
-      if (noCache) {
+      let (effVerifyIr, effTvMode) = planRoastPipelineChecks(opts.neoVerifyIr, parseEnvVerifyIr(), opts.neoTvMode, parseEnvTvMode());
+      let bypassCache = noCache || effVerifyIr || effTvMode != TvModeOff;
+      if (bypassCache) {
         let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_single_" + pidStr + ".o");
         let roastMod = lowerCoreToRoastEx(prog, opts)?;
-        let objBytes = emitRoastModuleToObjBytes(roastMod)?;
+        let objBytes = emitRoastModuleToObjBytesEx(roastMod, opts.neoVerifyIr, opts.neoTvMode, opts.neoTvSolverBinOpt, mapNew())?;
         writeFileBytes(tmpObj, objBytes)?;
         Ok(([tmpObj], 0, 1, 1, [tmpObj]))
       } else {
@@ -1303,7 +1375,7 @@ pub def compileNativeCgusCached(
           };
           let singleOpts = NativeEmitOpts { ..opts, neoPrecomputedOpt: Some(pre) };
           let roastMod = lowerCoreToRoastEx(prog, singleOpts)?;
-          let objBytes = emitRoastModuleToObjBytes(roastMod)?;
+          let objBytes = emitRoastModuleToObjBytesEx(roastMod, opts.neoVerifyIr, opts.neoTvMode, opts.neoTvSolverBinOpt, mapNew())?;
           writeNativeObjAtomic(objPath, pidStr, 0, objBytes)?;
           Ok(([objPath], 0, 1, 1, Nil))
         }
@@ -1331,10 +1403,12 @@ pub def compileNativeCgusCached(
       let hitCnt = cell 0;
       let seq = cell 0;
 
+      let (effVerifyIrM, effTvModeM) = planRoastPipelineChecks(opts.neoVerifyIr, parseEnvVerifyIr(), opts.neoTvMode, parseEnvTvMode());
+      let bypassCacheM = noCache || effVerifyIrM || effTvModeM != TvModeOff;
       units.forEach((unit: NativeCguUnit) -> {
         let idx = @seq;
         seq <- idx + 1;
-        if (noCache) {
+        if (bypassCacheM) {
           let tmpObj = pathJoin(nativeCguDir, "tmp_ncgu_" + pidStr + "_" + intToStr(idx) + ".o");
           arraySet(slotPaths, idx, tmpObj);
           arraySet(slotIsTemp, idx, true);
@@ -1380,6 +1454,8 @@ pub def compileNativeCgusCached(
           npNoreturnFns: noreturnFns,
           npMaySuspendFns: maySuspendFns,
         };
+        // Build cross-CGU callee suspend table ONCE per batch ONLY when IR verification is active (zero overhead when off).
+        let extCalleeSusp = if (effVerifyIrM) buildMultiCguExtCalleeSuspendMap(prog.coreFnNames, maySuspendFns) else mapNew();
         dirtyList.forEach(((idx, unit, dstPath, isTemp)) -> {
           if (match @errCell { None -> true, Some(_) -> false }) {
             let unitOpts = NativeEmitOpts {
@@ -1389,7 +1465,7 @@ pub def compileNativeCgusCached(
             };
             match lowerCoreToRoastEx(prog, unitOpts) {
               Err(e) -> errCell <- Some(e),
-              Ok(roastMod) -> match emitRoastModuleToObjBytes(roastMod) {
+              Ok(roastMod) -> match emitRoastModuleToObjBytesEx(roastMod, unitOpts.neoVerifyIr, unitOpts.neoTvMode, unitOpts.neoTvSolverBinOpt, extCalleeSusp) {
                 Err(e) -> errCell <- Some(e),
                 Ok(objBytes) -> {
                   let writeRes =
@@ -1405,7 +1481,11 @@ pub def compileNativeCgusCached(
           }
         })
       } else {
-        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb, noreturnFns, maySuspendFns);
+        // Compute cross-CGU callee suspend list ONCE per compilation batch ONLY when IR verification is active.
+        let extCalleeSuspList =
+          if (effVerifyIrM) vecToList(mapEntries(buildMultiCguExtCalleeSuspendMap(prog.coreFnNames, maySuspendFns)))
+          else Nil;
+        let snap = buildParNativeCguSnapshot(prog, opts, cbTargets, hasAnyCb, noreturnFns, maySuspendFns, extCalleeSuspList);
         immortalizeParReadOnly(snap);
         let parTasks = dirtyList.map(((idx, unit, dstPath, isTemp)) -> {
           let fnsRev: Cell (List (String, FunDef)) = cell Nil;

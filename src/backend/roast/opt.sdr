@@ -16,12 +16,17 @@
 
 use std.control.{forEach, len, map}
 use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
 use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set, vecClear}
-use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove, mapClear}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapRemove, mapClear, mapForEach}
+use sys.io.{eprintLn}
 use std.str.{intToStr}
 use std.eff.{Ask, Emit, runAsk, collectEmit}
+use verify.solver.session.{SolverSession, solverSession, closeSolverSession}
+use backend.target.{TargetArch, TaArm64}
 use backend.roast.types.{
+  TvMode, TvModeOff, TvModeStrict, TvModeFallback,
   RegClass, RcGp, RcFp64, RcFp32,
   LoadWidth, Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, MemAny, LwF32, LwF64,
   IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
@@ -75,14 +80,22 @@ pub use backend.roast.opt.sched.{
 }
 pub use backend.roast.opt.inline.{
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
-  inlineSmallFns
+  inlineSmallFns, inlineSmallFnsChecked
 }
 pub use backend.roast.opt.loops.{
   optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
   VecDot4Plan, optPlanF64DotVectorize, optUnroll4SafeLimit,
   Unroll4DefMode, U4KeepOrig, U4FreshTemp, optPlanUnroll4DefTarget,
   Unroll4Plan, optPlanCountedUnroll4,
-  hoistLoopBoundsChecks, vectorizeF64DotLoops, unrollCountedLoops4
+  hoistLoopBoundsChecks, vectorizeF64DotLoops, unrollCountedLoops4, unrollCountedLoops4WithExpectations
+}
+use backend.roast.verify_ir.{
+  UnrollExitExpectation, defaultVerifyIrOpts,
+  verifyFnIrWithCallees, verifyModuleIrWithExternal, verifyUnrollExitRemaps, formatIrViolation
+}
+use backend.roast.tv.{
+  Cfg as TvCfg, TvSolverCfg, TvEncodeOpts, defaultTvEncodeOpts, TvValid,
+  cloneFnForTv, tvEnforcePassTransition, tvEnforcePassTransitionWithCallees, formatTvVerdict
 }
 
 // ============================================================================
@@ -1171,17 +1184,169 @@ def redirectEmptyJumps(blocks: Vec Block): Void = {
 }
 
 // ============================================================================
-// 6. Per-Function Linear-Time Optimizer (`optimizeFn`)
+// 6. Per-Function Linear-Time Optimizer (`optimizeFn`) + Pass Checkpoints
 // ============================================================================
+
+/// Per-run statistics collected during checked Roast optimization (`optimizeFnCheckedWithStats`
+/// and `optimizeModuleCheckedWithStats`), reporting real executed IR checks and pass-level TV verdicts.
+pub data TvRunStats {
+  trsIrChecks: Int,
+  trsTvPassChecks: Int,
+  trsTvProvedValid: Int,
+  trsTvRevertedFallback: Int,
+} : Eq
+
+pub def emptyTvRunStats(): TvRunStats = TvRunStats {
+  trsIrChecks: 0,
+  trsTvPassChecks: 0,
+  trsTvProvedValid: 0,
+  trsTvRevertedFallback: 0,
+}
+
+/// Configuration for runtime IR structural verification and SMT translation validation
+/// mounted across every Roast optimization pass.
+pub data RoastOptCheckOpts {
+  rocoVerifyIr: Bool,
+  rocoTvMode: TvMode,
+  rocoTvSolverBin: String,
+  rocoTvTimeoutMs: Int,
+  rocoTvTargetArch: TargetArch,
+  rocoTvUnrollBound: Int,
+  rocoExtCalleeMaySuspend: Map String Bool,
+}
+
+pub def defaultRoastOptCheckOpts(): RoastOptCheckOpts = RoastOptCheckOpts {
+  rocoVerifyIr: false,
+  rocoTvMode: TvModeOff,
+  rocoTvSolverBin: "z3",
+  rocoTvTimeoutMs: 5000,
+  rocoTvTargetArch: TaArm64,
+  rocoTvUnrollBound: 10,
+  rocoExtCalleeMaySuspend: mapNew(),
+}
+
+/// Verified CLI + environment flag combination kernel for Roast IR verification & TV:
+/// - `verifyIr` enables if either CLI `--roast-verify-ir` or `SIDRA_ROAST_VERIFY_IR=1` is active.
+/// - Explicit CLI `--roast-tv` overrides `SIDRA_ROAST_TV` when non-off; otherwise falls back to env.
+pub verified def planRoastPipelineChecks(
+  cliVerifyIr: Bool,
+  envVerifyIr: Bool,
+  cliTvMode: TvMode,
+  envTvMode: TvMode
+): (Bool, TvMode)
+  ensures res -> match res {
+    (vIr, tv) ->
+      (vIr <==> (cliVerifyIr || envVerifyIr))
+      && ((cliTvMode != TvModeOff) ==> (tv == cliTvMode))
+      && ((cliTvMode == TvModeOff) ==> (tv == envTvMode))
+  }
+= (cliVerifyIr || envVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)
+
+data RoastCheckState {
+  rcsVerifyIr: Bool,
+  rcsTvMode: TvMode,
+  rcsTvCfg: TvCfg,
+  rcsSessionOpt: Option SolverSession,
+  rcsCalleeMaySuspend: Map String Bool,
+  rcsErr: Cell (Option String),
+  rcsStats: Cell TvRunStats,
+}
+
+def makeTvCfgFromOpts(opts: RoastOptCheckOpts): TvCfg = {
+  let baseEnc = defaultTvEncodeOpts();
+  TvCfg {
+    tvcMode: opts.rocoTvMode,
+    tvcEncode: TvEncodeOpts {
+      ..baseEnc,
+      teoUnrollBound: opts.rocoTvUnrollBound,
+      teoTargetArch: opts.rocoTvTargetArch,
+    },
+    tvcSolver: TvSolverCfg { tscSolverBin: opts.rocoTvSolverBin, tscTimeoutMs: opts.rocoTvTimeoutMs },
+  }
+}
 
 def emitOpt(inst: Inst): Void / Emit Inst = Emit.emit(inst)
 
-def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
+def snapshotWorkFn(
+  baseFn: Fn,
+  workBlocks: Vec Block,
+  nextVReg: Int,
+  vregClasses: Vec RegClass
+): Fn =
+  cloneFnForTv(Fn {
+    ..baseFn,
+    lfBlocks: workBlocks,
+    lfNextVReg: nextVReg,
+    lfVRegClasses: vregClasses,
+  })
+
+def restoreWorkFromSnap(
+  snap: Fn,
+  workBlocks: Vec Block,
+  info: FnInfo
+): Void = {
+  let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  vecClear(workBlocks);
+  let nb = snap.lfBlocks.len();
+  for (bi = 0) {
+    if (bi < nb) {
+      let b = snap.lfBlocks.getOr(bi, dummy);
+      let insts: Vec Inst = vecNew();
+      let ni = b.lbInsts.len();
+      for (ki = 0) {
+        if (ki < ni) { insts.push(b.lbInsts.getOr(ki, ConstI64(0, 0))); continue(ki + 1) }
+      };
+      workBlocks.push(Block {
+        lbId: b.lbId,
+        lbInsts: insts,
+        lbTerm: cell (@b.lbTerm),
+        lbHasTerm: cell (@b.lbHasTerm),
+      });
+      continue(bi + 1)
+    }
+  };
+  vecClear(info.ofiVRegClasses);
+  let nc = snap.lfVRegClasses.len();
+  for (i = 0) {
+    if (i < nc) { info.ofiVRegClasses.push(snap.lfVRegClasses.getOr(i, RcGp)); continue(i + 1) }
+  };
+  info.ofiNextVReg <- snap.lfNextVReg;
+  vecClear(info.ofiDefCount);
+  for (i = 0) {
+    if (i < snap.lfNextVReg) { info.ofiDefCount.push(0); continue(i + 1) }
+  };
+  let bumpD = (v: Int) ->
+    if (v >= 0 && v < info.ofiDefCount.len()) info.ofiDefCount.set(v, info.ofiDefCount.getOr(v, 0) + 1);
+  snap.lfParams.forEach(((pv, _, _)) -> bumpD(pv));
+  match snap.lfSretVReg { Some(sv) -> bumpD(sv), None -> () };
+  for (bi = 0) {
+    if (bi < workBlocks.len()) {
+      let b = workBlocks.getOr(bi, dummy);
+      for (ki = 0) {
+        if (ki < b.lbInsts.len()) {
+          match instDefOpt(b.lbInsts.getOr(ki, ConstI64(0, 0))) {
+            Some(d) -> bumpD(d),
+            None -> (),
+          };
+          continue(ki + 1)
+        }
+      };
+      continue(bi + 1)
+    }
+  }
+}
+
+def optimizeFnWithChecks(fn: Fn, runHeavy: Bool, chkOpt: Option RoastCheckState): Fn = {
   let nBlocks = fn.lfBlocks.len();
   let nVRegs0 = fn.lfNextVReg;
   let dummyBlk = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
   if (nBlocks == 0 || nVRegs0 == 0) fn
   else {
+    let checksActive = match chkOpt {
+      Some(c) -> c.rcsVerifyIr || c.rcsTvMode != TvModeOff,
+      None -> false,
+    };
+    let prevPassSnap: Cell (Option Fn) = cell (if (checksActive) Some(cloneFnForTv(fn)) else None);
     // Clone input blocks so `optimizeFn` is pure and never mutates the caller's `Module`/`Fn`/`Block`.
     let workBlocks: Vec Block = vecNew();
     for (bi = 0) {
@@ -1245,6 +1410,57 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
       ofiNextVReg: cell nVRegs0,
     };
 
+    let checkpointPassEx = (passName: String, unrollExps: List UnrollExitExpectation) -> match chkOpt {
+      None -> (),
+      Some(chk) ->
+        if (match @chk.rcsErr { None -> true, Some(_) -> false }) {
+          let afterSnap = snapshotWorkFn(fn, workBlocks, @info.ofiNextVReg, info.ofiVRegClasses);
+          if (chk.rcsVerifyIr) {
+            let st0 = @chk.rcsStats;
+            chk.rcsStats <- TvRunStats { ..st0, trsIrChecks: st0.trsIrChecks + 1 };
+            let vs = verifyFnIrWithCallees(afterSnap, defaultVerifyIrOpts(passName), chk.rcsCalleeMaySuspend);
+            match vs {
+              Nil -> {
+                match unrollExps {
+                  Nil -> (),
+                  _ -> match verifyUnrollExitRemaps(afterSnap, passName, unrollExps) {
+                    Nil -> (),
+                    Cons(v0, _) -> chk.rcsErr <- Some("Roast IR verifier failed after '" + passName + "': " + formatIrViolation(v0)),
+                  },
+                }
+              },
+              Cons(v0, _) -> chk.rcsErr <- Some("Roast IR verifier failed after '" + passName + "': " + formatIrViolation(v0)),
+            }
+          };
+          if (chk.rcsTvMode != TvModeOff && match @chk.rcsErr { None -> true, Some(_) -> false }) {
+            match (@prevPassSnap, chk.rcsSessionOpt) {
+              (Some(beforeSnap), Some(sess)) -> {
+                let st1 = @chk.rcsStats;
+                chk.rcsStats <- TvRunStats { ..st1, trsTvPassChecks: st1.trsTvPassChecks + 1 };
+                match tvEnforcePassTransition(sess, chk.rcsTvCfg, passName, beforeSnap, afterSnap) {
+                  Err(e) -> chk.rcsErr <- Some(e),
+                  Ok((_, TvValid)) -> {
+                    let st2 = @chk.rcsStats;
+                    chk.rcsStats <- TvRunStats { ..st2, trsTvProvedValid: st2.trsTvProvedValid + 1 };
+                    prevPassSnap <- Some(afterSnap)
+                  },
+                  Ok((_, unprovedOrInvalid)) -> {
+                    let st2 = @chk.rcsStats;
+                    chk.rcsStats <- TvRunStats { ..st2, trsTvRevertedFallback: st2.trsTvRevertedFallback + 1 };
+                    eprintLn("[roast-tv] fallback reverting pass '" + passName + "' on '" + fn.lfName + "': " + formatTvVerdict(passName, fn.lfName, unprovedOrInvalid));
+                    restoreWorkFromSnap(beforeSnap, workBlocks, info)
+                  },
+                }
+              },
+              _ -> prevPassSnap <- Some(afterSnap),
+            }
+          } else {
+            prevPassSnap <- Some(afterSnap)
+          }
+        },
+    };
+    let checkpointPass = (passName: String) -> checkpointPassEx(passName, Nil);
+
     // Pass 0a (Wave N5): Fold non-null / RC-tag comparisons on `StackAddr` pointers
     // before stack-slot escape analysis so stack containers never falsely escape at null guards.
     foldStackAddrNullCmps(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
@@ -1259,13 +1475,15 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
       info.ofiDefCount,
       info.ofiNextVReg
     );
+    checkpointPass("mem2reg");
 
     // Recompute RPO after critical-edge splitting and null-branch folding so Pass 1 visits all live blocks.
     let rpo0 = computeRpoForOpt(workBlocks);
 
     // Pass 0c (Wave N5): Dominator-tree Global GVN/CSE + semantic `MemKind` load CSE + GP-to-FP load fusion.
     if (runHeavy) {
-      runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+      runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg);
+      checkpointPass("gvn-pre")
     };
 
     runAsk(info, () -> {
@@ -2642,10 +2860,13 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
         }
       };
 
+      checkpointPass("opt-core");
+
       // Pass 2b (Wave N5.4): Second GVN sweep after Pass 1 (`IntMadd` + copy-prop canonicalized
       // struct addresses so `optCanElideRedundantStoreBack` + `optCanElideDeadSameBaseLoad` fire).
       if (runHeavy) {
-        runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg)
+        runDomTreeGvn(workBlocks, info.ofiDefCount, info.ofiVRegClasses, @info.ofiNextVReg);
+        checkpointPass("gvn")
       };
 
       // Pass 3: Recompute exact use counts after jump threading, then run reverse-RPO cascading
@@ -2848,29 +3069,47 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
         }
       });
 
+      checkpointPass("dce-slide");
+
       if (runHeavy) {
         // Pass 4 (Wave N4): Natural-loop LICM (hoists loop-invariant pure ops & write-free-loop loads).
         hoistLoopInvariants(workBlocks, info.ofiDefCount, @info.ofiNextVReg);
+        checkpointPass("licm");
 
         // Pass 4b (Wave N5.4): Counted-loop bounds-check hoisting, bit-exact 4-wide F64 dot-product
         // SIMD vectorization (ARM64 NEON / x86_64 SSE2), and 4x counted-loop unrolling.
         let _ = hoistLoopBoundsChecks(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        checkpointPass("loops-bce");
         let _ = vectorizeF64DotLoops(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
-        let _ = unrollCountedLoops4(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        checkpointPass("loops-vec");
+        let (_, rawUnrollExps) = unrollCountedLoops4WithExpectations(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        let unrollExps = rawUnrollExps.map(((iterB, exitB, origV, expV, bodyB, minFinalIdx)) -> UnrollExitExpectation {
+          ueeIterBid: iterB,
+          ueeExitBid: exitB,
+          ueeOrigVReg: origV,
+          ueeExpectedIterVReg: expV,
+          ueeBodyBid: bodyB,
+          ueeMinFinalDefIdx: minFinalIdx,
+        });
+        checkpointPassEx("loops-unroll", unrollExps);
 
         // Final empty-block jump forwarding so newly emptied blocks (e.g. threaded `OpOr` arms) disappear.
         redirectEmptyJumps(workBlocks);
 
         // Pass 5 (Wave N4): Collapse dense integer BranchIntCmpImm chains into PC-relative `Term.Switch`.
         foldSwitchChains(workBlocks, info.ofiDefCount, useCount);
+        checkpointPass("switch");
 
         // Pass 6 (Wave N5.3): Split call-free inner-loop invariant vregs into caller-saved loop copies.
         splitHotLoopLiveRanges(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
+        checkpointPass("split");
 
         // Pass 7 (Wave N6-Base): Basic-block LDP/STP pairing & load-use latency hiding scheduler.
-        scheduleBlocksForPairingAndLatency(workBlocks)
+        scheduleBlocksForPairingAndLatency(workBlocks);
+        checkpointPass("sched")
       } else {
-        redirectEmptyJumps(workBlocks)
+        redirectEmptyJumps(workBlocks);
+        checkpointPass("cfg-cleanup")
       };
 
       Fn {
@@ -2883,6 +3122,57 @@ def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn = {
   }
 }
 
+def optimizeFnEx(fn: Fn, runHeavy: Bool): Fn =
+  optimizeFnWithChecks(fn, runHeavy, None)
+
+/// Optimize a single Roast `Fn` with optional per-pass IR verification and SMT translation validation,
+/// returning both the optimized function and actual executed check/verdict statistics.
+pub def optimizeFnCheckedWithStats(fn: Fn, opts: RoastOptCheckOpts): Result (Fn, TvRunStats) String = {
+  let sessOpt =
+    if (opts.rocoTvMode != TvModeOff) Some(solverSession(opts.rocoTvSolverBin, None, false))
+    else None;
+  let tvCfg = makeTvCfgFromOpts(opts);
+  let calleeMap: Map String Bool = mapNew();
+  calleeMap.insert(fn.lfName, fn.lfMaySuspend);
+  let chk = RoastCheckState {
+    rcsVerifyIr: opts.rocoVerifyIr,
+    rcsTvMode: opts.rocoTvMode,
+    rcsTvCfg: tvCfg,
+    rcsSessionOpt: sessOpt,
+    rcsCalleeMaySuspend: calleeMap,
+    rcsErr: cell None,
+    rcsStats: cell emptyTvRunStats(),
+  };
+  let preErr =
+    if (opts.rocoVerifyIr) {
+      let st0 = @chk.rcsStats;
+      chk.rcsStats <- TvRunStats { ..st0, trsIrChecks: st0.trsIrChecks + 1 };
+      match verifyFnIrWithCallees(fn, defaultVerifyIrOpts("post-lower"), calleeMap) {
+        Nil -> None,
+        Cons(v0, _) -> Some("Roast IR verifier failed after 'post-lower': " + formatIrViolation(v0)),
+      }
+    } else None;
+  let res = match preErr {
+    Some(e) -> Err(e),
+    None -> {
+      let outFn = optimizeFnWithChecks(fn, true, Some(chk));
+      match @chk.rcsErr {
+        Some(e) -> Err(e),
+        None -> Ok((outFn, @chk.rcsStats)),
+      }
+    },
+  };
+  match sessOpt { Some(s) -> closeSolverSession(s), None -> () };
+  res
+}
+
+/// Optimize a single Roast `Fn` with optional per-pass IR verification and SMT translation validation.
+pub def optimizeFnChecked(fn: Fn, opts: RoastOptCheckOpts): Result Fn String =
+  match optimizeFnCheckedWithStats(fn, opts) {
+    Ok((outFn, _)) -> Ok(outFn),
+    Err(e) -> Err(e),
+  }
+
 /// Optimize every function in a Roast `Module` (bottom-up small/hot inlining + full per-function SSA opt).
 pub def optimizeModule(m: Module): Module = {
   let afterInline = inlineSmallFns(m.lmFns, f -> optimizeFnEx(f, false));
@@ -2891,3 +3181,135 @@ pub def optimizeModule(m: Module): Module = {
     lmFns: afterInline.map(f -> optimizeFnEx(f, true)),
   }
 }
+
+/// Optimize every function in a Roast `Module` with per-pass IR verification and/or SMT translation
+/// validation (including pre-inline simplification callbacks), returning real check statistics.
+pub def optimizeModuleCheckedWithStats(m: Module, opts: RoastOptCheckOpts): Result (Module, TvRunStats) String = {
+  if (!opts.rocoVerifyIr && opts.rocoTvMode == TvModeOff) {
+    Ok((optimizeModule(m), emptyTvRunStats()))
+  } else {
+    let preErr =
+      if (opts.rocoVerifyIr) {
+        match verifyModuleIrWithExternal(m, defaultVerifyIrOpts("post-lower"), opts.rocoExtCalleeMaySuspend) {
+          Nil -> None,
+          Cons(v0, _) -> Some("Roast IR verifier failed after 'post-lower': " + formatIrViolation(v0)),
+        }
+      } else None;
+    match preErr {
+      Some(e) -> Err(e),
+      None -> {
+        let calleeMap: Map String Bool = mapNew();
+        mapForEach(opts.rocoExtCalleeMaySuspend, (k, v) -> calleeMap.insert(k, v));
+        m.lmFns.forEach(f -> calleeMap.insert(f.lfName, f.lfMaySuspend));
+        let sessOpt =
+          if (opts.rocoTvMode != TvModeOff) Some(solverSession(opts.rocoTvSolverBin, None, false))
+          else None;
+        let tvCfg = makeTvCfgFromOpts(opts);
+        let chk = RoastCheckState {
+          rcsVerifyIr: opts.rocoVerifyIr,
+          rcsTvMode: opts.rocoTvMode,
+          rcsTvCfg: tvCfg,
+          rcsSessionOpt: sessOpt,
+          rcsCalleeMaySuspend: calleeMap,
+          rcsErr: cell None,
+          rcsStats: cell emptyTvRunStats(),
+        };
+        if (opts.rocoVerifyIr) {
+          let st0 = @chk.rcsStats;
+          chk.rcsStats <- TvRunStats { ..st0, trsIrChecks: st0.trsIrChecks + len(m.lmFns) }
+        };
+        // Thread `chk` directly into both pre-inline simplification callbacks AND every inlining
+        // transition (`preCaller -> postInline` with `inlinedCallees` semantics), enforcing strict
+        // fail-closed or fallback revert with zero unverified rewrite gaps.
+        let verifyInlineStep = (preCaller: Fn, postInline: Fn, inlinedCallees: Map String Fn) ->
+          match @chk.rcsErr {
+            Some(_) -> (false, preCaller),
+            None -> {
+              if (chk.rcsVerifyIr) {
+                let stI = @chk.rcsStats;
+                chk.rcsStats <- TvRunStats { ..stI, trsIrChecks: stI.trsIrChecks + 1 };
+                match verifyFnIrWithCallees(postInline, defaultVerifyIrOpts("inline"), chk.rcsCalleeMaySuspend) {
+                  Nil -> (),
+                  Cons(v0, _) -> chk.rcsErr <- Some("Roast IR verifier failed after 'inline': " + formatIrViolation(v0)),
+                }
+              };
+              if (match @chk.rcsErr { Some(_) -> true, None -> false }) (false, preCaller)
+              else if (chk.rcsTvMode == TvModeOff) (true, postInline)
+              else match chk.rcsSessionOpt {
+                None -> (true, postInline),
+                Some(sess) -> {
+                  let st1 = @chk.rcsStats;
+                  chk.rcsStats <- TvRunStats { ..st1, trsTvPassChecks: st1.trsTvPassChecks + 1 };
+                  match tvEnforcePassTransitionWithCallees(sess, chk.rcsTvCfg, "inline", preCaller, postInline, inlinedCallees) {
+                    Err(e) -> {
+                      chk.rcsErr <- Some(e);
+                      (false, preCaller)
+                    },
+                    Ok((_, TvValid)) -> {
+                      let st2 = @chk.rcsStats;
+                      chk.rcsStats <- TvRunStats { ..st2, trsTvProvedValid: st2.trsTvProvedValid + 1 };
+                      (true, postInline)
+                    },
+                    Ok((_, unprovedOrInvalid)) -> {
+                      let st2 = @chk.rcsStats;
+                      chk.rcsStats <- TvRunStats { ..st2, trsTvRevertedFallback: st2.trsTvRevertedFallback + 1 };
+                      eprintLn("[roast-tv] fallback reverting pass 'inline' on '" + preCaller.lfName + "': " + formatTvVerdict("inline", preCaller.lfName, unprovedOrInvalid));
+                      (false, preCaller)
+                    },
+                  }
+                },
+              }
+            },
+          };
+        let afterInline = inlineSmallFnsChecked(
+          m.lmFns,
+          f -> match @chk.rcsErr {
+            Some(_) -> f,
+            None -> optimizeFnWithChecks(f, false, Some(chk)),
+          },
+          Some(verifyInlineStep)
+        );
+        let inlinedMod = Module { ..m, lmFns: afterInline };
+        let res = match @chk.rcsErr {
+          Some(e) -> Err(e),
+          None -> {
+            let postInlineErr =
+              if (opts.rocoVerifyIr) {
+                let st1 = @chk.rcsStats;
+                chk.rcsStats <- TvRunStats { ..st1, trsIrChecks: st1.trsIrChecks + len(afterInline) };
+                match verifyModuleIrWithExternal(inlinedMod, defaultVerifyIrOpts("post-inline"), opts.rocoExtCalleeMaySuspend) {
+                  Nil -> None,
+                  Cons(v0, _) -> Some("Roast IR verifier failed after 'post-inline': " + formatIrViolation(v0)),
+                }
+              } else None;
+            match postInlineErr {
+              Some(e) -> Err(e),
+              None -> {
+                afterInline.forEach(f -> calleeMap.insert(f.lfName, f.lfMaySuspend));
+                let outFns = afterInline.map(f ->
+                  match @chk.rcsErr {
+                    Some(_) -> f,
+                    None -> optimizeFnWithChecks(f, true, Some(chk)),
+                  }
+                );
+                match @chk.rcsErr {
+                  Some(e) -> Err(e),
+                  None -> Ok((Module { ..m, lmFns: outFns }, @chk.rcsStats)),
+                }
+              },
+            }
+          },
+        };
+        match sessOpt { Some(s) -> closeSolverSession(s), None -> () };
+        res
+      },
+    }
+  }
+}
+
+/// Optimize every function in a Roast `Module` with per-pass IR verification and/or SMT translation validation.
+pub def optimizeModuleChecked(m: Module, opts: RoastOptCheckOpts): Result Module String =
+  match optimizeModuleCheckedWithStats(m, opts) {
+    Ok((outMod, _)) -> Ok(outMod),
+    Err(e) -> Err(e),
+  }

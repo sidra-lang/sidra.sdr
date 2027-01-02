@@ -1,0 +1,1832 @@
+// Roast LIR Structural & Contract Verifier (`backend.roast.verify_ir`)
+//
+// Enforces structural well-formedness, CFG/dominance/def-use integrity,
+// per-VReg single-definition & join/backedge discipline, unroll exit-edge
+// remapping checks, conservative suspension-effect contracts (strict extern
+// precedence), known-bit `mayCycle` header propagation, and exact TLS alias/use
+// staleness tracking after lowering and after every Roast optimization pass.
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr, vecSet as set}
+use std.map.{Map, mapNew, mapGet as get, mapInsert as insert, mapContains as has, mapForEach}
+use std.str.{intToStr, strStartsWith}
+use std.eff.{Emit, collectEmit}
+use builtins.{isKnownNonSuspendingBuiltinName, isKnownNonSuspendingConcCSym}
+use codegen.rc_layout.{
+  NativeRcSiteAction, NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop,
+  planNativeRcSiteAction, rcHeaderMayCycleMetaBit
+}
+use backend.roast.types.{
+  RegClass,
+  IntBinOp, IbAdd, IbSub, IbMul, IbSMulH, IbUMulH, IbSDiv, IbUDiv, IbSRem, IbURem, IbAnd, IbOr, IbXor, IbShl, IbAShr, IbLShr,
+  Inst, Mov, ConstI64, ConstF64, ConstF32, SymAddr, StackAddr,
+  Load, LoadIdx, LoadAcquire, Store, StoreIdx,
+  IntBin, IntBinImm, IntMadd, IntUn, IntCmp, IntCmpImm,
+  FpBin, FpUn, FpCmp, FpDot4Step, RcAllocFast, RcDupFast, RcDropFast,
+  Conv, CallDir, CallInd, Select,
+  SimdBin128, SimdUn128, SimdCmp128, SimdShift128,
+  SimdTer128, SimdDupGp128, SimdTbl128, SimdReduce128,
+  Term, Jump, Branch, BranchIntCmp, BranchIntCmpImm, BranchFpCmp, Switch, Ret, Unreachable,
+  Block, Fn, Module
+}
+use backend.roast.rc.{planNativeRcTlsHoist}
+use backend.roast.lower.{SuspendCallClass, SccSafe, SccFollowCallee, SccMaySuspend, optClassifySuspendCall}
+use backend.roast.opt.passes.{DomTree, computeDomTree, dtDominates}
+
+// ============================================================================
+// 1. Closed Diagnostic ADTs & Verification Configuration
+// ============================================================================
+
+/// Closed taxonomy of Roast LIR structural and contract violations.
+pub data IrViolationKind {
+  IvkEmptyFn,
+  IvkInvalidBlockTarget,
+  IvkMissingTerminator,
+  IvkInvalidVReg,
+  IvkUndefinedUse,
+  IvkNonDominatingUse,
+  IvkUnremappedExitUse,
+  IvkIllegalMultiDefTemp,
+  IvkSuspendContractViolation,
+  IvkIllegalRcDropFast,
+  IvkTlsReuseAcrossSuspend,
+  IvkInvalidRcTlsSource,
+} : Eq
+
+pub def irViolationCode(k: IrViolationKind): String = match k {
+  IvkEmptyFn -> "IR001_EMPTY_FN",
+  IvkInvalidBlockTarget -> "IR002_INVALID_BLOCK_TARGET",
+  IvkMissingTerminator -> "IR003_MISSING_TERMINATOR",
+  IvkInvalidVReg -> "IR004_INVALID_VREG",
+  IvkUndefinedUse -> "IR005_UNDEFINED_USE",
+  IvkNonDominatingUse -> "IR006_NON_DOMINATING_USE",
+  IvkUnremappedExitUse -> "IR007_UNREMAPPED_EXIT_USE",
+  IvkIllegalMultiDefTemp -> "IR008_ILLEGAL_MULTI_DEF_TEMP",
+  IvkSuspendContractViolation -> "IR009_SUSPEND_CONTRACT",
+  IvkIllegalRcDropFast -> "IR010_ILLEGAL_RC_DROP_FAST",
+  IvkTlsReuseAcrossSuspend -> "IR011_TLS_REUSE_ACROSS_SUSPEND",
+  IvkInvalidRcTlsSource -> "IR012_INVALID_RC_TLS_SOURCE",
+}
+
+pub data IrViolation {
+  ivFn: String,
+  ivPhase: String,
+  ivBlock: Int,
+  ivInstIdx: Int,
+  ivKind: IrViolationKind,
+  ivDetail: String,
+} : Eq
+
+/// Single-definition discipline mode enforced by `verifyFnIr`.
+pub data SsaDiscipline {
+  /// Standard Roast pre-regalloc mode: cross-block join/phi/loop-latch VRegs are permitted
+  /// only when their own defining blocks form valid non-dominating join arms or dominated
+  /// loop backedges; straight-line or same-block non-self temporary redefinitions are rejected.
+  SsaJoinPhi,
+  /// Strict single-definition mode for SSA-canonical pass boundaries: every VReg has <= 1 def.
+  SsaStrictSingleDef,
+} : Eq
+
+pub data CheckOpts {
+  vioPhase: String,
+  vioSsa: SsaDiscipline,
+  vioRequireTerminators: Bool,
+}
+
+pub def defaultVerifyIrOpts(phase: String): CheckOpts = CheckOpts {
+  vioPhase: phase,
+  vioSsa: SsaJoinPhi,
+  vioRequireTerminators: false,
+}
+
+pub def strictSsaVerifyIrOpts(phase: String): CheckOpts = CheckOpts {
+  vioPhase: phase,
+  vioSsa: SsaStrictSingleDef,
+  vioRequireTerminators: false,
+}
+
+/// Per-edge value remapping & final-copy writeback obligation emitted by loop unrollers:
+/// - Along edge `ueeIterBid -> ueeExitBid`, any exit-block reference to `ueeOrigVReg` must use
+///   `ueeExpectedIterVReg` (either directly in a cloned exit or via an edge remapping `Mov`).
+/// - When `ueeBodyBid >= 0 && ueeMinFinalDefIdx >= 0`, `ueeBodyBid` (feeding `ueeIterBid`) must
+///   contain a reaching definition of `ueeOrigVReg` at instruction index `>= ueeMinFinalDefIdx`,
+///   proving the final unrolled iteration actually produced and wrote back the live-out value.
+pub data UnrollExitExpectation {
+  ueeIterBid: Int,
+  ueeExitBid: Int,
+  ueeOrigVReg: Int,
+  ueeExpectedIterVReg: Int,
+  ueeBodyBid: Int,
+  ueeMinFinalDefIdx: Int,
+} : Eq
+
+/// Closed provenance ADT for RC TLS registers (replaces raw sentinel integers).
+data TlsSource {
+  TsNone,
+  TsDropDescParam,
+  TsGetSite(Int),
+} : Eq
+
+pub def formatIrViolation(v: IrViolation): String =
+  "[" + irViolationCode(v.ivKind) + "] fn=" + v.ivFn
+  + " phase=" + v.ivPhase
+  + " block=B" + intToStr(v.ivBlock)
+  + (if (v.ivInstIdx >= 0) " inst=" + intToStr(v.ivInstIdx) else " term")
+  + ": " + v.ivDetail
+
+// ============================================================================
+// 2. Spec-First Verified Decision Kernels (Single Source of Truth)
+// ============================================================================
+
+/// Verified CFG successor target validity predicate.
+pub verified def verifyBlockTargetValid(targetBid: Int, nBlocks: Int, slotBid: Int): Bool
+  requires nBlocks >= 0
+  ensures ok ->
+  (ok <==> (0 <= targetBid && targetBid < nBlocks && slotBid == targetBid))
+  && ((targetBid < 0 || targetBid >= nBlocks) ==> !ok)
+  && ((slotBid != targetBid) ==> !ok)
+  = 0 <= targetBid && targetBid < nBlocks && slotBid == targetBid
+
+/// Verified VReg index validity predicate against `lfNextVReg` and `lfVRegClasses.len()`.
+pub verified def verifyVRegValid(vreg: Int, nextVReg: Int, classesLen: Int): Bool
+  requires nextVReg >= 0 && classesLen >= 0
+  ensures ok ->
+  (ok <==> (0 <= vreg && vreg < nextVReg && vreg < classesLen))
+  && ((vreg < 0 || vreg >= nextVReg || vreg >= classesLen) ==> !ok)
+  = 0 <= vreg && vreg < nextVReg && vreg < classesLen
+
+/// Closed decision ADT for reaching-definition & dominance verification at a VReg use site.
+pub data UseCheckDecision {
+  UcdOk,
+  UcdUndefined,
+  UcdNonDominating,
+  UcdUnremappedExit,
+} : Eq
+
+/// Verified use-site reaching-definition and dominance classifier.
+pub verified def verifyUseDefDecision(
+  totalDefs: Int,
+  isMustDef: Bool,
+  isMayDef: Bool,
+  isSingleDefDominated: Bool,
+  isMultiPredBlock: Bool
+): UseCheckDecision
+  requires totalDefs >= 0
+  ensures d ->
+  ((totalDefs == 0) <==> (d == UcdUndefined))
+  && ((totalDefs == 1 && (!isSingleDefDominated || !isMustDef)) ==> (
+    if (!isMustDef && isMayDef && isMultiPredBlock) d == UcdUnremappedExit
+    else d == UcdNonDominating
+  ))
+  && ((totalDefs > 1 && !isMustDef && isMayDef && isMultiPredBlock) ==> (d == UcdUnremappedExit))
+  && ((totalDefs > 1 && !isMustDef && (!isMayDef || !isMultiPredBlock)) ==> (d == UcdNonDominating))
+  && ((totalDefs >= 1 && isMustDef && (totalDefs > 1 || isSingleDefDominated)) <==> (d == UcdOk))
+  = if (totalDefs == 0) UcdUndefined
+  else if (!isMustDef) {
+    if (isMayDef && isMultiPredBlock) UcdUnremappedExit
+    else UcdNonDominating
+  } else if (totalDefs == 1 && !isSingleDefDominated) UcdNonDominating
+  else UcdOk
+
+/// Verified per-edge unroll exit remapping check:
+/// if an unrolled iteration remapped `origVReg` to a distinct `expectedIterVReg`, then an
+/// external exit block using `origVReg` without an edge remapping `Mov` MUST be rejected.
+pub verified def verifyUnrollExitRemap(
+  origVReg: Int,
+  expectedIterVReg: Int,
+  actualExitVReg: Int,
+  edgeHasRemapCopy: Bool
+): Bool
+  ensures ok ->
+  (ok <==> (actualExitVReg == expectedIterVReg || edgeHasRemapCopy))
+  && ((expectedIterVReg != origVReg && actualExitVReg == origVReg && !edgeHasRemapCopy) ==> !ok)
+  = actualExitVReg == expectedIterVReg || edgeHasRemapCopy
+
+/// Verified final-copy writeback check for counted-loop unrolling:
+/// when `requiresFinalDef` is true, the last definition of a live-out VReg inside the unrolled
+/// body block MUST occur at or after `minFinalDefIdx` (start of the final unrolled iteration).
+pub verified def verifyUnrollFinalCopyDef(
+  requiresFinalDef: Bool,
+  minFinalDefIdx: Int,
+  lastDefIdxInBody: Int
+): Bool
+  requires minFinalDefIdx >= 0 && lastDefIdxInBody >= -1
+  ensures ok ->
+  (!requiresFinalDef ==> ok)
+  && (requiresFinalDef ==> (ok <==> (lastDefIdxInBody >= minFinalDefIdx)))
+  = !requiresFinalDef || (lastDefIdxInBody >= minFinalDefIdx)
+
+/// Verified per-VReg single-definition / SSA discipline gate:
+/// - `SsaStrictSingleDef`: rejects any VReg with `totalDefs > 1`.
+/// - `SsaJoinPhi`: permits cross-block multi-definition ONLY when there is no same-block
+///   non-self redefinition, EVERY dominating pair of defining blocks lies on a valid loop
+///   backedge (`allDomDefPairsInLoop`), and each defining block reaches its own merge/header
+///   (`defsReachOwnMerge`). Straight-line redefinitions with an unrelated downstream diamond
+///   fail `allDomDefPairsInLoop` and are rejected.
+pub verified def verifySsaMultiDefAllowed(
+  discipline: SsaDiscipline,
+  totalDefs: Int,
+  hasSameBlockNonSelfRedef: Bool,
+  allDomDefPairsInLoop: Bool,
+  defsReachOwnMerge: Bool
+): Bool
+  requires totalDefs >= 0
+  ensures ok ->
+  ((totalDefs <= 1) ==> ok)
+  && ((discipline == SsaStrictSingleDef && totalDefs > 1) ==> !ok)
+  && ((discipline == SsaJoinPhi && totalDefs > 1) ==> (ok <==> (!hasSameBlockNonSelfRedef && allDomDefPairsInLoop && defsReachOwnMerge)))
+  && ((totalDefs > 1 && (hasSameBlockNonSelfRedef || !allDomDefPairsInLoop || !defsReachOwnMerge)) ==> !ok)
+  = if (totalDefs <= 1) true
+  else match discipline {
+    SsaStrictSingleDef -> false,
+    SsaJoinPhi -> !hasSameBlockNonSelfRedef && allDomDefPairsInLoop && defsReachOwnMerge,
+  }
+
+/// Verified known-one bitmask transfer for binary operations used to track multi-CGU
+/// synthesized RC header words (`IbOr(baseHdr, shiftedDescId)` preserves bit 41 `mayCycle`).
+pub verified def verifyKnownOnesTransfer(op: IntBinOp, lhsOnes: Int, rhsOnes: Int): Int
+  ensures res ->
+  ((op == IbOr) ==> (res == (lhsOnes | rhsOnes)))
+  && ((op == IbAnd) ==> (res == (lhsOnes & rhsOnes)))
+  && ((op != IbOr && op != IbAnd) ==> (res == 0))
+  = match op {
+    IbOr -> lhsOnes | rhsOnes,
+    IbAnd -> lhsOnes & rhsOnes,
+    IbAdd -> 0,
+    IbSub -> 0,
+    IbMul -> 0,
+    IbSMulH -> 0,
+    IbUMulH -> 0,
+    IbSDiv -> 0,
+    IbUDiv -> 0,
+    IbSRem -> 0,
+    IbURem -> 0,
+    IbXor -> 0,
+    IbShl -> 0,
+    IbAShr -> 0,
+    IbLShr -> 0,
+  }
+
+/// Verified header `mayCycle` detection from known-one bits.
+pub verified def verifyHeaderMayCycleKnown(knownOnes: Int, mayCycleBitMask: Int): Bool
+  ensures hit -> (hit <==> ((knownOnes & mayCycleBitMask) != 0))
+= (knownOnes & mayCycleBitMask) != 0
+
+/// Verified conservative Fiber-suspension contract check consuming `SuspendCallClass` SSOT.
+pub verified def verifySuspendCallContract(
+  fnMaySuspend: Bool,
+  callClass: SuspendCallClass,
+  calleeMaySuspend: Bool
+): Bool
+  ensures ok ->
+  ((callClass == SccSafe) ==> ok)
+  && ((callClass == SccMaySuspend) ==> (ok <==> fnMaySuspend))
+  && ((callClass == SccFollowCallee && calleeMaySuspend) ==> (ok <==> fnMaySuspend))
+  && ((callClass == SccFollowCallee && !calleeMaySuspend) ==> ok)
+  = match callClass {
+    SccSafe -> true,
+    SccMaySuspend -> fnMaySuspend,
+    SccFollowCallee -> !calleeMaySuspend || fnMaySuspend,
+  }
+
+/// Closed decision ADT for RC fast-path site verification (`RcDropFast` / `RcAllocFast`).
+pub data RcSiteCheckDecision {
+  RscdOk,
+  RscdIllegalFastOp,
+  RscdInvalidTlsSource,
+  RscdTlsStaleAfterSuspend,
+} : Eq
+
+/// Verified `RcDropFast(ptr, tlsOpt, isChildDrop)` contract gate directly consuming
+/// `planNativeRcSiteAction` SSOT.
+pub verified def verifyRcDropFastContract(
+  isDropDescFn: Bool,
+  isChildDrop: Bool,
+  hasTlsArg: Bool,
+  tlsIsValidSource: Bool,
+  tlsStaleAfterSuspend: Bool,
+  ptrKnownMayCycle: Bool
+): RcSiteCheckDecision
+  ensures d ->
+  ((isChildDrop && (!isDropDescFn || !hasTlsArg)) ==> (d == RscdIllegalFastOp))
+  && ((!isChildDrop && ptrKnownMayCycle) ==> (d == RscdIllegalFastOp))
+  && ((d == RscdOk) ==> (
+    (!isChildDrop || (isDropDescFn && hasTlsArg))
+    && (!hasTlsArg || (tlsIsValidSource && !tlsStaleAfterSuspend))
+  ))
+  && ((hasTlsArg && !tlsIsValidSource && (!isChildDrop || isDropDescFn) && (isChildDrop || !ptrKnownMayCycle)) ==> (d == RscdInvalidTlsSource))
+  && ((hasTlsArg && tlsIsValidSource && tlsStaleAfterSuspend && (!isChildDrop || isDropDescFn) && (isChildDrop || !ptrKnownMayCycle)) ==> (d == RscdTlsStaleAfterSuspend))
+  = if (isChildDrop) {
+    if (!isDropDescFn || !hasTlsArg) RscdIllegalFastOp
+    else if (!tlsIsValidSource) RscdInvalidTlsSource
+    else if (tlsStaleAfterSuspend) RscdTlsStaleAfterSuspend
+    else RscdOk
+  } else {
+    match planNativeRcSiteAction(ptrKnownMayCycle, true, false) {
+      NrsaFastDrop ->
+        if (!hasTlsArg) RscdOk
+        else if (!tlsIsValidSource) RscdInvalidTlsSource
+        else if (tlsStaleAfterSuspend) RscdTlsStaleAfterSuspend
+        else RscdOk,
+      NrsaRuntimeDrop -> RscdIllegalFastOp,
+      NrsaFastDropChild -> RscdIllegalFastOp,
+      NrsaFastDup -> RscdIllegalFastOp,
+      NrsaRuntimeDup -> RscdIllegalFastOp,
+    }
+  }
+
+/// Verified `RcAllocFast(dst, tls, sizeClass, hdr)` contract gate.
+pub verified def verifyRcAllocFastContract(
+  sizeClass: Int,
+  tlsIsValidSource: Bool,
+  tlsStaleAfterSuspend: Bool
+): RcSiteCheckDecision
+  ensures d ->
+  ((sizeClass < 0 || sizeClass > 30) ==> (d == RscdIllegalFastOp))
+  && ((0 <= sizeClass && sizeClass <= 30 && !tlsIsValidSource) ==> (d == RscdInvalidTlsSource))
+  && ((0 <= sizeClass && sizeClass <= 30 && tlsIsValidSource && tlsStaleAfterSuspend) ==> (d == RscdTlsStaleAfterSuspend))
+  && ((0 <= sizeClass && sizeClass <= 30 && tlsIsValidSource && !tlsStaleAfterSuspend) <==> (d == RscdOk))
+  = if (sizeClass < 0 || sizeClass > 30) RscdIllegalFastOp
+  else if (!tlsIsValidSource) RscdInvalidTlsSource
+  else if (tlsStaleAfterSuspend) RscdTlsStaleAfterSuspend
+  else RscdOk
+
+/// Verified `RcDupFast(ptr)` contract gate consuming `planNativeRcSiteAction` SSOT.
+pub verified def verifyRcDupFastContract(ptrKnownMayCycle: Bool): Bool
+  ensures ok -> (ok <==> !ptrKnownMayCycle)
+= match planNativeRcSiteAction(ptrKnownMayCycle, false, false) {
+  NrsaFastDup -> true,
+  NrsaRuntimeDup -> false,
+  NrsaFastDrop -> false,
+  NrsaFastDropChild -> false,
+  NrsaRuntimeDrop -> false,
+}
+
+/// Verified TLS hoisting & cross-suspend reuse gate directly feeding real `(useLoopDepth, tlsUseSites)`
+/// metrics into `planNativeRcTlsHoist` (zero fabricated parameters):
+/// - Any TLS pointer crossing a potentially suspending call (`crossesMaySuspend`) is ALWAYS rejected.
+/// - An entry-defined (`B0`) TLS source reused across `>= 2` RC sites or inside a loop (`useLoopDepth > 0`)
+///   must be explicitly authorized by `planNativeRcTlsHoist(useLoopDepth, false, tlsUseSites, false, fnMaySuspend)`.
+/// - A single non-loop local TLS fetch (`useLoopDepth == 0 && tlsUseSites < 2`) with zero intervening
+///   suspending calls is always legal (even when flowing across a non-suspending branch).
+pub verified def verifyTlsReuseAcrossSuspendAllowed(
+  fnMaySuspend: Bool,
+  tlsDefinedAtEntry: Bool,
+  useLoopDepth: Int,
+  tlsUseSites: Int,
+  crossesMaySuspend: Bool
+): Bool
+  requires useLoopDepth >= 0 && tlsUseSites >= 0
+  ensures ok ->
+  (crossesMaySuspend ==> !ok)
+  && ((tlsDefinedAtEntry && fnMaySuspend && (useLoopDepth > 0 || tlsUseSites >= 2)) ==> !ok)
+  && ((!crossesMaySuspend && (!tlsDefinedAtEntry || (useLoopDepth == 0 && tlsUseSites < 2))) ==> ok)
+  && ((!crossesMaySuspend && tlsDefinedAtEntry && (useLoopDepth > 0 || tlsUseSites >= 2)) ==> (
+    ok <==> planNativeRcTlsHoist(useLoopDepth, false, tlsUseSites, false, fnMaySuspend)
+  ))
+  = if (crossesMaySuspend) false
+  else if (tlsDefinedAtEntry && (useLoopDepth > 0 || tlsUseSites >= 2)) {
+    planNativeRcTlsHoist(useLoopDepth, false, tlsUseSites, false, fnMaySuspend)
+  } else true
+
+// ============================================================================
+// 3. Exhaustive Instruction/Terminator Utilities & Strict Extern Symbol Classifier
+// ============================================================================
+
+def dummyBlock(): Block =
+  Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false }
+
+def irInstDefOpt(inst: Inst): Option Int = match inst {
+  Mov(d, _, _) -> Some(d),
+  ConstI64(d, _) -> Some(d),
+  ConstF64(d, _) -> Some(d),
+  ConstF32(d, _) -> Some(d),
+  SymAddr(d, _) -> Some(d),
+  StackAddr(d, _) -> Some(d),
+  Load(d, _, _, _, _) -> Some(d),
+  LoadIdx(d, _, _, _, _, _, _) -> Some(d),
+  LoadAcquire(d, _, _) -> Some(d),
+  Store(_, _, _, _, _) -> None,
+  StoreIdx(_, _, _, _, _, _, _) -> None,
+  IntBin(d, _, _, _, _) -> Some(d),
+  IntBinImm(d, _, _, _, _) -> Some(d),
+  IntMadd(d, _, _, _, _, _) -> Some(d),
+  IntUn(d, _, _, _) -> Some(d),
+  IntCmp(d, _, _, _, _) -> Some(d),
+  IntCmpImm(d, _, _, _, _) -> Some(d),
+  FpBin(d, _, _, _, _) -> Some(d),
+  FpUn(d, _, _, _) -> Some(d),
+  FpCmp(d, _, _, _, _) -> Some(d),
+  FpDot4Step(d, _, _, _, _) -> Some(d),
+  RcAllocFast(d, _, _, _) -> Some(d),
+  RcDupFast(_) -> None,
+  RcDropFast(_, _, _) -> None,
+  Conv(d, _, _) -> Some(d),
+  CallDir(dOpt, _, _, _, _, _) -> dOpt,
+  CallInd(dOpt, _, _, _, _, _) -> dOpt,
+  Select(d, _, _, _, _) -> Some(d),
+  SimdBin128(_, _, _, _, _, _, _, _) -> None,
+  SimdUn128(_, _, _, _, _, _) -> None,
+  SimdCmp128(_, _, _, _, _, _, _, _) -> None,
+  SimdShift128(_, _, _, _, _, _) -> None,
+  SimdTer128(_, _, _, _, _, _, _) -> None,
+  SimdDupGp128(_, _, _, _) -> None,
+  SimdTbl128(_, _, _, _) -> None,
+  SimdReduce128(d, _, _, _, _) -> Some(d),
+}
+
+def irInstForEachUse(inst: Inst, f: Int -> Void): Void = match inst {
+  Mov(_, s, _) -> f(s),
+  ConstI64(_, _) -> (),
+  ConstF64(_, _) -> (),
+  ConstF32(_, _) -> (),
+  SymAddr(_, _) -> (),
+  StackAddr(_, _) -> (),
+  Load(_, base, _, _, _) -> f(base),
+  LoadIdx(_, base, idx, _, _, _, _) -> { f(base); f(idx) },
+  LoadAcquire(_, base, _) -> f(base),
+  Store(v, base, _, _, _) -> { f(v); f(base) },
+  StoreIdx(v, base, idx, _, _, _, _) -> { f(v); f(base); f(idx) },
+  IntBin(_, _, l, r, _) -> { f(l); f(r) },
+  IntBinImm(_, _, l, _, _) -> f(l),
+  IntMadd(_, ml, mr, acc, _, _) -> { f(ml); f(mr); f(acc) },
+  IntUn(_, _, s, _) -> f(s),
+  IntCmp(_, _, l, r, _) -> { f(l); f(r) },
+  IntCmpImm(_, _, l, _, _) -> f(l),
+  FpBin(_, _, l, r, _) -> { f(l); f(r) },
+  FpUn(_, _, s, _) -> f(s),
+  FpCmp(_, _, l, r, _) -> { f(l); f(r) },
+  FpDot4Step(_, acc, bA, bB, idx) -> { f(acc); f(bA); f(bB); f(idx) },
+  RcAllocFast(_, tls, _, hdr) -> { f(tls); f(hdr) },
+  RcDupFast(p) -> f(p),
+  RcDropFast(p, tlsOpt, _) -> {
+    f(p);
+    match tlsOpt { Some(t) -> f(t), None -> () }
+  },
+  Conv(_, _, s) -> f(s),
+  CallDir(_, _, args, _, retBufOpt, _) -> {
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  CallInd(_, fp, args, _, retBufOpt, _) -> {
+    f(fp);
+    args.forEach(((v, _)) -> f(v));
+    match retBufOpt { Some(rb) -> f(rb), None -> () }
+  },
+  Select(_, c, t, fv, _) -> { f(c); f(t); f(fv) },
+  SimdBin128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdUn128(dst, s, _, _, _, _) -> { f(dst); f(s) },
+  SimdCmp128(dst, l, r, _, _, _, _, _) -> { f(dst); f(l); f(r) },
+  SimdShift128(dst, s, amt, _, _, _) -> { f(dst); f(s); f(amt) },
+  SimdTer128(dst, a, b, c, _, _, _) -> { f(dst); f(a); f(b); f(c) },
+  SimdDupGp128(dst, v, _, _) -> { f(dst); f(v) },
+  SimdTbl128(dst, t, idx, _) -> { f(dst); f(t); f(idx) },
+  SimdReduce128(_, s, _, _, _) -> f(s),
+}
+
+def irTermForEachUse(term: Term, f: Int -> Void): Void = match term {
+  Jump(_) -> (),
+  Branch(c, _, _) -> f(c),
+  BranchIntCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  BranchIntCmpImm(_, l, _, _, _, _) -> f(l),
+  BranchFpCmp(_, l, r, _, _, _) -> { f(l); f(r) },
+  Switch(s, _, _, _) -> f(s),
+  Ret(Some((v, _))) -> f(v),
+  Ret(None) -> (),
+  Unreachable -> (),
+}
+
+def irTermForEachSucc(term: Term, f: Int -> Void): Void = match term {
+  Jump(t) -> f(t),
+  Branch(_, t, fb) -> { f(t); f(fb) },
+  BranchIntCmp(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  BranchIntCmpImm(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  BranchFpCmp(_, _, _, _, t, fb) -> { f(t); f(fb) },
+  Switch(_, _, ts, defBid) -> { ts.forEach(f); f(defBid) },
+  Ret(_) -> (),
+  Unreachable -> (),
+}
+
+/// Closed whitelist of leaf runtime/C symbols emitted directly by Roast lowering that are
+/// guaranteed never to yield a Sidra Fiber. Evaluated ONLY on non-`isCAbi` runtime calls;
+/// user `extern` C calls (`isCAbi == true`) ALWAYS classify as `SccMaySuspend` regardless of name.
+pub def isKnownNonSuspendingRoastSym(sym: String): Bool =
+  sym == "rc_tls_get"
+  || sym == "rc_alloc"
+  || sym == "rc_alloc_zeroed"
+  || sym == "rc_dup"
+  || sym == "rc_drop"
+  || sym == "rc_free_raw"
+  || sym == "rc_pin"
+  || sym == "rc_pin_owned"
+  || sym == "rc_unpin"
+  || sym == "rc_deref_checked"
+  || sym == "rc_handle_is_valid"
+  || sym == "rc_live_bytes"
+  || sym == "rc_external_live_bytes"
+  || sym == "rc_trim"
+  || sym == "rc_mark_mt"
+  || sym == "rc_mark_shell_immortal"
+  || sym == "rc_mt_active_inc"
+  || sym == "rc_foreign_ptr_alloc"
+  || sym == "rc_foreign_ptr_new"
+  || sym == "rc_register_desc"
+  || sym == "rc_set_static_desc_table"
+  || sym == "sdr_region_alloc"
+  || sym == "sdr_region_release"
+  || sym == "sdr_bounds_fail64"
+  || sym == "sdr_div_zero_fail"
+  || sym == "sdr_match_fail"
+  || sym == "sdr_panic_len"
+  || sym == "sdr_contract_fail_len"
+  || sym == "sdr_main_report_err_len"
+  || sym == "sdr_print_ln"
+  || sym == "putNumber"
+  || sym == "putFloat"
+  || sym == "putF32"
+  || sym == "putChar"
+  || sym == "sdr_fmt_f64"
+  || sym == "sdr_str_cmp_len"
+  || sym == "sdr_sha256_oneshot"
+  || sym == "sdr_sha256_compress_blocks"
+  || sym == "sdr_crc32c_update"
+  || sym == "sdr_get_argc"
+  || sym == "sdr_get_argv"
+  || sym == "sdr_set_args"
+  || sym == "sdr_sys_host_os"
+  || sym == "sdr_sys_rand_seed"
+  || sym == "sdr_ffi_cb_enter"
+  || sym == "sdr_ffi_cb_leave"
+  || sym == "__sdr_ncgu_rc_init_once"
+  || sym == "__sdr_nfmt_i64"
+  || sym == "memcpy"
+  || sym == "memmove"
+  || sym == "memset"
+  || sym == "strlen"
+  || sym == "strtod"
+  || sym == "malloc"
+  || sym == "free"
+  || sym == "exp" || sym == "expf"
+  || sym == "log" || sym == "logf"
+  || sym == "sqrt" || sym == "sqrtf"
+  || sym == "sin" || sym == "sinf"
+  || sym == "cos" || sym == "cosf"
+  || sym == "tanh" || sym == "tanhf"
+  || sym == "acos" || sym == "acosf"
+  || sym == "atan2" || sym == "atan2f"
+  || sym == "pow" || sym == "powf"
+  || sym == "fabs" || sym == "fabsf"
+  || sym == "floor" || sym == "floorf"
+  || sym == "ceil" || sym == "ceilf"
+  || sym == "fma" || sym == "fmaf"
+  || isKnownNonSuspendingBuiltinName(sym)
+  || isKnownNonSuspendingConcCSym(sym)
+
+/// Strict extern-first call suspension classifier matching `lower.sdr`'s `computeNativeMaySuspendFns`:
+/// any C-ABI `extern` call (`isCAbi == true`) ALWAYS classifies as `SccMaySuspend`, even if its
+/// link symbol shares a name with an internal runtime/builtin helper.
+def classifyDirectCallSuspend(
+  sym: String,
+  isCAbi: Bool,
+  calleeMaySuspendMap: Map String Bool
+): (SuspendCallClass, Bool) =
+  if (isCAbi) {
+    (optClassifySuspendCall(false, true, false, false), true)
+  } else match calleeMaySuspendMap.get(sym) {
+    Some(calleeSusp) -> (optClassifySuspendCall(true, false, false, false), calleeSusp),
+    None -> {
+      let knownSafe = isKnownNonSuspendingRoastSym(sym);
+      let cls = optClassifySuspendCall(false, false, knownSafe, false);
+      (cls, !knownSafe)
+    },
+  }
+
+// ============================================================================
+// 4. Bitset & Natural-Loop Helpers
+// ============================================================================
+
+def allocWordVec(nWords: Int, initVal: Int): Vec Int = {
+  let v: Vec Int = vecNew();
+  for (i = 0) {
+    if (i < nWords) { v.push(initVal); continue(i + 1) }
+  };
+  v
+}
+
+def bitSetTest(words: Vec Int, base: Int, bit: Int): Bool = {
+  let wIdx = base + (bit >>> 6);
+  let mask = 1 << (bit & 63);
+  (words.getOr(wIdx, 0) & mask) != 0
+}
+
+def bitSetSet(words: Vec Int, base: Int, bit: Int): Void = {
+  let wIdx = base + (bit >>> 6);
+  let mask = 1 << (bit & 63);
+  words.set(wIdx, words.getOr(wIdx, 0) | mask)
+}
+
+def bitSetClear(words: Vec Int, base: Int, bit: Int): Void = {
+  let wIdx = base + (bit >>> 6);
+  let mask = 1 << (bit & 63);
+  words.set(wIdx, words.getOr(wIdx, 0) & (~mask))
+}
+
+def copyWords(dst: Vec Int, dstBase: Int, src: Vec Int, srcBase: Int, nWords: Int): Void =
+  for (w = 0) {
+    if (w < nWords) {
+      dst.set(dstBase + w, src.getOr(srcBase + w, 0));
+      continue(w + 1)
+    }
+  }
+
+/// Compute natural loops `(headerBid, loopBodyMap)` and per-block loop nesting depth over `fn.lfBlocks`.
+def computeNaturalLoopsForVerify(
+  nBlocks: Int,
+  reachable: Vec Bool,
+  preds: Vec (List Int),
+  succs: Vec (List Int),
+  dt: DomTree
+): (List (Int, Map Int Bool), Vec Int) = {
+  let hdrBackSources: Map Int (List Int) = mapNew();
+  let hdrsRev: Cell (List Int) = cell Nil;
+  for (u = 0) {
+    if (u < nBlocks) {
+      if (reachable.getOr(u, false)) {
+        (succs.getOr(u, Nil)).forEach(h ->
+          if (h >= 0 && h < nBlocks && reachable.getOr(h, false) && dtDominates(dt, h, u)) {
+            if (!hdrBackSources.has(h)) hdrsRev <- Cons(h, @hdrsRev);
+            hdrBackSources.insert(h, Cons(u, hdrBackSources.get(h) ?? Nil))
+          }
+        )
+      };
+      continue(u + 1)
+    }
+  };
+  let loopDepth: Vec Int = allocWordVec(nBlocks, 0);
+  let loopsRev: Cell (List (Int, Map Int Bool)) = cell Nil;
+  listRev(@hdrsRev).forEach(h -> {
+    let body: Map Int Bool = mapNew();
+    let q: Vec Int = vecNew();
+    body.insert(h, true);
+    (hdrBackSources.get(h) ?? Nil).forEach(s ->
+      if (!body.has(s)) {
+        body.insert(s, true);
+        q.push(s)
+      }
+    );
+    for (qi = 0) {
+      if (qi < q.len()) {
+        let cur = q.getOr(qi, 0);
+        (preds.getOr(cur, Nil)).forEach(p ->
+          if (reachable.getOr(p, false) && !body.has(p)) {
+            body.insert(p, true);
+            q.push(p)
+          }
+        );
+        continue(qi + 1)
+      }
+    };
+    for (b = 0) {
+      if (b < nBlocks) {
+        if (body.has(b)) loopDepth.set(b, loopDepth.getOr(b, 0) + 1);
+        continue(b + 1)
+      }
+    };
+    loopsRev <- Cons((h, body), @loopsRev)
+  });
+  (listRev(@loopsRev), loopDepth)
+}
+
+/// Exact per-VReg reaching-definitions join verifier:
+/// Returns `true` iff EVERY defining block `d` in `dBlks` reaches at least one reachable
+/// multi-predecessor block `m` un-killed (not overwritten before read by an intermediate block
+/// in `dBlks`) where `m` does not unconditionally overwrite `v` before reading it AND merges
+/// `>= 2` distinct un-killed definitions of `v`.
+def allDefsParticipateInLiveMerge(
+  fn: Fn,
+  v: Int,
+  dBlks: List Int,
+  nBlocks: Int,
+  reachable: Vec Bool,
+  iterOrder: List Int,
+  preds: Vec (List Int)
+): Bool = {
+  let dummy = dummyBlock();
+  let defBlkToIdx: Map Int Int = mapNew();
+  let nDefs = cell 0;
+  dBlks.forEach(db ->
+    if (!defBlkToIdx.has(db)) {
+      defBlkToIdx.insert(db, @nDefs);
+      nDefs <- @nDefs + 1
+    }
+  );
+  let mDefs = @nDefs;
+  if (mDefs < 2) false
+  else {
+    // A defining block `b` kills incoming definitions of `v` before reading iff `b` defines `v`
+    // and never reads `v` prior to its first definition of `v`.
+    let blkKillsBeforeRead: Vec Bool = vecNew();
+    for (b = 0) {
+      if (b < nBlocks) {
+        if (!defBlkToIdx.has(b)) blkKillsBeforeRead.push(false)
+        else {
+          let blk = fn.lfBlocks.getOr(b, dummy);
+          let nI = blk.lbInsts.len();
+          let readFirst = cell false;
+          let sawDef = cell false;
+          for (ki = 0) {
+            if (ki < nI && !@sawDef) {
+              let inst = blk.lbInsts.getOr(ki, ConstI64(0, 0));
+              if (instReadsVReg(inst, v)) readFirst <- true;
+              match irInstDefOpt(inst) {
+                Some(d) if (d == v) -> sawDef <- true,
+                _ -> (),
+              };
+              continue(ki + 1)
+            }
+          };
+          blkKillsBeforeRead.push(!@readFirst)
+        };
+        continue(b + 1)
+      }
+    };
+
+    let nDefWords = (mDefs + 63) >>> 6;
+    let reachIn = allocWordVec(nBlocks * nDefWords, 0);
+    let reachOut = allocWordVec(nBlocks * nDefWords, 0);
+
+    // Initialize `reachOut[b]` for defining blocks `b in dBlks` with `{defBlkToIdx[b]}`.
+    iterOrder.forEach(bid ->
+      match defBlkToIdx.get(bid) {
+        Some(di) -> bitSetSet(reachOut, bid * nDefWords, di),
+        None -> (),
+      }
+    );
+
+    for (iter = 0) {
+      if (iter < nBlocks + 8) {
+        let changed = cell false;
+        iterOrder.forEach(bid -> {
+          let base = bid * nDefWords;
+          let ps = preds.getOr(bid, Nil);
+          for (w = 0) {
+            if (w < nDefWords) {
+              let newIn = for (cur = ps, acc = 0) {
+                match cur {
+                  Nil -> acc,
+                  Cons(p, rest) ->
+                    if (reachable.getOr(p, false)) continue(rest, acc | reachOut.getOr(p * nDefWords + w, 0))
+                    else continue(rest, acc),
+                }
+              };
+              if (newIn != reachIn.getOr(base + w, 0)) {
+                reachIn.set(base + w, newIn);
+                changed <- true
+              };
+              if (!defBlkToIdx.has(bid)) {
+                if (newIn != reachOut.getOr(base + w, 0)) {
+                  reachOut.set(base + w, newIn);
+                  changed <- true
+                }
+              };
+              continue(w + 1)
+            }
+          }
+        });
+        if (@changed) continue(iter + 1)
+      }
+    };
+
+    let participated: Vec Bool = vecNew();
+    for (di = 0) {
+      if (di < mDefs) { participated.push(false); continue(di + 1) }
+    };
+
+    iterOrder.forEach(bid -> {
+      let reachPredCount = for (cur = preds.getOr(bid, Nil), cnt = 0) {
+        match cur {
+          Nil -> cnt,
+          Cons(p, rest) -> continue(rest, if (reachable.getOr(p, false)) cnt + 1 else cnt),
+        }
+      };
+      if (reachPredCount >= 2 && !blkKillsBeforeRead.getOr(bid, false)) {
+        let base = bid * nDefWords;
+        let reachCnt = cell 0;
+        for (di = 0) {
+          if (di < mDefs) {
+            if (bitSetTest(reachIn, base, di)) reachCnt <- @reachCnt + 1;
+            continue(di + 1)
+          }
+        };
+        if (@reachCnt >= 2) {
+          for (di = 0) {
+            if (di < mDefs) {
+              if (bitSetTest(reachIn, base, di)) participated.set(di, true);
+              continue(di + 1)
+            }
+          }
+        }
+      }
+    });
+
+    for (di = 0, ok = true) {
+      if (di < mDefs && ok) continue(di + 1, participated.getOr(di, false))
+      else ok
+    }
+  }
+}
+
+// ============================================================================
+// 5. Per-Function & Per-Module Structural Verifier
+// ============================================================================
+
+def emitViolation(fnName: String, phase: String, bid: Int, idx: Int, kind: IrViolationKind, detail: String): Void / Emit IrViolation =
+  Emit.emit(IrViolation {
+    ivFn: fnName,
+    ivPhase: phase,
+    ivBlock: bid,
+    ivInstIdx: idx,
+    ivKind: kind,
+    ivDetail: detail,
+  })
+
+def instReadsVReg(inst: Inst, targetV: Int): Bool = {
+  let hit = cell false;
+  irInstForEachUse(inst, u -> if (u == targetV) hit <- true);
+  @hit
+}
+
+def verifyFnIrInner(
+  fn: Fn,
+  opts: CheckOpts,
+  calleeMaySuspendMap: Map String Bool
+): Void / Emit IrViolation = {
+  let nBlocks = fn.lfBlocks.len();
+  let phase = opts.vioPhase;
+  if (nBlocks <= 0) {
+    emitViolation(fn.lfName, phase, 0, -1, IvkEmptyFn, "function has zero basic blocks")
+  } else {
+    let dummy = dummyBlock();
+    let nVRegs = fn.lfNextVReg;
+    let classesLen = fn.lfVRegClasses.len();
+    let isDropDescFn = strStartsWith(fn.lfName, "__sdr_ndesc_drop_");
+
+    // 1. Validate entry parameter & sret VRegs, and compute reachable CFG blocks from B0.
+    let entryDefListRev: Cell (List Int) = cell Nil;
+    fn.lfParams.forEach(((pv, _, _)) -> {
+      if (!verifyVRegValid(pv, nVRegs, classesLen)) {
+        emitViolation(fn.lfName, phase, 0, -1, IvkInvalidVReg, "parameter v" + intToStr(pv) + " out of bounds")
+      } else {
+        entryDefListRev <- Cons(pv, @entryDefListRev)
+      }
+    });
+    match fn.lfSretVReg {
+      Some(sv) ->
+        if (!verifyVRegValid(sv, nVRegs, classesLen)) {
+          emitViolation(fn.lfName, phase, 0, -1, IvkInvalidVReg, "sret v" + intToStr(sv) + " out of bounds")
+        } else {
+          entryDefListRev <- Cons(sv, @entryDefListRev)
+        },
+      None -> (),
+    };
+
+    let reachable: Vec Bool = vecNew();
+    let preds: Vec (List Int) = vecNew();
+    let succs: Vec (List Int) = vecNew();
+    for (bi = 0) {
+      if (bi < nBlocks) {
+        reachable.push(false);
+        preds.push(Nil);
+        succs.push(Nil);
+        continue(bi + 1)
+      }
+    };
+
+    let bfsQ: Vec Int = vecNew();
+    let b0 = fn.lfBlocks.getOr(0, dummy);
+    if (b0.lbId != 0) {
+      emitViolation(fn.lfName, phase, 0, -1, IvkInvalidBlockTarget, "entry block has mismatched lbId=" + intToStr(b0.lbId))
+    };
+    reachable.set(0, true);
+    bfsQ.push(0);
+    let hasBadTarget = cell false;
+    for (qi = 0) {
+      if (qi < bfsQ.len()) {
+        let cur = bfsQ.getOr(qi, 0);
+        let blk = fn.lfBlocks.getOr(cur, dummy);
+        if (opts.vioRequireTerminators && !@blk.lbHasTerm) {
+          emitViolation(fn.lfName, phase, cur, -1, IvkMissingTerminator, "reachable block missing terminator flag")
+        };
+        irTermForEachSucc(@blk.lbTerm, tgt -> {
+          let slotBid = if (tgt >= 0 && tgt < nBlocks) (fn.lfBlocks.getOr(tgt, dummy)).lbId else -1;
+          if (!verifyBlockTargetValid(tgt, nBlocks, slotBid)) {
+            hasBadTarget <- true;
+            emitViolation(
+              fn.lfName, phase, cur, -1, IvkInvalidBlockTarget,
+              "terminator references invalid block B" + intToStr(tgt) + " (nBlocks=" + intToStr(nBlocks) + ")"
+            )
+          } else {
+            preds.set(tgt, Cons(cur, preds.getOr(tgt, Nil)));
+            succs.set(cur, Cons(tgt, succs.getOr(cur, Nil)));
+            if (!reachable.getOr(tgt, false)) {
+              reachable.set(tgt, true);
+              bfsQ.push(tgt)
+            }
+          }
+        });
+        continue(qi + 1)
+      }
+    };
+
+    if (!@hasBadTarget) {
+      let dt = computeDomTree(fn.lfBlocks);
+      let (natLoops, loopDepthVec) = computeNaturalLoopsForVerify(nBlocks, reachable, preds, succs, dt);
+
+      // 2. Collect static definition counts, single-def sites, and same-block redefs over reachable blocks.
+      let safeVRegs = if (nVRegs > 0) nVRegs else 1;
+      let defCount: Vec Int = vecNew();
+      let singleDefBid: Vec Int = vecNew();
+      let singleDefIdx: Vec Int = vecNew();
+      let sameBlockNonSelfRedef: Vec Bool = vecNew();
+      let defBlocks: Vec (List Int) = vecNew();
+      for (v = 0) {
+        if (v < safeVRegs) {
+          defCount.push(0);
+          singleDefBid.push(-1);
+          singleDefIdx.push(-2);
+          sameBlockNonSelfRedef.push(false);
+          defBlocks.push(Nil);
+          continue(v + 1)
+        }
+      };
+
+      let recordDef = (v: Int, bid: Int, idx: Int, isSelfUpd: Bool) ->
+        if (!verifyVRegValid(v, nVRegs, classesLen)) {
+          emitViolation(fn.lfName, phase, bid, idx, IvkInvalidVReg, "definition of invalid v" + intToStr(v))
+        } else {
+          let prev = defCount.getOr(v, 0);
+          defCount.set(v, prev + 1);
+          if (prev == 0) {
+            singleDefBid.set(v, bid);
+            singleDefIdx.set(v, idx)
+          };
+          let prevBlks = defBlocks.getOr(v, Nil);
+          let alreadyInBlk = for (cur = prevBlks) {
+            match cur {
+              Nil -> false,
+              Cons(b, rest) -> if (b == bid) true else continue(rest),
+            }
+          };
+          if (alreadyInBlk && !isSelfUpd) {
+            sameBlockNonSelfRedef.set(v, true)
+          };
+          if (!alreadyInBlk) {
+            defBlocks.set(v, Cons(bid, prevBlks))
+          }
+        };
+
+      (@entryDefListRev).forEach(pv -> recordDef(pv, 0, -1, false));
+
+      let rpoListRev: Cell (List Int) = cell Nil;
+      for (qi = 0) {
+        if (qi < bfsQ.len()) {
+          let bid = bfsQ.getOr(qi, 0);
+          rpoListRev <- Cons(bid, @rpoListRev);
+          let blk = fn.lfBlocks.getOr(bid, dummy);
+          let nI = blk.lbInsts.len();
+          for (ki = 0) {
+            if (ki < nI) {
+              let inst = blk.lbInsts.getOr(ki, ConstI64(0, 0));
+              irInstForEachUse(inst, u ->
+                if (!verifyVRegValid(u, nVRegs, classesLen)) {
+                  emitViolation(fn.lfName, phase, bid, ki, IvkInvalidVReg, "use of invalid v" + intToStr(u))
+                }
+              );
+              match irInstDefOpt(inst) {
+                Some(d) -> {
+                  let selfUpd = instReadsVReg(inst, d);
+                  recordDef(d, bid, ki, selfUpd)
+                },
+                None -> (),
+              };
+              continue(ki + 1)
+            }
+          };
+          irTermForEachUse(@blk.lbTerm, u ->
+            if (!verifyVRegValid(u, nVRegs, classesLen)) {
+              emitViolation(fn.lfName, phase, bid, -1, IvkInvalidVReg, "terminator use of invalid v" + intToStr(u))
+            }
+          );
+          continue(qi + 1)
+        }
+      };
+      let iterOrder = listRev(@rpoListRev);
+
+      // 2b. Known-one bit propagation & conservative `mayCycle` pointer provenance:
+      //     tracks `ConstI64`, `Mov`, `Select`, and `IntBin`/`IntBinImm` (`IbOr`, `IbAnd`) so
+      //     multi-CGU `IbOr(baseHdr_with_mayCycle, shiftedDescId)` headers propagate bit 41.
+      let mayCycleHeaderBit = rcHeaderMayCycleMetaBit() << 32;
+      let knownOnes: Vec Int = allocWordVec(safeVRegs, 0);
+      let hasKnownOnes: Vec Bool = vecNew();
+      let knownMayCyclePtr: Vec Bool = vecNew();
+      for (v = 0) {
+        if (v < safeVRegs) {
+          hasKnownOnes.push(false);
+          knownMayCyclePtr.push(false);
+          continue(v + 1)
+        }
+      };
+      let mergeKnownOnes = (d: Int, bits: Int) ->
+        if (d >= 0 && d < nVRegs) {
+          if (!hasKnownOnes.getOr(d, false)) {
+            hasKnownOnes.set(d, true);
+            knownOnes.set(d, bits)
+          } else {
+            knownOnes.set(d, knownOnes.getOr(d, 0) & bits)
+          }
+        };
+      for (pass = 0) {
+        if (pass < 4) {
+          let changed = cell false;
+          iterOrder.forEach(bid -> {
+            let blk = fn.lfBlocks.getOr(bid, dummy);
+            let nI = blk.lbInsts.len();
+            for (ki = 0) {
+              if (ki < nI) {
+                match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+                  ConstI64(d, k) -> {
+                    let prev = knownOnes.getOr(d, 0);
+                    let had = hasKnownOnes.getOr(d, false);
+                    mergeKnownOnes(d, k);
+                    if (!had || knownOnes.getOr(d, 0) != prev) changed <- true
+                  },
+                  Mov(d, s, _) -> {
+                    if (s >= 0 && s < nVRegs && d >= 0 && d < nVRegs) {
+                      if (hasKnownOnes.getOr(s, false)) {
+                        let prev = knownOnes.getOr(d, 0);
+                        let had = hasKnownOnes.getOr(d, false);
+                        mergeKnownOnes(d, knownOnes.getOr(s, 0));
+                        if (!had || knownOnes.getOr(d, 0) != prev) changed <- true
+                      };
+                      if (knownMayCyclePtr.getOr(s, false) && !knownMayCyclePtr.getOr(d, false)) {
+                        knownMayCyclePtr.set(d, true);
+                        changed <- true
+                      }
+                    }
+                  },
+                  IntBin(d, op, l, r, false) -> {
+                    if (l >= 0 && l < nVRegs && r >= 0 && r < nVRegs && d >= 0 && d < nVRegs) {
+                      let lo = if (hasKnownOnes.getOr(l, false)) knownOnes.getOr(l, 0) else 0;
+                      let ro = if (hasKnownOnes.getOr(r, false)) knownOnes.getOr(r, 0) else 0;
+                      let bits = verifyKnownOnesTransfer(op, lo, ro);
+                      let prev = knownOnes.getOr(d, 0);
+                      let had = hasKnownOnes.getOr(d, false);
+                      mergeKnownOnes(d, bits);
+                      if (!had || knownOnes.getOr(d, 0) != prev) changed <- true
+                    }
+                  },
+                  IntBinImm(d, op, l, imm, false) -> {
+                    if (l >= 0 && l < nVRegs && d >= 0 && d < nVRegs) {
+                      let lo = if (hasKnownOnes.getOr(l, false)) knownOnes.getOr(l, 0) else 0;
+                      let bits = verifyKnownOnesTransfer(op, lo, imm);
+                      let prev = knownOnes.getOr(d, 0);
+                      let had = hasKnownOnes.getOr(d, false);
+                      mergeKnownOnes(d, bits);
+                      if (!had || knownOnes.getOr(d, 0) != prev) changed <- true
+                    }
+                  },
+                  Select(d, _, t, f, _) -> {
+                    if (d >= 0 && d < nVRegs && t >= 0 && t < nVRegs && f >= 0 && f < nVRegs) {
+                      if (hasKnownOnes.getOr(t, false) && hasKnownOnes.getOr(f, false)) {
+                        let bits = knownOnes.getOr(t, 0) & knownOnes.getOr(f, 0);
+                        let prev = knownOnes.getOr(d, 0);
+                        let had = hasKnownOnes.getOr(d, false);
+                        mergeKnownOnes(d, bits);
+                        if (!had || knownOnes.getOr(d, 0) != prev) changed <- true
+                      };
+                      if ((knownMayCyclePtr.getOr(t, false) || knownMayCyclePtr.getOr(f, false)) && !knownMayCyclePtr.getOr(d, false)) {
+                        knownMayCyclePtr.set(d, true);
+                        changed <- true
+                      }
+                    }
+                  },
+                  RcAllocFast(d, _, _, hdrV) -> {
+                    if (d >= 0 && d < nVRegs && hdrV >= 0 && hdrV < nVRegs && hasKnownOnes.getOr(hdrV, false)) {
+                      if (verifyHeaderMayCycleKnown(knownOnes.getOr(hdrV, 0), mayCycleHeaderBit) && !knownMayCyclePtr.getOr(d, false)) {
+                        knownMayCyclePtr.set(d, true);
+                        changed <- true
+                      }
+                    }
+                  },
+                  _ -> (),
+                };
+                continue(ki + 1)
+              }
+            }
+          });
+          if (@changed) continue(pass + 1)
+        }
+      };
+
+      // 3. Per-VReg Single-definition / SSA discipline check:
+      //    checks each multi-def VReg's OWN defining blocks (no global unrelated-diamond loophole).
+      let pairIsLoopBackedge = (domB: Int, subB: Int) -> {
+        let hit = cell false;
+        natLoops.forEach(((hdr, body)) ->
+          if (body.has(subB) && dtDominates(dt, domB, hdr)) hit <- true
+        );
+        @hit
+      };
+      for (v = 0) {
+        if (v < nVRegs) {
+          let dc = defCount.getOr(v, 0);
+          if (dc > 1) {
+            let sameBlk = sameBlockNonSelfRedef.getOr(v, false);
+            let dBlks = defBlocks.getOr(v, Nil);
+            let allDomInLoop = cell true;
+            dBlks.forEach(b1 ->
+              dBlks.forEach(b2 ->
+                if (b1 != b2 && dtDominates(dt, b1, b2)) {
+                  if (!pairIsLoopBackedge(b1, b2)) allDomInLoop <- false
+                }
+              )
+            );
+            let reachesMerge = allDefsParticipateInLiveMerge(fn, v, dBlks, nBlocks, reachable, iterOrder, preds);
+            if (!verifySsaMultiDefAllowed(opts.vioSsa, dc, sameBlk, @allDomInLoop, reachesMerge)) {
+              let firstB = singleDefBid.getOr(v, 0);
+              let firstI = singleDefIdx.getOr(v, -1);
+              emitViolation(
+                fn.lfName, phase, firstB, firstI, IvkIllegalMultiDefTemp,
+                "v" + intToStr(v) + " has " + intToStr(dc) + " conflicting definitions"
+                + (if (sameBlk) " (redefined in same block)" else if (!@allDomInLoop) " (straight-line dominating redef outside loop)" else " (killed before join / violates SSA single-def discipline)")
+              )
+            }
+          };
+          continue(v + 1)
+        }
+      };
+
+      // 4. Forward Definite-Assignment (Must-Def) & May-Def dataflow across reachable blocks.
+      let nWords = (safeVRegs + 63) >>> 6;
+      let mustIn = allocWordVec(nBlocks * nWords, -1);
+      let mustOut = allocWordVec(nBlocks * nWords, -1);
+      let mayIn = allocWordVec(nBlocks * nWords, 0);
+      let mayOut = allocWordVec(nBlocks * nWords, 0);
+      let blkGen = allocWordVec(nBlocks * nWords, 0);
+
+      for (w = 0) {
+        if (w < nWords) {
+          mustIn.set(w, 0);
+          continue(w + 1)
+        }
+      };
+      (@entryDefListRev).forEach(pv -> {
+        bitSetSet(mustIn, 0, pv);
+        bitSetSet(mayIn, 0, pv)
+      });
+      iterOrder.forEach(bid -> {
+        let blk = fn.lfBlocks.getOr(bid, dummy);
+        let base = bid * nWords;
+        let nI = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < nI) {
+            match irInstDefOpt(blk.lbInsts.getOr(ki, ConstI64(0, 0))) {
+              Some(d) if (d >= 0 && d < nVRegs) -> bitSetSet(blkGen, base, d),
+              _ -> (),
+            };
+            continue(ki + 1)
+          }
+        };
+        if (bid == 0) {
+          for (w = 0) {
+            if (w < nWords) {
+              mustOut.set(w, mustIn.getOr(w, 0) | blkGen.getOr(w, 0));
+              mayOut.set(w, mayIn.getOr(w, 0) | blkGen.getOr(w, 0));
+              continue(w + 1)
+            }
+          }
+        }
+      });
+
+      for (iter = 0) {
+        if (iter < nBlocks + 8) {
+          let changed = cell false;
+          iterOrder.forEach(bid -> {
+            let base = bid * nWords;
+            let ps = preds.getOr(bid, Nil);
+            if (bid != 0) {
+              for (w = 0) {
+                if (w < nWords) {
+                  let newMust = for (cur = ps, acc = -1, anyP = false) {
+                    match cur {
+                      Nil -> if (anyP) acc else 0,
+                      Cons(p, rest) ->
+                        if (reachable.getOr(p, false)) continue(rest, acc & mustOut.getOr(p * nWords + w, -1), true)
+                        else continue(rest, acc, anyP),
+                    }
+                  };
+                  let newMay = for (cur = ps, acc = 0) {
+                    match cur {
+                      Nil -> acc,
+                      Cons(p, rest) ->
+                        if (reachable.getOr(p, false)) continue(rest, acc | mayOut.getOr(p * nWords + w, 0))
+                        else continue(rest, acc),
+                    }
+                  };
+                  if (newMust != mustIn.getOr(base + w, 0)) {
+                    mustIn.set(base + w, newMust);
+                    changed <- true
+                  };
+                  if (newMay != mayIn.getOr(base + w, 0)) {
+                    mayIn.set(base + w, newMay);
+                    changed <- true
+                  };
+                  continue(w + 1)
+                }
+              }
+            };
+            for (w = 0) {
+              if (w < nWords) {
+                let nmo = mustIn.getOr(base + w, 0) | blkGen.getOr(base + w, 0);
+                let nyo = mayIn.getOr(base + w, 0) | blkGen.getOr(base + w, 0);
+                if (nmo != mustOut.getOr(base + w, 0)) {
+                  mustOut.set(base + w, nmo);
+                  changed <- true
+                };
+                if (nyo != mayOut.getOr(base + w, 0)) {
+                  mayOut.set(base + w, nyo);
+                  changed <- true
+                };
+                continue(w + 1)
+              }
+            }
+          });
+          if (@changed) continue(iter + 1)
+        }
+      };
+
+      let curMust = allocWordVec(nWords, 0);
+      let curMay = allocWordVec(nWords, 0);
+      iterOrder.forEach(bid -> {
+        let blk = fn.lfBlocks.getOr(bid, dummy);
+        let base = bid * nWords;
+        let isMultiPred = (preds.getOr(bid, Nil)).len() >= 2;
+        copyWords(curMust, 0, mustIn, base, nWords);
+        copyWords(curMay, 0, mayIn, base, nWords);
+
+        let checkUse = (u: Int, useIdx: Int) ->
+          if (u >= 0 && u < nVRegs) {
+            let dc = defCount.getOr(u, 0);
+            let isMust = bitSetTest(curMust, 0, u);
+            let isMay = bitSetTest(curMay, 0, u);
+            let singleDom =
+              if (dc == 1) {
+                let db = singleDefBid.getOr(u, -1);
+                let di = singleDefIdx.getOr(u, -2);
+                if (db == bid) (useIdx < 0 || di < useIdx)
+                else dtDominates(dt, db, bid)
+              } else true;
+            match verifyUseDefDecision(dc, isMust, isMay, singleDom, isMultiPred) {
+              UcdOk -> (),
+              UcdUndefined ->
+                emitViolation(fn.lfName, phase, bid, useIdx, IvkUndefinedUse, "v" + intToStr(u) + " used without any definition"),
+              UcdNonDominating ->
+                emitViolation(fn.lfName, phase, bid, useIdx, IvkNonDominatingUse, "v" + intToStr(u) + " used without dominating/definite definition"),
+              UcdUnremappedExit ->
+                emitViolation(fn.lfName, phase, bid, useIdx, IvkUnremappedExitUse, "v" + intToStr(u) + " used in join/exit block but undefined on at least one incoming edge"),
+            }
+          };
+
+        let nI = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < nI) {
+            let inst = blk.lbInsts.getOr(ki, ConstI64(0, 0));
+            irInstForEachUse(inst, u -> checkUse(u, ki));
+            match irInstDefOpt(inst) {
+              Some(d) if (d >= 0 && d < nVRegs) -> {
+                bitSetSet(curMust, 0, d);
+                bitSetSet(curMay, 0, d)
+              },
+              _ -> (),
+            };
+            continue(ki + 1)
+          }
+        };
+        irTermForEachUse(@blk.lbTerm, u -> checkUse(u, -1))
+      });
+
+      // 5. Conservative Suspend Effect & Exact RC/TLS Alias + Staleness Dataflow.
+      let tlsValidIn = allocWordVec(nBlocks * nWords, 0);
+      let tlsValidOut = allocWordVec(nBlocks * nWords, 0);
+      let tlsStaleIn = allocWordVec(nBlocks * nWords, 0);
+      let tlsStaleOut = allocWordVec(nBlocks * nWords, 0);
+
+      // Track TLS provenance with closed `TlsSource` ADT across `Mov` aliases so use counts &
+      // entry-origin reflect true provenance with zero sentinel magic integers.
+      let tlsSrc: Vec TlsSource = vecNew();
+      for (v = 0) {
+        if (v < safeVRegs) { tlsSrc.push(TsNone); continue(v + 1) }
+      };
+      let tlsSrcIsEntry: Map Int Bool = mapNew();
+      let tlsSrcUseCount: Map Int Int = mapNew();
+      let nextTlsSrc = cell 0;
+
+      if (isDropDescFn) {
+        match fn.lfParams {
+          Cons(_, Cons((dtlsV, _, _), _)) if (dtlsV >= 0 && dtlsV < nVRegs) -> {
+            bitSetSet(tlsValidIn, 0, dtlsV);
+            tlsSrc.set(dtlsV, TsDropDescParam)
+          },
+          _ -> (),
+        }
+      };
+
+      // Assign source IDs to every `rc_tls_get` and propagate through `Mov` aliases, then tally uses per source.
+      iterOrder.forEach(bid -> {
+        let blk = fn.lfBlocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < nI) {
+            match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+              CallDir(Some(d), "rc_tls_get", _, _, _, false) if (d >= 0 && d < nVRegs) -> {
+                let sid = @nextTlsSrc;
+                nextTlsSrc <- sid + 1;
+                tlsSrc.set(d, TsGetSite(sid));
+                tlsSrcIsEntry.insert(sid, bid == 0)
+              },
+              _ -> (),
+            };
+            continue(ki + 1)
+          }
+        }
+      });
+      for (ap = 0) {
+        if (ap < 4) {
+          let changed = cell false;
+          iterOrder.forEach(bid -> {
+            let blk = fn.lfBlocks.getOr(bid, dummy);
+            let nI = blk.lbInsts.len();
+            for (ki = 0) {
+              if (ki < nI) {
+                match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+                  Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs) -> {
+                    let sSrc = tlsSrc.getOr(s, TsNone);
+                    if (sSrc != TsNone && tlsSrc.getOr(d, TsNone) != sSrc) {
+                      tlsSrc.set(d, sSrc);
+                      changed <- true
+                    }
+                  },
+                  _ -> (),
+                };
+                continue(ki + 1)
+              }
+            }
+          });
+          if (@changed) continue(ap + 1)
+        }
+      };
+      iterOrder.forEach(bid -> {
+        let blk = fn.lfBlocks.getOr(bid, dummy);
+        let nI = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < nI) {
+            match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+              RcAllocFast(_, tv, _, _) if (tv >= 0 && tv < nVRegs) -> match tlsSrc.getOr(tv, TsNone) {
+                TsGetSite(sid) -> tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1),
+                TsDropDescParam -> (),
+                TsNone -> (),
+              },
+              RcDropFast(_, Some(tv), _) if (tv >= 0 && tv < nVRegs) -> match tlsSrc.getOr(tv, TsNone) {
+                TsGetSite(sid) -> tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1),
+                TsDropDescParam -> (),
+                TsNone -> (),
+              },
+              _ -> (),
+            };
+            continue(ki + 1)
+          }
+        }
+      });
+
+      let instSuspendInfo = (inst: Inst) -> match inst {
+        CallInd(_, _, _, _, _, _) ->
+          (true, optClassifySuspendCall(false, false, false, true), true),
+        CallDir(_, sym, _, _, _, isCAbi) -> {
+          let (cls, calleeSusp) = classifyDirectCallSuspend(sym, isCAbi, calleeMaySuspendMap);
+          let maySusp = match cls {
+            SccSafe -> false,
+            SccMaySuspend -> true,
+            SccFollowCallee -> calleeSusp,
+          };
+          (maySusp, cls, calleeSusp)
+        },
+        Mov(_, _, _) -> (false, SccSafe, false),
+        ConstI64(_, _) -> (false, SccSafe, false),
+        ConstF64(_, _) -> (false, SccSafe, false),
+        ConstF32(_, _) -> (false, SccSafe, false),
+        SymAddr(_, _) -> (false, SccSafe, false),
+        StackAddr(_, _) -> (false, SccSafe, false),
+        Load(_, _, _, _, _) -> (false, SccSafe, false),
+        LoadIdx(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        LoadAcquire(_, _, _) -> (false, SccSafe, false),
+        Store(_, _, _, _, _) -> (false, SccSafe, false),
+        StoreIdx(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        IntBin(_, _, _, _, _) -> (false, SccSafe, false),
+        IntBinImm(_, _, _, _, _) -> (false, SccSafe, false),
+        IntMadd(_, _, _, _, _, _) -> (false, SccSafe, false),
+        IntUn(_, _, _, _) -> (false, SccSafe, false),
+        IntCmp(_, _, _, _, _) -> (false, SccSafe, false),
+        IntCmpImm(_, _, _, _, _) -> (false, SccSafe, false),
+        FpBin(_, _, _, _, _) -> (false, SccSafe, false),
+        FpUn(_, _, _, _) -> (false, SccSafe, false),
+        FpCmp(_, _, _, _, _) -> (false, SccSafe, false),
+        FpDot4Step(_, _, _, _, _) -> (false, SccSafe, false),
+        RcAllocFast(_, _, _, _) -> (false, SccSafe, false),
+        RcDupFast(_) -> (false, SccSafe, false),
+        RcDropFast(_, _, _) -> (false, SccSafe, false),
+        Conv(_, _, _) -> (false, SccSafe, false),
+        Select(_, _, _, _, _) -> (false, SccSafe, false),
+        SimdBin128(_, _, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdUn128(_, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdCmp128(_, _, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdShift128(_, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdTer128(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdDupGp128(_, _, _, _) -> (false, SccSafe, false),
+        SimdTbl128(_, _, _, _) -> (false, SccSafe, false),
+        SimdReduce128(_, _, _, _, _) -> (false, SccSafe, false),
+      };
+
+      for (bi = 1) {
+        if (bi < nBlocks) {
+          for (w = 0) {
+            if (w < nWords) {
+              tlsValidIn.set(bi * nWords + w, -1);
+              tlsValidOut.set(bi * nWords + w, -1);
+              continue(w + 1)
+            }
+          };
+          continue(bi + 1)
+        }
+      };
+
+      let workValid = allocWordVec(nWords, 0);
+      let workStale = allocWordVec(nWords, 0);
+      let simBlockTls = (bid: Int, emitErrors: Bool) -> {
+        let blk = fn.lfBlocks.getOr(bid, dummy);
+        let base = bid * nWords;
+        let blkLoopDepth = loopDepthVec.getOr(bid, 0);
+        copyWords(workValid, 0, tlsValidIn, base, nWords);
+        copyWords(workStale, 0, tlsStaleIn, base, nWords);
+        let nI = blk.lbInsts.len();
+        for (ki = 0) {
+          if (ki < nI) {
+            let inst = blk.lbInsts.getOr(ki, ConstI64(0, 0));
+            let (callMaySusp, callCls, calleeSusp) = instSuspendInfo(inst);
+            if (emitErrors) {
+              match inst {
+                CallInd(_, _, _, _, _, _) ->
+                  if (!verifySuspendCallContract(fn.lfMaySuspend, callCls, calleeSusp)) {
+                    emitViolation(
+                      fn.lfName, phase, bid, ki, IvkSuspendContractViolation,
+                      "indirect call requires lfMaySuspend=true"
+                    )
+                  },
+                CallDir(_, sym, _, _, _, _) ->
+                  if (!verifySuspendCallContract(fn.lfMaySuspend, callCls, calleeSusp)) {
+                    emitViolation(
+                      fn.lfName, phase, bid, ki, IvkSuspendContractViolation,
+                      "call to '" + sym + "' may suspend but fn.lfMaySuspend=false"
+                    )
+                  },
+                _ -> (),
+              }
+            };
+
+            if (emitErrors) {
+              match inst {
+                RcDupFast(p) -> {
+                  let mayCyc = p >= 0 && p < nVRegs && knownMayCyclePtr.getOr(p, false);
+                  if (!verifyRcDupFastContract(mayCyc)) {
+                    emitViolation(
+                      fn.lfName, phase, bid, ki, IvkIllegalRcDropFast,
+                      "RcDupFast on mayCycle v" + intToStr(p) + " violates planNativeRcSiteAction"
+                    )
+                  }
+                },
+                RcDropFast(p, tlsOpt, isChild) -> {
+                  let hasTls = match tlsOpt { Some(_) -> true, None -> false };
+                  let (tlsValid, tlsStale, tlsEntry, tlsUses) = match tlsOpt {
+                    Some(tv) if (tv >= 0 && tv < nVRegs) -> {
+                      let (isEnt, uCnt) = match tlsSrc.getOr(tv, TsNone) {
+                        TsGetSite(sid) -> (!isDropDescFn && (tlsSrcIsEntry.get(sid) ?? false), tlsSrcUseCount.get(sid) ?? 0),
+                        TsDropDescParam -> (false, 0),
+                        TsNone -> (false, 0),
+                      };
+                      (bitSetTest(workValid, 0, tv), bitSetTest(workStale, 0, tv), isEnt, uCnt)
+                    },
+                    _ -> (false, false, false, 0),
+                  };
+                  let mayCyc = p >= 0 && p < nVRegs && knownMayCyclePtr.getOr(p, false);
+                  match verifyRcDropFastContract(isDropDescFn, isChild, hasTls, tlsValid, tlsStale, mayCyc) {
+                    RscdOk ->
+                      if (hasTls && !verifyTlsReuseAcrossSuspendAllowed(fn.lfMaySuspend, tlsEntry, blkLoopDepth, tlsUses, tlsStale)) {
+                        emitViolation(
+                          fn.lfName, phase, bid, ki, IvkTlsReuseAcrossSuspend,
+                          "entry-hoisted TLS reused in RcDropFast inside maySuspend function"
+                        )
+                      },
+                    RscdIllegalFastOp ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkIllegalRcDropFast,
+                        "RcDropFast(isChild=" + (if (isChild) "true" else "false")
+                        + ") violates planNativeRcSiteAction contract"
+                      ),
+                    RscdInvalidTlsSource ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkInvalidRcTlsSource,
+                        "RcDropFast TLS operand is not sourced from rc_tls_get or descriptor param"
+                      ),
+                    RscdTlsStaleAfterSuspend ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkTlsReuseAcrossSuspend,
+                        "RcDropFast reuses stale TLS pointer across potentially suspending call"
+                      ),
+                  }
+                },
+                RcAllocFast(_, tlsV, cls, _) -> {
+                  let tlsValid = tlsV >= 0 && tlsV < nVRegs && bitSetTest(workValid, 0, tlsV);
+                  let tlsStale = tlsV >= 0 && tlsV < nVRegs && bitSetTest(workStale, 0, tlsV);
+                  let (tlsEntry, tlsUses) =
+                    if (tlsV >= 0 && tlsV < nVRegs) match tlsSrc.getOr(tlsV, TsNone) {
+                      TsGetSite(sid) -> (!isDropDescFn && (tlsSrcIsEntry.get(sid) ?? false), tlsSrcUseCount.get(sid) ?? 0),
+                      TsDropDescParam -> (false, 0),
+                      TsNone -> (false, 0),
+                    } else (false, 0);
+                  match verifyRcAllocFastContract(cls, tlsValid, tlsStale) {
+                    RscdOk ->
+                      if (!verifyTlsReuseAcrossSuspendAllowed(fn.lfMaySuspend, tlsEntry, blkLoopDepth, tlsUses, tlsStale)) {
+                        emitViolation(
+                          fn.lfName, phase, bid, ki, IvkTlsReuseAcrossSuspend,
+                          "entry-hoisted TLS reused in RcAllocFast inside maySuspend function"
+                        )
+                      },
+                    RscdIllegalFastOp ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkIllegalRcDropFast,
+                        "RcAllocFast sizeClass=" + intToStr(cls) + " out of [0, 30]"
+                      ),
+                    RscdInvalidTlsSource ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkInvalidRcTlsSource,
+                        "RcAllocFast TLS operand v" + intToStr(tlsV) + " not sourced from rc_tls_get"
+                      ),
+                    RscdTlsStaleAfterSuspend ->
+                      emitViolation(
+                        fn.lfName, phase, bid, ki, IvkTlsReuseAcrossSuspend,
+                        "RcAllocFast reuses stale TLS v" + intToStr(tlsV) + " across potentially suspending call"
+                      ),
+                  }
+                },
+                _ -> (),
+              }
+            };
+
+            if (callMaySusp) {
+              for (w = 0) {
+                if (w < nWords) {
+                  workStale.set(w, workStale.getOr(w, 0) | workValid.getOr(w, 0));
+                  continue(w + 1)
+                }
+              }
+            };
+            match inst {
+              CallDir(Some(d), "rc_tls_get", _, _, _, false) if (d >= 0 && d < nVRegs) -> {
+                bitSetSet(workValid, 0, d);
+                bitSetClear(workStale, 0, d)
+              },
+              Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs) -> {
+                if (bitSetTest(workValid, 0, s)) bitSetSet(workValid, 0, d)
+                else bitSetClear(workValid, 0, d);
+                if (bitSetTest(workStale, 0, s)) bitSetSet(workStale, 0, d)
+                else bitSetClear(workStale, 0, d)
+              },
+              _ -> match irInstDefOpt(inst) {
+                Some(d) if (d >= 0 && d < nVRegs) -> {
+                  bitSetClear(workValid, 0, d);
+                  bitSetClear(workStale, 0, d)
+                },
+                _ -> (),
+              },
+            };
+            continue(ki + 1)
+          }
+        }
+      };
+
+      for (iter = 0) {
+        if (iter < nBlocks + 8) {
+          let changed = cell false;
+          iterOrder.forEach(bid -> {
+            let base = bid * nWords;
+            if (bid != 0) {
+              let ps = preds.getOr(bid, Nil);
+              for (w = 0) {
+                if (w < nWords) {
+                  let nv = for (cur = ps, acc = -1, anyP = false) {
+                    match cur {
+                      Nil -> if (anyP) acc else 0,
+                      Cons(p, rest) ->
+                        if (reachable.getOr(p, false)) continue(rest, acc & tlsValidOut.getOr(p * nWords + w, -1), true)
+                        else continue(rest, acc, anyP),
+                    }
+                  };
+                  let ns = for (cur = ps, acc = 0) {
+                    match cur {
+                      Nil -> acc,
+                      Cons(p, rest) ->
+                        if (reachable.getOr(p, false)) continue(rest, acc | tlsStaleOut.getOr(p * nWords + w, 0))
+                        else continue(rest, acc),
+                    }
+                  };
+                  if (nv != tlsValidIn.getOr(base + w, 0)) {
+                    tlsValidIn.set(base + w, nv);
+                    changed <- true
+                  };
+                  if (ns != tlsStaleIn.getOr(base + w, 0)) {
+                    tlsStaleIn.set(base + w, ns);
+                    changed <- true
+                  };
+                  continue(w + 1)
+                }
+              }
+            };
+            simBlockTls(bid, false);
+            for (w = 0) {
+              if (w < nWords) {
+                if (workValid.getOr(w, 0) != tlsValidOut.getOr(base + w, 0)) {
+                  tlsValidOut.set(base + w, workValid.getOr(w, 0));
+                  changed <- true
+                };
+                if (workStale.getOr(w, 0) != tlsStaleOut.getOr(base + w, 0)) {
+                  tlsStaleOut.set(base + w, workStale.getOr(w, 0));
+                  changed <- true
+                };
+                continue(w + 1)
+              }
+            }
+          });
+          if (@changed) continue(iter + 1)
+        }
+      };
+
+      iterOrder.forEach(bid -> simBlockTls(bid, true))
+    }
+  }
+}
+
+/// Verify per-edge unroll external-exit argument remappings (`verifyUnrollExitRemap`) AND
+/// final-copy live-out writeback obligations (`verifyUnrollFinalCopyDef`).
+/// Catches BOTH stale induction/iteration VReg references on early/trap exit edges AND omitted
+/// or mis-targeted final-copy live-out updates in 4x-unrolled loop bodies.
+pub def verifyUnrollExitRemaps(
+  fn: Fn,
+  phase: String,
+  expectations: List UnrollExitExpectation
+): List IrViolation = {
+  let nBlocks = fn.lfBlocks.len();
+  let dummy = dummyBlock();
+  let ((), vs) = collectEmit(() ->
+    expectations.forEach((exp: UnrollExitExpectation) -> {
+      if (exp.ueeIterBid >= 0 && exp.ueeIterBid < nBlocks && exp.ueeExitBid >= 0 && exp.ueeExitBid < nBlocks) {
+        let iterBlk = fn.lfBlocks.getOr(exp.ueeIterBid, dummy);
+        let exitBlk = fn.lfBlocks.getOr(exp.ueeExitBid, dummy);
+        let hasEdge = cell false;
+        irTermForEachSucc(@iterBlk.lbTerm, tgt -> if (tgt == exp.ueeExitBid) hasEdge <- true);
+        if (@hasEdge) {
+          // 1. Final-copy live-out writeback check over the unrolled body feeding `ueeIterBid`.
+          if (exp.ueeBodyBid >= 0 && exp.ueeBodyBid < nBlocks && exp.ueeMinFinalDefIdx >= 0) {
+            let bodyBlk = fn.lfBlocks.getOr(exp.ueeBodyBid, dummy);
+            let bodyFeedsIter = cell false;
+            irTermForEachSucc(@bodyBlk.lbTerm, tgt -> if (tgt == exp.ueeIterBid) bodyFeedsIter <- true);
+            let lastDefIdx = cell -1;
+            if (@bodyFeedsIter) {
+              let nB = bodyBlk.lbInsts.len();
+              for (bi = 0) {
+                if (bi < nB) {
+                  match irInstDefOpt(bodyBlk.lbInsts.getOr(bi, ConstI64(0, 0))) {
+                    Some(d) if (d == exp.ueeOrigVReg) -> lastDefIdx <- bi,
+                    _ -> (),
+                  };
+                  continue(bi + 1)
+                }
+              }
+            };
+            if (!verifyUnrollFinalCopyDef(true, exp.ueeMinFinalDefIdx, @lastDefIdx)) {
+              emitViolation(
+                fn.lfName, phase, exp.ueeBodyBid, @lastDefIdx, IvkUnremappedExitUse,
+                "unrolled body B" + intToStr(exp.ueeBodyBid) + "->B" + intToStr(exp.ueeIterBid)
+                + "->B" + intToStr(exp.ueeExitBid) + " missing final-copy writeback to live-out v"
+                + intToStr(exp.ueeOrigVReg) + " (lastDefIdx=" + intToStr(@lastDefIdx)
+                + " < minFinalDefIdx=" + intToStr(exp.ueeMinFinalDefIdx) + ")"
+              )
+            }
+          };
+
+          // 2. Per-edge remapping check whether `iterBlk` remaps `origVReg <- expectedIterVReg`.
+          let edgeRemapped = cell false;
+          let nI = iterBlk.lbInsts.len();
+          for (ki = 0) {
+            if (ki < nI) {
+              match iterBlk.lbInsts.getOr(ki, ConstI64(0, 0)) {
+                Mov(d, s, _) if (d == exp.ueeOrigVReg && s == exp.ueeExpectedIterVReg) -> edgeRemapped <- true,
+                _ -> (),
+              };
+              continue(ki + 1)
+            }
+          };
+          // Check every use in `exitBlk` against `verifyUnrollExitRemap`.
+          let nE = exitBlk.lbInsts.len();
+          for (ei = 0) {
+            if (ei < nE) {
+              irInstForEachUse(exitBlk.lbInsts.getOr(ei, ConstI64(0, 0)), u ->
+                if (u == exp.ueeOrigVReg && !verifyUnrollExitRemap(exp.ueeOrigVReg, exp.ueeExpectedIterVReg, u, @edgeRemapped)) {
+                  emitViolation(
+                    fn.lfName, phase, exp.ueeExitBid, ei, IvkUnremappedExitUse,
+                    "exit edge B" + intToStr(exp.ueeIterBid) + "->B" + intToStr(exp.ueeExitBid)
+                    + " references unremapped v" + intToStr(exp.ueeOrigVReg)
+                    + " instead of iteration v" + intToStr(exp.ueeExpectedIterVReg)
+                  )
+                }
+              );
+              continue(ei + 1)
+            }
+          };
+          irTermForEachUse(@exitBlk.lbTerm, u ->
+            if (u == exp.ueeOrigVReg && !verifyUnrollExitRemap(exp.ueeOrigVReg, exp.ueeExpectedIterVReg, u, @edgeRemapped)) {
+              emitViolation(
+                fn.lfName, phase, exp.ueeExitBid, -1, IvkUnremappedExitUse,
+                "exit edge B" + intToStr(exp.ueeIterBid) + "->B" + intToStr(exp.ueeExitBid)
+                + " terminator references unremapped v" + intToStr(exp.ueeOrigVReg)
+                + " instead of iteration v" + intToStr(exp.ueeExpectedIterVReg)
+              )
+            }
+          )
+        }
+      }
+    })
+  );
+  vs
+}
+
+/// Verify a single Roast `Fn` against structural, dominance, SSA, suspend, and RC/TLS invariants.
+pub def verifyFnIrWithCallees(
+  fn: Fn,
+  opts: CheckOpts,
+  calleeMaySuspendMap: Map String Bool
+): List IrViolation = {
+  let ((), vs) = collectEmit(() -> verifyFnIrInner(fn, opts, calleeMaySuspendMap));
+  vs
+}
+
+/// Verify a single Roast `Fn` standalone (unknown callees default conservatively to `maySuspend`).
+pub def verifyFnIr(fn: Fn, opts: CheckOpts): List IrViolation =
+  verifyFnIrWithCallees(fn, opts, mapNew())
+
+/// Verify every function in a Roast `Module`, resolving intra-module callee `lfMaySuspend`
+/// plus optional certified cross-CGU callee suspension map (unknown symbols default to `maySuspend`).
+pub def verifyModuleIrWithExternal(
+  m: Module,
+  opts: CheckOpts,
+  extCalleeMaySuspend: Map String Bool
+): List IrViolation = {
+  let calleeMap: Map String Bool = mapNew();
+  mapForEach(extCalleeMaySuspend, (k, v) -> calleeMap.insert(k, v));
+  m.lmFns.forEach(f -> calleeMap.insert(f.lfName, f.lfMaySuspend));
+  let ((), vs) = collectEmit(() ->
+    m.lmFns.forEach(f -> verifyFnIrInner(f, opts, calleeMap))
+  );
+  vs
+}
+
+pub def verifyModuleIr(m: Module, opts: CheckOpts): List IrViolation =
+  verifyModuleIrWithExternal(m, opts, mapNew())
+
+/// Convenience Result wrapper failing with a formatted summary on the first set of violations.
+pub def checkModuleIr(m: Module, opts: CheckOpts): Result Void String =
+  match verifyModuleIr(m, opts) {
+    Nil -> Ok(()),
+    vs -> {
+      let msg = cell ("Roast IR verification failed (" + intToStr(vs.len()) + " violation(s) at phase '" + opts.vioPhase + "'):");
+      let shown = cell 0;
+      vs.forEach(v ->
+        if (@shown < 8) {
+          msg <- @msg + "\n  " + formatIrViolation(v);
+          shown <- @shown + 1
+        }
+      );
+      Err(@msg)
+    },
+  }
