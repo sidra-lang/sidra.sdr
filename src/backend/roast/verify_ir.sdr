@@ -108,14 +108,26 @@ pub def strictSsaVerifyIrOpts(phase: String): CheckOpts = CheckOpts {
   vioRequireTerminators: false,
 }
 
-/// Per-edge value remapping obligation emitted by loop unrollers for external exits/traps:
-/// along edge `ueeIterBid -> ueeExitBid`, any exit-block reference to `ueeOrigVReg` must use
-/// `ueeExpectedIterVReg` (either directly in a cloned exit or via an edge remapping `Mov`).
+/// Per-edge value remapping & final-copy writeback obligation emitted by loop unrollers:
+/// - Along edge `ueeIterBid -> ueeExitBid`, any exit-block reference to `ueeOrigVReg` must use
+///   `ueeExpectedIterVReg` (either directly in a cloned exit or via an edge remapping `Mov`).
+/// - When `ueeBodyBid >= 0 && ueeMinFinalDefIdx >= 0`, `ueeBodyBid` (feeding `ueeIterBid`) must
+///   contain a reaching definition of `ueeOrigVReg` at instruction index `>= ueeMinFinalDefIdx`,
+///   proving the final unrolled iteration actually produced and wrote back the live-out value.
 pub data UnrollExitExpectation {
   ueeIterBid: Int,
   ueeExitBid: Int,
   ueeOrigVReg: Int,
   ueeExpectedIterVReg: Int,
+  ueeBodyBid: Int,
+  ueeMinFinalDefIdx: Int,
+} : Eq
+
+/// Closed provenance ADT for RC TLS registers (replaces raw sentinel integers).
+data TlsSource {
+  TsNone,
+  TsDropDescParam,
+  TsGetSite(Int),
 } : Eq
 
 pub def formatIrViolation(v: IrViolation): String =
@@ -192,6 +204,20 @@ pub verified def verifyUnrollExitRemap(
   (ok <==> (actualExitVReg == expectedIterVReg || edgeHasRemapCopy))
   && ((expectedIterVReg != origVReg && actualExitVReg == origVReg && !edgeHasRemapCopy) ==> !ok)
   = actualExitVReg == expectedIterVReg || edgeHasRemapCopy
+
+/// Verified final-copy writeback check for counted-loop unrolling:
+/// when `requiresFinalDef` is true, the last definition of a live-out VReg inside the unrolled
+/// body block MUST occur at or after `minFinalDefIdx` (start of the final unrolled iteration).
+pub verified def verifyUnrollFinalCopyDef(
+  requiresFinalDef: Bool,
+  minFinalDefIdx: Int,
+  lastDefIdxInBody: Int
+): Bool
+  requires minFinalDefIdx >= 0 && lastDefIdxInBody >= -1
+  ensures ok ->
+  (!requiresFinalDef ==> ok)
+  && (requiresFinalDef ==> (ok <==> (lastDefIdxInBody >= minFinalDefIdx)))
+  = !requiresFinalDef || (lastDefIdxInBody >= minFinalDefIdx)
 
 /// Verified per-VReg single-definition / SSA discipline gate:
 /// - `SsaStrictSingleDef`: rejects any VReg with `totalDefs > 1`.
@@ -674,37 +700,143 @@ def computeNaturalLoopsForVerify(
   (listRev(@loopsRev), loopDepth)
 }
 
-/// True iff `startBid` can reach some multi-predecessor block (`preds >= 2`) via forward CFG edges.
-def blockReachesMultiPred(
-  startBid: Int,
+/// Exact per-VReg reaching-definitions join verifier:
+/// Returns `true` iff EVERY defining block `d` in `dBlks` reaches at least one reachable
+/// multi-predecessor block `m` un-killed (not overwritten before read by an intermediate block
+/// in `dBlks`) where `m` does not unconditionally overwrite `v` before reading it AND merges
+/// `>= 2` distinct un-killed definitions of `v`.
+def allDefsParticipateInLiveMerge(
+  fn: Fn,
+  v: Int,
+  dBlks: List Int,
   nBlocks: Int,
-  preds: Vec (List Int),
-  succs: Vec (List Int)
+  reachable: Vec Bool,
+  iterOrder: List Int,
+  preds: Vec (List Int)
 ): Bool = {
-  let vis: Vec Bool = vecNew();
-  for (i = 0) {
-    if (i < nBlocks) { vis.push(false); continue(i + 1) }
-  };
-  let q: Vec Int = vecNew();
-  vis.set(startBid, true);
-  q.push(startBid);
-  let found = cell false;
-  for (qi = 0) {
-    if (qi < q.len() && !@found) {
-      let cur = q.getOr(qi, 0);
-      (succs.getOr(cur, Nil)).forEach(s ->
-        if (s >= 0 && s < nBlocks) {
-          if ((preds.getOr(s, Nil)).len() >= 2) found <- true
-          else if (!vis.getOr(s, false)) {
-            vis.set(s, true);
-            q.push(s)
+  let dummy = dummyBlock();
+  let defBlkToIdx: Map Int Int = mapNew();
+  let nDefs = cell 0;
+  dBlks.forEach(db ->
+    if (!defBlkToIdx.has(db)) {
+      defBlkToIdx.insert(db, @nDefs);
+      nDefs <- @nDefs + 1
+    }
+  );
+  let mDefs = @nDefs;
+  if (mDefs < 2) false
+  else {
+    // A defining block `b` kills incoming definitions of `v` before reading iff `b` defines `v`
+    // and never reads `v` prior to its first definition of `v`.
+    let blkKillsBeforeRead: Vec Bool = vecNew();
+    for (b = 0) {
+      if (b < nBlocks) {
+        if (!defBlkToIdx.has(b)) blkKillsBeforeRead.push(false)
+        else {
+          let blk = fn.lfBlocks.getOr(b, dummy);
+          let nI = blk.lbInsts.len();
+          let readFirst = cell false;
+          let sawDef = cell false;
+          for (ki = 0) {
+            if (ki < nI && !@sawDef) {
+              let inst = blk.lbInsts.getOr(ki, ConstI64(0, 0));
+              if (instReadsVReg(inst, v)) readFirst <- true;
+              match irInstDefOpt(inst) {
+                Some(d) if (d == v) -> sawDef <- true,
+                _ -> (),
+              };
+              continue(ki + 1)
+            }
+          };
+          blkKillsBeforeRead.push(!@readFirst)
+        };
+        continue(b + 1)
+      }
+    };
+
+    let nDefWords = (mDefs + 63) >>> 6;
+    let reachIn = allocWordVec(nBlocks * nDefWords, 0);
+    let reachOut = allocWordVec(nBlocks * nDefWords, 0);
+
+    // Initialize `reachOut[b]` for defining blocks `b in dBlks` with `{defBlkToIdx[b]}`.
+    iterOrder.forEach(bid ->
+      match defBlkToIdx.get(bid) {
+        Some(di) -> bitSetSet(reachOut, bid * nDefWords, di),
+        None -> (),
+      }
+    );
+
+    for (iter = 0) {
+      if (iter < nBlocks + 8) {
+        let changed = cell false;
+        iterOrder.forEach(bid -> {
+          let base = bid * nDefWords;
+          let ps = preds.getOr(bid, Nil);
+          for (w = 0) {
+            if (w < nDefWords) {
+              let newIn = for (cur = ps, acc = 0) {
+                match cur {
+                  Nil -> acc,
+                  Cons(p, rest) ->
+                    if (reachable.getOr(p, false)) continue(rest, acc | reachOut.getOr(p * nDefWords + w, 0))
+                    else continue(rest, acc),
+                }
+              };
+              if (newIn != reachIn.getOr(base + w, 0)) {
+                reachIn.set(base + w, newIn);
+                changed <- true
+              };
+              if (!defBlkToIdx.has(bid)) {
+                if (newIn != reachOut.getOr(base + w, 0)) {
+                  reachOut.set(base + w, newIn);
+                  changed <- true
+                }
+              };
+              continue(w + 1)
+            }
+          }
+        });
+        if (@changed) continue(iter + 1)
+      }
+    };
+
+    let participated: Vec Bool = vecNew();
+    for (di = 0) {
+      if (di < mDefs) { participated.push(false); continue(di + 1) }
+    };
+
+    iterOrder.forEach(bid -> {
+      let reachPredCount = for (cur = preds.getOr(bid, Nil), cnt = 0) {
+        match cur {
+          Nil -> cnt,
+          Cons(p, rest) -> continue(rest, if (reachable.getOr(p, false)) cnt + 1 else cnt),
+        }
+      };
+      if (reachPredCount >= 2 && !blkKillsBeforeRead.getOr(bid, false)) {
+        let base = bid * nDefWords;
+        let reachCnt = cell 0;
+        for (di = 0) {
+          if (di < mDefs) {
+            if (bitSetTest(reachIn, base, di)) reachCnt <- @reachCnt + 1;
+            continue(di + 1)
+          }
+        };
+        if (@reachCnt >= 2) {
+          for (di = 0) {
+            if (di < mDefs) {
+              if (bitSetTest(reachIn, base, di)) participated.set(di, true);
+              continue(di + 1)
+            }
           }
         }
-      );
-      continue(qi + 1)
+      }
+    });
+
+    for (di = 0, ok = true) {
+      if (di < mDefs && ok) continue(di + 1, participated.getOr(di, false))
+      else ok
     }
-  };
-  @found
+  }
 }
 
 // ============================================================================
@@ -1022,17 +1154,14 @@ def verifyFnIrInner(
                 }
               )
             );
-            let reachesMerge = cell true;
-            dBlks.forEach(b ->
-              if (!blockReachesMultiPred(b, nBlocks, preds, succs)) reachesMerge <- false
-            );
-            if (!verifySsaMultiDefAllowed(opts.vioSsa, dc, sameBlk, @allDomInLoop, @reachesMerge)) {
+            let reachesMerge = allDefsParticipateInLiveMerge(fn, v, dBlks, nBlocks, reachable, iterOrder, preds);
+            if (!verifySsaMultiDefAllowed(opts.vioSsa, dc, sameBlk, @allDomInLoop, reachesMerge)) {
               let firstB = singleDefBid.getOr(v, 0);
               let firstI = singleDefIdx.getOr(v, -1);
               emitViolation(
                 fn.lfName, phase, firstB, firstI, IvkIllegalMultiDefTemp,
                 "v" + intToStr(v) + " has " + intToStr(dc) + " conflicting definitions"
-                + (if (sameBlk) " (redefined in same block)" else if (!@allDomInLoop) " (straight-line dominating redef outside loop)" else " (violates SSA single-def discipline)")
+                + (if (sameBlk) " (redefined in same block)" else if (!@allDomInLoop) " (straight-line dominating redef outside loop)" else " (killed before join / violates SSA single-def discipline)")
               )
             }
           };
@@ -1195,9 +1324,12 @@ def verifyFnIrInner(
       let tlsStaleIn = allocWordVec(nBlocks * nWords, 0);
       let tlsStaleOut = allocWordVec(nBlocks * nWords, 0);
 
-      // Track TLS source IDs across `Mov` aliases so use counts & entry-origin reflect true provenance.
-      // Source ID encoding: -1 = none, -2 = drop-descriptor param, >= 0 = unique `rc_tls_get` site ID.
-      let tlsSrcId: Vec Int = allocWordVec(safeVRegs, -1);
+      // Track TLS provenance with closed `TlsSource` ADT across `Mov` aliases so use counts &
+      // entry-origin reflect true provenance with zero sentinel magic integers.
+      let tlsSrc: Vec TlsSource = vecNew();
+      for (v = 0) {
+        if (v < safeVRegs) { tlsSrc.push(TsNone); continue(v + 1) }
+      };
       let tlsSrcIsEntry: Map Int Bool = mapNew();
       let tlsSrcUseCount: Map Int Int = mapNew();
       let nextTlsSrc = cell 0;
@@ -1206,7 +1338,7 @@ def verifyFnIrInner(
         match fn.lfParams {
           Cons(_, Cons((dtlsV, _, _), _)) if (dtlsV >= 0 && dtlsV < nVRegs) -> {
             bitSetSet(tlsValidIn, 0, dtlsV);
-            tlsSrcId.set(dtlsV, -2)
+            tlsSrc.set(dtlsV, TsDropDescParam)
           },
           _ -> (),
         }
@@ -1222,7 +1354,7 @@ def verifyFnIrInner(
               CallDir(Some(d), "rc_tls_get", _, _, _, false) if (d >= 0 && d < nVRegs) -> {
                 let sid = @nextTlsSrc;
                 nextTlsSrc <- sid + 1;
-                tlsSrcId.set(d, sid);
+                tlsSrc.set(d, TsGetSite(sid));
                 tlsSrcIsEntry.insert(sid, bid == 0)
               },
               _ -> (),
@@ -1241,9 +1373,9 @@ def verifyFnIrInner(
               if (ki < nI) {
                 match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
                   Mov(d, s, _) if (d >= 0 && d < nVRegs && s >= 0 && s < nVRegs) -> {
-                    let sSrc = tlsSrcId.getOr(s, -1);
-                    if (sSrc != -1 && tlsSrcId.getOr(d, -1) != sSrc) {
-                      tlsSrcId.set(d, sSrc);
+                    let sSrc = tlsSrc.getOr(s, TsNone);
+                    if (sSrc != TsNone && tlsSrc.getOr(d, TsNone) != sSrc) {
+                      tlsSrc.set(d, sSrc);
                       changed <- true
                     }
                   },
@@ -1262,13 +1394,15 @@ def verifyFnIrInner(
         for (ki = 0) {
           if (ki < nI) {
             match blk.lbInsts.getOr(ki, ConstI64(0, 0)) {
-              RcAllocFast(_, tv, _, _) if (tv >= 0 && tv < nVRegs) -> {
-                let sid = tlsSrcId.getOr(tv, -1);
-                if (sid >= 0) tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1)
+              RcAllocFast(_, tv, _, _) if (tv >= 0 && tv < nVRegs) -> match tlsSrc.getOr(tv, TsNone) {
+                TsGetSite(sid) -> tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1),
+                TsDropDescParam -> (),
+                TsNone -> (),
               },
-              RcDropFast(_, Some(tv), _) if (tv >= 0 && tv < nVRegs) -> {
-                let sid = tlsSrcId.getOr(tv, -1);
-                if (sid >= 0) tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1)
+              RcDropFast(_, Some(tv), _) if (tv >= 0 && tv < nVRegs) -> match tlsSrc.getOr(tv, TsNone) {
+                TsGetSite(sid) -> tlsSrcUseCount.insert(sid, (tlsSrcUseCount.get(sid) ?? 0) + 1),
+                TsDropDescParam -> (),
+                TsNone -> (),
               },
               _ -> (),
             };
@@ -1289,7 +1423,40 @@ def verifyFnIrInner(
           };
           (maySusp, cls, calleeSusp)
         },
-        _ -> (false, SccSafe, false),
+        Mov(_, _, _) -> (false, SccSafe, false),
+        ConstI64(_, _) -> (false, SccSafe, false),
+        ConstF64(_, _) -> (false, SccSafe, false),
+        ConstF32(_, _) -> (false, SccSafe, false),
+        SymAddr(_, _) -> (false, SccSafe, false),
+        StackAddr(_, _) -> (false, SccSafe, false),
+        Load(_, _, _, _, _) -> (false, SccSafe, false),
+        LoadIdx(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        LoadAcquire(_, _, _) -> (false, SccSafe, false),
+        Store(_, _, _, _, _) -> (false, SccSafe, false),
+        StoreIdx(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        IntBin(_, _, _, _, _) -> (false, SccSafe, false),
+        IntBinImm(_, _, _, _, _) -> (false, SccSafe, false),
+        IntMadd(_, _, _, _, _, _) -> (false, SccSafe, false),
+        IntUn(_, _, _, _) -> (false, SccSafe, false),
+        IntCmp(_, _, _, _, _) -> (false, SccSafe, false),
+        IntCmpImm(_, _, _, _, _) -> (false, SccSafe, false),
+        FpBin(_, _, _, _, _) -> (false, SccSafe, false),
+        FpUn(_, _, _, _) -> (false, SccSafe, false),
+        FpCmp(_, _, _, _, _) -> (false, SccSafe, false),
+        FpDot4Step(_, _, _, _, _) -> (false, SccSafe, false),
+        RcAllocFast(_, _, _, _) -> (false, SccSafe, false),
+        RcDupFast(_) -> (false, SccSafe, false),
+        RcDropFast(_, _, _) -> (false, SccSafe, false),
+        Conv(_, _, _) -> (false, SccSafe, false),
+        Select(_, _, _, _, _) -> (false, SccSafe, false),
+        SimdBin128(_, _, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdUn128(_, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdCmp128(_, _, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdShift128(_, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdTer128(_, _, _, _, _, _, _) -> (false, SccSafe, false),
+        SimdDupGp128(_, _, _, _) -> (false, SccSafe, false),
+        SimdTbl128(_, _, _, _) -> (false, SccSafe, false),
+        SimdReduce128(_, _, _, _, _) -> (false, SccSafe, false),
       };
 
       for (bi = 1) {
@@ -1353,9 +1520,11 @@ def verifyFnIrInner(
                   let hasTls = match tlsOpt { Some(_) -> true, None -> false };
                   let (tlsValid, tlsStale, tlsEntry, tlsUses) = match tlsOpt {
                     Some(tv) if (tv >= 0 && tv < nVRegs) -> {
-                      let sid = tlsSrcId.getOr(tv, -1);
-                      let isEnt = !isDropDescFn && sid >= 0 && (tlsSrcIsEntry.get(sid) ?? false);
-                      let uCnt = if (sid >= 0) tlsSrcUseCount.get(sid) ?? 0 else 0;
+                      let (isEnt, uCnt) = match tlsSrc.getOr(tv, TsNone) {
+                        TsGetSite(sid) -> (!isDropDescFn && (tlsSrcIsEntry.get(sid) ?? false), tlsSrcUseCount.get(sid) ?? 0),
+                        TsDropDescParam -> (false, 0),
+                        TsNone -> (false, 0),
+                      };
                       (bitSetTest(workValid, 0, tv), bitSetTest(workStale, 0, tv), isEnt, uCnt)
                     },
                     _ -> (false, false, false, 0),
@@ -1390,9 +1559,12 @@ def verifyFnIrInner(
                 RcAllocFast(_, tlsV, cls, _) -> {
                   let tlsValid = tlsV >= 0 && tlsV < nVRegs && bitSetTest(workValid, 0, tlsV);
                   let tlsStale = tlsV >= 0 && tlsV < nVRegs && bitSetTest(workStale, 0, tlsV);
-                  let sid = if (tlsV >= 0 && tlsV < nVRegs) tlsSrcId.getOr(tlsV, -1) else -1;
-                  let tlsEntry = !isDropDescFn && sid >= 0 && (tlsSrcIsEntry.get(sid) ?? false);
-                  let tlsUses = if (sid >= 0) tlsSrcUseCount.get(sid) ?? 0 else 0;
+                  let (tlsEntry, tlsUses) =
+                    if (tlsV >= 0 && tlsV < nVRegs) match tlsSrc.getOr(tlsV, TsNone) {
+                      TsGetSite(sid) -> (!isDropDescFn && (tlsSrcIsEntry.get(sid) ?? false), tlsSrcUseCount.get(sid) ?? 0),
+                      TsDropDescParam -> (false, 0),
+                      TsNone -> (false, 0),
+                    } else (false, 0);
                   match verifyRcAllocFastContract(cls, tlsValid, tlsStale) {
                     RscdOk ->
                       if (!verifyTlsReuseAcrossSuspendAllowed(fn.lfMaySuspend, tlsEntry, blkLoopDepth, tlsUses, tlsStale)) {
@@ -1515,9 +1687,10 @@ def verifyFnIrInner(
   }
 }
 
-/// Verify per-edge unroll external-exit argument remappings using `verifyUnrollExitRemap` SSOT.
-/// Catches stale induction/iteration VReg references (e.g. `iv0` dominating `B_trap` yet wrong for
-/// iteration `k >= 1`) that pass raw dominance checks.
+/// Verify per-edge unroll external-exit argument remappings (`verifyUnrollExitRemap`) AND
+/// final-copy live-out writeback obligations (`verifyUnrollFinalCopyDef`).
+/// Catches BOTH stale induction/iteration VReg references on early/trap exit edges AND omitted
+/// or mis-targeted final-copy live-out updates in 4x-unrolled loop bodies.
 pub def verifyUnrollExitRemaps(
   fn: Fn,
   phase: String,
@@ -1533,7 +1706,36 @@ pub def verifyUnrollExitRemaps(
         let hasEdge = cell false;
         irTermForEachSucc(@iterBlk.lbTerm, tgt -> if (tgt == exp.ueeExitBid) hasEdge <- true);
         if (@hasEdge) {
-          // Check whether `iterBlk` remaps `origVReg <- expectedIterVReg` before exiting.
+          // 1. Final-copy live-out writeback check over the unrolled body feeding `ueeIterBid`.
+          if (exp.ueeBodyBid >= 0 && exp.ueeBodyBid < nBlocks && exp.ueeMinFinalDefIdx >= 0) {
+            let bodyBlk = fn.lfBlocks.getOr(exp.ueeBodyBid, dummy);
+            let bodyFeedsIter = cell false;
+            irTermForEachSucc(@bodyBlk.lbTerm, tgt -> if (tgt == exp.ueeIterBid) bodyFeedsIter <- true);
+            let lastDefIdx = cell -1;
+            if (@bodyFeedsIter) {
+              let nB = bodyBlk.lbInsts.len();
+              for (bi = 0) {
+                if (bi < nB) {
+                  match irInstDefOpt(bodyBlk.lbInsts.getOr(bi, ConstI64(0, 0))) {
+                    Some(d) if (d == exp.ueeOrigVReg) -> lastDefIdx <- bi,
+                    _ -> (),
+                  };
+                  continue(bi + 1)
+                }
+              }
+            };
+            if (!verifyUnrollFinalCopyDef(true, exp.ueeMinFinalDefIdx, @lastDefIdx)) {
+              emitViolation(
+                fn.lfName, phase, exp.ueeBodyBid, @lastDefIdx, IvkUnremappedExitUse,
+                "unrolled body B" + intToStr(exp.ueeBodyBid) + "->B" + intToStr(exp.ueeIterBid)
+                + "->B" + intToStr(exp.ueeExitBid) + " missing final-copy writeback to live-out v"
+                + intToStr(exp.ueeOrigVReg) + " (lastDefIdx=" + intToStr(@lastDefIdx)
+                + " < minFinalDefIdx=" + intToStr(exp.ueeMinFinalDefIdx) + ")"
+              )
+            }
+          };
+
+          // 2. Per-edge remapping check whether `iterBlk` remaps `origVReg <- expectedIterVReg`.
           let edgeRemapped = cell false;
           let nI = iterBlk.lbInsts.len();
           for (ki = 0) {

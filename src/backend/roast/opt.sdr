@@ -80,7 +80,7 @@ pub use backend.roast.opt.sched.{
 }
 pub use backend.roast.opt.inline.{
   optInlineMaxCalleeInsts, optCanInlineCallee, optInlineRemapStackOff, optInlineRemapId,
-  inlineSmallFns
+  inlineSmallFns, inlineSmallFnsChecked
 }
 pub use backend.roast.opt.loops.{
   optLoopSafeMaxLimit, LoopBceHoistPlan, optPlanLoopBoundsCheckHoist, optPlanVecLoopTrip,
@@ -95,7 +95,7 @@ use backend.roast.verify_ir.{
 }
 use backend.roast.tv.{
   Cfg as TvCfg, TvSolverCfg, TvEncodeOpts, defaultTvEncodeOpts, TvValid,
-  cloneFnForTv, tvEnforcePassTransition, formatTvVerdict
+  cloneFnForTv, tvEnforcePassTransition, tvEnforcePassTransitionWithCallees, formatTvVerdict
 }
 
 // ============================================================================
@@ -3083,11 +3083,13 @@ def optimizeFnWithChecks(fn: Fn, runHeavy: Bool, chkOpt: Option RoastCheckState)
         let _ = vectorizeF64DotLoops(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
         checkpointPass("loops-vec");
         let (_, rawUnrollExps) = unrollCountedLoops4WithExpectations(workBlocks, info.ofiDefCount, info.ofiNextVReg, info.ofiVRegClasses);
-        let unrollExps = rawUnrollExps.map(((iterB, exitB, origV, expV)) -> UnrollExitExpectation {
+        let unrollExps = rawUnrollExps.map(((iterB, exitB, origV, expV, bodyB, minFinalIdx)) -> UnrollExitExpectation {
           ueeIterBid: iterB,
           ueeExitBid: exitB,
           ueeOrigVReg: origV,
           ueeExpectedIterVReg: expV,
+          ueeBodyBid: bodyB,
+          ueeMinFinalDefIdx: minFinalIdx,
         });
         checkpointPassEx("loops-unroll", unrollExps);
 
@@ -3106,7 +3108,8 @@ def optimizeFnWithChecks(fn: Fn, runHeavy: Bool, chkOpt: Option RoastCheckState)
         scheduleBlocksForPairingAndLatency(workBlocks);
         checkpointPass("sched")
       } else {
-        redirectEmptyJumps(workBlocks)
+        redirectEmptyJumps(workBlocks);
+        checkpointPass("cfg-cleanup")
       };
 
       Fn {
@@ -3215,13 +3218,56 @@ pub def optimizeModuleCheckedWithStats(m: Module, opts: RoastOptCheckOpts): Resu
           let st0 = @chk.rcsStats;
           chk.rcsStats <- TvRunStats { ..st0, trsIrChecks: st0.trsIrChecks + len(m.lmFns) }
         };
-        // Thread `chk` directly into pre-inline simplification callbacks so every pre-inline
-        // `mem2reg` / `opt-core` / `dce` step is verified before feeding the inliner.
-        let afterInline = inlineSmallFns(m.lmFns, f ->
+        // Thread `chk` directly into both pre-inline simplification callbacks AND every inlining
+        // transition (`preCaller -> postInline` with `inlinedCallees` semantics), enforcing strict
+        // fail-closed or fallback revert with zero unverified rewrite gaps.
+        let verifyInlineStep = (preCaller: Fn, postInline: Fn, inlinedCallees: Map String Fn) ->
           match @chk.rcsErr {
+            Some(_) -> (false, preCaller),
+            None -> {
+              if (chk.rcsVerifyIr) {
+                let stI = @chk.rcsStats;
+                chk.rcsStats <- TvRunStats { ..stI, trsIrChecks: stI.trsIrChecks + 1 };
+                match verifyFnIrWithCallees(postInline, defaultVerifyIrOpts("inline"), chk.rcsCalleeMaySuspend) {
+                  Nil -> (),
+                  Cons(v0, _) -> chk.rcsErr <- Some("Roast IR verifier failed after 'inline': " + formatIrViolation(v0)),
+                }
+              };
+              if (match @chk.rcsErr { Some(_) -> true, None -> false }) (false, preCaller)
+              else if (chk.rcsTvMode == TvModeOff) (true, postInline)
+              else match chk.rcsSessionOpt {
+                None -> (true, postInline),
+                Some(sess) -> {
+                  let st1 = @chk.rcsStats;
+                  chk.rcsStats <- TvRunStats { ..st1, trsTvPassChecks: st1.trsTvPassChecks + 1 };
+                  match tvEnforcePassTransitionWithCallees(sess, chk.rcsTvCfg, "inline", preCaller, postInline, inlinedCallees) {
+                    Err(e) -> {
+                      chk.rcsErr <- Some(e);
+                      (false, preCaller)
+                    },
+                    Ok((_, TvValid)) -> {
+                      let st2 = @chk.rcsStats;
+                      chk.rcsStats <- TvRunStats { ..st2, trsTvProvedValid: st2.trsTvProvedValid + 1 };
+                      (true, postInline)
+                    },
+                    Ok((_, unprovedOrInvalid)) -> {
+                      let st2 = @chk.rcsStats;
+                      chk.rcsStats <- TvRunStats { ..st2, trsTvRevertedFallback: st2.trsTvRevertedFallback + 1 };
+                      eprintLn("[roast-tv] fallback reverting pass 'inline' on '" + preCaller.lfName + "': " + formatTvVerdict("inline", preCaller.lfName, unprovedOrInvalid));
+                      (false, preCaller)
+                    },
+                  }
+                },
+              }
+            },
+          };
+        let afterInline = inlineSmallFnsChecked(
+          m.lmFns,
+          f -> match @chk.rcsErr {
             Some(_) -> f,
             None -> optimizeFnWithChecks(f, false, Some(chk)),
-          }
+          },
+          Some(verifyInlineStep)
         );
         let inlinedMod = Module { ..m, lmFns: afterInline };
         let res = match @chk.rcsErr {

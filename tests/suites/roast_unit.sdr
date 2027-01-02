@@ -8,6 +8,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use std.list.{listRev}
 use std.vec.{Vec, vecNew, vecPush as push, vecGet, vecGetOr as getOr, vecLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapLen}
 use std.bytes.{Bytes, bytesLen, bytesGet}
@@ -85,7 +86,7 @@ use backend.roast.opt.{
   VecDot4Plan, optPlanF64DotVectorize, optUnroll4SafeLimit,
   Unroll4DefMode, U4KeepOrig, U4FreshTemp, optPlanUnroll4DefTarget,
   Unroll4Plan, optPlanCountedUnroll4,
-  hoistLoopBoundsChecks, vectorizeF64DotLoops, runDomTreeGvn,
+  hoistLoopBoundsChecks, vectorizeF64DotLoops, unrollCountedLoops4WithExpectations, runDomTreeGvn,
   StackAddrUseRole, SaurLoadBase, SaurStoreBase, SaurStoreValue, SaurTrackedCopyOrAdd, SaurOtherUse,
   optStackUseEscapesRoot,
   SignedConstDivPlan, SignedDivMagicInit, optInitSignedDivMagic, computeSignedDivMagic64
@@ -2280,10 +2281,125 @@ def test_wave_n7_verify_ir_negative_5_of_5(): Void = {
     finishFn(false, [(arrLen, RcGp)], Some(RcGp))
   });
   let vs3b = verifyUnrollExitRemaps(staleDomIvExitFn, "neg-3b", [
-    UnrollExitExpectation { ueeIterBid: 1, ueeExitBid: 2, ueeOrigVReg: 1, ueeExpectedIterVReg: 2 }
+    UnrollExitExpectation { ueeIterBid: 1, ueeExitBid: 2, ueeOrigVReg: 1, ueeExpectedIterVReg: 2, ueeBodyBid: -1, ueeMinFinalDefIdx: -1 }
   ]);
   if (!hasViolationKind(vs3b, IvkUnremappedExitUse)) {
     panic("expected IvkUnremappedExitUse from verifyUnrollExitRemaps for stale dominating iv0 in unrolled exit")
+  };
+
+  // 3c (R2-P1-5): B0 -> A | B, A defines v then jumps to B, B unconditionally redefines v (killing A)
+  // and branches to C | D -> M returning v. `A`'s definition never reaches `M` un-killed and `B`
+  // overwrites `v` before reading -> MUST be rejected with IR008_ILLEGAL_MULTI_DEF_TEMP!
+  let killedBeforeDiamondFn = withRoastFn(newLowerFnCtx("neg_3c_killed_def_before_diamond"), () -> {
+    let flag = freshVReg(RcGp);
+    let v = freshVReg(RcGp);
+    let bA = newBlock();
+    let bB = newBlock();
+    let bC = newBlock();
+    let bD = newBlock();
+    let bM = newBlock();
+    emitTerm(BranchIntCmpImm(IcEq, flag, 0, false, bA, bB));
+    setBlock(bA);
+    emit(ConstI64(v, 11));
+    emitTerm(Jump(bB));
+    setBlock(bB);
+    emit(ConstI64(v, 22)); // unconditionally kills `A`'s def of `v` before diamond `C | D -> M`!
+    emitTerm(BranchIntCmpImm(IcSLt, flag, 5, false, bC, bD));
+    setBlock(bC);
+    emitTerm(Jump(bM));
+    setBlock(bD);
+    emitTerm(Jump(bM));
+    setBlock(bM);
+    emitTerm(Ret(Some((v, RetScalar(RcGp)))));
+    finishFn(false, [(flag, RcGp)], Some(RcGp))
+  });
+  let vs3c = verifyFnIr(killedBeforeDiamondFn, defaultVerifyIrOpts("neg-3c"));
+  if (!hasViolationKind(vs3c, IvkIllegalMultiDefTemp)) {
+    panic("R2-P1-5: expected IvkIllegalMultiDefTemp when A's def of v is killed by B before downstream diamond")
+  };
+
+  // 3d (R2-P1-6): Production `unrollCountedLoops4WithExpectations` positive check + negative mutants
+  // dropping copy-3 final `acc` writeback or mis-targeting copy-3 `iv` into a fresh temp.
+  let prodLoopFn = withRoastFn(newLowerFnCtx("neg_3d_prod_unroll_final_copy"), () -> {
+    let arr = freshVReg(RcGp);
+    let n = freshVReg(RcGp);
+    let i = freshVReg(RcGp);
+    let acc = freshVReg(RcGp);
+    let elem = freshVReg(RcGp);
+    let bHdr = newBlock();
+    let bBody = newBlock();
+    let bExit = newBlock();
+    emit(ConstI64(i, 0));
+    emit(ConstI64(acc, 0));
+    emitTerm(Jump(bHdr));
+    setBlock(bHdr);
+    emitTerm(BranchIntCmp(IcSLt, i, n, false, bBody, bExit));
+    setBlock(bBody);
+    emit(LoadIdx(elem, arr, i, 3, 0, Lw64, MemArrayElem));
+    emit(IntBin(acc, IbAdd, acc, elem, false));
+    emit(IntBinImm(i, IbAdd, i, 1, false));
+    emitTerm(Jump(bHdr));
+    setBlock(bExit);
+    emitTerm(Ret(Some((acc, RetScalar(RcGp)))));
+    finishFn(false, [(arr, RcGp), (n, RcGp)], Some(RcGp))
+  });
+  let dcUnr: Vec Int = vecNew();
+  push(dcUnr, 1); // param `arr` (invariant)
+  push(dcUnr, 1); // param `n` (invariant)
+  push(dcUnr, 2); // induction var `i`
+  push(dcUnr, 2); // accumulator `acc`
+  push(dcUnr, 1); // loop body `elem`
+  for (v = 5) {
+    if (v < prodLoopFn.lfNextVReg) { push(dcUnr, 1); continue(v + 1) }
+  };
+  let nvrUnr = cell prodLoopFn.lfNextVReg;
+  let (didUnr, rawExps) = unrollCountedLoops4WithExpectations(prodLoopFn.lfBlocks, dcUnr, nvrUnr, prodLoopFn.lfVRegClasses);
+  if (!didUnr) panic("R2-P1-6: expected production unrollCountedLoops4WithExpectations to unroll counted loop");
+  let exps3d = for (cur = rawExps, accE = Nil) {
+    match cur {
+      Nil -> listRev(accE),
+      Cons((itB, exB, oV, eV, bB, minIdx), rest) ->
+        continue(rest, Cons(UnrollExitExpectation {
+          ueeIterBid: itB, ueeExitBid: exB, ueeOrigVReg: oV, ueeExpectedIterVReg: eV, ueeBodyBid: bB, ueeMinFinalDefIdx: minIdx,
+        }, accE)),
+    }
+  };
+  let unrFnOk = Fn { ..prodLoopFn, lfNextVReg: @nvrUnr };
+  match verifyUnrollExitRemaps(unrFnOk, "pos-3d", exps3d) {
+    Nil -> (),
+    Cons(v, _) -> panic("R2-P1-6: unmodified production unroll rejected: " + formatIrViolation(v)),
+  };
+  // Negative mutant: remove the final copy's instructions (`[minIdx..]`) from `uBodyBid` -> MUST catch!
+  match exps3d {
+    Cons(firstExp, _) -> {
+      let dummyB = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+      let uBodyBlk = getOr(unrFnOk.lfBlocks, firstExp.ueeBodyBid, dummyB);
+      let truncated: Vec Inst = vecNew();
+      for (ki = 0) {
+        if (ki < firstExp.ueeMinFinalDefIdx && ki < vecLen(uBodyBlk.lbInsts)) {
+          push(truncated, getOr(uBodyBlk.lbInsts, ki, ConstI64(0, 0)));
+          continue(ki + 1)
+        }
+      };
+      let mutBlks: Vec Block = vecNew();
+      for (bi = 0) {
+        if (bi < vecLen(unrFnOk.lfBlocks)) {
+          let b = getOr(unrFnOk.lfBlocks, bi, dummyB);
+          if (bi == firstExp.ueeBodyBid) {
+            push(mutBlks, Block { ..b, lbInsts: truncated })
+          } else {
+            push(mutBlks, b)
+          };
+          continue(bi + 1)
+        }
+      };
+      let mutFn = Fn { ..unrFnOk, lfBlocks: mutBlks };
+      let vs3dMut = verifyUnrollExitRemaps(mutFn, "neg-3d-mut", exps3d);
+      if (!hasViolationKind(vs3dMut, IvkUnremappedExitUse)) {
+        panic("R2-P1-6: expected IvkUnremappedExitUse when final unrolled copy drops live-out writeback")
+      }
+    },
+    Nil -> panic("R2-P1-6: expected non-empty unroll expectations"),
   };
 
   // 4a. Illegal RcDropFast(..., true) outside drop descriptor (skipping planNativeRcSiteAction) -> IR010_ILLEGAL_RC_DROP_FAST

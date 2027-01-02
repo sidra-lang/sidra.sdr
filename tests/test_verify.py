@@ -22858,6 +22858,7 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             "verifyVRegValid",
             "verifyUseDefDecision",
             "verifyUnrollExitRemap",
+            "verifyUnrollFinalCopyDef",
             "verifySsaMultiDefAllowed",
             "verifyKnownOnesTransfer",
             "verifyHeaderMayCycleKnown",
@@ -22870,6 +22871,9 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
     )
     n7_tv_kernel_src = (
         "pub data TargetArch { TaArm64, TaX86_64 } : Eq\n"
+        "pub data RegClass { RcGp, RcFp64, RcFp32 } : Eq\n"
+        "pub data CallArgKind { CakArgGp64, CakArgGp32, CakArgGp8, CakArgFp64, CakArgFp32, CakArgCIntStruct(Int), CakArgCHfaF64(Int), CakArgCHfaF32(Int), CakArgSysVStruct(Int, Int), CakArgStackMem(Int), CakArgWin64RegStruct } : Eq\n"
+        "pub data RetKind { RetVoid, RetScalar(RegClass), RetCIntStruct(Int), RetCHfaF64(Int), RetCHfaF32(Int), RetSysVStruct(Int, Int), RetWin64RegStruct, RetCSret } : Eq\n"
         "pub data TvMode { TvModeOff, TvModeStrict, TvModeFallback } : Eq\n"
         "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
         "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n"
@@ -22885,6 +22889,9 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             "tvSignedDivMinNegOneTraps",
             "tvRetTermMatchesKind",
             "tvCanDischargeDivMagicLia",
+            "tvCallArgKindScalarTag",
+            "tvRetKindScalarTag",
+            "tvFnAbiCompatible",
         ])
         + "\n\n"
         + _slice_fns(tv_solver_src, ["tvDecidePassAction", "tvCombineBoundAndEquiv"])
@@ -22898,6 +22905,7 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             ("vreg_ignore_classes", "verifyVRegValid", "= 0 <= vreg && vreg < nextVReg && vreg < classesLen", "= 0 <= vreg && vreg < nextVReg"),
             ("use_ignore_single_dom", "verifyUseDefDecision", "  } else if (totalDefs == 1 && !isSingleDefDominated) UcdNonDominating", "  } else if (false) UcdNonDominating"),
             ("unroll_remap_accept_stale", "verifyUnrollExitRemap", "= actualExitVReg == expectedIterVReg || edgeHasRemapCopy", "= actualExitVReg == expectedIterVReg || actualExitVReg == origVReg || edgeHasRemapCopy"),
+            ("unroll_final_def_ignore_missing", "verifyUnrollFinalCopyDef", "= !requiresFinalDef || (lastDefIdxInBody >= minFinalDefIdx)", "= true"),
             ("ssa_allow_strict_multidef", "verifySsaMultiDefAllowed", "    SsaStrictSingleDef -> false,", "    SsaStrictSingleDef -> true,"),
             ("ssa_ignore_dom_loop", "verifySsaMultiDefAllowed", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && allDomDefPairsInLoop && defsReachOwnMerge,", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && defsReachOwnMerge,"),
             ("known_ones_drop_or", "verifyKnownOnesTransfer", "    IbOr -> lhsOnes | rhsOnes,", "    IbOr -> 0,"),
@@ -22918,6 +22926,9 @@ def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, 
             ("tv_divmin_arm64_trap", "tvSignedDivMinNegOneTraps", "    TaArm64 -> false,", "    TaArm64 -> true,"),
             ("tv_ret_contract_ignore_void", "tvRetTermMatchesKind", "= retIsVoid == !termHasVal", "= true"),
             ("tv_lia_allow_shift63", "tvCanDischargeDivMagicLia", "= divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 62", "= divisor >= 3 && divisor <= 4611686018427387903 && shift >= 0 && shift <= 63"),
+            ("tv_arg_kind_comp_as_gp64", "tvCallArgKindScalarTag", "    CakArgCIntStruct(_) -> -1,", "    CakArgCIntStruct(_) -> 1,"),
+            ("tv_ret_kind_sret_as_void", "tvRetKindScalarTag", "    RetCSret -> -1,", "    RetCSret -> 0,"),
+            ("tv_fn_abi_ignore_cabi", "tvFnAbiCompatible", "= beforeCAbi == afterCAbi && beforeRetTag >= 0 && beforeRetTag == afterRetTag", "= beforeRetTag >= 0 && beforeRetTag == afterRetTag"),
             ("tv_strict_accept_unproved", "tvDecidePassAction", "      TvcUnproved -> TpaFailError,", "      TvcUnproved -> TpaAcceptAfter,"),
             ("tv_bound_vacuous_valid", "tvCombineBoundAndEquiv", "  else if (equivUnsat && !boundReachable) TvcProvedValid", "  else if (equivUnsat) TvcProvedValid"),
             ("pipe_ignore_env_verify", "planRoastPipelineChecks", "= (cliVerifyIr || envVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)", "= (cliVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)"),
