@@ -26,10 +26,10 @@ use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, st
 use std.sha256.{sha256HexBytes}
 use sys.env.{getEnv}
 use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
-use sys.fs.{fileExists, isDir, readDir, mkdirAll, chmod, renameFile, removeFile, removeDirAll, readFileBytes}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, chmod, renameFile, removeFile, removeDirAll, readFileBytes, writeFile}
 use sys.time.{monotonicMs, monotonicNanos, sleepMs}
 use sys.proc.{
-  Child, Stdio, Inherit, Null, Piped, EnvMode, OverrideEnv, InheritEnv, Exited, SigKill,
+  Child, Stdio, Inherit, Null, Piped, EnvMode, OverrideEnv, InheritEnv, ExitStatus, Exited, SigKill,
   command, cmdCwd, cmdEnvMode, cmdStdio, spawn, childWait, childTryWait, childSignal,
   childStdout, childStderr, pipeTryReadBytes, pipeClose,
 }
@@ -237,12 +237,42 @@ def spawnPiped(prog: String, args: List String, cwd: String, envMode: EnvMode): 
   }
 }
 
-def killAndReap(c: Child): Void = {
+data WaitFilesOutcome {
+  WfReady,
+  WfTimedOut,
+  WfAlreadyReaped(Option ExitStatus),
+  WfWaitErr(String),
+}
+
+data ChildCleanupAction {
+  CcaClosePipesOnly,
+  CcaKillAndWait,
+}
+
+def decideChildCleanup(alreadyReaped: Bool): ChildCleanupAction =
+  if (alreadyReaped) CcaClosePipesOnly else CcaKillAndWait
+
+def closeChildPipes(c: Child): Void = {
   match childStdout(c) { Some(p) -> pipeClose(p), None -> () };
-  match childStderr(c) { Some(p) -> pipeClose(p), None -> () };
-  let _ = childSignal(c, SigKill);
-  let _ = childWait(c);
-  ()
+  match childStderr(c) { Some(p) -> pipeClose(p), None -> () }
+}
+
+def cleanupChild(c: Child, alreadyReaped: Bool): Void = {
+  closeChildPipes(c);
+  match decideChildCleanup(alreadyReaped) {
+    CcaClosePipesOnly -> (),
+    CcaKillAndWait -> {
+      let _ = childSignal(c, SigKill);
+      let _ = childWait(c);
+      ()
+    },
+  }
+}
+
+def abortGateChild(c: Child, alreadyReaped: Bool, releasePath: String, releaseVal: String, msg: String): a / TestFail = {
+  let _ = writeFile(releasePath, releaseVal);
+  cleanupChild(c, alreadyReaped);
+  failTest(msg)
 }
 
 def finishChild(label: String, c: Child): (Int, String, String) / TestFail = {
@@ -343,7 +373,7 @@ def finishChild(label: String, c: Child): (Int, String, String) / TestFail = {
   }
 }
 
-def waitForFilesAlive(markers: List String, c: Child, maxMs: Int): Bool = {
+def waitForFilesAlive(markers: List String, c: Child, maxMs: Int): WaitFilesOutcome = {
   let allExist = () -> {
     let ok = cell true;
     for m in markers {
@@ -352,24 +382,45 @@ def waitForFilesAlive(markers: List String, c: Child, maxMs: Int): Bool = {
     @ok
   };
   let deadlineNs = monotonicNanos() + maxMs * 1000000;
-  let ok = cell false;
+  let result: Cell WaitFilesOutcome = cell WfTimedOut;
   for () {
     if (allExist()) {
-      ok <- match childTryWait(c) { Ok(None) -> true, _ -> false }
+      result <- match childTryWait(c) {
+        Ok(None) -> WfReady,
+        Ok(Some(st)) -> WfAlreadyReaped(Some(st)),
+        Err(e) -> WfWaitErr(e),
+      }
     } else if (monotonicNanos() >= deadlineNs) {
-      ok <- false
+      result <- match childTryWait(c) {
+        Ok(None) -> WfTimedOut,
+        Ok(Some(st)) -> WfAlreadyReaped(Some(st)),
+        Err(e) -> WfWaitErr(e),
+      }
     } else {
       match childTryWait(c) {
         Ok(None) -> { sleepMs(10); continue() },
-        _ -> { ok <- false },
+        Ok(Some(st)) -> { result <- WfAlreadyReaped(Some(st)) },
+        Err(e) -> { result <- WfWaitErr(e) },
       }
     }
   };
-  @ok
+  @result
 }
 
-def waitForFileOrExit(marker: String, c: Child, maxMs: Int): Bool =
-  waitForFilesAlive([marker], c, maxMs)
+def awaitMarkersOrAbort(
+  label: String,
+  markers: List String,
+  c: Child,
+  maxMs: Int,
+  releasePath: String,
+  releaseVal: String
+): Void / TestFail =
+  match waitForFilesAlive(markers, c, maxMs) {
+    WfReady -> (),
+    WfTimedOut -> abortGateChild(c, false, releasePath, releaseVal, f"FAIL [{label}]: timed out after {intToStr(maxMs)}ms waiting for markers while child stayed alive"),
+    WfAlreadyReaped(_) -> abortGateChild(c, true, releasePath, releaseVal, f"FAIL [{label}]: child exited before markers appeared"),
+    WfWaitErr(e) -> abortGateChild(c, false, releasePath, releaseVal, f"FAIL [{label}]: childTryWait failed: {e}"),
+  }
 
 def listPeakValuesExact(label: String, peakDir: String, wantNames: List String): List Int / TestFail =
   match readDir(peakDir) {
@@ -737,23 +788,19 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
       let flags = if (uncached) ["--no-cache"] else Nil;
       let env1 = OverrideEnv([("SIDRA_JOBS", "2"), ("SIDRA_CACHE_DIR", cache)]);
       let args1 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=check"], flags);
+      let releasePath = pathJoin(d, "RELEASE");
       let c1 = spawnPiped(sidra, args1, d, env1);
-      let okSlots = waitForFilesAlive([pathJoin(d, "READY"), pathJoin(d, "SECOND")], c1, 15000);
-      if (!okSlots) {
-        writeFileOrFail(pathJoin(d, "RELEASE"), "y");
-        killAndReap(c1);
-        failTest(f"FAIL [t9_slots_{label}]: slots did not occupy while c1 remained alive")
-      };
+      awaitMarkersOrAbort("t9_slots_" + label, [pathJoin(d, "READY"), pathJoin(d, "SECOND")], c1, 15000, releasePath, "y");
       let nrFlag = if (noRun) ["--no-run"] else Nil;
       let args2 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=erase"], listAppend(flags, listAppend(nrFlag, ["b"])));
       let r2Res = tryRunCmdStdinTimeout(sidra, args2, Some(d), env1, "", 60000);
-      writeFileOrFail(pathJoin(d, "RELEASE"), "y");
       let r2 = match r2Res {
         Ok(v) -> v,
-        Err(e) -> {
-          killAndReap(c1);
-          failTest(f"FAIL [t9_erase_run_{label}]: {e}")
-        },
+        Err(e) -> abortGateChild(c1, false, releasePath, "y", f"FAIL [t9_erase_run_{label}]: {e}"),
+      };
+      match writeFile(releasePath, "y") {
+        Ok(()) -> (),
+        Err(e) -> abortGateChild(c1, false, releasePath, "y", f"FAIL [t9_release_{label}]: {e}"),
       };
       let (rc1, out1, err1) = finishChild("t9_" + label, c1);
       assertEqInt("t9_erase_rc_" + label, 0, r2.rc);
@@ -787,14 +834,17 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
         writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def test_before(): Void = assert(false)\n");
         let flags = if (cached) Nil else ["--no-cache"];
         let envSync = OverrideEnv([("CC", ccGate), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "linking"), ("SYNC_GO_NAME", "release")]);
+        let releasePath = pathJoin(d, "release");
         let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt, "-j", "2"], flags), d, envSync);
-        if (!waitForFileOrExit(pathJoin(d, "linking"), c, 12000)) {
-          writeFileOrFail(pathJoin(d, "release"), "1");
-          killAndReap(c);
-          failTest(f"FAIL [t10_paused_{tag}]: cc_gate never paused within 12s")
+        awaitMarkersOrAbort("t10_paused_" + tag, [pathJoin(d, "linking")], c, 12000, releasePath, "1");
+        match writeFile(pathJoin(d, "tests/b.sdr"), "def test_after(): Void = assert(false)\n") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, releasePath, "1", f"FAIL [t10_drift_write_{tag}]: {e}"),
         };
-        writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def test_after(): Void = assert(false)\n");
-        writeFileOrFail(pathJoin(d, "release"), "1");
+        match writeFile(releasePath, "1") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, releasePath, "1", f"FAIL [t10_release_{tag}]: {e}"),
+        };
         let (rc, out, err) = finishChild("t10_" + tag, c);
         assertTrue("t10_drift_rc_" + tag, rc != 0, f"{tag}: expected drift failure");
         assertNotContains("t10_no_stale_" + tag, out, "OLD-OK");
@@ -830,27 +880,30 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
     let effJ3 = runOkStdout("t12_eff3", sidra, ["test", "--dev", "--no-cache", "--no-run", "--report-effects=json", "--runtime", rt, "-j", "3"], Some(p12), cacheEnv);
     assertEqInt("t12_report_effects_j1_count", 3, countLinesContaining(effJ1, "\"instances\":"));
     assertEqInt("t12_report_effects_j3_count", 3, countLinesContaining(effJ3, "\"instances\":"));
-    let _ = match removeDirAll(pathJoin(p12, "build/tests")) { Ok(()) -> (), Err(_) -> () };
+    let t12TestsDir = pathJoin(p12, "build/tests");
+    if (isDir(t12TestsDir) || fileExists(t12TestsDir)) {
+      match removeDirAll(t12TestsDir) {
+        Ok(()) -> (),
+        Err(e) -> failTest(f"FAIL [t12_clean_build_tests]: removeDirAll failed: {e}"),
+      }
+    };
     let _ = runOkStdout("t12_strip", sidra, ["test", "--release", "--strip", "--no-cache", "--no-run", "--runtime", rt, "-j", "3"], Some(p12), cacheEnv);
-    match readDir(pathJoin(p12, "build/tests")) {
+    match readDir(t12TestsDir) {
       Err(e) -> failTest(f"t12 readDir failed: {e}"),
       Ok(es) -> {
         let bins = cell Nil;
         let binNames = cell Nil;
         for e in es {
-          if (strStartsWith(e, "test_")
-            && !strEndsWith(e, ".deps")
-            && !strEndsWith(e, ".o")
-            && !strEndsWith(e, ".ll")
-            && !strEndsWith(e, ".dSYM")) {
-            bins <- Cons(pathJoin(p12, "build/tests/" + e), @bins);
+          if (strStartsWith(e, "test_")) {
+            bins <- Cons(pathJoin(t12TestsDir, e), @bins);
             binNames <- Cons(e, @binNames)
           }
         };
+        let sortedNames = sortStrings(@binNames);
         let cnt = cell 0;
         for _ in @bins { cnt <- @cnt + 1 };
         if (@cnt != 3) {
-          failTest(f"FAIL [t12_strip_bin_count]: expected 3 test_* entries, got {intToStr(@cnt)}: [{fmtStrList(sortStrings(@binNames))}]")
+          failTest(f"FAIL [t12_strip_bin_count]: expected 3 test_* entries, got {intToStr(@cnt)}: [{fmtStrList(sortedNames)}]")
         };
         if (!isWinHost()) {
           match findTool("nm") {
@@ -884,14 +937,17 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
         let baseToml = "name = \"gdemo\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n";
         writeFileOrFail(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./liba\" }\n");
         let envSync = OverrideEnv([("CC", ccSync), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
+        let goPath = pathJoin(d, "go");
         let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt], extra), d, envSync);
-        if (!waitForFileOrExit(pathJoin(d, "paused"), c, 12000)) {
-          writeFileOrFail(pathJoin(d, "go"), "1");
-          killAndReap(c);
-          failTest(f"FAIL [t13_paused_{label}]: cc_sync never paused within 12s")
+        awaitMarkersOrAbort("t13_paused_" + label, [pathJoin(d, "paused")], c, 12000, goPath, "1");
+        match writeFile(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./libb\" }\n") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, goPath, "1", f"FAIL [t13_toml_write_{label}]: {e}"),
         };
-        writeFileOrFail(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./libb\" }\n");
-        writeFileOrFail(pathJoin(d, "go"), "1");
+        match writeFile(goPath, "1") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, goPath, "1", f"FAIL [t13_go_{label}]: {e}"),
+        };
         let (rc, out, err) = finishChild("t13_" + label, c);
         assertTrue("t13_rc_" + label, rc != 0, f"{label}: mixed dependency graph passed! out={out} err={err}");
         assertContains("t13_msg_" + label, err, "project dependency graph changed")
@@ -935,17 +991,17 @@ def test_runner_v2_isolation_t9_to_t15(): Void =
 
       writeFileOrFail(libPath, "pub def value(): String = \"v2\"\n");
       let envSync = OverrideEnv([("SIDRA_CACHE_DIR", t15Cache), ("CC", ccSync), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
+      let goPath = pathJoin(d, "go");
       let c = spawnPiped(sidra, ["test", "--dev", "--runtime", rt, "--no-run"], d, envSync);
-      if (!waitForFileOrExit(pathJoin(d, "paused"), c, 12000)) {
-        writeFileOrFail(pathJoin(d, "go"), "1");
-        killAndReap(c);
-        failTest("FAIL [t15_paused]: t15 cc_sync never paused on link within 12s")
-      };
+      awaitMarkersOrAbort("t15_paused", [pathJoin(d, "paused")], c, 12000, goPath, "1");
       match renameFile(entryPath, pathJoin(d, "held.sdr")) {
         Ok(()) -> (),
-        Err(e) -> failTest(f"t15 renameFile failed: {e}"),
+        Err(e) -> abortGateChild(c, false, goPath, "1", f"t15 renameFile failed: {e}"),
       };
-      writeFileOrFail(pathJoin(d, "go"), "1");
+      match writeFile(goPath, "1") {
+        Ok(()) -> (),
+        Err(e) -> abortGateChild(c, false, goPath, "1", f"t15 go write failed: {e}"),
+      };
       let (rc, _, err) = finishChild("t15_drift", c);
       assertTrue("t15_drift_rc", rc != 0, "expected t15 failure on missing entry");
       assertContains("t15_unreadable", err, "became unreadable");
