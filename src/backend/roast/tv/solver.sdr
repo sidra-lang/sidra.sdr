@@ -1,0 +1,202 @@
+// Roast SMT Translation Validation Solver Bridge (`backend.roast.tv.solver`)
+//
+// Directly reuses the compiler's built-in `verify.solver.{session,pool}` Z3
+// infrastructure (persistent `z3 -in -smt2` pool with automatic one-shot fallback)
+// to discharge `QF_AUFBV` equivalence queries and extract concrete counterexamples.
+
+use std.control.{forEach}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.bytes.{bytesWithCap, bytesPushStr as pushStr, bytesToString as toStr}
+use std.str.{intToStr, strTrim, strStartsWith, strSplitChar}
+use std.path.{pathJoin}
+use sys.fs.{mkdirAll, removeFile}
+use sys.proc.{command, runTimeout, Exited}
+use sys.time.{monotonicNanos}
+use host_path.{sidraHomeDir}
+use host_ffi.{hostGetPid, hostWriteExcl, hostFdSoftLimit}
+use verify.solver.session.{SolverSession, solverSession, closeSolverSession, sessionZ3PoolFor, solverProtocol}
+use verify.solver.pool.{PoolOk, PoolTimeout, PoolFallbackOneShot, PoolExecError, poolRunZ3}
+use verify.solver.cas_kernel.{SpZ3, SpCvc, SpBitwuzla}
+use backend.roast.types.{TvMode, TvModeOff, TvModeStrict, TvModeFallback}
+use backend.roast.tv.encode.{TvEncodedQuery}
+
+// ============================================================================
+// 1. Closed TV Verdict & Counterexample ADTs
+// ============================================================================
+
+pub data TvCounterexample {
+  tcxFnName: String,
+  tcxPassName: String,
+  tcxRawModel: String,
+  tcxSummary: String,
+} : Eq
+
+pub data TvVerdict {
+  TvValid,
+  TvInvalid(TvCounterexample),
+  TvUnsupported(String),
+  TvTimeout,
+  TvSolverError(String),
+} : Eq
+
+pub data TvSolverCfg {
+  tscSolverBin: String,
+  tscTimeoutMs: Int,
+}
+
+pub def defaultTvSolverCfg(): TvSolverCfg = TvSolverCfg {
+  tscSolverBin: "z3",
+  tscTimeoutMs: 5000,
+}
+
+/// Verified verdict disposition decision for Roast pass translation validation:
+/// - `TvModeOff`: never blocks compilation (`TpaAcceptAfter`).
+/// - `TvModeStrict`: `TvInvalid` aborts with error (`TpaFailError`); all other verdicts accept `after`.
+/// - `TvModeFallback`: `TvInvalid` safely reverts to `before` (`TpaRevertBefore`).
+pub data TvPassAction {
+  TpaAcceptAfter,
+  TpaRevertBefore,
+  TpaFailError,
+} : Eq
+
+pub verified def tvDecidePassAction(mode: TvMode, isInvalid: Bool): TvPassAction
+  ensures act ->
+  ((mode == TvModeOff) ==> (act == TpaAcceptAfter))
+  && ((!isInvalid) ==> (act == TpaAcceptAfter))
+  && ((mode == TvModeStrict && isInvalid) <==> (act == TpaFailError))
+  && ((mode == TvModeFallback && isInvalid) <==> (act == TpaRevertBefore))
+  = if (!isInvalid) TpaAcceptAfter
+  else match mode {
+    TvModeOff -> TpaAcceptAfter,
+    TvModeStrict -> TpaFailError,
+    TvModeFallback -> TpaRevertBefore,
+  }
+
+// ============================================================================
+// 2. Built-in Z3 Execution & Concrete Counterexample Extraction
+// ============================================================================
+
+def buildGetValueCmd(q: TvEncodedQuery): String = {
+  let b = bytesWithCap(256);
+  b.pushStr("(get-value (");
+  q.teqParamNames.forEach(p -> b.pushStr(p + " "));
+  b.pushStr("tv_b_ret_reach tv_a_ret_reach ");
+  if (q.teqHasRetVal) b.pushStr("tv_b_ret_val tv_a_ret_val ");
+  b.pushStr("tv_b_trap_reach tv_a_trap_reach tv_b_eff tv_a_eff tv_b_trap_eff tv_a_trap_eff tv_a_bound))\n");
+  b.toStr()
+}
+
+def buildSmtScript(bin: String, timeoutMs: Int, q: TvEncodedQuery, withModel: Bool): String = {
+  let proto = solverProtocol(bin);
+  let b = bytesWithCap(strLen(q.teqSmtBody) + 512);
+  b.pushStr("(set-logic QF_AUFBV)\n");
+  if (proto == SpZ3) {
+    b.pushStr("(set-option :timeout " + intToStr(if (timeoutMs < 100) 100 else timeoutMs) + ")\n")
+  };
+  b.pushStr(q.teqSmtBody);
+  b.pushStr("(check-sat)\n");
+  if (withModel) b.pushStr(buildGetValueCmd(q));
+  b.toStr()
+}
+
+def runOneShotSolver(bin: String, timeoutMs: Int, script: String): Result String String = {
+  let proto = solverProtocol(bin);
+  let tmpDir = pathJoin(sidraHomeDir(), "tmp");
+  let _ = mkdirAll(tmpDir);
+  let path = pathJoin(tmpDir, "roast_tv_" + intToStr(hostGetPid()) + "_" + intToStr(monotonicNanos()) + ".smt2");
+  if (hostWriteExcl(path, script, strLen(script), 0o600) != 0) {
+    Err("cannot write roast TV SMT script to " + path)
+  } else {
+    let ms = intToStr(if (timeoutMs < 100) 100 else timeoutMs);
+    let args = match proto {
+      SpCvc -> ["--lang", "smt2", "--produce-models", "--tlimit=" + ms, path],
+      SpBitwuzla -> ["--produce-models", "--time-limit", ms, path],
+      SpZ3 -> ["-smt2", path],
+    };
+    let limit = if (timeoutMs < 100) 2100 else timeoutMs + 2000;
+    let res = runTimeout(command(bin, args), limit);
+    let _ = removeFile(path);
+    match res {
+      Err(e) -> Err("failed to invoke SMT solver '" + bin + "': " + e),
+      Ok(Some(out)) if (out.status == Exited(0) && strTrim(out.stderr) == "") -> Ok(strTrim(out.stdout)),
+      Ok(Some(out)) -> Err("solver exited with stderr: " + strTrim(out.stderr)),
+      Ok(None) -> Ok("timeout"),
+    }
+  }
+}
+
+def runWithSession(session: SolverSession, cfg: TvSolverCfg, script: String): Result String String = {
+  let limit = if (cfg.tscTimeoutMs < 100) 2100 else cfg.tscTimeoutMs + 2000;
+  match sessionZ3PoolFor(session, cfg.tscSolverBin, hostFdSoftLimit(), 1) {
+    Some(pool) -> match poolRunZ3(pool, script, limit) {
+      PoolOk(out) -> Ok(out),
+      PoolTimeout -> Ok("timeout"),
+      PoolFallbackOneShot -> runOneShotSolver(cfg.tscSolverBin, cfg.tscTimeoutMs, script),
+      PoolExecError(e) -> Err("failed to invoke Z3 pool '" + cfg.tscSolverBin + "': " + e),
+    },
+    None -> runOneShotSolver(cfg.tscSolverBin, cfg.tscTimeoutMs, script),
+  }
+}
+
+def firstNonEmptyLine(s: String): String = {
+  let lines = strSplitChar(s, '\n');
+  for (cur = lines) {
+    match cur {
+      Nil -> "",
+      Cons(ln, rest) -> {
+        let t = strTrim(ln);
+        if (t != "") t else continue(rest)
+      },
+    }
+  }
+}
+
+/// Solve an encoded Roast TV query using a reusable `SolverSession` (persistent Z3 pool).
+pub def solveTvQueryWithSession(
+  session: SolverSession,
+  cfg: TvSolverCfg,
+  fnName: String,
+  passName: String,
+  q: TvEncodedQuery
+): TvVerdict = {
+  let checkScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q, false);
+  match runWithSession(session, cfg, checkScript) {
+    Err(e) -> TvSolverError(e),
+    Ok(out) -> {
+      let status = firstNonEmptyLine(out);
+      if (status == "unsat") TvValid
+      else if (status == "sat") {
+        let modelScript = buildSmtScript(cfg.tscSolverBin, cfg.tscTimeoutMs, q, true);
+        let rawModel = match runWithSession(session, cfg, modelScript) {
+          Ok(mout) -> strTrim(mout),
+          Err(_) -> "sat (model unavailable)",
+        };
+        let summary = "TV INVALID [" + passName + "] fn=" + fnName + ": " + rawModel;
+        TvInvalid(TvCounterexample {
+          tcxFnName: fnName,
+          tcxPassName: passName,
+          tcxRawModel: rawModel,
+          tcxSummary: summary,
+        })
+      } else if (status == "timeout" || status == "unknown" || status == "") {
+        TvTimeout
+      } else {
+        TvSolverError("unexpected solver output: " + status)
+      }
+    },
+  }
+}
+
+/// One-shot convenience wrapper managing a local `SolverSession`.
+pub def solveTvQuery(
+  cfg: TvSolverCfg,
+  fnName: String,
+  passName: String,
+  q: TvEncodedQuery
+): TvVerdict = {
+  let sess = solverSession(cfg.tscSolverBin, None, false);
+  let v = solveTvQueryWithSession(sess, cfg, fnName, passName, q);
+  closeSolverSession(sess);
+  v
+}

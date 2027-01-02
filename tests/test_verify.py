@@ -11060,6 +11060,7 @@ def main() -> int:
     sched.submit(test_verify_native_wave_n4_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n4_kernels", weight=16)
     sched.submit(test_verify_native_wave_n5_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n5_kernels", weight=16)
     sched.submit(test_verify_native_wave_n6_kernels, sidra_abs, z3_bin, repo_root, name="verify_native_wave_n6_kernels", weight=16)
+    sched.submit(test_verify_native_wave_n7_tv_and_ir, sidra_abs, runtime_abs, z3_bin, repo_root, name="verify_native_wave_n7_tv_and_ir", weight=20)
     stdlib_mod_keys = [f"{sf.parent.name}.{sf.stem}" for sf in stdlib_files]
     # Pack stdlib modules into 4 chunked batches (scheduled across CI shards by LPT) so
     # stdlib `.sdri` and persistent `z3 -in` workers are amortized across ~10 modules per process.
@@ -22596,6 +22597,204 @@ pub verified def thmFastFreeMatchesRuntimeStep(
         f"verify/roast_wave_n6_theorems.sdr proved set mismatch: expected {sorted(expected_theorems)}, got {sorted(proved_fns)}"
     )
     print(f"PASS [verify_roast_wave_n6_theorems]: {len(expected_theorems)} universal Wave N6-Base soundness theorems proved over production kernels")
+
+
+def test_verify_native_wave_n7_tv_and_ir(sidra: str, runtime: str, z3_bin: str, repo_root: Path) -> None:
+    """Wave N7-Verify SMT gate:
+      - Cold Z3 universal theorems (`verify/roast_wave_n7_theorems.sdr`) over production kernels
+      - Cold Z3 negative mutants refuting mutations to IR Verifier & TV kernels
+      - Pure-Sidra Z3 Translation Validation suite (`tests/suites/roast_tv.sdr`: 5/5 PR #535 R2
+        fault-injection counterexamples + 24 CFG shapes across all passes + Arena/prod slices)
+      - End-to-end `--backend=native --roast-verify-ir --roast-tv=strict` compilation check
+    """
+    expected_theorems = {
+        "irCfgDomSsaUniversal",
+        "irSuspendRcTlsUniversal",
+        "tvEncodeActionPipelineUniversal",
+    }
+    r_univ = run(
+        [sidra, "verify", "--no-cache", "--json", "--solver", z3_bin, str(repo_root / "verify/roast_wave_n7_theorems.sdr")],
+        cwd=str(repo_root),
+    )
+    assert r_univ.returncode == 0, (
+        f"verify/roast_wave_n7_theorems.sdr failed:\nstdout:\n{r_univ.stdout}\nstderr:\n{r_univ.stderr}"
+    )
+    univ_data = json.loads(r_univ.stdout)
+    assert univ_data.get("ok") is True and univ_data.get("failed", 0) == 0 and univ_data.get("unknown", 0) == 0, univ_data
+    proved_fns = {
+        o.get("fn") for o in univ_data.get("obligations", [])
+        if o.get("status") == "proved" and o.get("fn") in expected_theorems
+    }
+    assert proved_fns == expected_theorems, (
+        f"verify/roast_wave_n7_theorems.sdr proved set mismatch: expected {sorted(expected_theorems)}, got {sorted(proved_fns)}"
+    )
+    print(f"PASS [verify_roast_wave_n7_theorems]: {len(expected_theorems)} universal Wave N7-Verify theorems proved")
+
+    # Cold Z3 negative mutants directly targeting Wave N7 production kernels
+    verify_ir_src = (repo_root / "src/backend/roast/verify_ir.sdr").read_text(encoding="utf-8")
+    tv_encode_src = (repo_root / "src/backend/roast/tv/encode.sdr").read_text(encoding="utf-8")
+    tv_solver_src = (repo_root / "src/backend/roast/tv/solver.sdr").read_text(encoding="utf-8")
+    opt_src = (repo_root / "src/backend/roast/opt.sdr").read_text(encoding="utf-8")
+
+    def _slice_fns(src: str, fn_names: list[str]) -> str:
+        parts = []
+        for fn in fn_names:
+            idx = src.find(f"pub verified def {fn}(")
+            assert idx != -1, f"missing verified def {fn}"
+            # Include any preceding `pub data` needed by scanning up to next section or 50 lines
+            parts.append(src[idx:src.find("\n\n", idx) if "\n\n" in src[idx:] else len(src)])
+        return "\n\n".join(parts)
+
+    n7_ir_kernel_src = (
+        "pub data SsaDiscipline { SsaJoinPhi, SsaStrictSingleDef } : Eq\n"
+        "pub data SuspendCallClass { SccSafe, SccFollowCallee, SccMaySuspend } : Eq\n"
+        "pub data NativeRcSiteAction { NrsaFastDup, NrsaRuntimeDup, NrsaFastDrop, NrsaFastDropChild, NrsaRuntimeDrop } : Eq\n"
+        "pub data UseCheckDecision { UcdOk, UcdUndefined, UcdNonDominating, UcdUnremappedExit } : Eq\n"
+        "pub data RcSiteCheckDecision { RscdOk, RscdIllegalFastOp, RscdInvalidTlsSource, RscdTlsStaleAfterSuspend } : Eq\n"
+        "pub verified def planNativeRcSiteAction(mayCycle: Bool, isDrop: Bool, isChildDrop: Bool): NativeRcSiteAction\n"
+        "  ensures act -> ((!isDrop && !mayCycle) <==> (act == NrsaFastDup)) && ((!isDrop && mayCycle) <==> (act == NrsaRuntimeDup)) && ((isDrop && isChildDrop) <==> (act == NrsaFastDropChild)) && ((isDrop && !isChildDrop && !mayCycle) <==> (act == NrsaFastDrop)) && ((isDrop && !isChildDrop && mayCycle) <==> (act == NrsaRuntimeDrop))\n"
+        "  = if (!isDrop) { if (mayCycle) NrsaRuntimeDup else NrsaFastDup } else if (isChildDrop) NrsaFastDropChild else if (mayCycle) NrsaRuntimeDrop else NrsaFastDrop\n"
+        "pub verified def planNativeRcTlsHoist(loopDepth: Int, isSelfRec: Bool, fixedAllocCount: Int, hasTlsAlready: Bool, fnMaySuspend: Bool): Bool\n"
+        "  requires loopDepth >= 0 && fixedAllocCount >= 0\n"
+        "  ensures hoist -> (hoist <==> (!fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)))\n"
+        "  = !fnMaySuspend && (hasTlsAlready || loopDepth > 0 || isSelfRec || fixedAllocCount >= 2)\n\n"
+        + _slice_fns(verify_ir_src, [
+            "verifyBlockTargetValid",
+            "verifyVRegValid",
+            "verifyUseDefDecision",
+            "verifySsaMultiDefAllowed",
+            "verifySuspendCallContract",
+            "verifyRcDropFastContract",
+            "verifyRcAllocFastContract",
+            "verifyRcDupFastContract",
+            "verifyTlsReuseAcrossSuspendAllowed",
+        ])
+    )
+    n7_tv_kernel_src = (
+        "pub data TvMode { TvModeOff, TvModeStrict, TvModeFallback } : Eq\n"
+        "pub data LoadWidth { Lw8S, Lw8U, Lw16S, Lw16U, Lw32S, Lw32U, Lw64, LwF32, LwF64 } : Eq\n"
+        "pub data MemKind { MemImm, MemArrayElem, MemCell, MemRcHdr, MemAny } : Eq\n"
+        "pub data TvPassAction { TpaAcceptAfter, TpaRevertBefore, TpaFailError } : Eq\n\n"
+        + _slice_fns(tv_encode_src, [
+            "tvCanEncodeFnSize",
+            "tvEffectiveUnrollBound",
+            "tvLoadWidthBytes",
+            "tvMemKindRegionTag",
+            "tvShiftMaskForWidth",
+        ])
+        + "\n\n"
+        + _slice_fns(tv_solver_src, ["tvDecidePassAction"])
+        + "\n\n"
+        + _slice_fns(opt_src, ["planRoastPipelineChecks"])
+    )
+
+    n7_groups: list[tuple[str, str, list[tuple[str, str, str, str]]]] = [
+        ("n7_ir_kernels", n7_ir_kernel_src, [
+            ("blk_allow_oob", "verifyBlockTargetValid", "= 0 <= targetBid && targetBid < nBlocks && slotBid == targetBid", "= 0 <= targetBid && targetBid <= nBlocks && slotBid == targetBid"),
+            ("vreg_ignore_classes", "verifyVRegValid", "= 0 <= vreg && vreg < nextVReg && vreg < classesLen", "= 0 <= vreg && vreg < nextVReg"),
+            ("use_ignore_single_dom", "verifyUseDefDecision", "  } else if (totalDefs == 1 && !isSingleDefDominated) UcdNonDominating", "  } else if (false) UcdNonDominating"),
+            ("ssa_allow_strict_multidef", "verifySsaMultiDefAllowed", "    SsaStrictSingleDef -> false,", "    SsaStrictSingleDef -> true,"),
+            ("ssa_allow_same_blk_redef", "verifySsaMultiDefAllowed", "    SsaJoinPhi -> !hasSameBlockNonSelfRedef && hasJoinOrLoopMerge,", "    SsaJoinPhi -> hasJoinOrLoopMerge,"),
+            ("suspend_ignore_maysusp", "verifySuspendCallContract", "    SccMaySuspend -> fnMaySuspend,", "    SccMaySuspend -> true,"),
+            ("rc_drop_allow_child_outside_desc", "verifyRcDropFastContract", "    if (!isDropDescFn || !hasTlsArg) RscdIllegalFastOp", "    if (!hasTlsArg) RscdIllegalFastOp"),
+            ("rc_alloc_allow_class31", "verifyRcAllocFastContract", "  = if (sizeClass < 0 || sizeClass > 30) RscdIllegalFastOp", "  = if (sizeClass < 0 || sizeClass > 31) RscdIllegalFastOp"),
+            ("rc_dup_allow_maycycle", "verifyRcDupFastContract", "    NrsaRuntimeDup -> false,", "    NrsaRuntimeDup -> true,"),
+            ("tls_allow_cross_suspend", "verifyTlsReuseAcrossSuspendAllowed", "  = if (crossesMaySuspend) false", "  = if (crossesMaySuspend) true"),
+        ]),
+        ("n7_tv_kernels", n7_tv_kernel_src, [
+            ("tv_allow_zero_blocks", "tvCanEncodeFnSize", "= nBlocks >= 1 && nBlocks <= maxBlocks && totalInsts <= maxInsts", "= nBlocks >= 0 && nBlocks <= maxBlocks && totalInsts <= maxInsts"),
+            ("tv_unroll_unclamped", "tvEffectiveUnrollBound", "  else if (requestedBound > 12) 12", "  else if (requestedBound > 12) 16"),
+            ("tv_width_lw32_wrong", "tvLoadWidthBytes", "    Lw32S -> 4,", "    Lw32S -> 8,"),
+            ("tv_memkind_any_zero", "tvMemKindRegionTag", "    MemAny -> -1,", "    MemAny -> 0,"),
+            ("tv_shift_mask_32_63", "tvShiftMaskForWidth", "  = if (is32) 31 else 63", "  = 63"),
+            ("tv_strict_accept_invalid", "tvDecidePassAction", "    TvModeStrict -> TpaFailError,", "    TvModeStrict -> TpaAcceptAfter,"),
+            ("pipe_ignore_env_verify", "planRoastPipelineChecks", "= (cliVerifyIr || envVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)", "= (cliVerifyIr, if (cliTvMode != TvModeOff) cliTvMode else envTvMode)"),
+        ]),
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_n7_") as td:
+        tmp = Path(td)
+        jobs: list[dict] = []
+        expected_muts: list[tuple[str, str]] = []
+        for gname, base_src, muts in n7_groups:
+            bp = str(tmp / f"{gname}_base.sdr")
+            jobs.append({
+                "id": f"pos:{gname}",
+                "file": bp,
+                "no_project": True,
+                "no_cache": True,
+                "overlays": [{"path": bp, "content": base_src}],
+            })
+            for mname, fn_name, old_s, new_s in muts:
+                cnt = _anchor_count(base_src, old_s)
+                assert cnt == 1, f"Wave N7 mutant anchor {mname!r} matched {cnt} times in {gname}"
+                mp = str(tmp / f"{gname}_mut_{mname}.sdr")
+                jobs.append({
+                    "id": f"mut:{gname}:{mname}",
+                    "file": mp,
+                    "no_project": True,
+                    "no_cache": True,
+                    "fn": [fn_name],
+                    "overlays": [{"path": mp, "content": _replace_anchor_once(base_src, old_s, new_s, mname)}],
+                })
+                expected_muts.append((f"mut:{gname}:{mname}", fn_name))
+
+        results = _run_verify_batch(sidra, z3_bin, jobs)
+        for gname, _src, _muts in n7_groups:
+            ec, data = results[f"pos:{gname}"]
+            assert ec == 0 and data["ok"] is True and data["failed"] == 0 and data["unknown"] == 0, (gname, data)
+        for jid, fn_name in expected_muts:
+            ec, dm = results[jid]
+            assert ec != 0, f"Wave N7 mutant {jid} unexpectedly verified:\n{dm}"
+            refuted = [
+                o for o in dm.get("obligations", [])
+                if o.get("fn") == fn_name and o.get("kind") in ("ensures", "requires", "precondition", "assert", "decreases") and o.get("verdict") == "refuted"
+            ]
+            assert refuted and dm.get("unknown", 0) == 0, f"Wave N7 mutant {jid} did not refute contract on {fn_name}: {dm}"
+
+    print(f"PASS [verify_native_wave_n7_kernels]: {len(n7_groups)} groups + {len(expected_muts)} cold Z3 mutants verified")
+
+    # Run pure-Sidra Z3 TV suite (`tests/suites/roast_tv.sdr`): 5/5 fault injection + 24 CFG shapes + Arena/prod slices
+    tv_env = os.environ.copy()
+    tv_env["SIDRA_TV_SOLVER"] = z3_bin
+    r_tv = run(
+        [sidra, "test", "--runtime", runtime, "tests/suites/roast_tv.sdr"],
+        cwd=str(repo_root),
+        env=tv_env,
+    )
+    assert r_tv.returncode == 0, f"tests/suites/roast_tv.sdr failed:\nstdout:\n{r_tv.stdout}\nstderr:\n{r_tv.stderr}"
+    print(f"PASS [roast_tv_suite]: 5/5 PR #535 R2 fault-injection + 24 CFG shapes + Arena/prod slices verified")
+
+    # End-to-end CLI smoke: compile & run a native program with `--backend=native --roast-verify-ir --roast-tv=strict --no-cache`
+    with tempfile.TemporaryDirectory(prefix="sidra_roast_tv_cli_") as td:
+        src_p = Path(td) / "tv_cli_smoke.sdr"
+        bin_p = Path(td) / ("tv_cli_smoke.exe" if os.name == "nt" else "tv_cli_smoke")
+        src_p.write_text(
+            "def compute(n: Int): Int = {\n"
+            "  for (i = 0, acc = 0) {\n"
+            "    if (i < n) continue(i + 1, acc + (i * 3) + (i / 2))\n"
+            "    else acc\n"
+            "  }\n"
+            "}\n"
+            "def main(): Void = {\n"
+            "  let r = compute(6);\n"
+            "  if (r != 51) panic(\"unexpected result\")\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        r_cli = run(
+            [
+                sidra, "build", "--backend=native", "--roast-verify-ir", "--roast-tv=strict",
+                "--solver", z3_bin, "--no-cache", "--no-project",
+                "--runtime", runtime, "-o", str(bin_p), str(src_p),
+            ],
+            cwd=str(repo_root),
+            env=tv_env,
+        )
+        assert r_cli.returncode == 0, f"CLI --roast-verify-ir --roast-tv=strict failed:\nstdout:\n{r_cli.stdout}\nstderr:\n{r_cli.stderr}"
+        r_exec = run([str(bin_p)], cwd=td)
+        assert r_exec.returncode == 0, f"Compiled binary failed:\nstdout:\n{r_exec.stdout}\nstderr:\n{r_exec.stderr}"
+    print("PASS [roast_tv_cli_e2e]: --backend=native --roast-verify-ir --roast-tv=strict compiled & ran cleanly")
 
 
 if __name__ == "__main__":

@@ -55,12 +55,13 @@ SANITIZER_RE = re.compile(
 
 SMT_RE = re.compile(
     r"^(?:"
-    r"src/(?:verify\.sdr|verify/|smt\.sdr|core\.sdr|core/|infer\.sdr|infer/|lexer\.sdr|parser\.sdr|ast\.sdr|builtins\.sdr|call_graph\.sdr|diag\.sdr|doctest\.sdr|sidra\.sdr|loader\.sdr|pkg\.sdr|host_ffi\.sdr|sdri_cache\.sdr|build_cache\.sdr|cache_bin\.sdr|cache_store\.sdr|cache_store/|stdlib_bundle\.sdr|unique_container\.sdr|scope_region\.sdr)"
+    r"src/(?:verify\.sdr|verify/|smt\.sdr|core\.sdr|core/|infer\.sdr|infer/|lexer\.sdr|parser\.sdr|ast\.sdr|builtins\.sdr|call_graph\.sdr|diag\.sdr|doctest\.sdr|sidra\.sdr|loader\.sdr|pkg\.sdr|host_ffi\.sdr|sdri_cache\.sdr|build_cache\.sdr|cache_bin\.sdr|cache_store\.sdr|cache_store/|stdlib_bundle\.sdr|unique_container\.sdr|scope_region\.sdr|backend/roast\.sdr|backend/roast/)"
     r"|runtime/src/"
     r"|stdlib/"
     r"|tools/ir_stack_verify(?:\.sdr|/)"
     r"|verify/"
     r"|tests/test_verify\.py$"
+    r"|tests/suites/roast_tv\.sdr$"
     r"|Makefile$"
     r"|\.github/(?:workflows/ci\.yml|actions/)"
     r"|scripts/ci_classify\.py$"

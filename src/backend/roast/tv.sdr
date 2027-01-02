@@ -1,0 +1,260 @@
+// Roast Pass-Level SMT Translation Validation Facade (`backend.roast.tv`)
+//
+// Provides production pass-level equivalence checking over `(before, after)`
+// Roast LIR functions using the compiler's built-in Z3 solver (`verify.solver`),
+// supporting strict error-reporting and safe fallback modes, deterministic CFG
+// shape fuzzing, and the 5-class PR #535 R2 fault-injection validation suite.
+
+use std.control.{forEach, len}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush as push, vecGetOr as getOr}
+use std.map.{Map, mapNew, mapInsert as insert, mapForEach}
+use std.str.{intToStr}
+use sys.time.{monotonicMs}
+use verify.solver.session.{SolverSession, solverSession, closeSolverSession}
+use backend.roast.types.{Block, Fn, Inst, ConstI64, RegClass, RcGp, Unreachable}
+use backend.roast.verify_ir.{CheckOpts, defaultVerifyIrOpts, verifyFnIr, formatIrViolation}
+
+pub use backend.roast.tv.encode.{
+  tvCanEncodeFnSize, tvEffectiveUnrollBound, tvLoadWidthBytes, tvMemKindRegionTag, tvShiftMaskForWidth,
+  TvEncodeOpts, defaultTvEncodeOpts, TvEncodedQuery, bvHex64, encodeFnEquivQuery
+}
+pub use backend.roast.types.{TvMode, TvModeOff, TvModeStrict, TvModeFallback}
+pub use backend.roast.tv.solver.{
+  TvCounterexample, TvVerdict, TvValid, TvInvalid, TvUnsupported, TvTimeout, TvSolverError,
+  TvSolverCfg, defaultTvSolverCfg,
+  TvPassAction, TpaAcceptAfter, TpaRevertBefore, TpaFailError,
+  tvDecidePassAction, solveTvQueryWithSession, solveTvQuery
+}
+pub use backend.roast.tv.gen.{
+  TvCfgShape, TcsDiamondInt64Boundary, TcsBitwiseXorBool, TcsDualArmStepLoop,
+  TcsNestedBackedgeLoop, TcsTrapExitLoop, TcsRcDupDropTrap, TcsSwitchAndSignedDiv, TcsTypedMemAlias,
+  tvCfgShapeName, tvShapeFromIndex, generateCfgShapeFns,
+  TvFaultKind, TfkXor1Bool01Misfold, TfkUnreachablePrefixDupElim, TfkDomVsEdgeInt64MaxWrap,
+  TfkDualArmStepUnroll, TfkUnrollUnremappedTrapExit,
+  tvFaultKindName, TvFaultCase, buildFaultInjectionCases
+}
+
+// ============================================================================
+// 1. Deep Snapshot Clone (Protects `before` Snapshot Across In-Place Passes)
+// ============================================================================
+
+def cloneBlockVec(src: Vec Block): Vec Block = {
+  let dummy = Block { lbId: 0, lbInsts: vecNew(), lbTerm: cell Unreachable, lbHasTerm: cell false };
+  let n = src.len();
+  let out: Vec Block = vecNew();
+  for (bi = 0) {
+    if (bi < n) {
+      let blk = src.getOr(bi, dummy);
+      let insts: Vec Inst = vecNew();
+      let nI = blk.lbInsts.len();
+      for (ki = 0) {
+        if (ki < nI) {
+          insts.push(blk.lbInsts.getOr(ki, ConstI64(0, 0)));
+          continue(ki + 1)
+        }
+      };
+      out.push(Block {
+        lbId: blk.lbId,
+        lbInsts: insts,
+        lbTerm: cell (@blk.lbTerm),
+        lbHasTerm: cell (@blk.lbHasTerm),
+      });
+      continue(bi + 1)
+    }
+  };
+  out
+}
+
+/// Deep-clone a Roast `Fn` (all blocks, instruction vectors, terminator cells, vreg classes, slot map)
+/// so a `before` snapshot stays immutable across in-place optimization passes.
+pub def cloneFnForTv(fn: Fn): Fn = {
+  let nC = fn.lfVRegClasses.len();
+  let cls: Vec RegClass = vecNew();
+  for (i = 0) {
+    if (i < nC) { cls.push(fn.lfVRegClasses.getOr(i, RcGp)); continue(i + 1) }
+  };
+  let slots: Map Int Int = mapNew();
+  mapForEach(fn.lfSlotMaxSizes, (k, v) -> slots.insert(k, v));
+  Fn {
+    ..fn,
+    lfBlocks: cloneBlockVec(fn.lfBlocks),
+    lfVRegClasses: cls,
+    lfSlotMaxSizes: slots,
+  }
+}
+
+// ============================================================================
+// 2. Single-Pass & Pipeline Equivalence Verification
+// ============================================================================
+
+pub data Cfg {
+  tvcMode: TvMode,
+  tvcEncode: TvEncodeOpts,
+  tvcSolver: TvSolverCfg,
+}
+
+pub def defaultTvCfg(mode: TvMode): Cfg = Cfg {
+  tvcMode: mode,
+  tvcEncode: defaultTvEncodeOpts(),
+  tvcSolver: defaultTvSolverCfg(),
+}
+
+/// Verify semantic equivalence of `(beforeFn, afterFn)` using a shared `SolverSession`.
+pub def tvVerifyFnPairWithSession(
+  session: SolverSession,
+  cfg: Cfg,
+  passName: String,
+  beforeFn: Fn,
+  afterFn: Fn
+): TvVerdict =
+  match encodeFnEquivQuery(beforeFn, afterFn, cfg.tvcEncode) {
+    Err(reason) -> TvUnsupported(reason),
+    Ok(q) -> solveTvQueryWithSession(session, cfg.tvcSolver, beforeFn.lfName, passName, q),
+  }
+
+/// One-shot convenience verification of `(beforeFn, afterFn)`.
+pub def tvVerifyFnPair(
+  cfg: Cfg,
+  passName: String,
+  beforeFn: Fn,
+  afterFn: Fn
+): TvVerdict = {
+  let sess = solverSession(cfg.tvcSolver.tscSolverBin, None, false);
+  let v = tvVerifyFnPairWithSession(sess, cfg, passName, beforeFn, afterFn);
+  closeSolverSession(sess);
+  v
+}
+
+/// Enforce `Cfg.tvcMode` on a pass transition `(beforeFn, afterFn)` using verified `tvDecidePassAction`:
+/// - `TvModeOff`: returns `Ok(afterFn)` with zero solver overhead.
+/// - `TvModeStrict`: returns `Err(counterexampleSummary)` on `TvInvalid`, else `Ok(afterFn)`.
+/// - `TvModeFallback`: reverts safely to `beforeFn` on `TvInvalid`, else `Ok(afterFn)`.
+pub def tvEnforcePassTransition(
+  session: SolverSession,
+  cfg: Cfg,
+  passName: String,
+  beforeFn: Fn,
+  afterFn: Fn
+): Result (Fn, TvVerdict) String =
+  if (cfg.tvcMode == TvModeOff) Ok((afterFn, TvValid))
+  else {
+    let verdict = tvVerifyFnPairWithSession(session, cfg, passName, beforeFn, afterFn);
+    let isInvalid = match verdict { TvInvalid(_) -> true, _ -> false };
+    match tvDecidePassAction(cfg.tvcMode, isInvalid) {
+      TpaAcceptAfter -> Ok((afterFn, verdict)),
+      TpaRevertBefore -> Ok((beforeFn, verdict)),
+      TpaFailError -> match verdict {
+        TvInvalid(cx) -> Err(cx.tcxSummary),
+        _ -> Err("TV strict error in pass '" + passName + "' on fn '" + beforeFn.lfName + "'"),
+      },
+    }
+  }
+
+// ============================================================================
+// 3. Batch Reporting & Built-in Fault-Injection / Shape Fuzz Runners
+// ============================================================================
+
+pub data FaultResult {
+  tfrKind: TvFaultKind,
+  tfrName: String,
+  tfrVerdict: TvVerdict,
+}
+
+pub data BatchReport {
+  tbrTotal: Int,
+  tbrValid: Int,
+  tbrInvalid: Int,
+  tbrUnsupported: Int,
+  tbrTimeout: Int,
+  tbrSolverErr: Int,
+  tbrIrViolations: Int,
+  tbrElapsedMs: Int,
+  tbrFailures: List String,
+}
+
+/// Execute the 5-class PR #535 R2 fault-injection suite over a shared Z3 session.
+/// Every fault case is expected to yield `TvInvalid(counterexample)`.
+pub def tvRunFaultInjectionSuite(cfg: Cfg): List FaultResult = {
+  let sess = solverSession(cfg.tvcSolver.tscSolverBin, None, false);
+  let cases = buildFaultInjectionCases();
+  let rev: Cell (List FaultResult) = cell Nil;
+  cases.forEach(fc -> {
+    let v = tvVerifyFnPairWithSession(sess, cfg, fc.tfcName, fc.tfcBefore, fc.tfcAfterFaulty);
+    rev <- Cons(FaultResult { tfrKind: fc.tfcKind, tfrName: fc.tfcName, tfrVerdict: v }, @rev)
+  });
+  closeSolverSession(sess);
+  listRev(@rev)
+}
+
+/// Generate `count` deterministic LIR CFG shapes, verify IR well-formedness before & after
+/// applying `transformFn`, and run Z3 translation validation on every generated `(before, after)` pair.
+pub def tvRunShapeGeneratorSuite(
+  cfg: Cfg,
+  passName: String,
+  count: Int,
+  transformFn: Fn -> Fn
+): BatchReport = {
+  let t0 = monotonicMs();
+  let sess = solverSession(cfg.tvcSolver.tscSolverBin, None, false);
+  let shapes = generateCfgShapeFns(count);
+  let nTotal = cell 0;
+  let nValid = cell 0;
+  let nInvalid = cell 0;
+  let nUnsup = cell 0;
+  let nTimeout = cell 0;
+  let nErr = cell 0;
+  let nIrViol = cell 0;
+  let failsRev: Cell (List String) = cell Nil;
+
+  shapes.forEach(((_, fn0)) -> {
+    nTotal <- @nTotal + 1;
+    let beforeSnap = cloneFnForTv(fn0);
+    let vsBefore = verifyFnIr(beforeSnap, defaultVerifyIrOpts("tv-gen-before"));
+    if (vsBefore.len() > 0) {
+      nIrViol <- @nIrViol + vsBefore.len();
+      vsBefore.forEach(v -> failsRev <- Cons(formatIrViolation(v), @failsRev))
+    };
+    let afterFn = transformFn(fn0);
+    let vsAfter = verifyFnIr(afterFn, defaultVerifyIrOpts("tv-gen-after:" + passName));
+    if (vsAfter.len() > 0) {
+      nIrViol <- @nIrViol + vsAfter.len();
+      vsAfter.forEach(v -> failsRev <- Cons(formatIrViolation(v), @failsRev))
+    };
+    match tvVerifyFnPairWithSession(sess, cfg, passName, beforeSnap, afterFn) {
+      TvValid -> nValid <- @nValid + 1,
+      TvInvalid(cx) -> {
+        nInvalid <- @nInvalid + 1;
+        failsRev <- Cons(cx.tcxSummary, @failsRev)
+      },
+      TvUnsupported(r) -> {
+        nUnsup <- @nUnsup + 1;
+        failsRev <- Cons("UNSUPPORTED " + fn0.lfName + ": " + r, @failsRev)
+      },
+      TvTimeout -> {
+        nTimeout <- @nTimeout + 1;
+        failsRev <- Cons("TIMEOUT " + fn0.lfName, @failsRev)
+      },
+      TvSolverError(e) -> {
+        nErr <- @nErr + 1;
+        failsRev <- Cons("SOLVER_ERR " + fn0.lfName + ": " + e, @failsRev)
+      },
+    }
+  });
+
+  closeSolverSession(sess);
+  let elapsed = monotonicMs() - t0;
+  BatchReport {
+    tbrTotal: @nTotal,
+    tbrValid: @nValid,
+    tbrInvalid: @nInvalid,
+    tbrUnsupported: @nUnsup,
+    tbrTimeout: @nTimeout,
+    tbrSolverErr: @nErr,
+    tbrIrViolations: @nIrViol,
+    tbrElapsedMs: if (elapsed < 0) 0 else elapsed,
+    tbrFailures: listRev(@failsRev),
+  }
+}
