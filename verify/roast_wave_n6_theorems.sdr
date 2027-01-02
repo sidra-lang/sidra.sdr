@@ -12,6 +12,7 @@ use codegen.rc_layout.{
   rcPageOffBumpRem, rcPageOffUsedCount, rcPageOffSlotSize, rcPageOffFlags,
   rcHeaderMayCycleMetaBit,
   RcFastBranchCond, RfbcUge, RfbcUlt,
+  RcFastDeltaOp, RfdoAdd, RfdoSub,
   RcFastAccountStep, RfasCheckWindow, RfasMutatePage, RfasCommitLocalCounter,
   RcFastAccountPlan, planRoastFastAccount,
   RcFastLeafFreePlan, planRoastFastLeafFree,
@@ -44,6 +45,8 @@ use backend.roast.opt.sched.{
   optSchedCanSwap, optSchedMemHazard
 }
 use backend.regalloc.{
+  RaInstCallEffect, RiceNone, RiceFullCall, RiceFastRcGpOnly, RiceFastRcAll,
+  raUpdateCallCrossMasks,
   raArm64ExtraCallerStart, raEffectiveSpillLen,
   raBlockMaskWordInterferes, raCanEvictRegisterForHoleAware,
   raWin64RcSiteOutStackBytes, raPlanFrameLayout
@@ -62,21 +65,27 @@ use backend.x86_64_enc.{
 }
 
 /// Abstract interpreter step executing one `RcFastAccountStep` against state
-/// `(abortedToSlow, pageMutated, localWrites, curLocalVal)` using the target's verified
-/// branch condition encoder (`arm64RcFastBranchCc` or `x64RcFastBranchCc`).
+/// `(abortedToSlow, pageMutated, localWrites, curLocalVal)` using the step's own
+/// `RcFastDeltaOp` (`RfdoAdd`/`RfdoSub`) and the target's verified branch condition
+/// encoder (`arm64RcFastBranchCc` or `x64RcFastBranchCc`).
 def evalRoastFastAccountStep(
   isArm64: Bool,
   st: RcFastAccountStep,
-  uVal: Int,
+  slotSize: Int,
+  bias: Int,
   span: Int,
-  rawNext: Int,
   state: (Bool, Bool, Int, Int)
 ): (Bool, Bool, Int, Int) =
   match state {
     (aborted, pageMut, writes, curVal) ->
       if (aborted) (aborted, pageMut, writes, curVal)
       else match st {
-        RfasCheckWindow(cond) -> {
+        RfasCheckWindow(dop, cond) -> {
+          let cand = match dop {
+            RfdoAdd -> curVal + slotSize,
+            RfdoSub -> curVal - slotSize,
+          };
+          let uVal = cand + bias;
           let slow =
             if (isArm64) {
               let cc = arm64RcFastBranchCc(cond);
@@ -90,23 +99,20 @@ def evalRoastFastAccountStep(
           (slow, pageMut, writes, curVal)
         },
         RfasMutatePage -> (false, true, writes, curVal),
-        RfasCommitLocalCounter -> (false, pageMut, writes + 1, rawNext),
+        RfasCommitLocalCounter(dop) -> {
+          let committed = match dop {
+            RfdoAdd -> curVal + slotSize,
+            RfdoSub -> curVal - slotSize,
+          };
+          (false, pageMut, writes + 1, committed)
+        },
       },
   }
 
-/// Theorem 1 (R3 P1-6 & PR #536 R1 P1-3): Universal fast-path 64 KiB local-byte accounting
-/// ordered-step interpreter & cross-backend slow-branch direction soundness directly executing
-/// `acc.rfapStep0 -> acc.rfapStep1 -> acc.rfapStep2` from `planRoastFastAccount(isFree)` with
-/// `arm64RcFastBranchCc` and `x64RcFastBranchCc`.
-/// Proves for all `curLocal in [-65535, 65535]`, `slotSize in [16, 4096]`, and `isFree in {false, true}`:
-///   1. Executing `step0 -> step1 -> step2` via ARM64 (`cc == 2`, `b.hs`) and x86_64 (`cc == 3`, `jae`)
-///      produces identical abort/mutation/accounting traces.
-///   2. Out-of-window (`|curLocal + delta| >= 65536`) ALWAYS aborts to slow path BEFORE any page
-///      mutation (`pageMutated == false`) and BEFORE any local counter write (`localWrites == 0`).
-///   3. In-window (`-65535 <= curLocal + delta <= 65535`) stays on the fast path, mutates the page
-///      once (`pageMutated == true`), writes `alloc_bytes_local` strictly ONCE (`localWrites == 1`),
-///      and preserves exact conservation `nextLocal + globalDelta == curLocal + delta` with
-///      `nextLocal in [-65535, 65535]`.
+/// Theorem 1 (R3 P1-6 & PR #536 R1 P1-3 & R2 P1-1): Universal fast-path 64 KiB local-byte
+/// accounting ordered-step interpreter & cross-backend slow-branch direction soundness directly
+/// executing `acc.rfapStep0 -> acc.rfapStep1 -> acc.rfapStep2` with each step's own `RcFastDeltaOp`
+/// from `planRoastFastAccount(isFree)`, `arm64RcFastBranchCc`, and `x64RcFastBranchCc`.
 pub verified def rcFastAccountPlanAndBranchUniversal(
   isFree: Bool,
   curLocal: Int,
@@ -118,15 +124,15 @@ pub verified def rcFastAccountPlanAndBranchUniversal(
 = {
   let acc = planRoastFastAccount(isFree);
   let rawNext = curLocal + acc.rfapDeltaSign * slotSize;
-  let uVal = rawNext + acc.rfapWindowBias;
+  let bias = acc.rfapWindowBias;
   let span = acc.rfapWindowSpan;
   let s0 = (false, false, 0, curLocal);
-  let arm1 = evalRoastFastAccountStep(true, acc.rfapStep0, uVal, span, rawNext, s0);
-  let arm2 = evalRoastFastAccountStep(true, acc.rfapStep1, uVal, span, rawNext, arm1);
-  let armRes = evalRoastFastAccountStep(true, acc.rfapStep2, uVal, span, rawNext, arm2);
-  let x64_1 = evalRoastFastAccountStep(false, acc.rfapStep0, uVal, span, rawNext, s0);
-  let x64_2 = evalRoastFastAccountStep(false, acc.rfapStep1, uVal, span, rawNext, x64_1);
-  let x64Res = evalRoastFastAccountStep(false, acc.rfapStep2, uVal, span, rawNext, x64_2);
+  let arm1 = evalRoastFastAccountStep(true, acc.rfapStep0, slotSize, bias, span, s0);
+  let arm2 = evalRoastFastAccountStep(true, acc.rfapStep1, slotSize, bias, span, arm1);
+  let armRes = evalRoastFastAccountStep(true, acc.rfapStep2, slotSize, bias, span, arm2);
+  let x64_1 = evalRoastFastAccountStep(false, acc.rfapStep0, slotSize, bias, span, s0);
+  let x64_2 = evalRoastFastAccountStep(false, acc.rfapStep1, slotSize, bias, span, x64_1);
+  let x64Res = evalRoastFastAccountStep(false, acc.rfapStep2, slotSize, bias, span, x64_2);
   let outOfWin = rawNext <= -65536 || rawNext >= 65536;
   match (armRes, x64Res) {
     ((armSlow, armMut, armWrites, armVal), (x64Slow, x64Mut, x64Writes, x64Val)) -> {
@@ -311,6 +317,33 @@ pub verified def schedMemHazardAndBootKeyUniversal(
     && cguBootGlobalInitSuspendByte(true) == 1
     && cguBootGlobalInitSuspendByte(false) != cguBootGlobalInitSuspendByte(true);
   schedMemOk && bootKeyOk
+}
+
+/// Theorem 6 (PR #536 R2 P1-2): Universal dual-mask call-crossing transition soundness
+/// (`raUpdateCallCrossMasks`) proving def-exclusion, prior-mask monotonicity, FP->full /
+/// GP->fast partition under `RiceFastRcGpOnly`, and full-call precedence across all 64-bit masks.
+pub verified def raDualMaskCallCrossUniversal(
+  liveW: Int,
+  defW: Int,
+  fpMaskW: Int,
+  prevFull: Int,
+  prevFast: Int
+): Bool
+  ensures ok -> ok
+= {
+  let surv = liveW & (-1 ^ defW);
+  let survFp = surv & fpMaskW;
+  let survGp = surv & (-1 ^ fpMaskW);
+  let (nNoneFull, nNoneFast) = raUpdateCallCrossMasks(RiceNone, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nFullFull, nFullFast) = raUpdateCallCrossMasks(RiceFullCall, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nGpFull, nGpFast) = raUpdateCallCrossMasks(RiceFastRcGpOnly, liveW, defW, fpMaskW, prevFull, prevFast);
+  let (nAllFull, nAllFast) = raUpdateCallCrossMasks(RiceFastRcAll, liveW, defW, fpMaskW, prevFull, prevFast);
+  (nNoneFull == prevFull && nNoneFast == prevFast)
+    && (nFullFull == (prevFull | surv) && nFullFast == prevFast)
+    && (nGpFull == (prevFull | survFp) && nGpFast == (prevFast | survGp))
+    && (((nGpFull ^ prevFull) & defW) == 0 && ((nGpFast ^ prevFast) & defW) == 0)
+    && ((nGpFull & survFp) == survFp)
+    && (nAllFull == prevFull && nAllFast == (prevFast | surv))
 }
 
 /// Theorem 5: Universal ARM64 bitmask/pow2/shift-ALU/zext32/cmp-select/2-wide FP pair/ADDS/inline-RC soundness.

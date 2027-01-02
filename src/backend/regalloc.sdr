@@ -1051,6 +1051,61 @@ pub verified def raCallClobbersWordMask(
 /// a function may elide prologue/epilogue frame setup (`stp x29, x30` / `push rbp`) iff it
 /// makes zero calls, allocates zero frame bytes (locals + spills + saved regs + out-args),
 /// saves zero callee-saved registers, and receives zero incoming stack arguments.
+/// Closed ADT classifying each Roast `Inst` by its register-clobbering call effect
+/// for call-crossing liveness analysis (exhaustive match over all `Inst` variants, zero `_`).
+pub data RaInstCallEffect {
+  RiceNone,
+  RiceFullCall,
+  RiceFastRcGpOnly,
+  RiceFastRcAll,
+} : Eq
+
+/// Verified dual-mask call-crossing word transition kernel (Wave N6-Base):
+/// updates `(crossFullWord, crossFastRcWord)` for one 64-vreg liveness word at an instruction
+/// with call effect `eff`, excluding `callDefWord` (defined by the instruction itself):
+///   - `RiceNone`: preserves both masks identically.
+///   - `RiceFullCall`: promotes all surviving live bits `(liveWord & ~callDefWord)` into `crossFullWord`.
+///   - `RiceFastRcGpOnly`: routes surviving FP bits (`& fpMaskWord`) into `crossFullWord` and
+///     surviving GP bits (`& ~fpMaskWord`) into `crossFastRcWord`.
+///   - `RiceFastRcAll`: routes all surviving live bits into `crossFastRcWord`.
+/// Proves prior bits in both masks are preserved, `callDefWord` is never marked clobbered,
+/// and full-call bits (`crossFullWord`) strictly take precedence.
+pub verified def raUpdateCallCrossMasks(
+  eff: RaInstCallEffect,
+  liveWord: Int,
+  callDefWord: Int,
+  fpMaskWord: Int,
+  prevFullWord: Int,
+  prevFastWord: Int
+): (Int, Int)
+  ensures res -> match res {
+    (nextFull, nextFast) -> {
+      let surv = liveWord & (-1 ^ callDefWord);
+      let survFp = surv & fpMaskWord;
+      let survGp = surv & (-1 ^ fpMaskWord);
+      ((nextFull & prevFullWord) == prevFullWord)
+        && ((nextFast & prevFastWord) == prevFastWord)
+        && (((nextFull ^ prevFullWord) & callDefWord) == 0)
+        && (((nextFast ^ prevFastWord) & callDefWord) == 0)
+        && ((eff == RiceNone) ==> (nextFull == prevFullWord && nextFast == prevFastWord))
+        && ((eff == RiceFullCall) ==> (nextFull == (prevFullWord | surv) && nextFast == prevFastWord))
+        && ((eff == RiceFastRcGpOnly) ==> (nextFull == (prevFullWord | survFp) && nextFast == (prevFastWord | survGp)))
+        && ((eff == RiceFastRcAll) ==> (nextFull == prevFullWord && nextFast == (prevFastWord | surv)))
+    },
+  }
+= match eff {
+  RiceNone -> (prevFullWord, prevFastWord),
+  RiceFullCall -> (raCallClobbersWordMask(liveWord, callDefWord, prevFullWord), prevFastWord),
+  RiceFastRcGpOnly -> {
+    let fpW = liveWord & fpMaskWord;
+    let gpW = liveWord & (-1 ^ fpMaskWord);
+    let nf = if (fpW != 0) raCallClobbersWordMask(fpW, callDefWord, prevFullWord) else prevFullWord;
+    let ns = if (gpW != 0) raCallClobbersWordMask(gpW, callDefWord, prevFastWord) else prevFastWord;
+    (nf, ns)
+  },
+  RiceFastRcAll -> (prevFullWord, raCallClobbersWordMask(liveWord, callDefWord, prevFastWord)),
+}
+
 pub verified def raCanOmitFrame(
   hasAnyCall: Bool,
   frameTotalBytes: Int,
@@ -1315,22 +1370,13 @@ def instDefOpt(inst: Inst): Option Int = match inst {
   SimdReduce128(d, _, _, _, _) -> Some(d),
 }
 
-def instIsCall(inst: Inst): Bool = match inst {
-  CallDir(_, _, _, _, _, _) -> true,
-  CallInd(_, _, _, _, _, _) -> true,
-  RcDropFast(_, _, _) -> true,
-  _ -> false,
-}
-
 /// True iff `inst` executes a `bl`/`call` instruction that modifies the link register / stack
-/// alignment (preventing frame omission), even if it preserves all allocatable caller-saved regs.
-def instTouchesCallLink(inst: Inst): Bool = match inst {
-  CallDir(_, _, _, _, _, _) -> true,
-  CallInd(_, _, _, _, _, _) -> true,
-  RcAllocFast(_, _, _, _) -> true,
-  RcDupFast(_) -> true,
-  RcDropFast(_, _, _) -> true,
-  _ -> false,
+/// alignment (preventing frame omission), derived directly from exhaustive `raClassifyInstCallEffect`.
+def instTouchesCallLink(inst: Inst): Bool = match raClassifyInstCallEffect(inst, true) {
+  RiceNone -> false,
+  RiceFullCall -> true,
+  RiceFastRcGpOnly -> true,
+  RiceFastRcAll -> true,
 }
 
 def termForEachUse(term: Term, f: Int -> Void): Void = match term {
@@ -1472,15 +1518,6 @@ def sortIntervalsByStart(xs: Vec LiveInterval): Vec LiveInterval = {
   };
   xs
 }
-
-/// Closed ADT classifying each Roast `Inst` by its register-clobbering call effect
-/// for call-crossing liveness analysis (exhaustive match over all `Inst` variants, zero `_`).
-data RaInstCallEffect {
-  RiceNone,
-  RiceFullCall,
-  RiceFastRcGpOnly,
-  RiceFastRcAll,
-} : Eq
 
 def raClassifyInstCallEffect(inst: Inst, rcDropIsFullCall: Bool): RaInstCallEffect = match inst {
   CallDir(_, _, _, _, _, _) -> RiceFullCall,
@@ -1939,44 +1976,23 @@ pub def allocateRegistersForTarget(fn: Fn, target: NativeTarget): RegAllocResult
             let defV = match instDefOpt(inst) { Some(dv) -> dv, None -> -1 };
             let defWIdx = if (defV >= 0 && defV < nVRegs) raBitWordIdx(defV) else -1;
             let defBitMask = if (defWIdx >= 0) raWordSetBit(0, raBitInWord(defV)) else 0;
-            match raClassifyInstCallEffect(inst, rcStubAbi.rsacDropIsFullCall) {
-              RiceNone -> (),
-              RiceFullCall ->
-                for (w = 0) {
-                  if (w < words) {
-                    let liveW = liveBs.getOr(w, 0);
-                    if (liveW != 0) {
-                      let callDefW = if (w == defWIdx) defBitMask else 0;
-                      crossBs.set(w, raCallClobbersWordMask(liveW, callDefW, crossBs.getOr(w, 0)))
-                    };
-                    continue(w + 1)
-                  }
-                },
-              RiceFastRcGpOnly ->
-                for (w = 0) {
-                  if (w < words) {
-                    let liveW = liveBs.getOr(w, 0);
-                    if (liveW != 0) {
-                      let callDefW = if (w == defWIdx) defBitMask else 0;
-                      let fpW = liveW & fpVRegMask.getOr(w, 0);
-                      let gpW = liveW & (0 - 1 - fpVRegMask.getOr(w, 0));
-                      if (fpW != 0) crossBs.set(w, raCallClobbersWordMask(fpW, callDefW, crossBs.getOr(w, 0)));
-                      if (gpW != 0) crossFastRcBs.set(w, raCallClobbersWordMask(gpW, callDefW, crossFastRcBs.getOr(w, 0)))
-                    };
-                    continue(w + 1)
-                  }
-                },
-              RiceFastRcAll ->
-                for (w = 0) {
-                  if (w < words) {
-                    let liveW = liveBs.getOr(w, 0);
-                    if (liveW != 0) {
-                      let callDefW = if (w == defWIdx) defBitMask else 0;
-                      crossFastRcBs.set(w, raCallClobbersWordMask(liveW, callDefW, crossFastRcBs.getOr(w, 0)))
-                    };
-                    continue(w + 1)
-                  }
-                },
+            let eff = raClassifyInstCallEffect(inst, rcStubAbi.rsacDropIsFullCall);
+            if (eff != RiceNone) {
+              for (w = 0) {
+                if (w < words) {
+                  let liveW = liveBs.getOr(w, 0);
+                  if (liveW != 0) {
+                    let callDefW = if (w == defWIdx) defBitMask else 0;
+                    let (nextFull, nextFast) = raUpdateCallCrossMasks(
+                      eff, liveW, callDefW, fpVRegMask.getOr(w, 0),
+                      crossBs.getOr(w, 0), crossFastRcBs.getOr(w, 0)
+                    );
+                    crossBs.set(w, nextFull);
+                    crossFastRcBs.set(w, nextFast)
+                  };
+                  continue(w + 1)
+                }
+              }
             };
             if (defV >= 0 && defV < nVRegs) bitsetClear(liveBs, defV);
             instForEachUse(inst, v -> if (v >= 0 && v < nVRegs) bitsetSet(liveBs, v));
