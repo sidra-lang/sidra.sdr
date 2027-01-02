@@ -1,0 +1,422 @@
+// Migrated from tests/runtime_build_smoke.sh (Wave 5G).
+// Runtime Makefile switching matrix & C PAL buffer-bound smoke test:
+//   1. Clean build WITHOUT sidra2 (explicit offline STAGE0_SIDRA fallback)
+//   2. Incremental switch stage0 -> sidra2 (verifies IR switches & all 7 exports defined once)
+//   3. Clean switch sidra2 -> stage0 (all 7 exports defined once)
+//   4. Non-executable SIDRA path falls back cleanly to STAGE0_SIDRA
+//   4b. Executable SIDRA path containing spaces succeeds without Make word splitting
+//   4c. Atomic replacement of explicit STAGE0_SIDRA invalidates IR & rebuilds
+//   5. CFLAGS="-fsanitize=address" + quoted macro propagates verbatim across ALL 5 C objects incl. CFLAGS_COLD
+//   6. RC PAL aligned 4 MiB segment alloc/free + page_size smoke check (all platforms incl. Windows)
+//   7. Quoted CFLAGS macro value runtime verification (all platforms incl. Windows)
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, pathDirname, isWinHost}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim}
+use sys.env.{getEnv}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, readFileBytes, writeFileBytes, chmod, renameFile, removeFile, removeDirAll}
+use sys.proc.{OverrideEnv, InheritEnv}
+use host_path.{absPath}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runOkStdout, strReplaceAll,
+  assertEqInt, assertTrue, assertContains, stripCr,
+}
+
+def requireTool(name: String): String / TestFail =
+  match findTool(name) {
+    Some(p) -> p,
+    None -> failTest(f"missing required tool: {name}"),
+  }
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"mkdirAll failed for {p}: {e}"),
+  }
+
+def chmodOrFail(p: String, mode: Int): Void / TestFail =
+  if (!isWinHost()) {
+    match chmod(p, mode) {
+      Ok(()) -> (),
+      Err(e) -> failTest(f"chmod failed for {p}: {e}"),
+    }
+  }
+
+def removeFileIfExists(p: String): Void / TestFail =
+  if (fileExists(p)) {
+    match removeFile(p) {
+      Ok(()) -> (),
+      Err(e) -> failTest(f"removeFile failed for {p}: {e}"),
+    }
+  }
+
+def copyFileRaw(src: String, dst: String): Void / TestFail =
+  match readFileBytes(src) {
+    Err(e) -> failTest(f"copyFileRaw read failed for {src}: {e}"),
+    Ok(bs) -> match writeFileBytes(dst, bs) {
+      Ok(()) -> (),
+      Err(e) -> failTest(f"copyFileRaw write failed for {dst}: {e}"),
+    },
+  }
+
+def copyTree(src: String, dst: String): Void / TestFail = {
+  mkdirOrFail(dst);
+  match readDir(src) {
+    Err(e) -> failTest(f"readDir failed for {src}: {e}"),
+    Ok(entries) -> for e in entries {
+      let sp = pathJoin(src, e);
+      let dp = pathJoin(dst, e);
+      if (isDir(sp)) copyTree(sp, dp) else copyFileRaw(sp, dp)
+    },
+  }
+}
+
+def clearRuntimeArtifacts(rtDir: String): Void / TestFail =
+  match readDir(rtDir) {
+    Err(e) -> failTest(f"readDir failed for {rtDir}: {e}"),
+    Ok(entries) -> for e in entries {
+      if (strEndsWith(e, ".ll") || strEndsWith(e, ".o")) {
+        removeFileIfExists(pathJoin(rtDir, e))
+      }
+    },
+  }
+
+def writeWrapperScript(path: String, label: String, logPath: String, sidraAbs: String): Void / TestFail = {
+  let content = "#!/bin/sh\nprintf '%s\\n' '" + label + "' >> '" + logPath + "'\nexec '" + sidraAbs + "' \"$@\"\n";
+  writeFileOrFail(path, content);
+  chmodOrFail(path, 493)
+}
+
+def countExactLines(text: String, target: String): Int = {
+  let norm = stripCr(text);
+  let lines = strSplitChar(norm, '\n');
+  let acc = cell 0;
+  for ln in lines {
+    if (ln == target) acc <- @acc + 1
+  };
+  @acc
+}
+
+def splitNonEmptySpaces(s: String): List String = {
+  let parts = strSplitChar(s, ' ');
+  let acc = cell Nil;
+  for p in parts {
+    let t = strTrim(p);
+    if (strLen(t) > 0) acc <- Cons(t, @acc)
+  };
+  listRev(@acc)
+}
+
+def listLast(xs: List String): Option String =
+  match xs {
+    Nil -> None,
+    Cons(x, Nil) -> Some(x),
+    Cons(_, rest) -> listLast(rest),
+  }
+
+def countStrOccurrences(xs: List String, target: String): Int = {
+  let acc = cell 0;
+  for x in xs {
+    if (x == target) acc <- @acc + 1
+  };
+  @acc
+}
+
+def symExists(xs: List String, target: String): Bool =
+  countStrOccurrences(xs, target) > 0
+
+def pushUnique(xs: List String, s: String): List String =
+  if (symExists(xs, s)) xs else Cons(s, xs)
+
+def checkRtSymbols(nmBin: String, label: String, obj: String): Void / TestFail = {
+  let out = runOkStdout(label + "_nm", nmBin, ["-g", "--defined-only", obj], None, InheritEnv);
+  let lines = strSplitChar(stripCr(out), '\n');
+  let syms = cell Nil;
+  let uniq = cell Nil;
+  for ln in lines {
+    let toks = splitNonEmptySpaces(ln);
+    if (listLenLocal(toks) >= 3) {
+      match listLast(toks) {
+        Some(raw) -> {
+          let sym = if (strStartsWith(raw, "_")) strSlice(raw, 1, strLen(raw)) else raw;
+          syms <- Cons(sym, @syms);
+          uniq <- pushUnique(@uniq, sym)
+        },
+        None -> (),
+      }
+    }
+  };
+  let allSyms = @syms;
+  for u in @uniq {
+    let c = countStrOccurrences(allSyms, u);
+    if (c > 1) failTest(f"FAIL [{label}]: duplicate global symbol {u} (count={c}) in {obj}")
+  };
+  let required = [
+    "rc_alloc_small",
+    "rc_collect_cycles",
+    "rc_set_drop_step_budget",
+    "sdr_sys_stdio_flush",
+    "putFloat",
+    "putF32",
+    "sdr_fmt_f64",
+  ];
+  for req in required {
+    let c = countStrOccurrences(allSyms, req);
+    assertEqInt(f"{label}_req_{req}", 1, c)
+  };
+  printLn(f"PASS [{label}]: {listLenLocal(@uniq)} unique global symbols, all 7 required RC/PAL exports ok")
+}
+
+def listLenLocal(xs: List String): Int =
+  match xs {
+    Nil -> 0,
+    Cons(_, rest) -> 1 + listLenLocal(rest),
+  }
+
+def checkMakefilePosixMatrix(repoRoot: String, tmp: String, sidraAbs: String, cc: String): Bool / TestFail = {
+  let makeBin = requireTool("make");
+  let nmBin = requireTool("nm");
+  let shBin = requireTool("sh");
+  let rtJobs = "4";
+  let workDir = pathJoin(tmp, "work");
+  let outDir = pathJoin(tmp, "out");
+  let stage0Dir = pathJoin(workDir, "build/stage0/bin");
+  mkdirOrFail(stage0Dir);
+  mkdirOrFail(outDir);
+  let workRt = pathJoin(workDir, "runtime");
+  copyTree(pathJoin(repoRoot, "runtime"), workRt);
+  clearRuntimeArtifacts(workRt);
+  copyTree(pathJoin(repoRoot, "bootstrap"), pathJoin(workDir, "bootstrap"));
+
+  let callLog = pathJoin(tmp, "compiler_calls.log");
+  let stage0Bin = pathJoin(stage0Dir, "sidra");
+  let sidra2Wrap = pathJoin(workDir, "sidra2_wrapper");
+  let buildSidra2 = pathJoin(workDir, "build/sidra2");
+  writeWrapperScript(stage0Bin, "stage0", callLog, sidraAbs);
+  writeWrapperScript(sidra2Wrap, "sidra2", callLog, sidraAbs);
+
+  let rtObj = pathJoin(outDir, "runtime.o");
+  let jFlag = "-j" + rtJobs;
+
+  // 1. Clean build WITHOUT sidra2 (explicit offline STAGE0_SIDRA fallback)
+  writeFileOrFail(callLog, "");
+  let _ = runOkStdout("rt_clean_stage0_make", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "STAGE0_SIDRA=" + stage0Bin], None, InheritEnv);
+  assertTrue("rt_clean_stage0_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_clean_stage0", rtObj);
+  let log1 = readFileOrFail(callLog);
+  assertEqInt("rt_clean_stage0_calls", 3, countExactLines(log1, "stage0"));
+  assertEqInt("rt_clean_stage0_sidra2_calls", 0, countExactLines(log1, "sidra2"));
+
+  // 2. Incremental switch stage0 -> sidra2 (fresh write without preserving mtime)
+  writeFileOrFail(callLog, "");
+  copyFileRaw(sidra2Wrap, buildSidra2);
+  chmodOrFail(buildSidra2, 493);
+  let _ = runOkStdout("rt_switch_s0_to_s2_make", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "STAGE0_SIDRA=" + stage0Bin], None, InheritEnv);
+  assertTrue("rt_switch_s0_to_s2_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_switch_stage0_to_sidra2", rtObj);
+  let log2 = readFileOrFail(callLog);
+  assertEqInt("rt_switch_s0_to_s2_sidra2_calls", 3, countExactLines(log2, "sidra2"));
+  assertEqInt("rt_switch_s0_to_s2_stage0_calls", 0, countExactLines(log2, "stage0"));
+
+  // 3. Clean switch sidra2 -> stage0
+  writeFileOrFail(callLog, "");
+  removeFileIfExists(buildSidra2);
+  let _ = runOkStdout("rt_switch_s2_to_s0_clean", makeBin, ["-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "clean"], None, InheritEnv);
+  let _ = runOkStdout("rt_switch_s2_to_s0_make", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "STAGE0_SIDRA=" + stage0Bin], None, InheritEnv);
+  assertTrue("rt_switch_s2_to_s0_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_switch_sidra2_to_stage0", rtObj);
+  let log3 = readFileOrFail(callLog);
+  assertEqInt("rt_switch_s2_to_s0_stage0_calls", 3, countExactLines(log3, "stage0"));
+  assertEqInt("rt_switch_s2_to_s0_sidra2_calls", 0, countExactLines(log3, "sidra2"));
+
+  // 4. Non-executable SIDRA path falls back cleanly via STAGE0_SIDRA
+  writeFileOrFail(callLog, "");
+  let nonExec = pathJoin(workDir, "build/sidra2_nonexec");
+  writeFileOrFail(nonExec, "");
+  chmodOrFail(nonExec, 420);
+  let _ = runOkStdout("rt_nonexec_clean", makeBin, ["-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "clean"], None, InheritEnv);
+  let _ = runOkStdout("rt_nonexec_make", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "SIDRA=../build/sidra2_nonexec", "STAGE0_SIDRA=" + stage0Bin], None, InheritEnv);
+  assertTrue("rt_nonexec_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_nonexec_sidra_fallback", rtObj);
+  let log4 = readFileOrFail(callLog);
+  assertEqInt("rt_nonexec_stage0_calls", 3, countExactLines(log4, "stage0"));
+  assertEqInt("rt_nonexec_sidra2_calls", 0, countExactLines(log4, "sidra2"));
+
+  // 4b. Executable SIDRA path containing spaces
+  let spacedDir = pathJoin(tmp, "host with spaces/bin");
+  mkdirOrFail(spacedDir);
+  let spacedSidra = pathJoin(spacedDir, "sidra");
+  writeWrapperScript(spacedSidra, "spaced_sidra", callLog, sidraAbs);
+  writeFileOrFail(callLog, "");
+  let _ = runOkStdout("rt_spaced_clean", makeBin, ["-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "clean"], None, InheritEnv);
+  let _ = runOkStdout("rt_spaced_make", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "SIDRA=" + spacedSidra], None, InheritEnv);
+  assertTrue("rt_spaced_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_spaced_sidra_path", rtObj);
+  assertEqInt("rt_spaced_calls", 3, countExactLines(readFileOrFail(callLog), "spaced_sidra"));
+
+  // 4c. Atomic replacement of explicit STAGE0_SIDRA invalidates IR & rebuilds
+  let replaceDir = pathJoin(tmp, "explicit_s0/bin");
+  mkdirOrFail(replaceDir);
+  let replaceS0 = pathJoin(replaceDir, "sidra");
+  let replaceS0New = replaceS0 + ".new";
+  writeWrapperScript(replaceS0, "s0_v1", callLog, sidraAbs);
+  writeFileOrFail(callLog, "");
+  let _ = runOkStdout("rt_replace_clean", makeBin, ["-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "clean"], None, InheritEnv);
+  let _ = runOkStdout("rt_replace_v1", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "STAGE0_SIDRA=" + replaceS0], None, InheritEnv);
+  assertEqInt("rt_replace_v1_calls", 3, countExactLines(readFileOrFail(callLog), "s0_v1"));
+  writeFileOrFail(callLog, "");
+  writeWrapperScript(replaceS0New, "s0_v2", callLog, sidraAbs);
+  match renameFile(replaceS0New, replaceS0) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"renameFile failed for {replaceS0}: {e}"),
+  };
+  let _ = runOkStdout("rt_replace_v2", makeBin, [jFlag, "-C", workRt, "CC=" + cc, "OUT_DIR=" + outDir, "STAGE0_SIDRA=" + replaceS0], None, InheritEnv);
+  assertTrue("rt_replace_v2_exists", fileExists(rtObj), "missing runtime.o");
+  checkRtSymbols(nmBin, "rt_replaced_explicit_stage0_sidra", rtObj);
+  let log4c = readFileOrFail(callLog);
+  assertEqInt("rt_replace_v2_calls", 3, countExactLines(log4c, "s0_v2"));
+  assertEqInt("rt_replace_v1_stale_calls", 0, countExactLines(log4c, "s0_v1"));
+
+  // 5. CFLAGS="-fsanitize=address" + quoted macro propagation across ALL 5 C objects incl. CFLAGS_COLD
+  let asanWork = pathJoin(tmp, "asan_work");
+  let asanOut = pathJoin(tmp, "asan_out");
+  mkdirOrFail(pathJoin(asanWork, "build"));
+  mkdirOrFail(asanOut);
+  let asanRt = pathJoin(asanWork, "runtime");
+  copyTree(pathJoin(repoRoot, "runtime"), asanRt);
+  clearRuntimeArtifacts(asanRt);
+  let probeC = pathJoin(tmp, "asan_probe.c");
+  let probeExe = pathJoin(tmp, "asan_probe");
+  writeFileOrFail(probeC, "int main(void) { return 0; }\n");
+  let asanProbeArgs = listAppend(hostCcTargetFlags(), ["-fsanitize=address", probeC, "-o", probeExe]);
+  let asanProbe = runCmd(cc, asanProbeArgs, None, InheritEnv);
+  if (asanProbe.rc == 0) {
+    let cflagArg = "CFLAGS=-c -O2 -Wall -fsanitize=address -DSIDRA_TEST_QUOTED=\"\\\"hello world\\\"\"";
+    let objs = ["sdr_pal.o", "sdr_os_fs.o", "sdr_os_net.o", "sdr_os_poll.o", "sdr_os_proc.o"];
+    let makeArgs = listAppend([jFlag, "-C", asanRt, "CC=" + cc, "OUT_DIR=" + asanOut, cflagArg], objs);
+    let _ = runOkStdout("rt_asan_objs_make", makeBin, makeArgs, None, InheritEnv);
+    for name in objs {
+      let objPath = pathJoin(asanRt, name);
+      assertTrue("rt_asan_obj_exists_" + name, fileExists(objPath), f"missing {objPath}");
+      let nmOut = runOkStdout("rt_asan_nm_" + name, nmBin, [objPath], None, InheritEnv);
+      assertContains("rt_asan_sym_" + name, nmOut, "__asan_")
+    };
+    let dryArgs = listAppend(["-C", asanRt, "-B", "-n", "CC=" + cc, cflagArg], objs);
+    let dry = runOkStdout("rt_asan_dry_make", makeBin, dryArgs, None, InheritEnv);
+    let dryLines = strSplitChar(stripCr(dry), '\n');
+    let coldCmd = cell "";
+    for name in objs {
+      let matched = cell Nil;
+      for ln in dryLines {
+        if (strContains(ln, "-o " + name)) matched <- Cons(ln, @matched)
+      };
+      let ms = @matched;
+      assertEqInt("rt_asan_cmd_count_" + name, 1, listLenLocal(ms));
+      match ms {
+        Cons(cmd, Nil) -> {
+          assertContains("rt_asan_flag_" + name, cmd, "-fsanitize=address");
+          assertContains("rt_asan_quoted_" + name, cmd, "-DSIDRA_TEST_QUOTED=\"\\\"hello world\\\"\"");
+          if (name == "sdr_os_fs.o") coldCmd <- cmd
+        },
+        _ -> failTest("unexpected dry-run match list"),
+      }
+    };
+    let coldProbeC = pathJoin(tmp, "test_cold_quoted_macro.c");
+    let coldProbeExe = pathJoin(tmp, "test_cold_quoted_macro");
+    writeFileOrFail(
+      coldProbeC,
+      "#include <stdio.h>\n#include <string.h>\n#ifndef SIDRA_TEST_QUOTED\n#error \"SIDRA_TEST_QUOTED missing\"\n#endif\nint main(void) {\n  if (strcmp(SIDRA_TEST_QUOTED, \"hello world\") != 0) return 1;\n  puts(\"PASS [cold_quoted_macro_exec]\");\n  return 0;\n}\n"
+    );
+    let execCmd = strReplaceAll(
+      strReplaceAll(strReplaceAll(@coldCmd, "-c ", ""), "-o sdr_os_fs.o", "-o " + coldProbeExe),
+      "sdr_os_fs.c",
+      coldProbeC
+    );
+    let _ = runOkStdout("rt_cold_probe_compile", shBin, ["-c", execCmd], Some(asanRt), InheritEnv);
+    let probeOut = runOkStdout("rt_cold_probe_run", coldProbeExe, [], None, InheritEnv);
+    assertContains("rt_cold_probe_out", probeOut, "PASS [cold_quoted_macro_exec]");
+    printLn("PASS [rt_cflags_cold_asan_and_quoted_flag_propagation]: all 5 C objects instrumented with ASan and keep quoted macro verbatim");
+    true
+  } else {
+    printLn("SKIP [rt_cflags_cold_asan_and_quoted_flag_propagation]: compiler lacks ASan runtime");
+    false
+  }
+}
+
+def test_runtime_build_smoke(): Void =
+  withTempDir("sidra_rt_build_smoke", tmp -> {
+    let sidraAbs = resolveSidraBin();
+    let _ = resolveSidraRuntime();
+    let cc = resolveCc();
+    let repoRoot = absPath(".");
+    let asanSupported =
+      if (!isWinHost()) checkMakefilePosixMatrix(repoRoot, tmp, sidraAbs, cc)
+      else {
+        printLn("SKIP [rt_makefile_posix_matrix]: Windows host (running portable RC PAL alignment & quoted macro checks)");
+        false
+      };
+
+    // 6. RC PAL aligned 4 MiB segment alloc/free + TLS smoke check (all platforms incl. Windows)
+    let palC = pathJoin(tmp, "test_rc_pal_smoke.c");
+    let palExe = exePath(tmp, "test_rc_pal_smoke");
+    writeFileOrFail(
+      palC,
+      "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n" +
+      "extern void *sdr_os_vm_alloc_aligned(size_t size, size_t align, void **raw_out);\n" +
+      "extern void sdr_os_vm_free_aligned(void *aligned, void *raw_base, size_t size);\n" +
+      "extern size_t sdr_os_page_size(void);\n" +
+      "void rc_mt_active_inc(void) {}\n" +
+      "void *rc_foreign_ptr_new(void *raw, void *dtor, int64_t ext) { (void)raw; (void)dtor; (void)ext; return NULL; }\n" +
+      "void *rc_foreign_ptr_alloc(int64_t sz) { (void)sz; return NULL; }\n" +
+      "void *rc_foreign_ptr_get(void *fp) { (void)fp; return NULL; }\n" +
+      "int main(void) {\n" +
+      "  size_t ps = sdr_os_page_size();\n" +
+      "  if (ps == 0 || (ps & (ps - 1)) != 0) { printf(\"FAIL: invalid page size %zu\\n\", ps); return 1; }\n" +
+      "  const size_t seg_sz = 4u * 1024u * 1024u;\n" +
+      "  void *raw_base = NULL;\n" +
+      "  void *seg = sdr_os_vm_alloc_aligned(seg_sz, seg_sz, &raw_base);\n" +
+      "  if (!seg || (((uintptr_t)seg) & (seg_sz - 1)) != 0) { printf(\"FAIL: misaligned 4 MiB segment %p\\n\", seg); return 1; }\n" +
+      "  ((volatile uint64_t *)seg)[0] = 0x51D4A005ULL;\n" +
+      "  if (((volatile uint64_t *)seg)[0] != 0x51D4A005ULL) { printf(\"FAIL: segment readback mismatch\\n\"); return 1; }\n" +
+      "  sdr_os_vm_free_aligned(seg, raw_base, seg_sz);\n" +
+      "  printf(\"PASS [rc_pal_4mib_segment_smoke]: page_size=%zu aligned_seg_ok=1\\n\", ps);\n" +
+      "  return 0;\n" +
+      "}\n"
+    );
+    let sanFlags = if (asanSupported) ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"] else Nil;
+    let palArgs = listAppend(
+      hostCcTargetFlags(),
+      listAppend(
+        sanFlags,
+        listAppend(
+          ["-O1", "-I" + pathJoin(repoRoot, "runtime/include"), pathJoin(repoRoot, "runtime/sdr_pal.c"), palC],
+          listAppend(hostCcPthreadFlags(), listAppend(hostCcLibsFlags(), ["-o", palExe]))
+        )
+      )
+    );
+    let _ = runOkStdout("rc_pal_smoke_compile", cc, palArgs, None, InheritEnv);
+    let palOut = runOkStdout("rc_pal_smoke_run", palExe, [], None, InheritEnv);
+    assertContains("rc_pal_smoke_out", palOut, "PASS [rc_pal_4mib_segment_smoke]:");
+
+    // 7. Quoted CFLAGS macro value runtime verification
+    let qC = pathJoin(tmp, "test_quoted_cflag.c");
+    let qExe = exePath(tmp, "test_quoted_cflag");
+    writeFileOrFail(
+      qC,
+      "#include <stdio.h>\n#include <string.h>\n#ifndef SIDRA_TEST_QUOTED\n#error \"SIDRA_TEST_QUOTED macro was lost\"\n#endif\n" +
+      "int main(void) {\n" +
+      "  if (strcmp(SIDRA_TEST_QUOTED, \"hello world\") != 0) { fprintf(stderr, \"FAIL: unexpected macro value: '%s'\\n\", SIDRA_TEST_QUOTED); return 1; }\n" +
+      "  printf(\"PASS [quoted_cflag_value]: '%s'\\n\", SIDRA_TEST_QUOTED);\n" +
+      "  return 0;\n" +
+      "}\n"
+    );
+    let qArgs = listAppend(hostCcTargetFlags(), ["-O1", "-DSIDRA_TEST_QUOTED=\"hello world\"", qC, "-o", qExe]);
+    let _ = runOkStdout("quoted_cflag_compile", cc, qArgs, None, InheritEnv);
+    let qOut = runOkStdout("quoted_cflag_run", qExe, [], None, InheritEnv);
+    assertContains("quoted_cflag_out", qOut, "PASS [quoted_cflag_value]: 'hello world'");
+    printLn("All runtime_build_smoke checks passed!")
+  })

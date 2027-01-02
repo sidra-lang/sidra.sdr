@@ -543,9 +543,9 @@ def main():
             "# 142. ": 22000,   # 42.6s
             "# 139. ": 20000,   # 3-tier sharded cache governance (tail-drag guard)
             "# 4136. ": 19000,  # 38.2s
-            "# 1612. ": 19000,  # rc_pr421_r1_regressions.sh (split from #161)
-            "# 1613. ": 18000,  # rc_st_mt_spec_w1.sh (split from #161)
-            "# 1615. ": 18000,  # rc_borrow_fbip_w3.sh (split from #161)
+            "# 1612. ": 19000,  # rc_pr421_r1_regressions.sdr (split from #161)
+            "# 1613. ": 18000,  # rc_st_mt_spec_w1.sdr (split from #161)
+            "# 1615. ": 18000,  # rc_borrow_fbip_w3.sdr (split from #161)
             "# 181. ": 17000,   # stack_lifetime_ir_tv (static shard weight)
             "# 152. ": 17000,   # 33.1s
             "# 178. ": 16000,   # 31.1s
@@ -555,7 +555,7 @@ def main():
             "# 39. ": 14500,    # 28.6s
             "# 510. ": 14500,   # 28.5s
             "# 114. ": 14000,   # 27.3s
-            "# 161. ": 14000,   # rc_slab_w1.sh (split from #161)
+            "# 161. ": 14000,   # rc_slab_w1.sdr (split from #161)
             "# 185. ": 13500,   # 26.8s
             "# 4134. ": 13500,  # 26.5s
             "# 115. ": 13000,   # 26.3s

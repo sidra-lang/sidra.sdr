@@ -1,0 +1,1016 @@
+// Migrated from tests/test_runner_v2.sh (Wave 5G).
+// End-to-end regression suite for `sidra test` v2:
+//   T1. Shared dependency/library CGU cache pre-warming + parallel per-file compile,
+//       warm `project_hit=1`, src edit `dev_fast_hit=1`, single test edit reuse & `--no-run`
+//   T2. Direct single/multi `.sdr` file execution without editing `sidra.toml` + standalone parity
+//   T3. Case-insensitive comma-separated `--filter <a,b>` and `--list`
+//   T4. Process isolation & `-j`/`--jobs` rendezvous handshake & peak concurrency cap
+//   T5. Per-test `--timeout <sec>` with descendant cleanup (`[TIMEOUT]`)
+//   T6. Intra-file `def test_*(): Void` discovery + non-Void line-pinned diagnostics
+//   T7. Self-exec `exePath()` preservation
+//   T8. Strict per-file semantic isolation (instances, global init, entry types, externs, privacy)
+//   T9. Concurrent `sidra test` artifact isolation (`cached_run`, `nocache_norun`, `cached_norun`)
+//   T10. Authoritative compile plan & mid-run source drift detection (POSIX)
+//   T11. Hygienic intra-file dispatcher references (`__sidra_rt_exit`, `__sidra_rt_getEnv`, `Option`)
+//   T12. Parallel compile warning replay, `--report-effects=json`, `--release --strip`
+//   T13. Project dependency graph drift rejection in parallel runs (POSIX)
+//   T14. Reject ambiguous duplicate & import-colliding `def test_*`
+//   T15. Pre-publish drift gate & mandatory entry record in `.deps` (POSIX)
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesZeroed, bytesPushSlice, bytesToString}
+use std.path.{pathJoin, isWinHost}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use std.sha256.{sha256HexBytes}
+use sys.env.{getEnv}
+use sys.io.{Ready, WouldBlock, IoErr, ioErrorToString}
+use sys.fs.{fileExists, isDir, readDir, mkdirAll, chmod, renameFile, removeFile, removeDirAll, readFileBytes, writeFile}
+use sys.time.{monotonicMs, monotonicNanos, sleepMs}
+use sys.proc.{
+  Child, Stdio, Inherit, Null, Piped, EnvMode, OverrideEnv, InheritEnv, ExitStatus, Exited, SigKill,
+  command, cmdCwd, cmdEnvMode, cmdStdio, spawn, childWait, childTryWait, childSignal,
+  childStdout, childStderr, pipeTryReadBytes, pipeClose,
+}
+use suites.harness.{
+  TestFail, CmdOut, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc,
+  findTool, withTempDir, writeFileOrFail, readFileOrFail, runCmd, runOkStdout,
+  tryRunCmdStdinTimeout, findSubstr,
+  strReplaceAll, assertEqInt, assertEqExact, assertTrue, assertContains,
+  assertNotContains, stripAllTrailingLf,
+}
+
+def normEol(s: String): String = strReplaceAll(s, "\r\n", "\n")
+
+def stripExactOut(s: String): String = stripAllTrailingLf(normEol(s))
+
+def resolveConfiguredPython(): String / TestFail = {
+  let tryEnv = (key: String) -> match getEnv(key) {
+    Some(v) -> if (strLen(strTrim(v)) > 0) Some(strTrim(v)) else None,
+    None -> None,
+  };
+  match tryEnv("PYTHON") {
+    Some(p) -> p,
+    None -> match tryEnv("SIDRA_TEST_PYTHON") {
+      Some(p) -> p,
+      None -> match findTool("python3") {
+        Some(p) -> p,
+        None -> requireTool("python"),
+      },
+    },
+  }
+}
+
+def insertStrSorted(x: String, xs: List String): List String = match xs {
+  Nil -> [x],
+  Cons(h, t) -> if (x <= h) Cons(x, xs) else Cons(h, insertStrSorted(x, t)),
+}
+
+def sortStrings(xs: List String): List String = match xs {
+  Nil -> Nil,
+  Cons(h, t) -> insertStrSorted(h, sortStrings(t)),
+}
+
+def listEqStr(a: List String, b: List String): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons(x, xs), Cons(y, ys)) -> x == y && listEqStr(xs, ys),
+  _ -> false,
+}
+
+def listEqInt(a: List Int, b: List Int): Bool = match (a, b) {
+  (Nil, Nil) -> true,
+  (Cons(x, xs), Cons(y, ys)) -> x == y && listEqInt(xs, ys),
+  _ -> false,
+}
+
+def fmtStrList(xs: List String): String = match xs {
+  Nil -> "",
+  Cons(x, Nil) -> x,
+  Cons(x, rest) -> x + ", " + fmtStrList(rest),
+}
+
+def fmtIntList(xs: List Int): String = match xs {
+  Nil -> "",
+  Cons(x, Nil) -> intToStr(x),
+  Cons(x, rest) -> intToStr(x) + ", " + fmtIntList(rest),
+}
+
+def requireTool(name: String): String / TestFail =
+  match findTool(name) {
+    Some(p) -> p,
+    None -> failTest(f"missing required tool: {name}"),
+  }
+
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"mkdirAll failed for {p}: {e}"),
+  }
+
+def chmodOrFail(p: String, mode: Int): Void / TestFail =
+  if (!isWinHost()) {
+    match chmod(p, mode) {
+      Ok(()) -> (),
+      Err(e) -> failTest(f"chmod failed for {p}: {e}"),
+    }
+  }
+
+def removeIfExists(p: String): Void =
+  if (fileExists(p)) {
+    let _ = removeFile(p);
+    ()
+  }
+
+def shSingleQuote(s: String): String =
+  "'" + strReplaceAll(s, "'", "'\\''") + "'"
+
+def collectRuns(text: String): String = {
+  let lines = strSplitChar(normEol(text), '\n');
+  let out = cell "";
+  for ln in lines {
+    if (strStartsWith(ln, "RUN:")) {
+      out <- @out + ln + "|"
+    }
+  };
+  @out
+}
+
+def foldLines(text: String): String = {
+  let norm = stripExactOut(text);
+  if (strLen(norm) == 0) ""
+  else {
+    let lines = strSplitChar(norm, '\n');
+    let out = cell "";
+    for ln in lines {
+      out <- @out + ln + "|"
+    };
+    @out
+  }
+}
+
+def countLinesStartingWith(text: String, prefix: String): Int = {
+  let lines = strSplitChar(normEol(text), '\n');
+  let c = cell 0;
+  for ln in lines {
+    if (strStartsWith(ln, prefix)) c <- @c + 1
+  };
+  @c
+}
+
+def countLinesContaining(text: String, needle: String): Int = {
+  let lines = strSplitChar(normEol(text), '\n');
+  let c = cell 0;
+  for ln in lines {
+    if (strContains(ln, needle)) c <- @c + 1
+  };
+  @c
+}
+
+def countRegexPkgHitPrebaked(text: String): Int = {
+  let lines = strSplitChar(normEol(text), '\n');
+  let c = cell 0;
+  let pat = "build_pkg_hit=1 build_pkg_miss=0 ";
+  for ln in lines {
+    let p1 = findSubstr(ln, pat);
+    if (p1 >= 0) {
+      let rest = strSlice(ln, p1 + strLen(pat), strLen(ln));
+      if (strContains(rest, "prebaked_builtin=1")) c <- @c + 1
+    }
+  };
+  @c
+}
+
+def hasPositiveDigitAfter(s: String, prefix: String): Bool = {
+  let n = strLen(s);
+  let pn = strLen(prefix);
+  let found = cell false;
+  for (i = 0) {
+    if (i + pn < n && !@found) {
+      if (strSlice(s, i, i + pn) == prefix) {
+        let b = strByteAt(s, i + pn);
+        if (b >= 49 && b <= 57) found <- true
+      };
+      continue(i + 1)
+    }
+  };
+  @found
+}
+
+def countCguPreHitPos(text: String): Int = {
+  let lines = strSplitChar(normEol(text), '\n');
+  let c = cell 0;
+  for ln in lines {
+    if (hasPositiveDigitAfter(ln, "cgu_pre_hit=")) c <- @c + 1
+  };
+  @c
+}
+
+def runExpectFail(
+  label: String,
+  sidra: String,
+  rt: String,
+  cwd: String,
+  expectSubstr: String,
+  extraArgs: List String
+): Void / TestFail = {
+  let args = listAppend(["test", "--dev", "--runtime", rt], extraArgs);
+  let r = runCmd(sidra, args, Some(cwd), InheritEnv);
+  if (r.rc == 0) failTest(f"FAIL [{label}]: expected non-zero exit code, got 0 (out={r.stdout}\nerr={r.stderr})");
+  let combined = r.stdout + r.stderr;
+  if (!strContains(combined, expectSubstr)) {
+    failTest(f"FAIL [{label}]: expected output containing '{expectSubstr}', got:\n{combined}")
+  }
+}
+
+def fileSha256(path: String): String / TestFail =
+  match readFileBytes(path) {
+    Ok(bs) -> sha256HexBytes(bs),
+    Err(e) -> failTest(f"fileSha256 failed for {path}: {e}"),
+  }
+
+def spawnPiped(prog: String, args: List String, cwd: String, envMode: EnvMode): Child / TestFail = {
+  let cmd = cmdStdio(cmdEnvMode(cmdCwd(command(prog, args), cwd), envMode), Null, Piped, Piped);
+  match spawn(cmd) {
+    Ok(c) -> c,
+    Err(e) -> failTest(f"spawn failed for {prog}: {e}"),
+  }
+}
+
+data WaitFilesOutcome {
+  WfReady,
+  WfTimedOut,
+  WfAlreadyReaped(Option ExitStatus),
+  WfWaitErr(String),
+}
+
+data ChildCleanupAction {
+  CcaClosePipesOnly,
+  CcaKillAndWait,
+}
+
+def decideChildCleanup(alreadyReaped: Bool): ChildCleanupAction =
+  if (alreadyReaped) CcaClosePipesOnly else CcaKillAndWait
+
+def closeChildPipes(c: Child): Void = {
+  match childStdout(c) { Some(p) -> pipeClose(p), None -> () };
+  match childStderr(c) { Some(p) -> pipeClose(p), None -> () }
+}
+
+def cleanupChild(c: Child, alreadyReaped: Bool): Void = {
+  closeChildPipes(c);
+  match decideChildCleanup(alreadyReaped) {
+    CcaClosePipesOnly -> (),
+    CcaKillAndWait -> {
+      let _ = childSignal(c, SigKill);
+      let _ = childWait(c);
+      ()
+    },
+  }
+}
+
+def abortGateChild(c: Child, alreadyReaped: Bool, releasePath: String, releaseVal: String, msg: String): a / TestFail = {
+  let _ = writeFile(releasePath, releaseVal);
+  cleanupChild(c, alreadyReaped);
+  failTest(msg)
+}
+
+def finishChild(label: String, c: Child): (Int, String, String) / TestFail = {
+  let pOutOpt = childStdout(c);
+  let pErrOpt = childStderr(c);
+  let outOpen = cell (match pOutOpt { Some(_) -> true, None -> false });
+  let errOpen = cell (match pErrOpt { Some(_) -> true, None -> false });
+  let waitDone = cell false;
+  let childReaped = cell false;
+  let rcOpt: Cell (Option Int) = cell None;
+  let ioErrOpt: Cell (Option String) = cell None;
+  let timedOut = cell false;
+  let outBuf = bytesNew();
+  let errBuf = bytesNew();
+  let chunkCap = 16384;
+  let rChunk = bytesZeroed(chunkCap);
+  let deadlineNs = monotonicNanos() + 60000 * 1000000;
+
+  for () {
+    if (!@waitDone || @outOpen || @errOpen) {
+      if (monotonicNanos() >= deadlineNs) {
+        timedOut <- true
+      } else {
+        let progressed = cell false;
+        if (@outOpen) {
+          match pOutOpt {
+            Some(pout) -> match pipeTryReadBytes(pout, rChunk, chunkCap) {
+              Ready(0) -> { pipeClose(pout); outOpen <- false; progressed <- true },
+              Ready(n) -> { bytesPushSlice(outBuf, rChunk, 0, n); progressed <- true },
+              WouldBlock -> (),
+              IoErr(e) -> {
+                if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                  ioErrOpt <- Some("stdout read failed: " + ioErrorToString(e))
+                };
+                pipeClose(pout);
+                outOpen <- false;
+                progressed <- true
+              },
+            },
+            None -> outOpen <- false,
+          }
+        };
+        if (@errOpen) {
+          match pErrOpt {
+            Some(perr) -> match pipeTryReadBytes(perr, rChunk, chunkCap) {
+              Ready(0) -> { pipeClose(perr); errOpen <- false; progressed <- true },
+              Ready(n) -> { bytesPushSlice(errBuf, rChunk, 0, n); progressed <- true },
+              WouldBlock -> (),
+              IoErr(e) -> {
+                if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                  ioErrOpt <- Some("stderr read failed: " + ioErrorToString(e))
+                };
+                pipeClose(perr);
+                errOpen <- false;
+                progressed <- true
+              },
+            },
+            None -> errOpen <- false,
+          }
+        };
+        if (!@waitDone) {
+          match childTryWait(c) {
+            Ok(Some(Exited(code))) -> { childReaped <- true; waitDone <- true; rcOpt <- Some(code); progressed <- true },
+            Ok(Some(_)) -> { childReaped <- true; waitDone <- true; rcOpt <- Some(-1); progressed <- true },
+            Ok(None) -> (),
+            Err(e) -> {
+              if (match @ioErrOpt { None -> true, Some(_) -> false }) {
+                ioErrOpt <- Some("childTryWait failed: " + e)
+              };
+              waitDone <- true;
+              progressed <- true
+            },
+          }
+        };
+        if (!@progressed) sleepMs(1);
+        continue()
+      }
+    }
+  };
+
+  if (@outOpen) match pOutOpt { Some(p) -> pipeClose(p), None -> () };
+  if (@errOpen) match pErrOpt { Some(p) -> pipeClose(p), None -> () };
+  if (@timedOut || (match @ioErrOpt { Some(_) -> true, None -> false })) {
+    if (!@childReaped) {
+      let _ = childSignal(c, SigKill);
+      let _ = childWait(c)
+    }
+  } else if (!@childReaped) {
+    let _ = childWait(c)
+  };
+  if (@timedOut) failTest(f"FAIL [{label}]: child timed out after 60s");
+  match @ioErrOpt {
+    Some(e) -> failTest(f"FAIL [{label}]: {e}"),
+    None -> match @rcOpt {
+      Some(rc) -> (rc, bytesToString(outBuf), bytesToString(errBuf)),
+      None -> failTest(f"FAIL [{label}]: missing child exit status"),
+    },
+  }
+}
+
+def waitForFilesAlive(markers: List String, c: Child, maxMs: Int): WaitFilesOutcome = {
+  let allExist = () -> {
+    let ok = cell true;
+    for m in markers {
+      if (!fileExists(m)) ok <- false
+    };
+    @ok
+  };
+  let deadlineNs = monotonicNanos() + maxMs * 1000000;
+  let result: Cell WaitFilesOutcome = cell WfTimedOut;
+  for () {
+    if (allExist()) {
+      result <- match childTryWait(c) {
+        Ok(None) -> WfReady,
+        Ok(Some(st)) -> WfAlreadyReaped(Some(st)),
+        Err(e) -> WfWaitErr(e),
+      }
+    } else if (monotonicNanos() >= deadlineNs) {
+      result <- match childTryWait(c) {
+        Ok(None) -> WfTimedOut,
+        Ok(Some(st)) -> WfAlreadyReaped(Some(st)),
+        Err(e) -> WfWaitErr(e),
+      }
+    } else {
+      match childTryWait(c) {
+        Ok(None) -> { sleepMs(10); continue() },
+        Ok(Some(st)) -> { result <- WfAlreadyReaped(Some(st)) },
+        Err(e) -> { result <- WfWaitErr(e) },
+      }
+    }
+  };
+  @result
+}
+
+def awaitMarkersOrAbort(
+  label: String,
+  markers: List String,
+  c: Child,
+  maxMs: Int,
+  releasePath: String,
+  releaseVal: String
+): Void / TestFail =
+  match waitForFilesAlive(markers, c, maxMs) {
+    WfReady -> (),
+    WfTimedOut -> abortGateChild(c, false, releasePath, releaseVal, f"FAIL [{label}]: timed out after {intToStr(maxMs)}ms waiting for markers while child stayed alive"),
+    WfAlreadyReaped(_) -> abortGateChild(c, true, releasePath, releaseVal, f"FAIL [{label}]: child exited before markers appeared"),
+    WfWaitErr(e) -> abortGateChild(c, false, releasePath, releaseVal, f"FAIL [{label}]: childTryWait failed: {e}"),
+  }
+
+def listPeakValuesExact(label: String, peakDir: String, wantNames: List String): List Int / TestFail =
+  match readDir(peakDir) {
+    Err(e) -> failTest(f"FAIL [{label}]: readDir failed for {peakDir}: {e}"),
+    Ok(entries) -> {
+      let pNames = cell Nil;
+      for e in entries {
+        if (strStartsWith(e, "p")) pNames <- Cons(e, @pNames)
+      };
+      let sorted = sortStrings(@pNames);
+      if (!listEqStr(sorted, wantNames)) {
+        failTest(f"FAIL [{label}]: expected peak files [{fmtStrList(wantNames)}], got [{fmtStrList(sorted)}]")
+      };
+      let acc = cell Nil;
+      for nm in sorted {
+        let txt = strTrim(readFileOrFail(pathJoin(peakDir, nm)));
+        match parseInt(txt) {
+          Ok(v) -> acc <- Cons(v, @acc),
+          Err(_) -> failTest(f"FAIL [{label}]: invalid peak value in {nm}: {txt}"),
+        }
+      };
+      listRev(@acc)
+    },
+  }
+
+def maxOfList(xs: List Int): Int = {
+  let m = cell 0;
+  for x in xs {
+    if (x > @m) m <- x
+  };
+  @m
+}
+
+def findFirstMatching(dir: String, prefix: String): String / TestFail =
+  match readDir(dir) {
+    Err(e) -> failTest(f"readDir failed for {dir}: {e}"),
+    Ok(entries) -> {
+      let found = cell "";
+      for e in entries {
+        if (strLen(@found) == 0 && strStartsWith(e, prefix)) found <- pathJoin(dir, e)
+      };
+      if (strLen(@found) == 0) failTest(f"no entry with prefix '{prefix}' in {dir}");
+      @found
+    },
+  }
+
+def writeCcGateScript(scriptPath: String, realCc: String, sleepBin: String, patterns: String, maxIters: Int): Void / TestFail = {
+  // Matches last argument against `patterns` (space-separated shell case pattern)
+  let body = "#!/bin/sh\n" +
+    "last=\"\"\n" +
+    "for a in \"$@\"; do last=\"$a\"; done\n" +
+    "case \"$last\" in\n" +
+    "  " + patterns + ")\n" +
+    "    if [ -n \"${SYNC_DIR:-}\" ] && [ -z \"${SIDRA_TEST_INTERNAL_SINGLE_BUILD:-}\" ]; then\n" +
+    "      : > \"$SYNC_DIR/$SYNC_PAUSE_NAME\"\n" +
+    "      i=0\n" +
+    "      while [ \"$i\" -lt " + intToStr(maxIters) + " ]; do\n" +
+    "        [ -e \"$SYNC_DIR/$SYNC_GO_NAME\" ] && break\n" +
+    "        " + shSingleQuote(sleepBin) + " 0.02\n" +
+    "        i=$((i + 1))\n" +
+    "      done\n" +
+    "      [ -e \"$SYNC_DIR/$SYNC_GO_NAME\" ] || exit 78\n" +
+    "    fi ;;\n" +
+    "esac\n" +
+    "exec " + shSingleQuote(realCc) + " \"$@\"\n";
+  writeFileOrFail(scriptPath, body);
+  chmodOrFail(scriptPath, 493)
+}
+
+def test_runner_v2_core_t1_to_t8(): Void =
+  withTempDir("sidra_test_runner_v2_a", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let cache = pathJoin(tmp, "cache");
+    mkdirOrFail(cache);
+    let cacheEnv = OverrideEnv([("SIDRA_CACHE_DIR", cache)]);
+    let statsEnv = OverrideEnv([("SIDRA_CACHE_DIR", cache), ("SIDRA_CACHE_STATS", "1")]);
+
+    // T1: Shared library/dep CGU cache pre-warming + parallel per-file compile
+    let p1 = pathJoin(tmp, "shared_cache_proj");
+    mkdirOrFail(pathJoin(p1, "src"));
+    mkdirOrFail(pathJoin(p1, "tests"));
+    writeFileOrFail(
+      pathJoin(p1, "sidra.toml"),
+      "name = \"shared_demo\"\nversion = \"0.1.0\"\ntests = [\n" +
+      "  \"tests/t1_spec.sdr\",\n  \"tests/t2_spec.sdr\",\n  \"tests/t3_spec.sdr\",\n" +
+      "  \"tests/t4_spec.sdr\",\n  \"tests/t5_spec.sdr\",\n  \"tests/t6_spec.sdr\",\n]\n"
+    );
+    for m in [0, 1, 2, 3, 4, 5] {
+      let a = intToStr(m + 7);
+      let b = intToStr(m * 13 + 3);
+      let ms = intToStr(m);
+      writeFileOrFail(
+        pathJoin(p1, f"src/m{ms}.sdr"),
+        f"pub def compute_{ms}(x: Int): Int = (x * {a} + {b}) ^ (x >> 1)\n"
+      )
+    };
+    writeFileOrFail(
+      pathJoin(p1, "src/shared_demo.sdr"),
+      "use m0.compute_0\nuse m1.compute_1\nuse m2.compute_2\nuse m3.compute_3\nuse m4.compute_4\nuse m5.compute_5\n" +
+      "pub def combined(x: Int): Int = compute_0(x) + compute_1(x) + compute_2(x) + compute_3(x) + compute_4(x) + compute_5(x)\n"
+    );
+    for i in [1, 2, 3, 4, 5, 6] {
+      let vis = if (i == 2 || i == 4) "pub " else "";
+      let si = intToStr(i);
+      writeFileOrFail(
+        pathJoin(p1, f"tests/t{si}_spec.sdr"),
+        f"use shared_demo.combined\nuse std.str.intToStr\n{vis}def main(): Void = {{\n" +
+        f"  let v = combined({si});\n  assert(v != 0);\n  printLn(\"RUN:T{si}:\" + intToStr(v))\n}}\n"
+      )
+    };
+
+    let t1Cold = runCmd(sidra, ["test", "--dev", "--runtime", rt, "-j", "4"], Some(p1), statsEnv);
+    assertEqInt("t1_cold_rc", 0, t1Cold.rc);
+    assertEqInt("t1_shared_dep_pkg_hits", 5, countRegexPkgHitPrebaked(t1Cold.stderr));
+    assertEqInt("t1_shared_lib_cgu_pre_hits", 5, countCguPreHitPos(t1Cold.stderr));
+    assertContains("t1_cold_summary", t1Cold.stdout, "All 6 test target(s) passed.");
+    assertContains("t1_ok_timing_line", t1Cold.stdout, "[OK]");
+
+    let t1Warm = runCmd(sidra, ["test", "--dev", "--runtime", rt, "-j", "4"], Some(p1), statsEnv);
+    assertEqInt("t1_warm_rc", 0, t1Warm.rc);
+    assertEqInt("t1_warm_all_project_hits", 6, countLinesContaining(t1Warm.stderr, "project_hit=1"));
+
+    let m0Path = pathJoin(p1, "src/m0.sdr");
+    writeFileOrFail(m0Path, strReplaceAll(readFileOrFail(m0Path), "+ 3)", "+ 19)"));
+    let t1SrcEdit = runCmd(sidra, ["test", "--dev", "--runtime", rt, "-j", "4"], Some(p1), statsEnv);
+    assertEqInt("t1_src_edit_rc", 0, t1SrcEdit.rc);
+    assertEqInt("t1_src_edit_dev_fast_all", 6, countLinesContaining(t1SrcEdit.stderr, "dev_fast_hit=1"));
+
+    let t3Path = pathJoin(p1, "tests/t3_spec.sdr");
+    writeFileOrFail(t3Path, strReplaceAll(readFileOrFail(t3Path), "RUN:T3:", "RUN:T3_EDITED:"));
+    let t1TestEdit = runCmd(sidra, ["test", "--dev", "--runtime", rt, "-j", "4"], Some(p1), statsEnv);
+    assertEqInt("t1_test_edit_rc", 0, t1TestEdit.rc);
+    assertEqInt("t1_test_edit_5_project_hits", 5, countLinesContaining(t1TestEdit.stderr, "project_hit=1"));
+    assertEqInt("t1_test_edit_shared_cgu_pre_hit", 1, countCguPreHitPos(t1TestEdit.stderr));
+    assertEqInt("t1_test_edit_only_1_cgu_miss", 1, countLinesContaining(t1TestEdit.stderr, "cgu_miss=1 "));
+    assertContains("t1_test_edit_output", t1TestEdit.stdout, "RUN:T3_EDITED:");
+
+    let t1NoRun = runOkStdout("t1_no_run", sidra, ["test", "--no-run", "--dev", "--runtime", rt, "-j", "4"], Some(p1), cacheEnv);
+    assertNotContains("t1_no_run_executed", t1NoRun, "RUN:T1:");
+
+    // T2: Direct single/multi `.sdr` file execution + standalone parity with `sidra run`
+    writeFileOrFail(pathJoin(p1, "tests/adhoc_one_spec.sdr"), "use shared_demo.combined\ndef main(): Void = { assert(combined(10) != 0); printLn(\"RUN:ADHOC_ONE\") }\n");
+    writeFileOrFail(pathJoin(p1, "tests/adhoc_two_spec.sdr"), "use shared_demo.combined\ndef main(): Void = { assert(combined(20) != 0); printLn(\"RUN:ADHOC_TWO\") }\n");
+    assertEqExact("t2_adhoc_single_rel_path", "RUN:ADHOC_ONE|", collectRuns(runOkStdout("t2a", sidra, ["test", "--dev", "--runtime", rt, "tests/adhoc_one_spec.sdr"], Some(p1), cacheEnv)));
+    assertEqExact("t2_adhoc_single_stem", "RUN:ADHOC_ONE|", collectRuns(runOkStdout("t2b", sidra, ["test", "--dev", "--runtime", rt, "adhoc_one_spec"], Some(p1), cacheEnv)));
+    assertEqExact("t2_adhoc_multi_direct", "RUN:ADHOC_ONE|RUN:ADHOC_TWO|", collectRuns(runOkStdout("t2c", sidra, ["test", "--dev", "--runtime", rt, "tests/adhoc_one_spec.sdr", "tests/adhoc_two_spec.sdr"], Some(p1), cacheEnv)));
+
+    let standalone = pathJoin(tmp, "standalone_no_toml");
+    mkdirOrFail(pathJoin(standalone, "nest"));
+    writeFileOrFail(pathJoin(standalone, "helper.sdr"), "pub def msg(): String = \"from-cwd\"\n");
+    writeFileOrFail(pathJoin(standalone, "nest/helper.sdr"), "pub def msg(): String = \"from-nest\"\n");
+    writeFileOrFail(pathJoin(standalone, "nest/test.sdr"), "use helper.msg\ndef main(): Void = printLn(\"RUN:\" + msg())\n");
+    writeFileOrFail(pathJoin(standalone, "s2.sdr"), "use helper.msg\ndef main(): Void = printLn(\"RUN:ROOT_\" + msg())\n");
+    assertEqExact("t2_standalone_nest_matches_run", "RUN:from-nest|", collectRuns(runOkStdout("t2d", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
+    assertEqExact("t2_standalone_run_ref", "RUN:from-nest", stripExactOut(runOkStdout("t2e", sidra, ["run", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
+    assertEqExact("t2_standalone_multi_distinct_roots", "RUN:from-nest|RUN:ROOT_from-cwd|", collectRuns(runOkStdout("t2f", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr", "s2.sdr"], Some(standalone), cacheEnv)));
+    removeIfExists(pathJoin(standalone, "helper.sdr"));
+    assertEqExact("t2_standalone_nest_without_cwd_helper", "RUN:from-nest|", collectRuns(runOkStdout("t2g", sidra, ["test", "--dev", "--runtime", rt, "nest/test.sdr"], Some(standalone), cacheEnv)));
+
+    // T3: Case-insensitive comma-separated `--filter` and `--list`
+    writeFileOrFail(pathJoin(p1, "tests/broken_unlisted.sdr"), "def main( = @@@ BROKEN_SYNTAX\n");
+    let listAll = stripExactOut(runOkStdout("t3_list_all", sidra, ["test", "--list"], Some(p1), InheritEnv));
+    let listAllCount = match strSplitChar(listAll, '\n') {
+      Nil -> 0,
+      xs -> {
+        let k = cell 0;
+        for _ in xs { k <- @k + 1 };
+        @k
+      },
+    };
+    assertEqInt("t3_list_all_count", 6, listAllCount);
+    assertEqExact("t3_list_filter_ci_comma", "tests/t2_spec.sdr|tests/t5_spec.sdr|", foldLines(runOkStdout("t3_list_filt", sidra, ["test", "--list", "--filter", "T2,t5"], Some(p1), InheritEnv)));
+    let filtOut = runOkStdout("t3_filt_run", sidra, ["test", "--dev", "--runtime", rt, "--filter", "T2,t5"], Some(p1), cacheEnv);
+    assertContains("t3_filter_t2", filtOut, "RUN:T2:");
+    assertContains("t3_filter_t5", filtOut, "RUN:T5:");
+    assertNotContains("t3_filter_excl_t1", filtOut, "RUN:T1:");
+    assertEqExact("t3_list_no_compile_broken", "tests/broken_unlisted.sdr", stripExactOut(runOkStdout("t3_broken_list", sidra, ["test", "--list", "tests/broken_unlisted.sdr"], Some(p1), InheritEnv)));
+    runExpectFail("t3_filter_comma_empty", sidra, rt, p1, "empty pattern after '--filter'", ["--filter", " , "]);
+
+    // T4: Process isolation & `-j`/`--jobs` rendezvous handshake
+    let p4 = pathJoin(tmp, "parallel_handshake_proj");
+    mkdirOrFail(pathJoin(p4, "src"));
+    mkdirOrFail(pathJoin(p4, "tests"));
+    mkdirOrFail(pathJoin(p4, "active"));
+    mkdirOrFail(pathJoin(p4, "peak"));
+    writeFileOrFail(pathJoin(p4, "sidra.toml"), "name = \"par_demo\"\nversion = \"0.1.0\"\ntests = [\"tests/p1.sdr\", \"tests/p2.sdr\", \"tests/p3.sdr\", \"tests/p4.sdr\"]\n");
+    let makeRendezvous = (me: String, other: String, tag: String) ->
+      "use sys.fs.{writeFile, fileExists, readDir, removeFile}\nuse sys.time.sleepMs\nuse std.control.len\nuse std.str.intToStr\n" +
+      "def main(): Void = {\n" +
+      f"  let _ = writeFile(\"active/{me}\", \"1\");\n  let _ = writeFile(\"{me}.ready\", \"1\");\n  let maxSeen = cell 1;\n" +
+      "  for (i = 0) {\n" +
+      f"    if (i < 200 && !fileExists(\"{other}.ready\")) {{\n" +
+      "      match readDir(\"active\") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };\n" +
+      "      sleepMs(15); continue(i + 1)\n    }\n  };\n" +
+      "  match readDir(\"active\") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };\n" +
+      f"  let _ = writeFile(\"peak/{me}\", intToStr(@maxSeen));\n  let _ = removeFile(\"active/{me}\");\n" +
+      f"  assert(fileExists(\"{other}.ready\"));\n  printLn(\"RUN:{tag}\")\n}}\n";
+    let makeSleeper = (me: String, tag: String) ->
+      "use sys.fs.{writeFile, readDir, removeFile}\nuse sys.time.sleepMs\nuse std.control.len\nuse std.str.intToStr\n" +
+      "def main(): Void = {\n" +
+      f"  let _ = writeFile(\"active/{me}\", \"1\");\n  let maxSeen = cell 1;\n" +
+      "  for (k = 0) {\n    if (k < 10) {\n" +
+      "      match readDir(\"active\") { Ok(es) -> { let n = len(es); if (n > @maxSeen) maxSeen <- n }, Err(_) -> () };\n" +
+      "      sleepMs(15); continue(k + 1)\n    }\n  };\n" +
+      f"  let _ = writeFile(\"peak/{me}\", intToStr(@maxSeen));\n  let _ = removeFile(\"active/{me}\");\n" +
+      f"  printLn(\"RUN:{tag}\")\n}}\n";
+    writeFileOrFail(pathJoin(p4, "tests/p1.sdr"), makeRendezvous("p1", "p2", "P1"));
+    writeFileOrFail(pathJoin(p4, "tests/p2.sdr"), makeRendezvous("p2", "p1", "P2"));
+    writeFileOrFail(pathJoin(p4, "tests/p3.sdr"), makeSleeper("p3", "P3"));
+    writeFileOrFail(pathJoin(p4, "tests/p4.sdr"), makeSleeper("p4", "P4"));
+    assertEqExact("t4_handshake_parallel_j2_order", "RUN:P1|RUN:P2|RUN:P3|RUN:P4|", collectRuns(runOkStdout("t4_j2", sidra, ["test", "--dev", "--runtime", rt, "--jobs=2"], Some(p4), cacheEnv)));
+    assertEqInt("t4_peak_concurrency_cap_j2", 2, maxOfList(listPeakValuesExact("t4_peak_j2", pathJoin(p4, "peak"), ["p1", "p2", "p3", "p4"])));
+    for nm in ["p1.ready", "p2.ready", "active/p1", "active/p2", "active/p3", "active/p4", "peak/p1", "peak/p2", "peak/p3", "peak/p4"] {
+      removeIfExists(pathJoin(p4, nm))
+    };
+    runExpectFail("t4_handshake_cap_j1_fails", sidra, rt, p4, "test suite failed", ["-j", "1", "p1", "p2"]);
+    for nm in ["p1.ready", "p2.ready", "active/p1", "active/p2", "active/p3", "active/p4", "peak/p1", "peak/p2", "peak/p3", "peak/p4"] {
+      removeIfExists(pathJoin(p4, nm))
+    };
+    assertEqExact("t4_serial_j1_order", "RUN:P3|RUN:P4|", collectRuns(runOkStdout("t4_j1", sidra, ["test", "--dev", "--runtime", rt, "-j", "1", "p3", "p4"], Some(p4), cacheEnv)));
+    let peaksJ1 = listPeakValuesExact("t4_peak_j1", pathJoin(p4, "peak"), ["p3", "p4"]);
+    assertTrue("t4_peak_concurrency_cap_j1", listEqInt(peaksJ1, [1, 1]), f"expected peak [1, 1] under -j 1, got [{fmtIntList(peaksJ1)}]");
+    runExpectFail("t4_jobs_zero", sidra, rt, p4, "invalid '--jobs' value", ["-j", "0"]);
+    runExpectFail("t4_jobs_bad", sidra, rt, p4, "invalid '--jobs' value", ["--jobs=abc"]);
+
+    // T5: Per-test `--timeout <sec>` with descendant cleanup
+    let p5 = pathJoin(tmp, "timeout_proj");
+    mkdirOrFail(pathJoin(p5, "src"));
+    mkdirOrFail(pathJoin(p5, "tests"));
+    writeFileOrFail(pathJoin(p5, "sidra.toml"), "name = \"timeout_demo\"\nversion = \"0.1.0\"\ntests = [\"tests/fast_ok.sdr\", \"tests/hang_descendant.sdr\"]\n");
+    writeFileOrFail(pathJoin(p5, "tests/fast_ok.sdr"), "def main(): Void = printLn(\"RUN:FAST_OK\")\n");
+    let descSpawn = if (isWinHost()) {
+      let py = resolveConfiguredPython();
+      let pyEsc = strReplaceAll(py, "\\", "\\\\");
+      f"command(\"{pyEsc}\", [\"-c\", \"import time; open('started','w').write('1'); time.sleep(3.5); open('survived','w').write('1')\"])"
+    } else {
+      let shBin = requireTool("sh");
+      let sleepBin = requireTool("sleep");
+      let cmdStr = "trap '' TERM; echo start > started; " + shSingleQuote(sleepBin) + " 2; echo done > survived";
+      let cmdEsc = strReplaceAll(strReplaceAll(cmdStr, "\\", "\\\\"), "\"", "\\\"");
+      f"command(\"{shBin}\", [\"-c\", \"{cmdEsc}\"])"
+    };
+    writeFileOrFail(
+      pathJoin(p5, "tests/hang_descendant.sdr"),
+      "use sys.proc.{command, spawn}\nuse sys.time.sleepMs\ndef main(): Void = {\n" +
+      f"  match spawn({descSpawn}) {{ Ok(_) -> (), Err(e) -> panic(\"spawn failed: \" + e) }};\n" +
+      "  sleepMs(15000);\n  printLn(\"RUN:SHOULD_NOT_FINISH\")\n}\n"
+    );
+    let timeoutS = if (isWinHost()) "2" else "1";
+    let waitAfterMs = if (isWinHost()) 3800 else 2200;
+    let t0 = monotonicMs();
+    let r5 = runCmd(sidra, ["test", "--dev", "--runtime", rt, "--timeout", timeoutS, "-j", "2"], Some(p5), cacheEnv);
+    let dtMs = monotonicMs() - t0;
+    assertTrue("t5_rc_nonzero", r5.rc != 0, "expected timeout failure");
+    assertContains("t5_fast_ok", r5.stdout, "RUN:FAST_OK");
+    assertNotContains("t5_hang_killed", r5.stdout, "SHOULD_NOT_FINISH");
+    assertContains("t5_timeout_tag", r5.stderr, "[TIMEOUT]");
+    assertContains("t5_timed_out_msg", r5.stderr, "timed out");
+    assertTrue("t5_prompt_exit", dtMs < 12000, f"timeout took too long: {dtMs}ms");
+    sleepMs(waitAfterMs);
+    assertTrue("t5_started", fileExists(pathJoin(p5, "started")), "descendant never started");
+    assertTrue("t5_survived", !fileExists(pathJoin(p5, "survived")), "descendant survived timeout cleanup!");
+
+    // T6: Intra-file `def test_*(): Void` discovery + non-Void line-pinned diagnostics
+    let p6 = pathJoin(tmp, "unit_fn_proj");
+    mkdirOrFail(pathJoin(p6, "src"));
+    mkdirOrFail(pathJoin(p6, "tests"));
+    writeFileOrFail(pathJoin(p6, "sidra.toml"), "name = \"unit_fn_demo\"\nversion = \"0.1.0\"\ntests = [\"tests/unit_fns.sdr\", \"tests/with_main.sdr\"]\n");
+    writeFileOrFail(
+      pathJoin(p6, "tests/unit_fns.sdr"),
+      "def gCounter: Cell Int = cell 0\ndef test_helper(x: Int): Int = x + 1\n" +
+      "def test_alpha(): Void = { gCounter <- @gCounter + 10; assert(@gCounter == 10); assert(test_helper(1) == 2); printLn(\"RUN:FN_ALPHA\") }\n" +
+      "pub def test_beta(): Void = { gCounter <- @gCounter + 20; assert(@gCounter == 20); printLn(\"RUN:FN_BETA\") }\n"
+    );
+    writeFileOrFail(pathJoin(p6, "tests/with_main.sdr"), "def test_internal_zero(): Void = printLn(\"RUN:MAIN_HELPER\")\ndef main(): Void = printLn(\"RUN:WITH_MAIN\")\n");
+    assertEqExact("t6_list_intra_file", "tests/unit_fns.sdr::test_alpha|tests/unit_fns.sdr::test_beta|tests/with_main.sdr|", foldLines(runOkStdout("t6_list", sidra, ["test", "--list"], Some(p6), InheritEnv)));
+    assertEqExact("t6_filter_single_test_fn", "RUN:FN_BETA|", collectRuns(runOkStdout("t6_beta", sidra, ["test", "--dev", "--runtime", rt, "--filter", "BETA"], Some(p6), cacheEnv)));
+    assertEqExact("t6_run_all_intra_and_main", "RUN:FN_ALPHA|RUN:FN_BETA|RUN:WITH_MAIN|", collectRuns(runOkStdout("t6_all", sidra, ["test", "--dev", "--runtime", rt, "-j", "3"], Some(p6), cacheEnv)));
+    writeFileOrFail(pathJoin(p6, "tests/bad_ret_comment.sdr"), "// banner\n\n// header\ndef test_num(): Int = 7\n");
+    runExpectFail("t6_non_void_single_after_comments_line4", sidra, rt, p6, "bad_ret_comment.sdr:4:1:", ["--no-cache", "tests/bad_ret_comment.sdr"]);
+    writeFileOrFail(pathJoin(p6, "tests/bad_ret_first.sdr"), "// header\n\ndef test_num(): Int = 7\ndef test_void(): Void = printLn(\"B\")\n");
+    runExpectFail("t6_non_void_first_before_void_line3", sidra, rt, p6, "bad_ret_first.sdr:3:1:", ["--no-cache", "tests/bad_ret_first.sdr"]);
+    writeFileOrFail(pathJoin(p6, "tests/bad_ret_second.sdr"), "// header\ndef test_a(): Void = printLn(\"A\")\ndef test_num(): Int = 7\n");
+    runExpectFail("t6_non_void_second_after_void_line3", sidra, rt, p6, "bad_ret_second.sdr:3:1:", ["--no-cache", "tests/bad_ret_second.sdr"]);
+
+    // T7: Self-exec `exePath()` preservation
+    let p7 = pathJoin(tmp, "self_exec_proj");
+    mkdirOrFail(pathJoin(p7, "src"));
+    mkdirOrFail(pathJoin(p7, "tests"));
+    writeFileOrFail(pathJoin(p7, "sidra.toml"), "name = \"self_exec_demo\"\nversion = \"0.1.0\"\ntests = [\"tests/other.sdr\", \"tests/self_exec.sdr\"]\n");
+    writeFileOrFail(pathJoin(p7, "tests/other.sdr"), "def main(): Void = printLn(\"RUN:OTHER\")\n");
+    writeFileOrFail(
+      pathJoin(p7, "tests/self_exec.sdr"),
+      "use sys.env.{args, exePath}\nuse sys.proc.{command, run as procRun, Exited}\nuse std.str.strTrim\n" +
+      "def main(): Void = match args() {\n" +
+      "  Cons(_, Cons(\"ping\", Nil)) -> printLn(\"PONG_CHILD\"),\n" +
+      "  Cons(_, Nil) -> match exePath() {\n" +
+      "    Some(exe) -> match procRun(command(exe, [\"ping\"])) {\n" +
+      "      Ok(out) -> { assert(out.status == Exited(0)); assert(strTrim(out.stdout) == \"PONG_CHILD\"); printLn(\"RUN:SELF_EXEC_OK\") },\n" +
+      "      Err(_) -> assert(false),\n    },\n" +
+      "    None -> assert(false),\n  },\n  _ -> assert(false),\n}\n"
+    );
+    assertEqExact("t7_self_exec_clean_args", "RUN:OTHER|RUN:SELF_EXEC_OK|", collectRuns(runOkStdout("t7", sidra, ["test", "--dev", "--runtime", rt, "-j", "2"], Some(p7), cacheEnv)));
+
+    // T8: Strict per-file semantic isolation
+    let p8Inst = pathJoin(tmp, "iso_instance");
+    mkdirOrFail(pathJoin(p8Inst, "src"));
+    mkdirOrFail(pathJoin(p8Inst, "tests"));
+    writeFileOrFail(pathJoin(p8Inst, "sidra.toml"), "name = \"iso_inst\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n");
+    writeFileOrFail(pathJoin(p8Inst, "src/iso_inst.sdr"), "pub data Boxed { v: Int }\n");
+    writeFileOrFail(pathJoin(p8Inst, "tests/a.sdr"), "use iso_inst.Boxed\nuse std.show.show\ndef main(): Void = printLn(show(Boxed { v: 3 }))\n");
+    writeFileOrFail(pathJoin(p8Inst, "tests/b.sdr"), "use iso_inst.Boxed\nuse std.show.{Show, show}\ninstance Show Boxed { def show(b) = \"sibling\" }\ndef main(): Void = printLn(\"RUN:B\")\n");
+    runExpectFail("t8_no_cross_file_instance_leak", sidra, rt, p8Inst, "No instance", Nil);
+
+    let p8State = pathJoin(tmp, "iso_state");
+    mkdirOrFail(pathJoin(p8State, "src"));
+    mkdirOrFail(pathJoin(p8State, "tests"));
+    writeFileOrFail(
+      pathJoin(p8State, "sidra.toml"),
+      "name = \"iso_state\"\nversion = \"0.1.0\"\n" +
+      "tests = [\"tests/a.sdr\", \"tests/b.sdr\", \"tests/c_int.sdr\", \"tests/d_res.sdr\", \"tests/e_opt.sdr\", \"tests/f_script.sdr\", \"tests/g_ext1.sdr\", \"tests/h_ext2.sdr\"]\n"
+    );
+    writeFileOrFail(pathJoin(p8State, "src/iso_state.sdr"), "pub def counter: Cell Int = cell 0\n");
+    writeFileOrFail(pathJoin(p8State, "tests/a.sdr"), "use iso_state.counter\ndef initA: Int = { counter <- 1; 42 }\ndef main(): Void = { assert(initA == 42); assert(@counter == 1); printLn(\"RUN:ISO_A\") }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/b.sdr"), "use iso_state.counter\ndef main(): Void = { assert(@counter == 0); printLn(\"RUN:ISO_B\") }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/c_int.sdr"), "def main(): Int = { printLn(\"RUN:ISO_INT\"); 0 }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/d_res.sdr"), "def main(): Result Int String = { printLn(\"RUN:ISO_RES\"); Ok(1) }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/e_opt.sdr"), "def main(): Option Int = { printLn(\"RUN:ISO_OPT\"); Some(1) }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/f_script.sdr"), "printLn(\"RUN:ISO_SCRIPT\")\n");
+    writeFileOrFail(pathJoin(p8State, "tests/g_ext1.sdr"), "pub extern \"demo_iso_sym\" def value(): Int = 1\ndef main(): Void = { assert(value() == 1); printLn(\"RUN:EXT1\") }\n");
+    writeFileOrFail(pathJoin(p8State, "tests/h_ext2.sdr"), "pub extern \"demo_iso_sym\" def value(): Int = 2\ndef main(): Void = { assert(value() == 2); printLn(\"RUN:EXT2\") }\n");
+    assertEqExact("t8_full_isolation_and_entries", "RUN:ISO_A|RUN:ISO_B|RUN:ISO_INT|RUN:ISO_RES|RUN:ISO_OPT|RUN:ISO_SCRIPT|RUN:EXT1|RUN:EXT2|", collectRuns(runOkStdout("t8_iso", sidra, ["test", "--dev", "--runtime", rt, "-j", "4"], Some(p8State), cacheEnv)));
+
+    let p8Priv = pathJoin(tmp, "iso_priv");
+    mkdirOrFail(p8Priv);
+    writeFileOrFail(pathJoin(p8Priv, "__sidra_test_helper.sdr"), "def test_hidden(): Void = ()\n");
+    writeFileOrFail(pathJoin(p8Priv, "main.sdr"), "use __sidra_test_helper.test_hidden\ndef main(): Void = test_hidden()\n");
+    let rPriv = runCmd(sidra, ["check", "--no-project", "--no-cache", "--src-root", ".", "main.sdr"], Some(p8Priv), InheritEnv);
+    assertTrue("t8_no_private_leak_in_check", rPriv.rc != 0, "ordinary sidra check exposed private __sidra_test_* def")
+  })
+
+def test_runner_v2_isolation_t9_to_t15(): Void =
+  withTempDir("sidra_test_runner_v2_b", tmp -> {
+    let sidra = resolveSidraBin();
+    let rt = resolveSidraRuntime();
+    let realCc = resolveCc();
+    let cache = pathJoin(tmp, "cache");
+    mkdirOrFail(cache);
+    let cacheEnv = OverrideEnv([("SIDRA_CACHE_DIR", cache)]);
+
+    // T9: Concurrent `sidra test` artifact isolation
+    let waitSrc = "use sys.fs.{writeFile, fileExists}\nuse sys.time.sleepMs\ndef main(): Void = {\n" +
+      "  let _ = writeFile(\"READY\", \"OK\");\n" +
+      "  for (i = 0) { if (!fileExists(\"RELEASE\") && i < 2000) { sleepMs(10); continue(i + 1) } };\n" +
+      "  assert(fileExists(\"RELEASE\"))\n}\n";
+    for (label, uncached, noRun) in [("cached_run", false, false), ("nocache_norun", true, true), ("cached_norun", false, true)] {
+      let d = pathJoin(tmp, "t9_gate_" + label);
+      mkdirOrFail(pathJoin(d, "src"));
+      mkdirOrFail(pathJoin(d, "tests"));
+      writeFileOrFail(pathJoin(d, "sidra.toml"), "name = \"gate\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/z.sdr\", \"tests/b.sdr\"]\n");
+      writeFileOrFail(pathJoin(d, "tests/a.sdr"), waitSrc);
+      writeFileOrFail(pathJoin(d, "tests/z.sdr"), strReplaceAll(waitSrc, "READY", "SECOND"));
+      writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def main(): Void = { assert(false); printLn(\"B-ERASED\") }\n");
+      let flags = if (uncached) ["--no-cache"] else Nil;
+      let env1 = OverrideEnv([("SIDRA_JOBS", "2"), ("SIDRA_CACHE_DIR", cache)]);
+      let args1 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=check"], flags);
+      let releasePath = pathJoin(d, "RELEASE");
+      let c1 = spawnPiped(sidra, args1, d, env1);
+      awaitMarkersOrAbort("t9_slots_" + label, [pathJoin(d, "READY"), pathJoin(d, "SECOND")], c1, 15000, releasePath, "y");
+      let nrFlag = if (noRun) ["--no-run"] else Nil;
+      let args2 = listAppend(["test", "--dev", "--runtime", rt, "--contracts=erase"], listAppend(flags, listAppend(nrFlag, ["b"])));
+      let r2Res = tryRunCmdStdinTimeout(sidra, args2, Some(d), env1, "", 60000);
+      let r2 = match r2Res {
+        Ok(v) -> v,
+        Err(e) -> abortGateChild(c1, false, releasePath, "y", f"FAIL [t9_erase_run_{label}]: {e}"),
+      };
+      match writeFile(releasePath, "y") {
+        Ok(()) -> (),
+        Err(e) -> abortGateChild(c1, false, releasePath, "y", f"FAIL [t9_release_{label}]: {e}"),
+      };
+      let (rc1, out1, err1) = finishChild("t9_" + label, c1);
+      assertEqInt("t9_erase_rc_" + label, 0, r2.rc);
+      assertTrue("t9_check_rc_" + label, rc1 != 0, f"{label}: expected --contracts=check failure, got rc=0 out={out1} err={err1}");
+      assertNotContains("t9_no_overwrite_" + label, out1, "B-ERASED");
+      match readDir(pathJoin(d, "build/tests")) {
+        Ok(es) -> for e in es {
+          assertTrue("t9_leftover_" + label, !strStartsWith(e, ".run_"), f"{label}: leftover {e}")
+        },
+        Err(_) -> (),
+      }
+    };
+
+    // T10: Authoritative compile plan & mid-run source drift detection (POSIX)
+    if (!isWinHost()) {
+      let sleepBin = requireTool("sleep");
+      let ccGate = pathJoin(tmp, "cc_gate_t10");
+      writeCcGateScript(ccGate, realCc, sleepBin, "*/test_*_a|*/test_*_a.exe", 500);
+      for cached in [true, false] {
+        let tag = if (cached) "cached" else "nocache";
+        let d = pathJoin(tmp, "t10_drift_" + tag);
+        mkdirOrFail(pathJoin(d, "src"));
+        mkdirOrFail(pathJoin(d, "tests"));
+        writeFileOrFail(pathJoin(d, "sidra.toml"), "name = \"drift\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n");
+        writeFileOrFail(pathJoin(d, "tests/a.sdr"), "def main(): Void = printLn(\"A\")\n");
+        writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def test_before(): Void = printLn(\"OLD-OK\")\n");
+        let env0 = OverrideEnv([("CC", ccGate), ("SIDRA_CACHE_DIR", cache)]);
+        let r0 = runCmd(sidra, ["test", "--dev", "--runtime", rt, "b"], Some(d), env0);
+        assertEqInt("t10_seed_rc_" + tag, 0, r0.rc);
+        assertContains("t10_seed_out_" + tag, r0.stdout, "OLD-OK");
+        writeFileOrFail(pathJoin(d, "tests/b.sdr"), "def test_before(): Void = assert(false)\n");
+        let flags = if (cached) Nil else ["--no-cache"];
+        let envSync = OverrideEnv([("CC", ccGate), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "linking"), ("SYNC_GO_NAME", "release")]);
+        let releasePath = pathJoin(d, "release");
+        let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt, "-j", "2"], flags), d, envSync);
+        awaitMarkersOrAbort("t10_paused_" + tag, [pathJoin(d, "linking")], c, 12000, releasePath, "1");
+        match writeFile(pathJoin(d, "tests/b.sdr"), "def test_after(): Void = assert(false)\n") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, releasePath, "1", f"FAIL [t10_drift_write_{tag}]: {e}"),
+        };
+        match writeFile(releasePath, "1") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, releasePath, "1", f"FAIL [t10_release_{tag}]: {e}"),
+        };
+        let (rc, out, err) = finishChild("t10_" + tag, c);
+        assertTrue("t10_drift_rc_" + tag, rc != 0, f"{tag}: expected drift failure");
+        assertNotContains("t10_no_stale_" + tag, out, "OLD-OK");
+        assertContains("t10_drift_msg_" + tag, err, "changed during")
+      }
+    };
+
+    // T11: Hygienic intra-file dispatcher references
+    let p11 = pathJoin(tmp, "hygiene_proj");
+    mkdirOrFail(pathJoin(p11, "src"));
+    mkdirOrFail(pathJoin(p11, "tests"));
+    writeFileOrFail(pathJoin(p11, "sidra.toml"), "name = \"hygiene\"\nversion = \"0.1.0\"\ntests = [\"tests/exit_fn.sdr\", \"tests/env_fn.sdr\", \"tests/opt_fn.sdr\"]\n");
+    writeFileOrFail(pathJoin(p11, "tests/exit_fn.sdr"), "def __sidra_rt_exit(code: Int): Void = printLn(\"RUN:USER_EXIT_HELPER\")\ndef test_f(): Void = { __sidra_rt_exit(0); assert(false) }\n");
+    writeFileOrFail(pathJoin(p11, "tests/env_fn.sdr"), "def __sidra_rt_getEnv(key: String): Option String = Some(\"USER\")\ndef test_f(): Void = { assert(__sidra_rt_getEnv(\"SIDRA_TEST_CASE_IDX\") == Some(\"USER\")); printLn(\"RUN:USER_ENV_OK\") }\n");
+    writeFileOrFail(pathJoin(p11, "tests/opt_fn.sdr"), "data Option a { Some(a), None }\ndef test_f(): Void = printLn(\"RUN:USER_OPT_OK\")\n");
+    let r11Exit = runCmd(sidra, ["test", "--dev", "--runtime", rt, "exit_fn"], Some(p11), cacheEnv);
+    assertTrue("t11_exit_failed", r11Exit.rc != 0, "expected exit_fn failure");
+    assertContains("t11_exit_helper", r11Exit.stdout + r11Exit.stderr, "RUN:USER_EXIT_HELPER");
+    assertEqExact("t11_hygienic_env_and_opt", "RUN:USER_ENV_OK|RUN:USER_OPT_OK|", collectRuns(runOkStdout("t11_ok", sidra, ["test", "--dev", "--runtime", rt, "env_fn", "opt_fn"], Some(p11), cacheEnv)));
+
+    // T12: Parallel compile warning replay & build flag forwarding
+    let p12 = pathJoin(tmp, "par_flags_proj");
+    mkdirOrFail(pathJoin(p12, "src"));
+    mkdirOrFail(pathJoin(p12, "tests"));
+    writeFileOrFail(pathJoin(p12, "sidra.toml"), "name = \"par_flags\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\", \"tests/c.sdr\"]\n");
+    writeFileOrFail(pathJoin(p12, "tests/a.sdr"), "def main(): Void = printLn(\"RUN:FA\")\n");
+    writeFileOrFail(pathJoin(p12, "tests/b.sdr"), "data Thing { MkThing(Int) }\ndef main(): Void = printLn(\"RUN:FB\")\n");
+    writeFileOrFail(pathJoin(p12, "tests/c.sdr"), "def main(): Void = printLn(\"RUN:FC\")\n");
+    let r12Warn = runCmd(sidra, ["test", "--dev", "--no-cache", "--runtime", rt, "-j", "2"], Some(p12), cacheEnv);
+    assertEqInt("t12_warn_rc", 0, r12Warn.rc);
+    assertContains("t12_parallel_warning_replay", r12Warn.stdout + r12Warn.stderr, "warning[style]");
+    let effJ1 = runOkStdout("t12_eff1", sidra, ["test", "--dev", "--no-cache", "--no-run", "--report-effects=json", "--runtime", rt, "-j", "1"], Some(p12), cacheEnv);
+    let effJ3 = runOkStdout("t12_eff3", sidra, ["test", "--dev", "--no-cache", "--no-run", "--report-effects=json", "--runtime", rt, "-j", "3"], Some(p12), cacheEnv);
+    assertEqInt("t12_report_effects_j1_count", 3, countLinesContaining(effJ1, "\"instances\":"));
+    assertEqInt("t12_report_effects_j3_count", 3, countLinesContaining(effJ3, "\"instances\":"));
+    let t12TestsDir = pathJoin(p12, "build/tests");
+    if (isDir(t12TestsDir) || fileExists(t12TestsDir)) {
+      match removeDirAll(t12TestsDir) {
+        Ok(()) -> (),
+        Err(e) -> failTest(f"FAIL [t12_clean_build_tests]: removeDirAll failed: {e}"),
+      }
+    };
+    let _ = runOkStdout("t12_strip", sidra, ["test", "--release", "--strip", "--no-cache", "--no-run", "--runtime", rt, "-j", "3"], Some(p12), cacheEnv);
+    match readDir(t12TestsDir) {
+      Err(e) -> failTest(f"t12 readDir failed: {e}"),
+      Ok(es) -> {
+        let bins = cell Nil;
+        let binNames = cell Nil;
+        for e in es {
+          if (strStartsWith(e, "test_")) {
+            bins <- Cons(pathJoin(t12TestsDir, e), @bins);
+            binNames <- Cons(e, @binNames)
+          }
+        };
+        let sortedNames = sortStrings(@binNames);
+        let cnt = cell 0;
+        for _ in @bins { cnt <- @cnt + 1 };
+        if (@cnt != 3) {
+          failTest(f"FAIL [t12_strip_bin_count]: expected 3 test_* entries, got {intToStr(@cnt)}: [{fmtStrList(sortedNames)}]")
+        };
+        if (!isWinHost()) {
+          match findTool("nm") {
+            Some(nmBin) -> for b in @bins {
+              let nmOut = runCmd(nmBin, [b], None, InheritEnv);
+              let localText = countLinesContaining(nmOut.stdout, " t ");
+              assertEqInt("t12_strip_local_text_" + b, 0, localText)
+            },
+            None -> (),
+          }
+        }
+      },
+    };
+
+    // T13: Project dependency graph drift rejection in parallel runs (POSIX)
+    if (!isWinHost()) {
+      let sleepBin = requireTool("sleep");
+      let ccSync = pathJoin(tmp, "cc_sync_t13");
+      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a", 1200);
+      for (label, extra) in [("cached", ["-j", "2"]), ("nocache", ["-j", "2", "--no-cache"])] {
+        let d = pathJoin(tmp, "t13_graph_" + label);
+        mkdirOrFail(pathJoin(d, "src"));
+        mkdirOrFail(pathJoin(d, "tests"));
+        for k in ["a", "b"] {
+          let lib = pathJoin(d, "lib" + k);
+          mkdirOrFail(pathJoin(lib, "src"));
+          writeFileOrFail(pathJoin(lib, "sidra.toml"), "name = \"lib\"\nversion = \"0.1.0\"\n");
+          writeFileOrFail(pathJoin(lib, "src/lib.sdr"), f"pub def value(): String = \"{k}\"\n");
+          writeFileOrFail(pathJoin(d, f"tests/{k}.sdr"), f"use lib.value\ndef main(): Void = {{ printLn(\"{k}:\" + value()); assert(value() == \"{k}\") }}\n")
+        };
+        let baseToml = "name = \"gdemo\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\", \"tests/b.sdr\"]\n";
+        writeFileOrFail(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./liba\" }\n");
+        let envSync = OverrideEnv([("CC", ccSync), ("SIDRA_CACHE_DIR", cache), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
+        let goPath = pathJoin(d, "go");
+        let c = spawnPiped(sidra, listAppend(["test", "--dev", "--runtime", rt], extra), d, envSync);
+        awaitMarkersOrAbort("t13_paused_" + label, [pathJoin(d, "paused")], c, 12000, goPath, "1");
+        match writeFile(pathJoin(d, "sidra.toml"), baseToml + "\n[deps]\nlib = { path = \"./libb\" }\n") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, goPath, "1", f"FAIL [t13_toml_write_{label}]: {e}"),
+        };
+        match writeFile(goPath, "1") {
+          Ok(()) -> (),
+          Err(e) -> abortGateChild(c, false, goPath, "1", f"FAIL [t13_go_{label}]: {e}"),
+        };
+        let (rc, out, err) = finishChild("t13_" + label, c);
+        assertTrue("t13_rc_" + label, rc != 0, f"{label}: mixed dependency graph passed! out={out} err={err}");
+        assertContains("t13_msg_" + label, err, "project dependency graph changed")
+      }
+    };
+
+    // T14: Reject ambiguous duplicate & import-colliding `def test_*`
+    let p14 = pathJoin(tmp, "ambig_names_proj");
+    mkdirOrFail(pathJoin(p14, "src"));
+    mkdirOrFail(pathJoin(p14, "tests"));
+    writeFileOrFail(pathJoin(p14, "sidra.toml"), "name = \"ambig_names\"\nversion = \"0.1.0\"\ntests = [\"tests/dup.sdr\", \"tests/clash.sdr\", \"tests/ok_distinct.sdr\"]\n");
+    writeFileOrFail(pathJoin(p14, "tests/helper.sdr"), "pub def other(): Void = printLn(\"HELPER_ONLY\")\n");
+    writeFileOrFail(pathJoin(p14, "tests/dup.sdr"), "def test_local(): Void = printLn(\"FIRST\")\ndef test_local(): Void = { printLn(\"SECOND\"); assert(false) }\n");
+    writeFileOrFail(pathJoin(p14, "tests/clash.sdr"), "use helper.other as test_local\ndef test_local(): Void = { printLn(\"LOCAL\"); assert(false) }\n");
+    writeFileOrFail(pathJoin(p14, "tests/ok_distinct.sdr"), "def test_one(): Void = printLn(\"RUN:DIST_ONE\")\ndef test_two(): Void = printLn(\"RUN:DIST_TWO\")\n");
+    runExpectFail("t14_dup_test_fn_list", sidra, rt, p14, "duplicate declaration 'test_local'", ["--list", "dup"]);
+    runExpectFail("t14_dup_test_fn_run", sidra, rt, p14, "duplicate declaration 'test_local'", ["--no-cache", "dup"]);
+    runExpectFail("t14_import_clash_list", sidra, rt, p14, "conflicts with an imported binding", ["--list", "clash"]);
+    runExpectFail("t14_import_clash_run", sidra, rt, p14, "conflicts with an imported binding", ["--no-cache", "clash"]);
+    assertEqExact("t14_distinct_test_fns_ok", "RUN:DIST_ONE|RUN:DIST_TWO|", collectRuns(runOkStdout("t14_ok", sidra, ["test", "--dev", "--runtime", rt, "ok_distinct"], Some(p14), cacheEnv)));
+
+    // T15: Pre-publish drift gate & mandatory entry record in `.deps` (POSIX)
+    if (!isWinHost()) {
+      let sleepBin = requireTool("sleep");
+      let ccSync = pathJoin(tmp, "cc_sync_t15");
+      writeCcGateScript(ccSync, realCc, sleepBin, "*/test_*_a|*/testfn_*_a", 1200);
+      let d = pathJoin(tmp, "t15_publish_gate");
+      let t15Cache = pathJoin(tmp, "t15_cache");
+      mkdirOrFail(pathJoin(d, "src"));
+      mkdirOrFail(pathJoin(d, "tests"));
+      mkdirOrFail(t15Cache);
+      writeFileOrFail(pathJoin(d, "sidra.toml"), "name = \"pubgate\"\nversion = \"0.1.0\"\ntests = [\"tests/a.sdr\"]\n");
+      let libPath = pathJoin(d, "src/probe.sdr");
+      let entryPath = pathJoin(d, "tests/a.sdr");
+      writeFileOrFail(libPath, "pub def value(): String = \"v1\"\n");
+      writeFileOrFail(entryPath, "use probe.value\ndef test_calc(): Void = printLn(\"OLD-\" + value())\n");
+      let env0 = OverrideEnv([("SIDRA_CACHE_DIR", t15Cache), ("CC", realCc)]);
+      let _ = runOkStdout("t15_seed", sidra, ["test", "--dev", "--runtime", rt, "--no-run"], Some(d), env0);
+      let cacheBin = findFirstMatching(pathJoin(d, "build/tests"), "testfn_");
+      let shaBefore = fileSha256(cacheBin);
+
+      writeFileOrFail(libPath, "pub def value(): String = \"v2\"\n");
+      let envSync = OverrideEnv([("SIDRA_CACHE_DIR", t15Cache), ("CC", ccSync), ("SYNC_DIR", d), ("SYNC_PAUSE_NAME", "paused"), ("SYNC_GO_NAME", "go")]);
+      let goPath = pathJoin(d, "go");
+      let c = spawnPiped(sidra, ["test", "--dev", "--runtime", rt, "--no-run"], d, envSync);
+      awaitMarkersOrAbort("t15_paused", [pathJoin(d, "paused")], c, 12000, goPath, "1");
+      match renameFile(entryPath, pathJoin(d, "held.sdr")) {
+        Ok(()) -> (),
+        Err(e) -> abortGateChild(c, false, goPath, "1", f"t15 renameFile failed: {e}"),
+      };
+      match writeFile(goPath, "1") {
+        Ok(()) -> (),
+        Err(e) -> abortGateChild(c, false, goPath, "1", f"t15 go write failed: {e}"),
+      };
+      let (rc, _, err) = finishChild("t15_drift", c);
+      assertTrue("t15_drift_rc", rc != 0, "expected t15 failure on missing entry");
+      assertContains("t15_unreadable", err, "became unreadable");
+      assertEqExact("t15_cache_bin_preserved", shaBefore, fileSha256(cacheBin));
+
+      writeFileOrFail(entryPath, "use probe.value\ndef test_calc(): Void = { printLn(\"NEW-\" + value()); assert(false) }\n");
+      let r2 = runCmd(sidra, ["test", "--dev", "--runtime", rt], Some(d), env0);
+      assertTrue("t15_rerun_rc", r2.rc != 0, "expected failing rerun");
+      assertContains("t15_rerun_new", r2.stdout, "NEW-v2");
+      assertNotContains("t15_rerun_old", r2.stdout, "OLD-v2")
+    }
+  })

@@ -1,0 +1,459 @@
+use std.str.{intToStr}
+use std.vec.{Vec, vecNew, vecPush, vecLen}
+use std.option.{Option, Some, None}
+use sys.rc.{liveBytes}
+
+pub effect MiniEnv {
+    def tag(): Int,
+}
+
+pub def callCb2(cb: () -> Int): Int = {
+    let a = cb();
+    let b = cb();
+    a + b
+}
+
+// Non-inlineable wrapper returning a heap closure that captures `cb` (`param 0 == Returned`).
+pub def makeWrapper(cb: () -> Int): Int -> Int = {
+    let k = for (k = 0, i = 0) { if (i < 3) { let k = k + i; continue(k, i + 1) } else k };
+    let _ = k;
+    (x: Int) -> {
+        let a = callCb2(cb);
+        x + a
+    }
+}
+
+pub def makeWrapper2(f: Int -> Int): Int -> Int = {
+    let k = for (k = 0, i = 0) { if (i < 2) { let k = k + i; continue(k, i + 1) } else k };
+    let _ = k;
+    (x: Int) -> f(x) + 1
+}
+
+// Borrowing pipe (`param 1 == Borrowed`) that allocates cls=0 slots before invoking `f`,
+// deterministically exposing any premature `rc_drop` of `cb`'s captured `Cell`/`String`!
+pub def applyPipe(x: Int, f: Int -> Int): Int = {
+    let a1 = cell 111111;
+    let a2 = cell 222222;
+    let a3 = cell 333333;
+    let a4 = cell 444444;
+    let a5 = cell 555555;
+    let v: Vec Int = vecNew();
+    vecPush(v, @a1);
+    vecPush(v, @a2);
+    vecPush(v, @a3);
+    vecPush(v, @a4);
+    vecPush(v, @a5);
+    let r = f(x);
+    r + vecLen(v) - 5
+}
+
+pub def applyCb0(cb: () -> Int): Int = {
+    let a1 = cell 222222;
+    let a2 = cell 333333;
+    let a3 = cell 444444;
+    let v: Vec Int = vecNew();
+    vecPush(v, @a1);
+    vecPush(v, @a2);
+    vecPush(v, @a3);
+    cb() + cb() + vecLen(v) - 3
+}
+
+pub def wrapStack(build: () -> Int): Int = {
+    let x = 10;
+    applyPipe(x, makeWrapper(build))
+}
+
+// (a) Direct `TmApplyDir` call-result borrow-dep propagation (Carafe `v |> body(build)`).
+def testCallWrapperDirect(n: Int): Int = {
+    let s1 = "s1-" + intToStr(n);
+    let c0 = cell (100 + n);
+    let c1 = cell (101 + n);
+    let c2 = cell (102 + n);
+    let r = wrapStack(() -> {
+        let sum = @c0 + @c1 + @c2;
+        c0 <- @c0 + 1;
+        let v: Vec String = vecNew();
+        vecPush(v, s1);
+        let v2: Vec (Cell Int) = vecNew();
+        vecPush(v2, c0);
+        sum + strLen(s1) + vecLen(v) + vecLen(v2)
+    });
+    r + 1
+}
+
+pub def wrapStack2(build: () -> Int): Int =
+    applyPipe(5, makeWrapper2(makeWrapper(build)))
+
+// (b1) 2-level nested `TmApplyDir` (`makeWrapper2(makeWrapper(cb))`) + `Some(makeWrapper(cb))`.
+def testNestedCallWrapper(n: Int): Int = {
+    let s = "nest-" + intToStr(n);
+    let c = cell (50 + n);
+    let f = () -> {
+        let cur = @c;
+        c <- cur + 1;
+        cur + strLen(s)
+    };
+    let r1 = wrapStack2(f);
+    let opt = if (n > 0) Some(makeWrapper(f)) else None;
+    let r2 = match opt {
+        Some(w) -> applyPipe(5, w),
+        None -> 0,
+    };
+    r1 + r2
+}
+
+// (b2) `TmApplyCls` curried closure returning a closure carrying stack-closure FVs.
+def testCurriedClsWrapper(n: Int): Int = {
+    let s = "curry-" + intToStr(n);
+    let c = cell (20 + n);
+    let f = local () -> @c + strLen(s);
+    let makeCurried = (tag: Int) -> ((x: Int) -> x + tag + f());
+    let w = makeCurried(7);
+    w(3)
+}
+
+// (c1) Branch-scoped stack closure escaping `if`-branch (must demote to heap; scalar branch stays stack).
+def testScopedIfEscape(flag: Bool, n: Int): Int = {
+    let r = applyCb0(
+        if (flag) {
+            let c = cell (100 + n);
+            let s = "scoped-if-" + intToStr(n);
+            () -> {
+                let cur = @c;
+                c <- cur + 1;
+                let v: Vec String = vecNew();
+                vecPush(v, s);
+                cur + strLen(s) + vecLen(v)
+            }
+        } else {
+            () -> n
+        }
+    );
+    r + 1
+}
+
+// (c2) 2-level transitive scope-escaping closures inside `if`-branch.
+def testScopedIfTransitive(flag: Bool, n: Int): Int = {
+    let r = applyCb0(
+        if (flag) {
+            let s = "trans-" + intToStr(n);
+            let c = cell (10 + n);
+            let f1 = () -> @c + strLen(s);
+            let f2 = () -> f1() + 1;
+            f2
+        } else {
+            () -> n
+        }
+    );
+    r
+}
+
+// (c3) Scope-escaping closure returned from `match`-arm on freshly allocated RC scrutinee.
+data DynBox { DynBox(Cell Int, String) }
+def makeDynBox(n: Int): DynBox = DynBox(cell (30 + n), "mbox-" + intToStr(n))
+
+def testScopedMatchEscape(n: Int): Int =
+    applyCb0(
+        match makeDynBox(n) {
+            DynBox(c, s) -> () -> {
+                let v = @c;
+                c <- v + 1;
+                v + strLen(s)
+            },
+        }
+    )
+
+// (c4) Scope-escaping closure jumping out of `boundary` (`TmJoin`/`TmJump`).
+def testScopedBoundaryEscape(flag: Bool, n: Int): Int = {
+    let cb = boundary done {
+        if (flag) {
+            let s = "bnd-esc-" + intToStr(n);
+            let c = cell (40 + n);
+            exit done (() -> @c + strLen(s))
+        };
+        () -> n
+    };
+    applyCb0(cb)
+}
+
+// (d) Effect coercion nested closure inside call-argument subexpression (Carafe `runtimeCreate` pattern).
+def runWithMiniEnv(base: Int, body: Int -> Int / MiniEnv): Int =
+    match body(base) {
+        effect MiniEnv.tag() -> resume(100),
+    }
+
+def wrapPureToEnv(base: Int, cb: () -> Int): Int =
+    runWithMiniEnv(base, (x: Int) -> x + cb())
+
+def testNestedArgEffCoerce(n: Int): Int = {
+    let s = "eff-" + intToStr(n);
+    let c = cell (70 + n);
+    wrapPureToEnv(5, () -> @c + strLen(s))
+}
+
+// (e) P1-1: Boxed stack ADT (>64B, always boxed & placed in `escFnStackVars`) / nested stack ADT /
+//     non-stack tuple alias / scoped array captured by a demoted closure MUST be transitively
+//     demoted out of `escFnStackVars` and `escFnScopedAllocs` so Perceus never drops fields
+//     of an Immortal stack shell while a heap-promoted closure still holds it.
+data SBox {
+    s: String,
+    tag: Int,
+    p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int,
+}
+data OuterBox {
+    inner: SBox,
+    extra: Int,
+    q1: Int, q2: Int, q3: Int, q4: Int, q5: Int, q6: Int, q7: Int,
+}
+
+def mkSBox(s: String, tag: Int): SBox =
+    SBox { s: s, tag: tag, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 }
+
+def mkOuterBox(inner: SBox, extra: Int): OuterBox =
+    OuterBox { inner: inner, extra: extra, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7 }
+
+def readSBox(b: SBox): Int = strLen(b.s) + b.tag
+
+def readOuterBox(o: OuterBox): Int = readSBox(o.inner) + o.extra
+
+def testScopedIfStackAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "sbox-if-" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            () -> {
+                let x = b.s;
+                let v: Vec String = vecNew();
+                vecPush(v, x);
+                strLen(x) + b.tag + vecLen(v) - 1
+            }
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedMatchStackAdt(flag: Bool, n: Int): Int = {
+    let opt = if (flag) Some("sbox-m-" + intToStr(n)) else None;
+    applyCb0(
+        match opt {
+            Some(txt) -> {
+                let b = SBox { s: txt, tag: n + 1, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+                () -> {
+                    let x = b.s;
+                    let v: Vec String = vecNew();
+                    vecPush(v, x);
+                    strLen(x) + b.tag + vecLen(v) - 1
+                }
+            },
+            None -> () -> n,
+        }
+    )
+}
+
+def testScopedIfNestedClsStackAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "nest-adt-" + intToStr(n), tag: n + 2, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            let f1 = () -> readSBox(b);
+            let f2 = () -> f1() + 3;
+            f2
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedIfAliasAndNestedAdt(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let b = SBox { s: "deep-adt-" + intToStr(n), tag: n + 4, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+            let ob = OuterBox { inner: b, extra: 5, q1: 1, q2: 2, q3: 3, q4: 4, q5: 5, q6: 6, q7: 7 };
+            let pair = (ob, 6);
+            () -> {
+                let (o2, k) = pair;
+                readOuterBox(o2) + k
+            }
+        } else {
+            () -> n
+        }
+    )
+
+def testScopedIfScopedArray(flag: Bool, n: Int): Int =
+    applyCb0(
+        if (flag) {
+            let arr = arrayNew(4, n + 7);
+            () -> arrayGet(arr, 0) + arrayLen(arr)
+        } else {
+            () -> n
+        }
+    )
+
+// (f) P1-2: `TmJoin` entry-body (`eb`) stack closure capturing `eb`-local RC/stack-ADT binding
+//     passed via `TmJump` into `jsBody` + >=3-parameter rotating `joinrec` fixpoint convergence!
+def testJoinEntryStackCls(flag: Bool, n: Int): Int = {
+    let cb = boundary done {
+        let b = SBox { s: "join-eb-" + intToStr(n), tag: n + 8, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let f = () -> readSBox(b);
+        if (flag) exit done f;
+        () -> n
+    };
+    applyCb0(cb)
+}
+
+def rotJoin4(k: Int, a: () -> Int, b: () -> Int, c: () -> Int, d: () -> Int): () -> Int =
+    if (k <= 0) a
+    else {
+        let bx = SBox { s: "rot4-" + intToStr(k), tag: k, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let nxt = () -> readSBox(bx);
+        rotJoin4(k - 1, b, c, d, nxt)
+    }
+
+def testRotatingJoinRec4(flag: Bool, n: Int): Int = {
+    let base = () -> n;
+    let cb = if (flag) {
+        let ebBox = SBox { s: "eb-rot-" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        let ebCls = () -> readSBox(ebBox);
+        // 5 rotations push `ebCls` & inner `nxt` closures through all 4 rotating params (d -> c -> b -> a)
+        rotJoin4(5, ebCls, base, base, base)
+    } else {
+        rotJoin4(3, base, base, base, base)
+    };
+    applyCb0(cb)
+}
+
+// (g) R2 P1-1: Shared pure-scalar stack closure promoted to heap by one branch MUST
+//     reclassify sibling stack closures capturing it in the joint allocation fixpoint
+//     (shared branch, swapped branch order, single-user control, and 3-hop chain).
+pub def offsetBonus(n: Int): () -> Int = () -> n + 10
+
+pub def runSharedCb(cb: () -> Int): Int = {
+    let bonus = offsetBonus(8);
+    cb() + bonus()
+}
+
+def testSharedInnerClosure(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        if (alt) {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        } else {
+            () -> inner() + 2
+        }
+    } else () -> n)
+
+def testSharedInnerSwapped(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        if (alt) {
+            () -> inner() + 2
+        } else {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        }
+    } else () -> n)
+
+def testSharedInnerSingleUser(flag: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        () -> inner() + 2
+    } else () -> n)
+
+def testSharedInner3Hop(flag: Bool, alt: Bool, n: Int): Int =
+    runSharedCb(if (flag) {
+        let inner = () -> n + 1;
+        let wrapInner = () -> inner() + 1;
+        if (alt) {
+            let s = "hello" + intToStr(n);
+            () -> inner() + strLen(s)
+        } else {
+            () -> wrapInner() + 2
+        }
+    } else () -> n)
+
+// (h) R2 P1-2: Expression result-origin flow across `TmIf` -> `TmTuple` -> `TmMatch`
+//     (and via intermediate `TmLet`) MUST preserve local boxed `SBox` origins so pattern
+//     variables retain dependency edges to both branch-local stack boxes.
+def testPatternBranchOrigins(flag: Bool, n: Int): Int =
+    applyCb0(match (if (flag) {
+        let b = SBox { s: "hello___" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (b, n)
+    } else {
+        let c = SBox { s: "bye" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (c, n)
+    }) {
+        (a, k) -> () -> strLen(a.s) + k,
+    })
+
+def testLetIfBranchOrigins(flag: Bool, n: Int): Int = {
+    let pair = if (flag) {
+        let b = SBox { s: "hello___" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (b, n)
+    } else {
+        let c = SBox { s: "bye" + intToStr(n), tag: n, p1: 1, p2: 2, p3: 3, p4: 4, p5: 5, p6: 6, p7: 7 };
+        (c, n)
+    };
+    applyCb0(match pair {
+        (a, k) -> () -> strLen(a.s) + k,
+    })
+}
+
+def runAllOnce(flag: Bool, n: Int): Int = {
+    let a = testCallWrapperDirect(n);
+    let b1 = testNestedCallWrapper(n);
+    let b2 = testCurriedClsWrapper(n);
+    let c1 = testScopedIfEscape(flag, n);
+    let c2 = testScopedIfTransitive(flag, n);
+    let c3 = testScopedMatchEscape(n);
+    let c4 = testScopedBoundaryEscape(flag, n);
+    let d = testNestedArgEffCoerce(n);
+    let e1 = testScopedIfStackAdt(flag, n);
+    let e2 = testScopedMatchStackAdt(flag, n);
+    let e3 = testScopedIfNestedClsStackAdt(flag, n);
+    let e4 = testScopedIfAliasAndNestedAdt(flag, n);
+    let e5 = testScopedIfScopedArray(flag, n);
+    let f1 = testJoinEntryStackCls(flag, n);
+    let f2 = testRotatingJoinRec4(flag, n);
+    let g1 = testSharedInnerClosure(flag, false, n);
+    let g2 = testSharedInnerClosure(flag, true, n);
+    let g3 = testSharedInnerSwapped(flag, flag, n);
+    let g4 = testSharedInnerSingleUser(flag, n);
+    let g5 = testSharedInner3Hop(flag, !flag, n);
+    let h1 = testPatternBranchOrigins(flag, n);
+    let h2 = testLetIfBranchOrigins(flag, n);
+    a + b1 + b2 + c1 + c2 + c3 + c4 + d + e1 + e2 + e3 + e4 + e5 + f1 + f2
+        + g1 + g2 + g3 + g4 + g5 + h1 + h2
+}
+
+def main(): Void = {
+    // Keep makeWrapper / makeWrapper2 / applyPipe / applyCb0 / runSharedCb non-single-use
+    let fl = cell true;
+    let dummy: Int -> Int = if (@fl) makeWrapper(() -> 1) else makeWrapper2((x: Int) -> x);
+    let u = applyPipe(5, dummy) + applyCb0(if (@fl) (() -> 2) else (() -> 3)) + runSharedCb(() -> 0);
+    let expectedTrue = runAllOnce(true, 42);
+    let expectedFalse = runAllOnce(false, 42);
+    // Exact arithmetic check for n=42:
+    //   prior(true)=2983, prior(false)=2500
+    //   g1..g5(true) = 63 + 68 + 63 + 63 + 64 = 321;  g1..g5(false) = 60 * 5 = 300
+    //   h1+h2(true)  = 104 + 104 = 208;               h1+h2(false)  = 94 + 94 = 188
+    //   total(true)  = 2983 + 321 + 208 = 3512
+    //   total(false) = 2500 + 300 + 188 = 2988
+    let before = liveBytes();
+    let i = local cell 0;
+    let ok = local cell true;
+    for () {
+        if (@i < 400) {
+            let f = @i % 2 == 0;
+            let cur = runAllOnce(f, 42);
+            let want = if (f) 3512 else 2988;
+            if (cur != want) ok <- false;
+            i <- @i + 1;
+            continue()
+        }
+    };
+    let after = liveBytes();
+    let delta = after - before;
+    if (u == 29 && expectedTrue == 3512 && expectedFalse == 2988 && @ok && delta == 0) {
+        printLn("P1_STACK_CLS_CALL_SCOPE_OK")
+    } else {
+        printLn("P1_STACK_CLS_CALL_SCOPE_BAD:u=" + intToStr(u) + ":t=" + intToStr(expectedTrue) + ":f=" + intToStr(expectedFalse) + ":delta=" + intToStr(delta))
+    }
+}

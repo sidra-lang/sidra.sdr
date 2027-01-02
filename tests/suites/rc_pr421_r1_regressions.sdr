@@ -1,0 +1,652 @@
+// Migrated from tests/rc_pr421_r1_regressions.sh (Wave 5G).
+// Comprehensive PR #421 Round 1 P1 Regression Test Suite (#1-#17c).
+// Fixtures live verbatim under tests/fixtures/rc_pr421_r1_regressions/.
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.path.{pathJoin, isWinHost}
+use std.list.{listAppend, listRev}
+use std.str.{intToStr, strContains, strStartsWith, strEndsWith, strSplitChar, strTrim, parseInt}
+use sys.env.{hostOs}
+use sys.fs.{mkdirAll, fileExists}
+use sys.proc.{OverrideEnv, InheritEnv}
+use host_path.{absPath}
+use compiletest.ir_blocks.{extractLlvmFnBlocks}
+use suites.harness.{
+  TestFail, failTest, resolveSidraBin, resolveSidraRuntime, resolveCc, findTool,
+  hostCcTargetFlags, hostCcPthreadFlags, hostCcLibsFlags, exePath, withTempDir,
+  writeFileOrFail, readFileOrFail, runCmd, runOkStdout, runWgc,
+  strReplaceAll, findSubstr, assertEqInt, assertEqExact, assertTrue,
+  assertContains, assertNotContains, stripCr, stripAllTrailingLf,
+  fnBodyAfterHeader, resolveLockedPkgSrc,
+}
+
+def stripExactOut(s: String): String = stripAllTrailingLf(strReplaceAll(s, "\r\n", "\n"))
+def mkdirOrFail(p: String): Void / TestFail =
+  match mkdirAll(p) {
+    Ok(()) -> (),
+    Err(e) -> failTest(f"mkdirAll failed for {p}: {e}"),
+  }
+
+def copyText(src: String, dst: String): Void / TestFail =
+  writeFileOrFail(dst, readFileOrFail(src))
+
+def findFnExactOpt(ir: String, exactSym: String): Option String = {
+  let found = cell None;
+  for (nm, body) in extractLlvmFnBlocks(ir) {
+    if (nm == exactSym) {
+      match @found {
+        None -> found <- Some(body),
+        Some(_) -> (),
+      }
+    }
+  };
+  @found
+}
+
+def requireFnExact(label: String, ir: String, exactSym: String): String / TestFail =
+  match findFnExactOpt(ir, exactSym) {
+    Some(b) -> b,
+    None -> failTest(f"FAIL [{label}]: missing IR function @{exactSym}"),
+  }
+
+def collectAllocasAndLaunders(body: String): List String = {
+  let lines = strSplitChar(stripCr(body), '\n');
+  let acc = cell Nil;
+  for ln in lines {
+    let t = strTrim(ln);
+    let eq = findSubstr(t, "=");
+    if (eq > 0 && strStartsWith(t, "%")) {
+      let lhs = strTrim(strSlice(t, 0, eq));
+      let rhs = strTrim(strSlice(t, eq + 1, strLen(t)));
+      if (strStartsWith(rhs, "alloca ") || rhs == "alloca") {
+        acc <- Cons(lhs, @acc)
+      } else if (strStartsWith(rhs, "call ptr @llvm.launder.invariant.group.p0(ptr ")) {
+        let pfx = "call ptr @llvm.launder.invariant.group.p0(ptr ";
+        let rest = strSlice(rhs, strLen(pfx), strLen(rhs));
+        let cp = findSubstr(rest, ")");
+        if (cp > 0) {
+          let src = strTrim(strSlice(rest, 0, cp));
+          let isAlloca = cell false;
+          for a in @acc {
+            if (a == src) isAlloca <- true
+          };
+          if (@isAlloca) acc <- Cons(lhs, @acc)
+        }
+      }
+    }
+  };
+  listRev(@acc)
+}
+
+def listContainsStr(xs: List String, target: String): Bool = {
+  let found = cell false;
+  for x in xs {
+    if (x == target) found <- true
+  };
+  @found
+}
+
+def extractDroppedPtrArgs(body: String): List String = {
+  let lines = strSplitChar(stripCr(body), '\n');
+  let acc = cell Nil;
+  for ln in lines {
+    let compact = strReplaceAll(ln, " ", "");
+    if (strContains(compact, "callvoid@")) {
+      let isDrop = strContains(compact, "@__sdr_rc_drop_") || strContains(compact, "@rc_drop(ptr");
+      let pPos = findSubstr(compact, "(ptr%");
+      if (isDrop && pPos >= 0) {
+        let rest = strSlice(compact, pPos + 4, strLen(compact));
+        let cp = findSubstr(rest, ")");
+        if (cp > 0) {
+          let arg = strTrim(strSlice(rest, 0, cp));
+          acc <- Cons(arg, @acc)
+        }
+      }
+    }
+  };
+  listRev(@acc)
+}
+
+def checkNoAllocaDrop(label: String, ir: String, exactSym: String, forbidArgs: List String, required: Bool): Option String / TestFail =
+  match findFnExactOpt(ir, exactSym) {
+    None -> {
+      if (required) failTest(f"FAIL [{label}]: missing {exactSym}");
+      None
+    },
+    Some(full) -> {
+      let body = fnBodyAfterHeader(full);
+      let allocas = collectAllocasAndLaunders(body);
+      let dropped = extractDroppedPtrArgs(body);
+      for d in dropped {
+        if (listContainsStr(allocas, d)) failTest(f"FAIL [{label}]: {exactSym} drops stack alloca {d}");
+        if (listContainsStr(forbidArgs, d)) failTest(f"FAIL [{label}]: {exactSym} drops borrowed local arg {d}")
+      };
+      Some(body)
+    },
+  }
+
+def injectSanitizeAddress(ir: String): String = {
+  let lines = strSplitChar(stripCr(ir), '\n');
+  let out = cell Nil;
+  for ln in lines {
+    if (strStartsWith(ln, "define ") && strContains(ln, "{") && !strContains(ln, "sanitize_address")) {
+      let nl = if (strContains(ln, " nounwind")) {
+        let pos = findSubstr(ln, " nounwind");
+        strSlice(ln, 0, pos + 9) + " sanitize_address" + strSlice(ln, pos + 9, strLen(ln))
+      } else {
+        let pos = findSubstr(ln, " {");
+        if (pos >= 0) strSlice(ln, 0, pos) + " sanitize_address" + strSlice(ln, pos, strLen(ln)) else ln
+      };
+      out <- Cons(nl, @out)
+    } else {
+      out <- Cons(ln, @out)
+    }
+  };
+  let buf = cell "";
+  let first = cell true;
+  for ln in listRev(@out) {
+    if (@first) { buf <- ln; first <- false } else buf <- @buf + "\n" + ln
+  };
+  @buf + "\n"
+}
+
+def ccCompileIr(label: String, cc: String, optFlag: String, llPath: String, outObj: String): Void / TestFail = {
+  let args = listAppend(hostCcTargetFlags(), [optFlag, "-Wno-override-module", "-x", "ir", "-c", llPath, "-o", outObj]);
+  let _ = runOkStdout(label, cc, args, None, InheritEnv);
+  ()
+}
+
+def ccLink(label: String, cc: String, optFlag: String, objs: List String, outExe: String): Void / TestFail = {
+  let args = listAppend(
+    hostCcTargetFlags(),
+    listAppend([optFlag], listAppend(hostCcPthreadFlags(), listAppend(objs, listAppend(hostCcLibsFlags(), ["-o", outExe]))))
+  );
+  let _ = runOkStdout(label, cc, args, None, InheritEnv);
+  ()
+}
+
+def runAsanProgram(
+  label: String,
+  sidra: String,
+  cc: String,
+  rtLib: String,
+  mode: String,
+  sdrPath: String,
+  extraObjs: List String,
+  tmp: String,
+  tag: String,
+  progArgs: List String,
+  wantOut: String,
+  asanLeaks: String
+): Void / TestFail = {
+  let rawLl = pathJoin(tmp, tag + "_raw.ll");
+  let asanLl = pathJoin(tmp, tag + "_asan.ll");
+  let obj = pathJoin(tmp, tag + "_asan.o");
+  let bin = exePath(tmp, tag + "_asan_bin");
+  let emitArgs = listAppend(["--no-project", "--no-cache"], listAppend(strSplitChar(mode, ' '), ["-e", sdrPath, "-o", rawLl]));
+  let _ = runOkStdout(label + "_emit", sidra, emitArgs, None, InheritEnv);
+  let patched = injectSanitizeAddress(readFileOrFail(rawLl));
+  assertContains(label + "_attr", patched, "sanitize_address");
+  writeFileOrFail(asanLl, patched);
+  let sanFlags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"];
+  let cArgs = listAppend(hostCcTargetFlags(), listAppend(sanFlags, ["-Wno-override-module", "-x", "ir", "-c", asanLl, "-o", obj]));
+  let _ = runOkStdout(label + "_cc", cc, cArgs, None, InheritEnv);
+  let objs = listAppend([obj], listAppend(extraObjs, [rtLib]));
+  let lArgs = listAppend(hostCcTargetFlags(), listAppend(sanFlags, listAppend(hostCcPthreadFlags(), listAppend(objs, listAppend(hostCcLibsFlags(), ["-o", bin])))));
+  let _ = runOkStdout(label + "_link", cc, lArgs, None, InheritEnv);
+  let env = OverrideEnv([
+    ("ASAN_OPTIONS", "detect_stack_use_after_return=0:detect_leaks=" + asanLeaks + ":halt_on_error=1"),
+    ("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1"),
+  ]);
+  assertEqExact(label + "_run", wantOut, stripExactOut(runOkStdout(label + "_run", bin, progArgs, None, env)))
+}
+
+def test_rc_pr421_part1(): Void =
+  withTempDir("sidra_rc_r1_p1", tmp -> {
+    let sidra = resolveSidraBin();
+    let rtLib = resolveSidraRuntime();
+    let cc = resolveCc();
+    let fix = pathJoin(absPath("."), "tests/fixtures/rc_pr421_r1_regressions");
+
+    // 1. Runtime & Concurrency P1 Suite (#3, #4, #5, #6, #7, #8, #10, #13, #15)
+    let b1 = exePath(tmp, "p1_runtime_suite");
+    let _ = runOkStdout("b1", sidra, ["build", "--no-project", "--no-cache", "--runtime", rtLib, "-O2", pathJoin(fix, "p1_runtime_suite.sdr"), "-o", b1], None, InheritEnv);
+    assertEqExact("p1_runtime_suite", "P1_RUNTIME_SUITE_OK", stripExactOut(runOkStdout("r1", b1, [], None, InheritEnv)));
+
+    // 2. P1 #9: Bare C threads calling export def reading global MVar dynamic String
+    let ll2 = pathJoin(tmp, "p1_9_export.ll");
+    let o2 = pathJoin(tmp, "p1_9_export.o");
+    let b2 = exePath(tmp, "p1_9_driver");
+    let _ = runOkStdout("b2ir", sidra, ["--no-project", "--no-cache", "-O2", "--no-main", "-e", pathJoin(fix, "p1_9_export.sdr"), "-o", ll2], None, InheritEnv);
+    ccCompileIr("b2o", cc, "-O2", ll2, o2);
+    ccLink("b2l", cc, "-O2", [pathJoin(fix, "p1_9_driver.c"), o2, rtLib], b2);
+    assertEqExact("p1_9_bare_c_threads", "P1_9_BARE_C_THREADS_OK", stripExactOut(runOkStdout("r2", b2, [], None, InheritEnv)));
+
+    // 3. P1 #12: Incremental --dev dev_cgu_cache cross-bucket write summary
+    let incDir = pathJoin(tmp, "p1_12_inc");
+    mkdirOrFail(pathJoin(incDir, "src"));
+    copyText(pathJoin(fix, "p1_12_inc/sidra.toml"), pathJoin(incDir, "sidra.toml"));
+    copyText(pathJoin(fix, "p1_12_inc/src/mutator.sdr"), pathJoin(incDir, "src/mutator.sdr"));
+    copyText(pathJoin(fix, "p1_12_inc/src/reader.sdr"), pathJoin(incDir, "src/reader.sdr"));
+    copyText(pathJoin(fix, "p1_12_inc/src/main.sdr"), pathJoin(incDir, "src/main.sdr"));
+    let b3 = exePath(tmp, "p1_12_bin");
+    let _ = runOkStdout("b3a", sidra, ["build", "--dev", "--runtime", rtLib, "-o", b3], Some(incDir), InheritEnv);
+    assertEqExact("p1_12_initial", "init-1|new-v1", stripExactOut(runOkStdout("r3a", b3, [], None, InheritEnv)));
+    copyText(pathJoin(fix, "p1_12_inc/src/reader.v1.sdr"), pathJoin(incDir, "src/reader.sdr"));
+    let _ = runOkStdout("b3b", sidra, ["build", "--dev", "--runtime", rtLib, "-o", b3], Some(incDir), InheritEnv);
+    assertEqExact("p1_12_dirty_inc", "init-1=>updated-v1", stripExactOut(runOkStdout("r3b", b3, [], None, InheritEnv)));
+
+    // 4. P1 #14: JS backend sys.rc & sys.gc live/stale handles
+    match findTool("node") {
+      Some(nodeBin) -> {
+        let mjs = pathJoin(tmp, "p1_14_js_rc.mjs");
+        let _ = runOkStdout("b4js", sidra, ["build", "--no-project", "--no-cache", "--target", "js", pathJoin(fix, "p1_14_js_rc.sdr"), "-o", mjs], None, InheritEnv);
+        assertEqExact("p1_14_js_rc", "P1_14_JS_RC_OK", stripExactOut(runOkStdout("r4js", nodeBin, [mjs], None, InheritEnv)))
+      },
+      None -> printLn("SKIP [p1_14_js_rc]: node not found on PATH"),
+    };
+
+    // 5. ForeignPtr-bearing owner lifetime across returning calls & scopes
+    let fpHelpO = pathJoin(tmp, "p1_fp_owner_helper.o");
+    let _ = runOkStdout("fp_help_o", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", pathJoin(fix, "p1_fp_owner_helper.c"), "-o", fpHelpO]), None, InheritEnv);
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_fp_owner_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_fp_owner_" + tag + ".o");
+      let b = exePath(tmp, "p1_fp_owner_" + tag);
+      let _ = runOkStdout("b5ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_fp_owner.sdr"), "-o", ll], None, InheritEnv);
+      ccCompileIr("b5o_" + tag, cc, optCc, ll, o);
+      ccLink("b5l_" + tag, cc, optCc, [o, fpHelpO, rtLib], b);
+      assertEqExact("p1_fp_owner_" + tag, "P1_FP_OWNER_OK", stripExactOut(runOkStdout("r5_" + tag, b, [], None, InheritEnv)))
+    };
+
+    // 6. P1 #2: ForeignPtr owner inside boxed ADT blocks premature reuse reset
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_2_fp_reuse_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_2_fp_reuse_" + tag + ".o");
+      let b = exePath(tmp, "p1_2_fp_reuse_" + tag);
+      let _ = runOkStdout("b6ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_2_fp_reuse.sdr"), "-o", ll], None, InheritEnv);
+      ccCompileIr("b6o_" + tag, cc, optCc, ll, o);
+      ccLink("b6l_" + tag, cc, optCc, [o, fpHelpO, rtLib], b);
+      assertEqExact("p1_2_fp_reuse_" + tag, "P1_2_FP_REUSE_OK", stripExactOut(runOkStdout("r6_" + tag, b, [], None, InheritEnv)))
+    };
+
+    // 7. P1 #11: Bytes FFI owner survives callback resize through C String copy
+    let b7HelpO = pathJoin(tmp, "p1_11_bytes_cstr.o");
+    let _ = runOkStdout("b7_help_o", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", pathJoin(fix, "p1_11_bytes_cstr.c"), "-o", b7HelpO]), None, InheritEnv);
+    let ll7 = pathJoin(tmp, "p1_11_bytes_cstr.ll");
+    let o7 = pathJoin(tmp, "p1_11_bytes_cstr_s.o");
+    let b7 = exePath(tmp, "p1_11_bytes_cstr");
+    let _ = runOkStdout("b7ir", sidra, ["--no-project", "--no-cache", "-O2", "-e", pathJoin(fix, "p1_11_bytes_cstr.sdr"), "-o", ll7], None, InheritEnv);
+    ccCompileIr("b7o", cc, "-O2", ll7, o7);
+    ccLink("b7l", cc, "-O2", [o7, b7HelpO, rtLib], b7);
+    assertEqExact("p1_11_bytes_cstr", "P1_11_BYTES_CSTR_OK", stripExactOut(runOkStdout("r7", b7, [], None, InheritEnv)));
+
+    // 8. P1 #12 (strengthened): Incremental --dev cross-bucket local-pin summary
+    let pinDir = pathJoin(tmp, "p1_12_pin");
+    mkdirOrFail(pathJoin(pinDir, "src"));
+    copyText(pathJoin(fix, "p1_12_pin/sidra.toml"), pathJoin(pinDir, "sidra.toml"));
+    copyText(pathJoin(fix, "p1_12_pin/src/callee.sdr"), pathJoin(pinDir, "src/callee.sdr"));
+    copyText(pathJoin(fix, "p1_12_pin/src/main.sdr"), pathJoin(pinDir, "src/main.sdr"));
+    let b8 = exePath(tmp, "p1_12_pin_bin");
+    let b8c = exePath(tmp, "p1_12_pin_cold");
+    let _ = runOkStdout("b8a", sidra, ["build", "--dev", "--runtime", rtLib, "-o", b8], Some(pinDir), InheritEnv);
+    assertEqExact("p1_12_pin_initial", "15:22", stripExactOut(runOkStdout("r8a", b8, [], None, InheritEnv)));
+    copyText(pathJoin(fix, "p1_12_pin/src/callee.v1.sdr"), pathJoin(pinDir, "src/callee.sdr"));
+    let _ = runOkStdout("b8b", sidra, ["build", "--dev", "--runtime", rtLib, "-o", b8], Some(pinDir), InheritEnv);
+    let _ = runOkStdout("b8c", sidra, ["build", "--dev", "--no-cache", "--runtime", rtLib, "-o", b8c], Some(pinDir), InheritEnv);
+    let out8b = stripExactOut(runOkStdout("r8b", b8, [], None, InheritEnv));
+    let out8c = stripExactOut(runOkStdout("r8c", b8c, [], None, InheritEnv));
+    assertEqExact("p1_12_pin_dirty", "20:34", out8b);
+    assertEqExact("p1_12_pin_cold_eq", out8c, out8b)
+  })
+
+def test_rc_pr421_part2(): Void =
+  withTempDir("sidra_rc_r1_p2", tmp -> {
+    let sidra = resolveSidraBin();
+    let rtLib = resolveSidraRuntime();
+    let cc = resolveCc();
+    let fix = pathJoin(absPath("."), "tests/fixtures/rc_pr421_r1_regressions");
+
+    // 9. R2 Reset Suite
+    let b9 = exePath(tmp, "p1_r2_reset_bin");
+    let _ = runOkStdout("b9", sidra, ["build", "--no-project", "--no-cache", "-O2", "--runtime", rtLib, pathJoin(fix, "p1_r2_reset_suite.sdr"), "-o", b9], None, InheritEnv);
+    assertEqExact("p1_r2_reset_suite", "P1_R2_RESET_SUITE_OK", stripExactOut(runOkStdout("r9", b9, [], None, InheritEnv)));
+
+    // 10. P1 #4 (R2-v2): dev_cgu_cache cross-bucket new local cell invalidates clean caller
+    let ipDir = pathJoin(tmp, "inc_local_pin_proj");
+    mkdirOrFail(pathJoin(ipDir, "src"));
+    copyText(pathJoin(fix, "inc_local_pin_proj/sidra.toml"), pathJoin(ipDir, "sidra.toml"));
+    copyText(pathJoin(fix, "inc_local_pin_proj/src/dirty_mod.sdr"), pathJoin(ipDir, "src/dirty_mod.sdr"));
+    copyText(pathJoin(fix, "inc_local_pin_proj/src/clean_caller.sdr"), pathJoin(ipDir, "src/clean_caller.sdr"));
+    copyText(pathJoin(fix, "inc_local_pin_proj/src/main.sdr"), pathJoin(ipDir, "src/main.sdr"));
+    let ipCache = pathJoin(tmp, "p1_4_cache");
+    let ipEnv = OverrideEnv([("SIDRA_CACHE_DIR", ipCache)]);
+    let ipStatsEnv = OverrideEnv([("SIDRA_CACHE_DIR", ipCache), ("SIDRA_CACHE_STATS", "1")]);
+    let b10 = exePath(tmp, "p1_4_inc_bin");
+    let b10r = exePath(tmp, "p1_4_nocache_bin");
+    let _ = runOkStdout("b10_0", sidra, ["build", "--dev", "--runtime", rtLib, "-o", b10], Some(ipDir), ipEnv);
+    assertEqExact("p1_4_cold", "17:0", stripExactOut(runOkStdout("r10_0", b10, [], None, InheritEnv)));
+    copyText(pathJoin(fix, "inc_local_pin_proj/src/dirty_mod.v1.sdr"), pathJoin(ipDir, "src/dirty_mod.sdr"));
+    let r10_1 = runCmd(sidra, ["build", "--dev", "--runtime", rtLib, "-o", b10], Some(ipDir), ipStatsEnv);
+    assertEqInt("b10_1_rc", 0, r10_1.rc);
+    let _ = runOkStdout("b10_ref", sidra, ["build", "--dev", "--no-cache", "--runtime", rtLib, "-o", b10r], Some(ipDir), ipEnv);
+    let out10_1 = stripExactOut(runOkStdout("r10_1", b10, [], None, InheritEnv));
+    let out10_r = stripExactOut(runOkStdout("r10_r", b10r, [], None, InheritEnv));
+    assertEqExact("p1_4_local_pin_inv", "17:0", out10_1);
+    assertEqExact("p1_4_local_pin_ref", out10_r, out10_1);
+    assertNotContains("p1_4_no_stale_fast", r10_1.stderr, "dev_fast_hit=1");
+    copyText(pathJoin(fix, "inc_local_pin_proj/src/dirty_mod.v2.sdr"), pathJoin(ipDir, "src/dirty_mod.sdr"));
+    let r10_2 = runCmd(sidra, ["build", "--dev", "--runtime", rtLib, "-o", b10], Some(ipDir), ipStatsEnv);
+    assertEqInt("b10_2_rc", 0, r10_2.rc);
+    assertEqExact("p1_4_followup_fast", "34:0", stripExactOut(runOkStdout("r10_2", b10, [], None, InheritEnv)));
+    assertContains("p1_4_fast_hit", r10_2.stderr, "dev_fast_hit=1");
+
+    // 11. P1 #5 (R2-v2): TmJoin terminal + back-edge arms defer ForeignPtr drop past C calls
+    let j5HelpO = pathJoin(tmp, "p1_5_join_fp_helper.o");
+    let _ = runOkStdout("j5_help_o", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", pathJoin(fix, "p1_5_join_fp_helper.c"), "-o", j5HelpO]), None, InheritEnv);
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_5_join_fp_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_5_join_fp_" + tag + ".o");
+      let b = exePath(tmp, "p1_5_join_fp_" + tag);
+      let _ = runOkStdout("b11ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_5_join_fp.sdr"), "-o", ll], None, InheritEnv);
+      ccCompileIr("b11o_" + tag, cc, optCc, ll, o);
+      ccLink("b11l_" + tag, cc, optCc, [o, j5HelpO, rtLib], b);
+      assertEqExact("p1_5_join_fp_" + tag, "P1_5_JOIN_FP_OK", stripExactOut(runOkStdout("r11_" + tag, b, [], None, InheritEnv)))
+    };
+
+    // 12. P1 (R2-v3): Direct local cell & local BigBox call argument normalization
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_direct_local_arg_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_direct_local_arg_" + tag + ".o");
+      let b = exePath(tmp, "p1_direct_local_arg_" + tag);
+      let _ = runOkStdout("b12ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_direct_local_arg.sdr"), "-o", ll], None, InheritEnv);
+      let ir = readFileOrFail(ll);
+      for (fnNm, localArgs, expectEmpty) in [
+        ("touchIntCell", ["%arg0"], true),
+        ("touchFpCell", ["%arg0"], false),
+        ("touchBigBox", ["%arg0"], true),
+        ("touchOrder", ["%arg1", "%arg2"], true),
+      ] {
+        match checkNoAllocaDrop("p12_" + tag + "_" + fnNm, ir, "__sdr_fn_" + fnNm, localArgs, false) {
+          Some(body) -> if (expectEmpty) {
+            let drops = extractDroppedPtrArgs(body);
+            match drops {
+              Nil -> (),
+              _ -> failTest(f"FAIL [p12_{tag}_{fnNm}]: unexpected drop inside body"),
+            }
+          },
+          None -> (),
+        }
+      };
+      let _ = checkNoAllocaDrop("p12_" + tag + "_main", ir, "__sidra_main", Nil, true);
+      ccCompileIr("b12o_" + tag, cc, optCc, ll, o);
+      ccLink("b12l_" + tag, cc, optCc, [o, j5HelpO, rtLib], b);
+      assertEqExact("p1_direct_local_arg_" + tag, "P1_DIRECT_LOCAL_ARG_OK", stripExactOut(runOkStdout("r12_" + tag, b, [], None, InheritEnv)))
+    }
+  })
+
+def test_rc_pr421_part3(): Void =
+  withTempDir("sidra_rc_r1_p3", tmp -> {
+    let sidra = resolveSidraBin();
+    let rtLib = resolveSidraRuntime();
+    let cc = resolveCc();
+    let fix = pathJoin(absPath("."), "tests/fixtures/rc_pr421_r1_regressions");
+    let j5HelpO = pathJoin(tmp, "p1_5_join_fp_helper.o");
+    let _ = runOkStdout("j5_help_o", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", pathJoin(fix, "p1_5_join_fp_helper.c"), "-o", j5HelpO]), None, InheritEnv);
+
+    // 13. P1 (R2-v4): Tail-recursive local cell back-edge + nested local Rec
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_tr_nested_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_tr_nested_" + tag + ".o");
+      let b = exePath(tmp, "p1_tr_nested_" + tag);
+      let _ = runOkStdout("b13ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_tailrec_and_nested_local.sdr"), "-o", ll], None, InheritEnv);
+      let ir = readFileOrFail(ll);
+      let _ = checkNoAllocaDrop("p13_" + tag + "_main", ir, "__sidra_main", Nil, true);
+      match checkNoAllocaDrop("p13_" + tag + "_int", ir, "__sdr_fn_probeInt", ["%arg0"], true) {
+        Some(bInt) -> assertNotContains("p13_" + tag + "_int_no_jr", bInt, "joinrec"),
+        None -> (),
+      };
+      match checkNoAllocaDrop("p13_" + tag + "_fp", ir, "__sdr_fn_probeFp", ["%arg0"], true) {
+        Some(bFp) -> assertNotContains("p13_" + tag + "_fp_no_jr", bFp, "joinrec"),
+        None -> (),
+      };
+      match checkNoAllocaDrop("p13_" + tag + "_rec", ir, "__sdr_fn_probeRec", ["%arg0"], mode == "--dev") {
+        Some(bRec) -> {
+          assertNotContains("p13_" + tag + "_rec_no_dup", bRec, "__sdr_rc_dup");
+          assertNotContains("p13_" + tag + "_rec_no_drop", bRec, "__sdr_rc_drop")
+        },
+        None -> (),
+      };
+      match checkNoAllocaDrop("p13_" + tag + "_mix", ir, "__sdr_fn_probeRecMix", ["%arg0"], mode == "--dev") {
+        Some(bMix) -> for ln in strSplitChar(stripCr(bMix), '\n') {
+          let compact = strReplaceAll(strTrim(ln), " ", "");
+          if (strContains(compact, "=loadptr,ptr%arg0")) {
+            let eq = findSubstr(compact, "=");
+            if (eq > 0) {
+              let v = strSlice(compact, 0, eq);
+              let compactMix = strReplaceAll(bMix, " ", "");
+              assertNotContains("p13_" + tag + "_mix_dup_" + v, compactMix, f"__sdr_rc_dup_st(ptr{v})");
+              assertNotContains("p13_" + tag + "_mix_drop_" + v, compactMix, f"__sdr_rc_drop_st(ptr{v})")
+            }
+          }
+        },
+        None -> (),
+      };
+      ccCompileIr("b13o_" + tag, cc, optCc, ll, o);
+      ccLink("b13l_" + tag, cc, optCc, [o, j5HelpO, rtLib], b);
+      assertEqExact("p1_tailrec_nested_" + tag, "P1_TAILREC_NESTED_LOCAL_OK", stripExactOut(runOkStdout("r13_" + tag, b, [], None, InheritEnv)))
+    };
+
+    // 14. P1 #1 & #2 (R2-v4): Field-projection stack-provenance propagation
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_proj_pin_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_proj_pin_" + tag + ".o");
+      let b = exePath(tmp, "p1_proj_pin_" + tag);
+      let _ = runOkStdout("b14ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_proj_and_pinned_local_rec.sdr"), "-o", ll], None, InheritEnv);
+      let ir = readFileOrFail(ll);
+      let _ = checkNoAllocaDrop("p14_" + tag + "_main", ir, "__sidra_main", Nil, true);
+      assertContains("p14_" + tag + "_imm", ir, "store i64 137438953472, ptr");
+      match checkNoAllocaDrop("p14_" + tag + "_int", ir, "__sdr_fn_probeIntProj", ["%arg0"], true) {
+        Some(bInt) -> assertNotContains("p14_" + tag + "_int_no_jr", bInt, "joinrec"),
+        None -> (),
+      };
+      match checkNoAllocaDrop("p14_" + tag + "_fp", ir, "__sdr_fn_probeFpProj", ["%arg0"], true) {
+        Some(bFp) -> assertNotContains("p14_" + tag + "_fp_no_jr", bFp, "joinrec"),
+        None -> (),
+      };
+      for fnNm in ["touchDirect", "touchNamed", "useRecDirect", "probeRec"] {
+        match checkNoAllocaDrop("p14_" + tag + "_" + fnNm, ir, "__sdr_fn_" + fnNm, ["%arg0"], mode == "--dev") {
+          Some(bf) -> {
+            assertNotContains("p14_" + tag + "_" + fnNm + "_nodup", bf, "__sdr_rc_dup");
+            assertNotContains("p14_" + tag + "_" + fnNm + "_nodrop", bf, "__sdr_rc_drop")
+          },
+          None -> (),
+        }
+      };
+      let _ = checkNoAllocaDrop("p14_" + tag + "_wrap", ir, "__sdr_fn_wrap", Nil, mode == "--dev");
+      match checkNoAllocaDrop("p14_" + tag + "_wmix", ir, "__sdr_fn_wrapMix", Nil, mode == "--dev") {
+        Some(bw) -> assertContains("p14_" + tag + "_wmix_store", strReplaceAll(bw, " ", ""), "storeptr%arg0,ptr%"),
+        None -> (),
+      };
+      ccCompileIr("b14o_" + tag, cc, optCc, ll, o);
+      ccLink("b14l_" + tag, cc, optCc, [o, j5HelpO, rtLib], b);
+      assertEqExact("p1_proj_pin_" + tag, "P1_PROJ_PINNED_LOCAL_OK", stripExactOut(runOkStdout("r14_" + tag, b, [], None, InheritEnv)))
+    };
+
+    // 15. P1 (R2-v5): Unified TmMatch stack/borrowed provenance propagation
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let ll = pathJoin(tmp, "p1_match_join_" + tag + ".ll");
+      let o = pathJoin(tmp, "p1_match_join_" + tag + ".o");
+      let b = exePath(tmp, "p1_match_join_" + tag);
+      let _ = runOkStdout("b15ir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", pathJoin(fix, "p1_match_join_stack_provenance.sdr"), "-o", ll], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+      let ir = readFileOrFail(ll);
+      for fnNm in ["probeRec", "probeJoinProj"] {
+        match findFnExactOpt(ir, "__sdr_fn_" + fnNm) {
+          Some(full) -> {
+            let body = fnBodyAfterHeader(full);
+            assertNotContains("p15_" + tag + "_" + fnNm + "_nodup", body, "__sdr_rc_dup");
+            assertNotContains("p15_" + tag + "_" + fnNm + "_nodrop", body, "__sdr_rc_drop")
+          },
+          None -> if (mode == "--dev" || fnNm == "probeJoinProj") failTest(f"missing {fnNm} ({tag})"),
+        }
+      };
+      for fnNm in ["wrapDirect", "wrapNamed"] {
+        let _ = checkNoAllocaDrop("p15_" + tag + "_" + fnNm, ir, "__sdr_fn_" + fnNm, Nil, mode == "--dev")
+      };
+      assertContains("p15_" + tag + "_joinrec", requireFnExact("p15_jp", ir, "__sdr_fn_probeJoinProj"), "joinrec");
+      let _ = checkNoAllocaDrop("p15_" + tag + "_main", ir, "__sidra_main", Nil, true);
+      ccCompileIr("b15o_" + tag, cc, optCc, ll, o);
+      ccLink("b15l_" + tag, cc, optCc, [o, rtLib], b);
+      assertEqExact("p1_match_join_" + tag, "P1_MATCH_JOIN_PROV_OK", stripExactOut(runOkStdout("r15_" + tag, b, [], None, InheritEnv)))
+    }
+  })
+
+def test_rc_pr421_part4(): Void =
+  withTempDir("sidra_rc_r1_p4", tmp -> {
+    let sidra = resolveSidraBin();
+    let rtLib = resolveSidraRuntime();
+    let cc = resolveCc();
+    let repoRoot = absPath(".");
+    let fix = pathJoin(repoRoot, "tests/fixtures/rc_pr421_r1_regressions");
+    let j5HelpO = pathJoin(tmp, "p1_5_join_fp_helper.o");
+    let _ = runOkStdout("j5_help_o", cc, listAppend(hostCcTargetFlags(), ["-O2", "-c", pathJoin(fix, "p1_5_join_fp_helper.c"), "-o", j5HelpO]), None, InheritEnv);
+
+    // 16. Immortal Header ABI for stack local cell & data + wide match 260
+    let arms = cell "";
+    for (i = 0) {
+      if (i < 260) {
+        arms <- @arms + f"        {intToStr(i)} -> None,\n";
+        continue(i + 1)
+      }
+    };
+    let wideFn =
+      "def testP1WideMatch260(n: Int): Int = {\n" +
+      "    let s = \"dyn-wide-match-\" + intToStr(n * 1000003 + 29);\n" +
+      "    let f = local (y: Int) -> strLen(s) + y;\n" +
+      "    let o = match n {\n" + @arms +
+      "        _ -> Some(f),\n    };\n" +
+      "    match o {\n        Some(h) -> h(3),\n        None -> 0,\n    }\n}\n";
+    let p16Raw = readFileOrFail(pathJoin(fix, "p1_immortal_stack_mixed_phi.sdr"));
+    assertContains("p16_placeholder", p16Raw, "__WIDE_MATCH_260_PLACEHOLDER__");
+    let p16Path = pathJoin(tmp, "p1_immortal_stack_mixed_phi.sdr");
+    writeFileOrFail(p16Path, strReplaceAll(p16Raw, "__WIDE_MATCH_260_PLACEHOLDER__", wideFn));
+    let p16bPath = pathJoin(fix, "p1_2_bin_fp_keepalive.sdr");
+    let p16cPath = pathJoin(fix, "p1_4_dev_local_cell_mt_write.sdr");
+
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2")] {
+      let j1 = pathJoin(tmp, "p16_j1_" + tag + ".ll");
+      let j4 = pathJoin(tmp, "p16_j4_" + tag + ".ll");
+      let _ = runOkStdout("b16j1_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", p16Path, "-o", j1], None, OverrideEnv([("SIDRA_JOBS", "1")]));
+      let _ = runOkStdout("b16j4_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", p16Path, "-o", j4], None, OverrideEnv([("SIDRA_JOBS", "4")]));
+      let ir16 = readFileOrFail(j1);
+      assertEqExact("p16_j1_j4_" + tag, ir16, readFileOrFail(j4));
+      assertContains("p16_imm_" + tag, ir16, "store i64 137438953472, ptr");
+      match findFnExactOpt(ir16, "__sdr_fn_testP3StackClosureBranchMerge") {
+        Some(f) -> assertContains("p16_p3_imm_" + tag, fnBodyAfterHeader(f), "store i64 137438953472, ptr"),
+        None -> (),
+      };
+      let o16 = pathJoin(tmp, "p16_" + tag + ".o");
+      let b16 = exePath(tmp, "p16_" + tag);
+      ccCompileIr("b16o_" + tag, cc, optCc, j1, o16);
+      ccLink("b16l_" + tag, cc, optCc, [o16, rtLib], b16);
+      assertEqExact("p16_m0_" + tag, "P1_IMMORTAL_STACK_MIXED_OK", stripExactOut(runOkStdout("r16_0_" + tag, b16, [], None, InheritEnv)));
+      assertEqExact("p16_m1_" + tag, "P1_IMMORTAL_STACK_MIXED_OK", stripExactOut(runOkStdout("r16_1_" + tag, b16, ["toggle"], None, InheritEnv)));
+
+      let ll16b = pathJoin(tmp, "p16b_" + tag + ".ll");
+      let o16b = pathJoin(tmp, "p16b_" + tag + ".o");
+      let b16b = exePath(tmp, "p16b_" + tag);
+      let _ = runOkStdout("b16bir_" + tag, sidra, ["--no-project", "--no-cache", mode, "-e", p16bPath, "-o", ll16b], None, InheritEnv);
+      ccCompileIr("b16bo_" + tag, cc, optCc, ll16b, o16b);
+      ccLink("b16bl_" + tag, cc, optCc, [o16b, j5HelpO, rtLib], b16b);
+      assertEqExact("p16b_" + tag, "P1_2_BIN_FP_KEEPALIVE_OK", stripExactOut(runOkStdout("r16b_" + tag, b16b, [], None, InheritEnv)))
+    };
+
+    let os = hostOs();
+    let isUnixAsan = os == "macos" || os == "linux";
+    let asanLeaks = if (os == "linux") "1" else "0";
+    if (isUnixAsan) {
+      let probeC = pathJoin(tmp, "asan_probe.c");
+      let probeB = exePath(tmp, "asan_probe");
+      writeFileOrFail(probeC, "int main(void){return 0;}\n");
+      let probeRes = runCmd(cc, listAppend(hostCcTargetFlags(), ["-O1", "-fsanitize=address,undefined", probeC, "-o", probeB]), None, InheritEnv);
+      if (probeRes.rc != 0) failTest(f"host clang on {os} failed ASan probe");
+      for (tag, mode) in [("dev", "--dev"), ("o2", "-O2")] {
+        runAsanProgram("p16_asan0_" + tag, sidra, cc, rtLib, mode, p16Path, Nil, tmp, "p16_" + tag, [], "P1_IMMORTAL_STACK_MIXED_OK", asanLeaks);
+        runAsanProgram("p16_asan1_" + tag, sidra, cc, rtLib, mode, p16Path, Nil, tmp, "p16t_" + tag, ["toggle"], "P1_IMMORTAL_STACK_MIXED_OK", asanLeaks);
+        runAsanProgram("p16b_asan_" + tag, sidra, cc, rtLib, mode, p16bPath, [j5HelpO], tmp, "p16b_" + tag, [], "P1_2_BIN_FP_KEEPALIVE_OK", asanLeaks);
+        runAsanProgram("p16c_asan_" + tag, sidra, cc, rtLib, mode, p16cPath, Nil, tmp, "p16c_" + tag, [], "P1_4_DEV_LOCAL_CELL_MT_OK", asanLeaks)
+      }
+    };
+
+    // 17. Stack-Closure Call-Result Borrow-Dep Propagation & Lexical-Scope Demotion
+    let p17Path = pathJoin(fix, "p1_stack_cls_call_and_scope.sdr");
+    for (tag, mode, optCc) in [("dev", "--dev", "-O0"), ("o2", "-O2", "-O2"), ("relg", "-O2 -g", "-O2")] {
+      let j1 = pathJoin(tmp, "p17_j1_" + tag + ".ll");
+      let j4 = pathJoin(tmp, "p17_j4_" + tag + ".ll");
+      let mArgs = strSplitChar(mode, ' ');
+      let _ = runOkStdout("b17j1_" + tag, sidra, listAppend(["--no-project", "--no-cache"], listAppend(mArgs, ["-e", p17Path, "-o", j1])), None, OverrideEnv([("SIDRA_JOBS", "1")]));
+      let _ = runOkStdout("b17j4_" + tag, sidra, listAppend(["--no-project", "--no-cache"], listAppend(mArgs, ["-e", p17Path, "-o", j4])), None, OverrideEnv([("SIDRA_JOBS", "4")]));
+      assertEqExact("p17_j1_j4_" + tag, readFileOrFail(j1), readFileOrFail(j4));
+      let o17 = pathJoin(tmp, "p17_" + tag + ".o");
+      let b17 = exePath(tmp, "p17_" + tag);
+      ccCompileIr("b17o_" + tag, cc, optCc, j1, o17);
+      ccLink("b17l_" + tag, cc, optCc, [o17, rtLib], b17);
+      assertEqExact("p17_" + tag, "P1_STACK_CLS_CALL_SCOPE_OK", stripExactOut(runOkStdout("r17_" + tag, b17, [], None, InheritEnv)))
+    };
+    if (isUnixAsan) {
+      for (tag, mode) in [("dev", "--dev"), ("o2", "-O2"), ("relg", "-O2 -g")] {
+        runAsanProgram("p17_asan_" + tag, sidra, cc, rtLib, mode, p17Path, Nil, tmp, "p17_" + tag, [], "P1_STACK_CLS_CALL_SCOPE_OK", asanLeaks)
+      }
+    };
+
+    // 17b. Multi-module --dev incremental scope-demotion round-trip
+    let sdDir = pathJoin(tmp, "p17_dev_inc_scope");
+    mkdirOrFail(pathJoin(sdDir, "src"));
+    copyText(pathJoin(fix, "p17_dev_inc_scope/sidra.toml"), pathJoin(sdDir, "sidra.toml"));
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/clean_types.sdr"), pathJoin(sdDir, "src/clean_types.sdr"));
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/dirty_scope.sdr"), pathJoin(sdDir, "src/dirty_scope.sdr"));
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/clean_caller.sdr"), pathJoin(sdDir, "src/clean_caller.sdr"));
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/main.sdr"), pathJoin(sdDir, "src/main.sdr"));
+    let sdCache = pathJoin(tmp, "p17_inc_cache");
+    let sdStats = OverrideEnv([("SIDRA_CACHE_DIR", sdCache), ("SIDRA_CACHE_STATS", "1")]);
+    let sdBin = exePath(tmp, "p17_inc_bin");
+    let sdRef = exePath(tmp, "p17_nocache_bin");
+    let _ = runOkStdout("b17b_0", sidra, ["build", "--dev", "--runtime", rtLib, "-o", sdBin], Some(sdDir), sdStats);
+    assertEqExact("p17b_0", "42:1550:0", stripExactOut(runOkStdout("r17b_0", sdBin, [], None, InheritEnv)));
+
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/dirty_scope.v1.sdr"), pathJoin(sdDir, "src/dirty_scope.sdr"));
+    let r17b1 = runCmd(sidra, ["build", "--dev", "--runtime", rtLib, "-o", sdBin], Some(sdDir), sdStats);
+    assertEqInt("b17b_1_rc", 0, r17b1.rc);
+    let _ = runOkStdout("b17b_1_ref", sidra, ["build", "--dev", "--no-cache", "--runtime", rtLib, "-o", sdRef], Some(sdDir), OverrideEnv([("SIDRA_CACHE_DIR", sdCache)]));
+    let out17b1 = stripExactOut(runOkStdout("r17b_1", sdBin, [], None, InheritEnv));
+    let out17b1r = stripExactOut(runOkStdout("r17b_1r", sdRef, [], None, InheritEnv));
+    assertEqExact("p17b_1", "42:1550:0", out17b1);
+    assertEqExact("p17b_1_ref", out17b1r, out17b1);
+    assertContains("p17b_1_cgu", r17b1.stderr, "cgu_hit=4 cgu_miss=1");
+
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/dirty_scope.v2.sdr"), pathJoin(sdDir, "src/dirty_scope.sdr"));
+    let r17b2 = runCmd(sidra, ["build", "--dev", "--runtime", rtLib, "-o", sdBin], Some(sdDir), sdStats);
+    assertEqInt("b17b_2_rc", 0, r17b2.rc);
+    assertEqExact("p17b_2", "46:1650:0", stripExactOut(runOkStdout("r17b_2", sdBin, [], None, InheritEnv)));
+    assertContains("p17b_2_cgu", r17b2.stderr, "cgu_hit=4 cgu_miss=1");
+
+    copyText(pathJoin(fix, "p17_dev_inc_scope/src/dirty_scope.v3.sdr"), pathJoin(sdDir, "src/dirty_scope.sdr"));
+    let r17b3 = runCmd(sidra, ["build", "--dev", "--runtime", rtLib, "-o", sdBin], Some(sdDir), sdStats);
+    assertEqInt("b17b_3_rc", 0, r17b3.rc);
+    assertEqExact("p17b_3", "44:1600:0", stripExactOut(runOkStdout("r17b_3", sdBin, [], None, InheritEnv)));
+    assertContains("p17b_3_fast", r17b3.stderr, "dev_fast_hit=1 dirty_mods=1 bucket=mod:dirty_scope");
+
+    // 17c. Direct Core-IR compiler-API regression testing
+    let parsecSrc = resolveLockedPkgSrc("parsec", "PARSEC");
+    let b17c = exePath(tmp, "p17c_core_joinrec_and_dirty_bin");
+    let _ = runOkStdout(
+      "b17c",
+      sidra,
+      ["--no-project", "--no-cache", "--src-root", pathJoin(repoRoot, "src"), "--pkg", "parsec=" + parsecSrc, "--runtime", rtLib, "-O2", pathJoin(fix, "p17c_core_joinrec_and_dirty.sdr"), "-o", b17c],
+      None,
+      InheritEnv
+    );
+    assertEqExact("p17c_core_joinrec_and_dirty", "P17C_CORE_JOINREC_DIRTY_OK", stripExactOut(runOkStdout("r17c", b17c, [], None, InheritEnv)));
+    printLn("ALL_PR421_R1_P1_REGRESSIONS_PASSED")
+  })

@@ -1,0 +1,297 @@
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.conc.{
+    spawn, await,
+    fiberSpawn, fiberAwait, fiberYield,
+    MVar, mvarNew, mvarPut, mvarTake, mvarRead,
+    Chan, chanNew, chanSend, chanRecv, chanTryRecv, chanClose,
+    Actor, actorSpawn, actorSend, actorCall, actorStop
+}
+use sys.rc.{
+    pin, deref, tryDeref, unpin, isValid, trim,
+    liveBytes, externalLiveBytes, collectCycles,
+    setDropStepBudget, drainDrops, pendingDropCount
+}
+use sys.ffi.{foreignAlloc, withForeign, withBytes, writeI32Le, readI32Le}
+
+def assertTrue(c: Bool, msg: String): Void =
+    if (!c) panic("P1_FAIL: " + msg) else ()
+
+// ---- P1 #8: MT-upgraded 2-Cell cycle + ForeignPtr (NO MVar/Chan/Actor roots) ----
+data CycNode {
+    CycEmpty,
+    CycLink(Cell CycNode, ForeignPtr),
+}
+
+def makeMtCellCycleAndUnpin(): Void = {
+    let fp1 = foreignAlloc(4096);
+    let fp2 = foreignAlloc(4096);
+    let c1: Cell CycNode = cell CycEmpty;
+    let c2: Cell CycNode = cell CycEmpty;
+    let n1 = CycLink(c1, fp1);
+    let n2 = CycLink(c2, fp2);
+    c1 <- n2;
+    c2 <- n1;
+    // Pinning upgrades the 2-Cell cycle to MT (leaving ST purple domain).
+    let h = pin(n1);
+    let _ = isValid(h);
+    unpin(h)
+}
+
+def testP1_8_MtCellCycle(): Void = {
+    trim();
+    let ext0 = externalLiveBytes();
+    makeMtCellCycleAndUnpin();
+    let _ = collectCycles();
+    trim();
+    let ext1 = externalLiveBytes();
+    assertTrue(ext1 == ext0, "P1 #8: MT 2-Cell cycle ForeignPtr leaked: ext0=" + intToStr(ext0) + " ext1=" + intToStr(ext1))
+}
+
+// ---- P1 #3: Concurrent `tryDeref` vs `unpin` + slot reuse stress ----
+def testP1_3_HandleConcurrentDerefUnpin(): Void = {
+    for (i = 0) {
+        if (i < 200) {
+            let k = i;
+            let payload = "handle-payload-" + intToStr(k);
+            let h = pin(payload);
+            let t1 = spawn(() -> {
+                let hits = cell 0;
+                for (j = 0) {
+                    if (j < 50) {
+                        match tryDeref(h) {
+                            Some(s) -> {
+                                if (strLen(s) > 0) hits <- @hits + 1
+                            },
+                            None -> (),
+                        };
+                        continue(j + 1)
+                    }
+                };
+                @hits
+            });
+            let t2 = spawn(() -> {
+                let hits = cell 0;
+                for (j = 0) {
+                    if (j < 50) {
+                        match tryDeref(h) {
+                            Some(s) -> {
+                                if (strLen(s) > 0) hits <- @hits + 1
+                            },
+                            None -> (),
+                        };
+                        continue(j + 1)
+                    }
+                };
+                @hits
+            });
+            unpin(h);
+            // Immediately reuse handle slot with a new generation
+            let h2 = pin("next-gen-" + intToStr(k));
+            let _ = await(t1) + await(t2);
+            assertTrue(!isValid(h), "P1 #3: unpinned handle must be invalid");
+            assertTrue(isValid(h2), "P1 #3: new handle must be valid");
+            unpin(h2);
+            continue(k + 1)
+        }
+    }
+}
+
+// ---- P1 #6: MPMC capacity-2 out-of-order publish with 2 sleeping receivers + tryRecv after close ----
+def testP1_6_MpmcNoStrandAndTryRecvClose(): Void = {
+    for (round = 0) {
+        if (round < 80) {
+            let ch: Chan Int = chanNew(2);
+            let r1 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
+            let r2 = spawn(() -> match chanRecv(ch) { Some(v) -> v, None -> -1000 });
+            let s1 = spawn(() -> chanSend(ch, 11));
+            let s2 = spawn(() -> chanSend(ch, 22));
+            let _ = await(s1);
+            let _ = await(s2);
+            let v1 = await(r1);
+            let v2 = await(r2);
+            assertTrue(v1 + v2 == 33, "P1 #6: MPMC lost item or stranded receiver: sum=" + intToStr(v1 + v2));
+            chanClose(ch);
+            // Non-blocking tryRecv on closed empty channel must immediately return None (never spin!)
+            let empty = match chanTryRecv(ch) { None -> true, Some(_) -> false };
+            assertTrue(empty, "P1 #6: tryRecv on closed empty chan must return None");
+            continue(round + 1)
+        }
+    }
+}
+
+// ---- P1 #4 & #5: Cycle collector concurrent with MVar mutation replacing cyclic A with reachable B ----
+data MvWrap {
+    MvNone,
+    MvSelf(MVar MvWrap, String),
+    MvLeaf(String),
+}
+
+def testP1_5_CycleCollectorStaleSnapshot(): Void = {
+    let mv: MVar MvWrap = mvarNew(MvNone);
+    for (r = 0) {
+        if (r < 40) {
+            let k = r;
+            let _ = mvarTake(mv);
+            mvarPut(mv, MvSelf(mv, "A-" + intToStr(k)));
+            let tMut = spawn(() -> {
+                for (j = 0) {
+                    if (j < 50) {
+                        let _ = mvarTake(mv);
+                        mvarPut(mv, MvLeaf("B-alive-" + intToStr(k) + "-" + intToStr(j)));
+                        let cur = mvarTake(mv);
+                        match cur {
+                            MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: reachable B corrupted"),
+                            _ -> panic("P1 #5: unexpected variant"),
+                        };
+                        mvarPut(mv, MvSelf(mv, "A2-" + intToStr(j)));
+                        continue(j + 1)
+                    }
+                };
+                let _ = mvarTake(mv);
+                mvarPut(mv, MvLeaf("B-final-" + intToStr(k)));
+                1
+            });
+            let tCol = spawn(() -> {
+                for (c = 0) {
+                    if (c < 10) {
+                        let _ = collectCycles();
+                        continue(c + 1)
+                    }
+                };
+                1
+            });
+            let _ = await(tMut) + await(tCol);
+            match mvarRead(mv) {
+                MvLeaf(s) -> assertTrue(strLen(s) > 0, "P1 #5: final reachable B was wrongly cleared!"),
+                _ -> panic("P1 #5: reachable MVar contents lost after concurrent collectCycles!"),
+            };
+            continue(k + 1)
+        }
+    };
+    let _ = mvarTake(mv);
+    mvarPut(mv, MvNone)
+}
+
+// ---- P1 #7: Fiber cross-thread migration with ST purple candidates ----
+def makeStPurpleCandidate(): Void = {
+    let c1: Cell CycNode = cell CycEmpty;
+    let c2: Cell CycNode = cell CycEmpty;
+    let fp = foreignAlloc(256);
+    let n1 = CycLink(c1, fp);
+    let n2 = CycLink(c2, fp);
+    c1 <- n2;
+    c2 <- n1
+}
+
+def testP1_7_FiberPurpleMigration(): Void = {
+    let f1 = fiberSpawn(() -> {
+        for (i = 0) {
+            if (i < 50) {
+                makeStPurpleCandidate();
+                fiberYield();
+                continue(i + 1)
+            }
+        };
+        1
+    });
+    let f2 = fiberSpawn(() -> {
+        for (i = 0) {
+            if (i < 50) {
+                makeStPurpleCandidate();
+                fiberYield();
+                continue(i + 1)
+            }
+        };
+        1
+    });
+    let _ = fiberAwait(f1) + fiberAwait(f2);
+    let _ = collectCycles();
+    trim()
+}
+
+// ---- P1 #10: Actor (Cell Int) per-message state refcount must NOT leak ----
+def testP1_10_ActorStateNoLeak(): Void = {
+    trim();
+    let baseLive = liveBytes();
+    let act: Actor (Cell Int) = actorSpawn(() -> cell 0);
+    for (i = 0) {
+        if (i < 2000) {
+            actorSend(act, (st: Cell Int) -> { st <- @st + 1 });
+            continue(i + 1)
+        }
+    };
+    let total = await(actorCall(act, (st: Cell Int) -> @st));
+    assertTrue(total == 2000, "P1 #10: actor sum mismatch: " + intToStr(total));
+    actorStop(act);
+    trim();
+    let afterLive = liveBytes();
+    // Allow tiny steady-state slack for runtime structures, reject unbounded leak
+    assertTrue(afterLive <= baseLive + 4096, "P1 #10: Actor state leaked: base=" + intToStr(baseLive) + " after=" + intToStr(afterLive))
+}
+
+// ---- P1 #13: `sys.ffi.withBytes` deterministic zero-leak managed buffer ----
+def testP1_13_WithBytesNoLeak(): Void = {
+    trim();
+    let ext0 = externalLiveBytes();
+    let sum = for (i = 0, sum = 0) {
+        if (i < 500) {
+            let v = withBytes(1024, p -> {
+                writeI32Le(p, 0, i);
+                readI32Le(p, 0)
+            });
+            let sum = sum + v;
+            continue(i + 1, sum)
+        } else sum
+    };
+    assertTrue(sum == 124750, "P1 #13: withBytes sum mismatch");
+    trim();
+    let ext1 = externalLiveBytes();
+    assertTrue(ext1 == ext0, "P1 #13: withBytes leaked external bytes: " + intToStr(ext1 - ext0))
+}
+
+// ---- P1 #15: `drainDrops(1)` & budget 63/64 exact node budget enforcement ----
+data BinTree {
+    Leaf(String),
+    Branch(BinTree, BinTree),
+}
+
+def makeTree(d: Int, salt: Int): BinTree =
+    if (d <= 0) Leaf("leaf-" + intToStr(salt))
+    else Branch(makeTree(d - 1, salt * 2 + 1), makeTree(d - 1, salt * 2 + 2))
+
+def testP1_15_ExactDropBudget(): Void = {
+    trim();
+    // Drop a 255-node RC tree (`depth = 7`, non-noscan so it uses Perceus RC, not ScopeRegion)
+    // under budget 1: MUST destroy ONLY the root Branch (1 node) and queue its 2 children!
+    setDropStepBudget(1);
+    {
+        let t = makeTree(7, 0);
+        match t { Branch(_, _) -> (), Leaf(_) -> () }
+    };
+    let pend0 = pendingDropCount();
+    assertTrue(pend0 == 2, "P1 #15: dropping root under budget=1 must queue exactly 2 children, got " + intToStr(pend0));
+    let d1 = drainDrops(1);
+    let pend1 = pendingDropCount();
+    assertTrue(d1 == 1 && pend1 == 3, "P1 #15: drainDrops(1) MUST destroy exactly 1 Branch (pend 2->3), got d1=" + intToStr(d1) + " pend1=" + intToStr(pend1));
+    let d63 = drainDrops(63);
+    assertTrue(d63 == 63, "P1 #15: drainDrops(63) MUST destroy exactly 63 nodes, got " + intToStr(d63));
+    let d64 = drainDrops(64);
+    assertTrue(d64 == 64, "P1 #15: drainDrops(64) MUST destroy exactly 64 nodes, got " + intToStr(d64));
+    let _ = drainDrops(0);
+    assertTrue(pendingDropCount() == 0, "P1 #15: full drain must empty queue");
+    setDropStepBudget(1024);
+    trim()
+}
+
+def main(): Void = {
+    testP1_8_MtCellCycle();
+    testP1_3_HandleConcurrentDerefUnpin();
+    testP1_6_MpmcNoStrandAndTryRecvClose();
+    testP1_5_CycleCollectorStaleSnapshot();
+    testP1_7_FiberPurpleMigration();
+    testP1_10_ActorStateNoLeak();
+    testP1_13_WithBytesNoLeak();
+    testP1_15_ExactDropBudget();
+    printLn("P1_RUNTIME_SUITE_OK")
+}
