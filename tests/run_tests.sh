@@ -10560,7 +10560,61 @@ T77_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DI
 assert_eq "tcp_socket_cloexec" "tcp_cloexec_ok" "$T77_OUT"
 fi
 
-# 78. Blocking-aware elastic pool: CLI-arg t78i & host-CPU t78j (15 cases migrated to tests/cases/migrated/run_tests_s78/)
+# 78. Blocking-aware elastic pool: POSIX pipe starvation t78e, CLI-arg t78i & host-CPU t78j (14 cases migrated to tests/cases/migrated/run_tests_s78/)
+
+# 78e. POSIX real subprocess pipe starvation scenario (blocked pipeRead + stdin writer task under P=2)
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+cat > "$TMP_DIR/t78e_proc_pipe_starvation.sdr" << 'EOF'
+use std.conc.{spawn, await, atomicNew, atomicAdd, atomicLoad}
+use std.option.{Some, None}
+use sys.proc.{Piped, Null, command, cmdStdio, spawn as procSpawn, childStdin, childStdout, childStderr, childWait, pipeWrite, pipeReadAll, pipeClose}
+use sys.time.sleepMs
+
+def main(): Void = {
+    let cmd = cmdStdio(command("/bin/cat", []), Piped, Piped, Piped);
+    let child = match procSpawn(cmd) {
+        Ok(c) -> c,
+        Err(e) -> panic("procSpawn cat failed: " + e),
+    };
+    let inPipe = match childStdin(child) { Some(p) -> p, None -> panic("missing stdin") };
+    let outPipe = match childStdout(child) { Some(p) -> p, None -> panic("missing stdout") };
+    let errPipe = match childStderr(child) { Some(p) -> p, None -> panic("missing stderr") };
+
+    // Occupy BOTH P=2 core workers with blocking stdout/stderr pipeReadAll BEFORE spawning stdin writer!
+    let readersStarted = atomicNew(0);
+    let outTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(outPipe)
+    });
+    let errTask = spawn(() -> {
+        let _ = atomicAdd(readersStarted, 1);
+        pipeReadAll(errPipe)
+    });
+    for () {
+        if (atomicLoad(readersStarted) < 2) {
+            sleepMs(1);
+            continue()
+        }
+    };
+    sleepMs(10);
+
+    // With fixed P=2, this inTask would starve permanently and deadlock with cat!
+    let inTask = spawn(() -> {
+        let _ = pipeWrite(inPipe, "hello-from-inTask");
+        pipeClose(inPipe);
+        1
+    });
+    let _ = await(inTask);
+    let outStr = match await(outTask) { Ok(s) -> s, Err(e) -> panic("out err: " + e) };
+    let _ = await(errTask);
+    let _ = childWait(child);
+    if (outStr != "hello-from-inTask") panic("unexpected cat output: " + outStr);
+    printLn("proc_pipe_starvation_ok")
+}
+EOF
+T78E_OUT="$(SIDRA_THREADS=2 SIDRA_MAX_THREADS=16 "$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t78e_proc_pipe_starvation.sdr")"
+assert_eq "proc_pipe_starvation_p2" "proc_pipe_starvation_ok" "$T78E_OUT"
+fi
 cat > "$TMP_DIR/t78i_hard_depth_exhausted.sdr" << 'EOF'
 use std.conc.{spawn, await, waitAny, actorSpawn, actorCall, actorStop, atomicNew, atomicAdd, atomicLoad, mvarEmpty, mvarPut, mvarTake}
 use sys.env.args
